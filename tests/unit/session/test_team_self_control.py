@@ -902,34 +902,104 @@ def _chart_image() -> ImageContent:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "query,expected",
+    "query,surface,image",
     [
-        ("Fix the Local Operator usage estimate; design a better chart", ["lopdev"]),
-        ("Please design a better chart", []),
+        ("Fix the Local Operator usage estimate; design a better chart", "desktop", True),
+        ("Please design a better chart", "mobile", False),
+        ("Fix this usage estimate", "remote", True),
+        ("Use usage-analytics to fix this", "tui", False),
+        ("", "desktop", True),
     ],
 )
-async def test_image_product_outweighs_incidental_verb(
-    tmp_path: Path, registries: Any, query: str, expected: list[str]
+async def test_primary_chooses_without_system_1_team_candidates(
+    tmp_path: Path, registries: Any, query: str, surface: str, image: bool
 ) -> None:
-    # The registry calls the product "local-operator" only in the description;
-    # the competing team starts both its slug and description with "design".
+    # Compound slugs and repeated prose used to elevate generic verbs to team
+    # picks. Even a confident (stale) S1 pick must neither attach nor advertise.
+    for name, description in (
+        ("usage-analytics", "Usage forecasts (usage)"),
+        ("design-pod", "Design systems delivery"),
+    ):
+        registries[1].create_team(
+            TeamEditFields(
+                name=name,
+                label=name.replace("-", " ").title(),
+                aliases=[name.split("-")[0] + "-crew"],
+                description=description,
+                manager="manager",
+                members=[TeamMember(role="designer")],
+                instructions="Work together.",
+                project="charts",
+            )
+        )
     session = _real_prompt_session(tmp_path, registries)
     stream = _text_stream()
-    classifier = _SignalClassifier(Recommendation(resources=()))
+    classifier = _SignalClassifier(_team_and_skill_rec())
     try:
         session._stream_fn = stream
         hooks = session._knowledge_hooks
         assert hooks is not None
+        session_factory._attach_classification(hooks, ConfigManager(tmp_path), [])
+        assert hooks.classification_team_auto_attach is None
+        # This test checks delivered resources, not the cold preflight race.
+        hooks.classification_wait_s = 2
         hooks.classifier = classifier
-        hooks.classification_team_auto_attach = True
-        hooks.classification_team_auto_attach_timeout_s = 1
         hooks.index = cast(Any, _DelayedIndex())
-        await asyncio.wait_for(session.prompt(query, images=[_chart_image()]), timeout=20)
-        rows = classifier.requests[0].candidates
-        assert [row.name for row in rows if row.kind == "team"] == expected
-        assert hooks.classification_team_auto_attach_attempted == bool(expected)
+        await asyncio.wait_for(
+            session.prompt(
+                query, images=[_chart_image()] if image else None, input_surface=surface
+            ),
+            timeout=20,
+        )
+        # A pure attachment has no classifier query, but still has a primary.
+        assert len(classifier.requests) == (1 if query else 0)
+        for request in classifier.requests:
+            assert not any(
+                row.kind == "team" or row.resource_url == "tool://team"
+                for row in request.candidates
+            )
+        assert not hooks.classification_team_auto_attach_attempted
         first = _request_text(stream.requests[0])
-        assert ("identify the target from request + image" in first) == (not expected)
+        assert first.count(session_factory._DEFAULT_TEAM_GUIDANCE) == 1
+        assert ("skill://minerva-deploy" in first) == bool(query)
+        assert "- team:lopdev" not in first
+        assert session.active_team is None
+        await session.prompt("What did you find?")
+        # The provider keeps the frozen prefix; no second copy should be journaled.
+        assert _request_text(stream.requests[-1]).count(session_factory._DEFAULT_TEAM_GUIDANCE) == 1
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["empty", "decline", "manual", "detach", "list", "attach", "off"])
+async def test_primary_guidance_respects_session_boundaries(
+    tmp_path: Path, registries: Any, case: str
+) -> None:
+    if case == "empty":
+        registries = (registries[0], TeamRegistry(tmp_path / "empty"))
+    session = _real_prompt_session(tmp_path, registries)
+    try:
+        if case in ("list", "attach"):
+            session.set_tool_inventory(["team", "read"], unattended=False, ops={"team": (case,)})
+        if case in ("manual", "detach"):
+            assert session._team_control("attach", name="lopdev")["ok"]
+            if case == "detach":
+                assert session._team_control("detach")["ok"]
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        config = ConfigManager(tmp_path)
+        if case == "off":
+            config.set_config_value("classification", {"auto": False})
+        session_factory._attach_classification(hooks, config, [])
+        if case != "off":
+            hooks.classifier = _SignalClassifier(Recommendation(resources=()))
+        hooks.index = cast(Any, _DelayedIndex())
+        session._stream_fn = stream = _text_stream()
+        query = "Do not use a team. " if case == "decline" else ""
+        await session.prompt(query + "Investigate and fix this chart.")
+        assert session_factory._DEFAULT_TEAM_GUIDANCE not in _request_text(stream.requests[0])
+        assert session.active_team_name == ("lopdev" if case == "manual" else "")
     finally:
         await session.dispose()
 
@@ -961,9 +1031,8 @@ async def test_unseen_target_hands_off_to_deferred_team_tool(
         session._stream_fn = stream
         hooks = session._knowledge_hooks
         assert hooks is not None
+        session_factory._attach_classification(hooks, ConfigManager(tmp_path), [])
         hooks.classifier = classifier
-        hooks.classification_team_auto_attach = True
-        hooks.classification_team_auto_attach_timeout_s = 1
         hooks.index = cast(Any, _DelayedIndex())
         image = _chart_image()
         await asyncio.wait_for(
@@ -974,7 +1043,7 @@ async def test_unseen_target_hands_off_to_deferred_team_tool(
         assert not any(row.kind == "team" for row in classifier.requests[0].candidates)
         assert len(stream.requests) == 4
         first, activated, listed, attached = stream.requests
-        assert "identify the target from request + image" in _request_text(first)
+        assert _request_text(first).count(session_factory._DEFAULT_TEAM_GUIDANCE) == 1
         assert "team(op='list')" in _request_text(first)
         assert not hooks.classification_team_auto_attach_attempted
         assert "team" not in {tool.name for tool in first.tools}

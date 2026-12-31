@@ -6,8 +6,8 @@ description: Turn smart agent hints on or off and troubleshoot them — the deci
 # Smart agent hints: the classification layer
 
 Once per user message a small decision model picks which of the installed skills,
-guides, MCP servers, tools, projects — and, on a brand-new unteamed chat's opening
-request, teams — are worth offering for that request, and Local Operator appends
+guides, MCP servers, tools and projects are worth offering. Team recommendations
+are opt-in. Local Operator appends
 a short advisory block to the prompt:
 
 ```
@@ -48,22 +48,30 @@ the CLI spells it `classification.<key>`, which is what `lop config list` prints
 | `maxStateChars` | `6000` | cap on the serialized state |
 | `maxCandidates` | `12` | candidates sent per kind (`team` candidates are also capped at `6`) |
 | `maxRecommendations` | `3` | resources added per message |
-| `teamAutoAttach` | `true` | on a new unteamed chat's opening prompt with `team` candidates in the request, auto-attach System 1's team pick synchronously before model call #1 within `teamAutoAttachTimeoutMs` (`false` = suggestion-only advisory `team:` lines) |
+| `teamAutoAttach` | unset | primary model chooses; `true` opts into System 1 pre-call attachment, `false` into advisory `team:` lines only |
 | `teamAutoAttachTimeoutMs` | `1000` | max pre-model-call wait for opening auto-attach inside the parallel knowledge-block gather (capped by classification `timeoutMs` and raced against turn abort/Esc; `0` or a negative integer disables auto-attach → advisory mode; clamped `0`–`10000`) |
 
 Nothing this layer does is drawn into the chat: a suggestion changes the prompt, not
 the transcript. The `notice` key is retired — it gated a one-line message in the chat
 that has been removed — and it may still appear in `lop config list` as inert.
 
-## Team suggestions (new chats only)
+## Team selection
 
-`team` is one resource kind in the **same** `DecisionRequest` as `recommend_skill`,
+**Default (unset):** the primary model chooses. In an eligible unteamed chat it
+gets one short instruction, not a roster. For substantial work it should first
+verify the target using the request, attachments and investigation as needed.
+List teams only if needed, attach a clear match before implementation and
+continue with it. Respect ask-first requests; stay solo for simple tasks,
+uncertainty or refusal. No team candidates or team question go to System 1,
+and the normal `waitMs` applies. This guidance requires both `list` and `attach`.
+`auto: false` disables automatic guidance and classification, not explicit `/team`.
+
+**Opt-in:** `team` is one resource kind in the **same** `DecisionRequest` as `recommend_skill`,
 `recommend_guide`, `recommend_mcp`, `recommend_tool` and `recommend_project` — no
 second vendor call or extra network round-trip. Team candidates are offered only
 when ALL of these hold:
 
-- the chat is brand-new and still on its opening operator prompt (never a resumed
-  conversation or a later follow-up turn);
+- the chat is within the early operator-message window and has not declined a team;
 - no team is attached and none has been attached yet this session;
 - teams exist in the exact registry the `team` tool uses, the `team` tool is held
   on this session, and the session can self-attach `team(op='attach')`.
@@ -80,7 +88,7 @@ Computer Copilot sessions, sessions whose held tools omit `team`, and sessions
 whose declared `ops` scope on `team` excludes `attach` (an `ops` scope that omits
 `attach` but includes `detach` still binds `team_control` for detach, without
 suggestions or auto-attach). `team` tool self-attach itself works on any turn of
-an eligible session; suggestions and auto-attach stay opening-message-only.
+an eligible session; suggestions and auto-attach require early eligibility.
 Explicit user refusal ("do not attach a team") always wins over both.
 
 At most **6** `team` candidates (the top 6 by shortlist relevance, bounded
@@ -90,7 +98,7 @@ hydrated brief files).
 
 Modes are controlled by `teamAutoAttach` and `teamAutoAttachTimeoutMs`:
 
-- **`teamAutoAttach: true` and `teamAutoAttachTimeoutMs > 0` (default — opening pre-model-call auto-attach).**
+- **`teamAutoAttach: true` and `teamAutoAttachTimeoutMs > 0` (opt-in pre-model-call auto-attach).**
   On the first eligible opening operator prompt, the single System 1 classification
   call — which already runs in the parallel `asyncio.gather` inside knowledge-block
   selection alongside skill/index lookup, never a second vendor call or extra round-trip —
@@ -114,7 +122,7 @@ Modes are controlled by `teamAutoAttach` and `teamAutoAttachTimeoutMs`:
   — 0 tool calls, no mid-stream persona swap, never only a `[session-state]` delta, and
   never persisted on a 1-call turn that the model never saw.
 
-  This pre-call wait and attach attempt happen **at most once per session** (re-renders of
+  This pre-call wait and attach attempt happen **at most once per task** (re-renders of
   the opening task never pay a second extended wait). A budget timeout never cancels the
   shielded classification call: it keeps running for normal late harvest of skills,
   guides, and `team:` lines, while turn 1 continues unteamed.

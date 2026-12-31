@@ -1366,10 +1366,6 @@ def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
 
 
 def _image_routing_context(transcript: Any) -> str | None:
-    return _image_routing_inputs(transcript)[0]
-
-
-def _image_routing_inputs(transcript: Any) -> tuple[str | None, bool]:
     """Bounded reference metadata and user context, never pixels or file names.
 
     The reasoning classifier cannot see multimodal blocks. Supplying their
@@ -1390,20 +1386,14 @@ def _image_routing_inputs(transcript: Any) -> tuple[str | None, bool]:
             count = sum(
                 1
                 for block in payload.get("content", [])
-                if isinstance(block, dict)
-                and (
-                    str(block.get("mime_type", "")).startswith("image/")
-                    # Compact inline PNG rows omit both default discriminants;
-                    # transcript stamps audio and document types explicitly.
-                    or ("data" in block and not block.get("type") and not block.get("mime_type"))
-                )
+                if isinstance(block, dict) and str(block.get("mime_type", "")).startswith("image/")
             )
             users.append((text[-400:], count))
             if len(users) == 4:
                 break
         if not any(count for _, count in users):
-            return None, False
-        context = (
+            return None
+        return (
             "Reference images may imply creative edits, including multilingual follow-ups; "
             "analysis, OCR, downloads and explicitly deterministic pixels "
             "do not imply generation.\n"
@@ -1411,9 +1401,8 @@ def _image_routing_inputs(transcript: Any) -> tuple[str | None, bool]:
         ) + "\n".join(
             f"{count} attached reference image(s): {text}" for text, count in reversed(users)
         )
-        return context, bool(users[0][1])
     except Exception:  # noqa: BLE001 — optional routing cannot break a turn
-        return None, False
+        return None
 
 
 def _latest_user_query(transcript: Any) -> str:
@@ -2280,16 +2269,14 @@ DEFAULT_CLASSIFICATION_TIMEOUT_MS = 1500
 #: the same task (see ``_harvest_classification``).
 DEFAULT_CLASSIFICATION_WAIT_MS = 50
 
-#: ``values.classification.teamAutoAttach`` — on an eligible early-unteamed chat
-#: (never attached, never declined, within the bounded early operator-message
-#: window), wait for System 1's team pick inside the knowledge-block gather and
-#: attach it synchronously BEFORE that turn's first model call freezes
-#: ``system_blocks`` (never a mid-stream or mid-turn swap). False (or
-#: ``teamAutoAttachTimeoutMs: 0``) is suggestion-only advisory mode (stock
-#: ``waitMs`` wait, ``team:`` advisory lines while eligible). Default ON in
-#: config; bare ``_KnowledgeHooks`` default False so seam-only tests keep pure
-#: advisory behaviour.
-DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH = True
+#: Team choice belongs to the primary model unless System 1 team routing is
+#: explicitly configured. Zero timeout is the legacy advisory-only opt-out.
+_DEFAULT_TEAM_GUIDANCE = (
+    "For substantial work, verify the target first (inspect attachments or investigate as needed). "
+    "Use team(op='list') only if needed. For a clear match, attach before implementation with "
+    "team(op='attach', name=...) and continue with it. Ask first if requested. Stay solo for "
+    "simple tasks, uncertainty or refusal."
+)
 
 #: ``values.classification.teamAutoAttachTimeoutMs`` — max pre-model-call wait for
 #: an armed pre-call auto-attach inside ``_select_knowledge_block``'s gather
@@ -2384,9 +2371,6 @@ class _KnowledgeHooks:
     # Rebuilt from durable user rows at task boundaries, not provider state: a
     # resume or model failover must not erase the reference behind "that one".
     image_routing_context: str | None = None
-    # Historical images inform edit intent but must not gate a later text-only task.
-    current_user_image: bool = False
-    image_team_deferred: bool = False
     #: The task id whose in-turn answer has already been harvested. The freeze is not the
     #: only thing a later render of the same message can have lost — a skill-tree change
     #: mid-turn invalidates it — so the skip of the classification leg keys on THIS rather
@@ -2428,10 +2412,10 @@ class _KnowledgeHooks:
     #: block, so a team attached (or detached/refused) mid-turn suppresses a late
     #: harvested team line. ``None`` fails closed.
     team_suggestions_eligible: Callable[[], bool] | None = None
-    #: ``values.classification.teamAutoAttach`` from the session's config. The
-    #: dataclass default is False (not the config default True) so bare hooks in
-    #: seam-only tests that bind no ``Session`` keep pure advisory behaviour.
-    classification_team_auto_attach: bool = False
+    #: Configured sessions: None = primary chooses; True = System 1 pre-call;
+    #: False = advisory. Bare hooks without config remain advisory-only.
+    classification_team_auto_attach: bool | None = False
+    primary_team_guidance_task: str | None = None
     #: ``values.classification.teamAutoAttachTimeoutMs`` in SECONDS — bounds the
     #: armed pre-call auto-attach wait inside the knowledge-block gather.
     #: ``0`` disables auto-attach (advisory mode, stock ``wait_s`` wait).
@@ -3198,11 +3182,13 @@ def _attach_classification(
         # default, so it has its own clamping reader below.
         from local_operator.settings_io import strict_bool
 
-        hooks.classification_team_auto_attach = strict_bool(
-            section.get("teamAutoAttach"), DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH
-        )
         hooks.classification_team_auto_attach_timeout_s = (
             _team_auto_attach_timeout_ms(section) / 1000.0
+        )
+        hooks.classification_team_auto_attach = (
+            strict_bool(section.get("teamAutoAttach"), False)
+            if "teamAutoAttach" in section or not hooks.classification_team_auto_attach_timeout_s
+            else None
         )
     except Exception as exc:  # noqa: BLE001 — the layer is optional enrichment
         warnings_out.append(f"Resource classification unavailable: {exc}")
@@ -3494,8 +3480,10 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
     """
     index = hooks.index
     fingerprint = _skills_fingerprint(hooks)
-    team_eligible = hooks.team_registry is not None and _probe_team_suggestions_eligible(
-        hooks.team_suggestions_eligible
+    team_eligible = (
+        hooks.classification_team_auto_attach is not None
+        and hooks.team_registry is not None
+        and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
     )
     key: tuple[Any, ...] = (
         index,
@@ -3657,8 +3645,13 @@ def _build_classification_roster(hooks: _KnowledgeHooks) -> tuple[_Classificatio
             )
         )
     rows.extend(_project_roster_rows(hooks))
-    rows.extend(_team_roster_rows(hooks))
-    rows.extend(hooks.tool_roster)
+    if hooks.classification_team_auto_attach is None:
+        # The primary already knows how to discover teams. Don't spend a
+        # recommendation slot on the deferred tool or anchor it to a roster.
+        rows.extend(row for row in hooks.tool_roster if row.name != "team")
+    else:
+        rows.extend(_team_roster_rows(hooks))
+        rows.extend(hooks.tool_roster)
     return tuple(rows)
 
 
@@ -4203,7 +4196,10 @@ async def _classification_request_async(
     """
     index = hooks.index
     known_skills_len = len(getattr(index, "skills", ()) or ())
-    team_registry = hooks.team_registry
+    # Skip metadata I/O and the team question altogether in primary-led mode.
+    team_registry = (
+        hooks.team_registry if hooks.classification_team_auto_attach is not None else None
+    )
     team_probe = hooks.team_suggestions_eligible
     prefetched = await asyncio.to_thread(
         _prefetch_roster_io,
@@ -4228,49 +4224,6 @@ async def _classification_request_async(
         _PREFETCHED_ROSTER_IO.reset(token)
 
 
-def _target_words(query: str, cwd: str | None) -> tuple[set[str], set[str]]:
-    # Keep adjacent words together: a product written as a compound identifier
-    # in the registry can be spelled with spaces in the request (and vice versa).
-    terms: set[str] = set()
-    for text in (query, _workspace_dir_hint(cwd)):
-        words = re.findall(r"[^\W_]+", text.casefold())
-        terms.update(words)
-        terms.update(f"{a} {b}" for a, b in zip(words, words[1:]))
-    # Initial capitals alone do not distinguish a product from a leading verb.
-    named = {word for word in re.findall(r"[^\W_]+", query)[1:] if word[:1].isupper()}
-    return terms, named
-
-
-def _image_team_grounded(row: _ClassificationCandidate, target: tuple[set[str], set[str]]) -> bool:
-    """Use explicit address keys and product names, not incidental summary prose."""
-    terms, named = target
-    slug = row.name.casefold()
-    for key in (row.name, row.label, *row.aliases):
-        parts = re.findall(r"[^\W_]+", key.casefold())
-        if parts and (
-            all(part in terms for part in parts)
-            or any(f"{a} {b}" in terms for a, b in zip(parts, parts[1:]))
-            or (len(parts[0]) >= 3 and parts[0] in terms and slug.startswith(parts[0]))
-        ):
-            return True
-    # Descriptions aren't address keys. Only match identifier compounds or
-    # proper-name pairs, not arbitrary shared bigrams like "user data".
-    for match in re.finditer(r"([^\W_]+)([-_ ]+)(?=([^\W_]+))", row.description):
-        first, sep, second = match.groups()
-        if sep.strip() or (first[0].isupper() and second[0].isupper()):
-            if f"{first} {second}".casefold() in terms:
-                return True
-    # A bare prefix (e.g. a verb at the start of a team description) is not
-    # identity evidence. Require a named mention or an explicit abbreviation.
-    return any(
-        len(word) >= 3
-        and slug.startswith(word.casefold())
-        and word.casefold() in terms
-        and (word in named or f"({word})" in row.description)
-        for word in re.findall(r"[^\W_]+", row.description)
-    )
-
-
 def _classification_request(hooks: _KnowledgeHooks, query: str) -> _RecommendationRequest:
     """The request for one user message, over the CACHED roster.
 
@@ -4289,13 +4242,6 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
     # no shortlist and gets the roster unchanged, which is the pre-shortlist
     # behaviour rather than a degraded one.
     ws_hint = _workspace_dir_hint(hooks.cwd)
-    if hooks.current_user_image:
-        # Filter BEFORE both caps: generated image context can otherwise displace
-        # a named target, even when it occurs only as an abbreviation.
-        words = _target_words(query, hooks.cwd)
-        roster = tuple(
-            row for row in roster if row.kind != "team" or _image_team_grounded(row, words)
-        )
     roster_has_teams = any(getattr(row, "kind", None) == "team" for row in roster)
     team_text = "\n".join(part for part in (query, hooks.image_routing_context, ws_hint) if part)
     plain_shortlist_text = "\n".join(part for part in (query, hooks.image_routing_context) if part)
@@ -4767,16 +4713,7 @@ async def _classification_recommendation(
         try:
             # `TeamRegistry.list_teams` defaults to a non-blocking refresh check
             # and is already called from event-loop handlers (TUI `/team`).
-            teams = reg.list_teams()
-            if hooks.current_user_image and teams:
-                # No grounded option means no pre-call pick. Keep the ordinary
-                # wait budget and leave the next text turn's attempt intact.
-                words = _target_words(query, hooks.cwd)
-                hooks.image_team_deferred = not any(
-                    _image_team_grounded(row, words) for row in _team_candidates_from_teams(teams)
-                )
-                return not hooks.image_team_deferred
-            return bool(teams)
+            return bool(reg.list_teams())
         except Exception:  # noqa: BLE001 — roster fault defers to preflight
             return True
 
@@ -5829,8 +5766,11 @@ def _is_recommendation_eligible(
         # step) as well as request-build gate: a team attached mid-turn after
         # classification started still suppresses the stale ``team:`` line.
         # Fail closed when hooks/probe are absent or raise.
-        probe = getattr(hooks, "team_suggestions_eligible", None) if hooks is not None else None
-        return _probe_team_suggestions_eligible(probe)
+        return (
+            hooks is not None
+            and hooks.classification_team_auto_attach is not None
+            and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+        )
     if not name:
         return True
     user_intent = _strip_generated_worker_preamble(query)
@@ -6821,9 +6761,8 @@ def _make_system_blocks_provider(
         )
         query = "" if unchanged or peer is not None else _latest_user_query(transcript)
         if not unchanged:
-            hooks.image_team_deferred = False
-            hooks.image_routing_context, hooks.current_user_image = (
-                (None, False) if peer is not None else _image_routing_inputs(transcript)
+            hooks.image_routing_context = (
+                None if peer is not None else _image_routing_context(transcript)
             )
         # Keep held/activatable tool inventory synced with live session tools so
         # eligibility gating sees the actual tool surface even before/without
@@ -6906,21 +6845,29 @@ def _make_system_blocks_provider(
             )
         except Exception:  # noqa: BLE001 — prompt probe faults fail closed to silent
             team_self_control_ops = frozenset()
-        # Only the primary model can see the screenshot. Point it at the scoped
-        # tool, not a guessed product (which might not even be on the shortlist).
+        team_selection = ""
+        # Give the primary model one conditional instruction, not the roster.
+        # Keep it stable across model steps on the same task. Only a fresh
+        # operator turn can introduce it; never inject it for peers or steers.
         if (
-            hooks.image_team_deferred
+            hooks.classification_team_auto_attach is None
+            and hooks.include_resources_catalog
+            and peer is None
+            and task_id is not None
             and {"list", "attach"} <= team_self_control_ops
             and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
         ):
-            # The tool attach changes team eligibility, invalidating the knowledge
-            # freeze. Do not ask again for the same task on the next model step.
-            hooks.classification_answered_task_id = task_id
-            handoff = (
-                "For substantial work unless solo: identify the target from request + image; "
-                "team(op='list'), then team(op='attach', name=...) only on a clear match."
-            )
-            knowledge_block = "\n".join(filter(None, (knowledge_block, handoff)))
+            if (
+                hooks.primary_team_guidance_task != task_id
+                and _probe_team_suggestions_eligible(hooks.team_auto_attach_pre_call_ready)
+                and _list_teams_for_roster(hooks.team_registry)
+            ):
+                hooks.primary_team_guidance_task = task_id
+                # Self-attach invalidates the eligibility freeze. Do not pay
+                # for a second classification on the next step of this task.
+                hooks.classification_answered_task_id = task_id
+            if hooks.primary_team_guidance_task == task_id:
+                team_selection = _DEFAULT_TEAM_GUIDANCE
         cos_probe = getattr(provider, "cos_display_name", None)
         try:
             live_name = str(cos_probe() or "") if callable(cos_probe) else ""
@@ -6958,6 +6905,7 @@ def _make_system_blocks_provider(
             hooks.include_resources_catalog,
             has_deferred_mcps,
             team_self_control_ops,
+            team_selection,
         )
         # ``deferred_tools`` is deliberately NOT passed here and NOT part of
         # ``key``: this render is the CACHED head only, and the session
@@ -7010,6 +6958,7 @@ def _make_system_blocks_provider(
             renamed_to=renamed_to,
             include_absence_notes=effective_include_absence_notes,
             team_self_control_ops=team_self_control_ops,
+            team_selection=team_selection,
             **resource_catalog_kwargs,
         )
         cached_key = key

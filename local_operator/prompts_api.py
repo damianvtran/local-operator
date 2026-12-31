@@ -1471,6 +1471,7 @@ def build_system_blocks(
     run_brief_tag: str = "configuration-run",
     *,
     team_self_control_ops: Collection[str] = (),
+    team_selection: str = "",
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1872,6 +1873,10 @@ def build_system_blocks(
         if switch_line:
             team_body = f"{team_body}\n\n{switch_line}"
         tail = f"{tail}\n\n<team>\n{team_body}\n</team>"
+    elif team_selection:
+        # Separate from recommendations: late resources must not repeat this
+        # instruction, and direct team control does not require the read tool.
+        tail = f"{tail}\n\n<team-selection>\n{team_selection}\n</team-selection>"
     if agent_brief.strip():
         # `/agent <name>` rides the tail for the same cache reason as the team
         # brief. AFTER `<team>` deliberately: an agent attached mid-session is
@@ -2065,6 +2070,7 @@ _TAIL_SECTION_MARKERS: tuple[tuple[str, str], ...] = (
     ("recs", "<resource_recommendations>"),
     ("goal", "<goal>"),
     ("team", "<team>"),
+    ("team_selection", "<team-selection>"),
     ("agent", "<agent>"),
     ("coordination", "<coordination>"),
     ("run", "<configuration-run>"),
@@ -2145,6 +2151,7 @@ STATE_SECTION_HEADINGS: dict[str, str] = {
     "recs": "Recommendations",
     "goal": "Goal",
     "team": "Team",
+    "team_selection": "Team selection",
     "agent": "Agent",
     "coordination": "Coordination",
     "run": "Configuration run",

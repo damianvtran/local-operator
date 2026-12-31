@@ -318,19 +318,23 @@ def build_questions(
             # or Q&A work has a far higher cost than a stray URL line. 'none'
             # explicitly covers a user's refusal so the model reads opt-out
             # intent from the message rather than needing a keyword denylist.
-            # The decision model sees attachment counts, not pixels. A roster with
-            # adjacent domains is not itself evidence for any of them.
+            # Target-vs-reference clause (incident 66abbcd6970b): naming a product
+            # as the source of a screenshot or referenced chat made "match the named
+            # product, including UI" attach that product's team to an assistant UI
+            # fix running in local-operator-home. Keep net growth <= ~260 chars.
             instructions = (
-                "Which team (coordinated multi-agent roster) owns the target being changed/fixed? "
-                "Honor explicit teams. For substantial multi-step work or fixes require domain "
-                "evidence in user text or workspace (name, alias or distinctive feature). "
-                "Generic symptoms, unseen screenshots and candidate descriptions alone aren't "
-                "evidence. Prefer specific teams. Ignore reference products (screenshot source, "
-                "example, comparison); for assistant UI/harness bugs in another product's session "
-                "choose the assistant's team. "
-                f"Choose '{NONE_OPTION}' if target is unknown, genuinely unclear between products, "
-                "absent from options, for simple Q&A, chat, out-of-domain tasks, or any direct "
-                "or indirect request NOT to use a team (solo)."
+                f"Which {kind_label}, if any, would actually help with the request above? "
+                "A team is a coordinated multi-agent roster. Choose the team owning the "
+                "system/codebase/app/domain being changed/fixed (match workspace, summary, "
+                "name/aliases) for substantial multi-step work and bug fixes there, including "
+                "UI/mobile/desktop/TUI surfaces; prefer specific product teams over generic ones. "
+                "Never pick reference-only products (screenshot source, another conversation, "
+                "example, comparison); for assistant UI/harness bugs (generative/inline UI, "
+                "image grids, mobile/desktop) in another product's session, pick the team owning "
+                f"that workspace. Choose '{NONE_OPTION}' if target codebase is genuinely "
+                "unclear between products, for simple Q&A, chat, out-of-domain tasks, "
+                "or when user asked NOT to attach/use a team (any direct/indirect "
+                "solo/no-team refusal); never pick merely because one exists."
             )
         else:
             instructions = (
