@@ -200,6 +200,7 @@ async def test_computer_audio_reaches_app_before_background_response(
     background_stopped = asyncio.Event()
     background_calls: list[tuple[str, float]] = []
     opened_after_focus: list[float] = []
+    turn_opened = asyncio.Event()
     focus_reply: list[float] = []
 
     if case == "resumed_pending":
@@ -312,6 +313,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                     ):
                         await asyncio.sleep(0.01)
                 opened_after_focus.append(time.perf_counter())
+                turn_opened.set()
 
             monkeypatch.setattr(stream, "resolve_context_model", wait_at_turn_open, raising=False)
         directory = root / "sessions" / sid
@@ -441,6 +443,10 @@ async def test_computer_audio_reaches_app_before_background_response(
                 ):
                     assert APP_MAIL in reflex_requests[-1][1], reflex_requests
                 await asyncio.sleep(0.02)
+            if resumed:
+                # We can see the receipt before the independently scheduled
+                # metadata hook has recorded the opening time.
+                await turn_opened.wait()
         assert len(reflex_requests) == (2 if case == "steer" else 1)
         assert ledger.reflex_route == ("openrouter/fast" if resumed else "test/fast")
         foreground = (await host.status(session_id=sid)).frontmost_app_id

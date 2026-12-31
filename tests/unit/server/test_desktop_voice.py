@@ -1761,9 +1761,15 @@ async def test_a_lying_or_missing_content_length_is_caught_by_the_read_backstop(
 
 
 def test_the_upload_ceiling_is_16_mib() -> None:
-    import importlib
+    from importlib.util import module_from_spec, spec_from_file_location
 
-    assert importlib.reload(desktop_voice).MAX_UPLOAD_BYTES == 16 * 1024 * 1024
+    # Reloading in place replaces the routes already adopted by the lazy HTTP
+    # and WebSocket routers. Check the fresh default without rebinding either.
+    spec = spec_from_file_location(desktop_voice.__name__, desktop_voice.__file__)
+    assert spec is not None and spec.loader is not None
+    fresh = module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert desktop_voice.MAX_UPLOAD_BYTES == fresh.MAX_UPLOAD_BYTES == 16 * 1024 * 1024
 
 
 @pytest.mark.asyncio
