@@ -653,26 +653,26 @@ async def test_immediate_and_late_team_lines_track_attachment_and_decline() -> N
 @pytest.mark.parametrize(
     ("overrides", "expected_enabled", "expected_timeout_s"),
     [
-        ({}, True, 1.0),
+        ({}, None, 1.0),
         ({"teamAutoAttach": False}, False, 1.0),
         ({"teamAutoAttach": "false"}, False, 1.0),
         ({"teamAutoAttach": "no"}, False, 1.0),
         ({"teamAutoAttach": True}, True, 1.0),
-        ({"teamAutoAttachTimeoutMs": 0}, True, 0.0),
-        ({"teamAutoAttachTimeoutMs": "0"}, True, 0.0),
-        ({"teamAutoAttachTimeoutMs": 50000}, True, 10.0),
-        ({"teamAutoAttachTimeoutMs": -50}, True, 0.0),
-        ({"teamAutoAttachTimeoutMs": "-50"}, True, 1.0),
-        ({"teamAutoAttachTimeoutMs": "2500"}, True, 2.5),
-        ({"teamAutoAttachTimeoutMs": True}, True, 1.0),
-        ({"teamAutoAttachTimeoutMs": "nope"}, True, 1.0),
+        ({"teamAutoAttachTimeoutMs": 0}, False, 0.0),
+        ({"teamAutoAttachTimeoutMs": "0"}, False, 0.0),
+        ({"teamAutoAttachTimeoutMs": 50000}, None, 10.0),
+        ({"teamAutoAttachTimeoutMs": -50}, False, 0.0),
+        ({"teamAutoAttachTimeoutMs": "-50"}, None, 1.0),
+        ({"teamAutoAttachTimeoutMs": "2500"}, None, 2.5),
+        ({"teamAutoAttachTimeoutMs": True}, None, 1.0),
+        ({"teamAutoAttachTimeoutMs": "nope"}, None, 1.0),
         ({"teamAutoAttach": False, "teamAutoAttachTimeoutMs": 0}, False, 0.0),
     ],
 )
 def test_team_auto_attach_config_parsing(
     tmp_path: Path,
     overrides: dict[str, Any],
-    expected_enabled: bool,
+    expected_enabled: bool | None,
     expected_timeout_s: float,
 ) -> None:
     bare = session_factory._KnowledgeHooks()

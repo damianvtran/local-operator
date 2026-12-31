@@ -2269,16 +2269,15 @@ DEFAULT_CLASSIFICATION_TIMEOUT_MS = 1500
 #: the same task (see ``_harvest_classification``).
 DEFAULT_CLASSIFICATION_WAIT_MS = 50
 
-#: ``values.classification.teamAutoAttach`` — on an eligible early-unteamed chat
-#: (never attached, never declined, within the bounded early operator-message
-#: window), wait for System 1's team pick inside the knowledge-block gather and
-#: attach it synchronously BEFORE that turn's first model call freezes
-#: ``system_blocks`` (never a mid-stream or mid-turn swap). False (or
-#: ``teamAutoAttachTimeoutMs: 0``) is suggestion-only advisory mode (stock
-#: ``waitMs`` wait, ``team:`` advisory lines while eligible). Default ON in
-#: config; bare ``_KnowledgeHooks`` default False so seam-only tests keep pure
-#: advisory behaviour.
-DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH = True
+#: Team choice belongs to the primary model unless System 1 team routing is
+#: explicitly configured. Zero timeout is the legacy advisory-only opt-out.
+_DEFAULT_TEAM_GUIDANCE = (
+    "Stay solo for simple tasks or if requested. For substantial work, identify the target "
+    "from the request, attachments or a brief check. Once clear, immediately call "
+    "team(op='list') unless you know the team. Before deeper investigation or implementation, "
+    "team(op='attach', name=...) for a clear match and continue with it. Ask first if "
+    "requested; stay solo if uncertain."
+)
 
 #: ``values.classification.teamAutoAttachTimeoutMs`` — max pre-model-call wait for
 #: an armed pre-call auto-attach inside ``_select_knowledge_block``'s gather
@@ -2414,10 +2413,10 @@ class _KnowledgeHooks:
     #: block, so a team attached (or detached/refused) mid-turn suppresses a late
     #: harvested team line. ``None`` fails closed.
     team_suggestions_eligible: Callable[[], bool] | None = None
-    #: ``values.classification.teamAutoAttach`` from the session's config. The
-    #: dataclass default is False (not the config default True) so bare hooks in
-    #: seam-only tests that bind no ``Session`` keep pure advisory behaviour.
-    classification_team_auto_attach: bool = False
+    #: Configured sessions: None = primary chooses; True = System 1 pre-call;
+    #: False = advisory. Bare hooks without config remain advisory-only.
+    classification_team_auto_attach: bool | None = False
+    primary_team_guidance_task: str | None = None
     #: ``values.classification.teamAutoAttachTimeoutMs`` in SECONDS — bounds the
     #: armed pre-call auto-attach wait inside the knowledge-block gather.
     #: ``0`` disables auto-attach (advisory mode, stock ``wait_s`` wait).
@@ -3184,11 +3183,13 @@ def _attach_classification(
         # default, so it has its own clamping reader below.
         from local_operator.settings_io import strict_bool
 
-        hooks.classification_team_auto_attach = strict_bool(
-            section.get("teamAutoAttach"), DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH
-        )
         hooks.classification_team_auto_attach_timeout_s = (
             _team_auto_attach_timeout_ms(section) / 1000.0
+        )
+        hooks.classification_team_auto_attach = (
+            strict_bool(section.get("teamAutoAttach"), False)
+            if "teamAutoAttach" in section or not hooks.classification_team_auto_attach_timeout_s
+            else None
         )
     except Exception as exc:  # noqa: BLE001 — the layer is optional enrichment
         warnings_out.append(f"Resource classification unavailable: {exc}")
@@ -3480,8 +3481,10 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
     """
     index = hooks.index
     fingerprint = _skills_fingerprint(hooks)
-    team_eligible = hooks.team_registry is not None and _probe_team_suggestions_eligible(
-        hooks.team_suggestions_eligible
+    team_eligible = (
+        hooks.classification_team_auto_attach is not None
+        and hooks.team_registry is not None
+        and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
     )
     key: tuple[Any, ...] = (
         index,
@@ -3643,7 +3646,8 @@ def _build_classification_roster(hooks: _KnowledgeHooks) -> tuple[_Classificatio
             )
         )
     rows.extend(_project_roster_rows(hooks))
-    rows.extend(_team_roster_rows(hooks))
+    if hooks.classification_team_auto_attach is not None:
+        rows.extend(_team_roster_rows(hooks))
     rows.extend(hooks.tool_roster)
     return tuple(rows)
 
@@ -4189,7 +4193,10 @@ async def _classification_request_async(
     """
     index = hooks.index
     known_skills_len = len(getattr(index, "skills", ()) or ())
-    team_registry = hooks.team_registry
+    # Skip metadata I/O and the team question altogether in primary-led mode.
+    team_registry = (
+        hooks.team_registry if hooks.classification_team_auto_attach is not None else None
+    )
     team_probe = hooks.team_suggestions_eligible
     prefetched = await asyncio.to_thread(
         _prefetch_roster_io,
@@ -4225,6 +4232,12 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
     length check and behaves exactly as it did before the shortlist existed.
     """
     roster = _classification_roster(hooks)
+    # The cached inventory must reflect every held tool. Exclude the team
+    # tool only from primary-led requests, before it can take a shortlist slot.
+    if hooks.classification_team_auto_attach is None and any(
+        row.name == "team" for row in hooks.tool_roster
+    ):
+        roster = tuple(row for row in roster if row.resource_url != "tool://team")
     # The shortlist arrives on the hooks from ``_attach_classification``, the one
     # place that has already imported the package: this function runs on the message
     # path, where the wiring's rule is that a session with the layer OFF never
@@ -5756,8 +5769,11 @@ def _is_recommendation_eligible(
         # step) as well as request-build gate: a team attached mid-turn after
         # classification started still suppresses the stale ``team:`` line.
         # Fail closed when hooks/probe are absent or raise.
-        probe = getattr(hooks, "team_suggestions_eligible", None) if hooks is not None else None
-        return _probe_team_suggestions_eligible(probe)
+        return (
+            hooks is not None
+            and hooks.classification_team_auto_attach is not None
+            and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+        )
     if not name:
         return True
     user_intent = _strip_generated_worker_preamble(query)
@@ -6832,6 +6848,29 @@ def _make_system_blocks_provider(
             )
         except Exception:  # noqa: BLE001 — prompt probe faults fail closed to silent
             team_self_control_ops = frozenset()
+        team_selection = ""
+        # Give the primary model one conditional instruction, not the roster.
+        # Keep it stable across model steps on the same task. Only a fresh
+        # operator turn can introduce it; never inject it for peers or steers.
+        if (
+            hooks.classification_team_auto_attach is None
+            and hooks.include_resources_catalog
+            and peer is None
+            and task_id is not None
+            and {"list", "attach"} <= team_self_control_ops
+            and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+        ):
+            if (
+                hooks.primary_team_guidance_task != task_id
+                and _probe_team_suggestions_eligible(hooks.team_auto_attach_pre_call_ready)
+                and _list_teams_for_roster(hooks.team_registry)
+            ):
+                hooks.primary_team_guidance_task = task_id
+                # Self-attach invalidates the eligibility freeze. Do not pay
+                # for a second classification on the next step of this task.
+                hooks.classification_answered_task_id = task_id
+            if hooks.primary_team_guidance_task == task_id:
+                team_selection = _DEFAULT_TEAM_GUIDANCE
         cos_probe = getattr(provider, "cos_display_name", None)
         try:
             live_name = str(cos_probe() or "") if callable(cos_probe) else ""
@@ -6869,6 +6908,7 @@ def _make_system_blocks_provider(
             hooks.include_resources_catalog,
             has_deferred_mcps,
             team_self_control_ops,
+            team_selection,
         )
         # ``deferred_tools`` is deliberately NOT passed here and NOT part of
         # ``key``: this render is the CACHED head only, and the session
@@ -6921,6 +6961,7 @@ def _make_system_blocks_provider(
             renamed_to=renamed_to,
             include_absence_notes=effective_include_absence_notes,
             team_self_control_ops=team_self_control_ops,
+            team_selection=team_selection,
             **resource_catalog_kwargs,
         )
         cached_key = key
