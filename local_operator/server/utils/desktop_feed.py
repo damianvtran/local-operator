@@ -1379,25 +1379,7 @@ class DesktopFeed:
         per connection rather than per tick, which is the budget the feed's own
         docstring sets for connection-time work.
         """
-        scanned = (
-            registry.scan(self.root, check_zombie=None, reap=False)
-            if self._registry_dir.is_dir()
-            else []
-        )
-        records: dict[str, tuple[Any, str]] = {}
-        paths: dict[str, Path] = {}
-        fingerprints: dict[str, tuple[int, int, int] | None] = {}
-        for record, state in scanned:
-            session_id = str(getattr(record, "session_id", "") or "")
-            if not session_id:
-                continue
-            path = self._registry_dir / f"{record.pid}.json"
-            records[session_id] = (record, state)
-            paths[session_id] = path
-            fingerprints[session_id] = _fingerprint(path)
-        self._records = records
-        self._record_paths = paths
-        self._record_fingerprints = fingerprints
+        self._records, self._record_paths, self._record_fingerprints = self._display_records()
         self._registry_fingerprint = _fingerprint(self._registry_dir)
         self._wake_index = read_index(self.root)
         self._monitor_index = read_monitor_index(self.root)
@@ -1459,7 +1441,9 @@ class DesktopFeed:
         # ``AttentionStore.state_many``.
         live_candidates = [
             session_id
-            for session_id in dict.fromkeys((*records, *self._wake_index, *self._monitor_index))
+            for session_id in dict.fromkeys(
+                (*self._records, *self._wake_index, *self._monitor_index)
+            )
             if self._user_session(session_id)
         ]
         user_names = [name for name in names if self._user_cache.get(name) is True]
@@ -1581,20 +1565,16 @@ class DesktopFeed:
             # for the records that were not read, so a transient read failure
             # costs a retry rather than the event.
             try:
-                moved = await run_background(self._executors, self._reread_moved_records)
+                moved, needs_probe = await run_background(
+                    self._executors, self._reread_moved_records
+                )
                 if moved:
                     self._tick_had_change = True
                     await self._publish_status_changes(moved)
-                elif registry_fingerprint is not None and not getattr(
-                    self, "_last_reread_saw_file_move", False
-                ):
-                    # THE DIRECTORY MOVED AND NO CACHED RECORD DID. That is the
-                    # session's FIRST record (there was no cached file to compare
-                    # against, so the fast path has nothing to re-read), and it is
-                    # also what a write caught mid-stage looks like. Looking
-                    # properly now is what keeps that first edge on the 10 Hz
-                    # clock instead of the probe's one-second one — rate-limited,
-                    # because the second case can repeat on every tick (NIT 1).
+                if needs_probe:
+                    # A first publication or a lost representative cannot be
+                    # resolved from one PID file. Reuse the rate-limited probe
+                    # even if other known sessions changed on this same tick.
                     self._tick_had_change = True
                     await self._maybe_probe_unattributed()
             except Exception:
@@ -1992,13 +1972,11 @@ class DesktopFeed:
     async def _maybe_probe_unattributed(self) -> None:
         """The doorbell's unattributed-move fallback, RATE-LIMITED (NIT 1).
 
-        The fallback is worth having: a session's first record has no cached file
-        to compare against, so without it every session start would wait for the
-        one-second clock instead of riding the 10 Hz doorbell. What the docstring
-        used to claim was "one-shot" is in fact "on any tick that satisfies the
-        condition" — a write caught mid-stage (temp file created, rename not yet
-        landed) or a new pid per tick fires it at the doorbell's own rate, and
-        each firing is a full scan that also stamps the probe's clock.
+        A first publication has no cached file. A lost representative can
+        reveal a previously hidden file. Either can benefit from an early
+        probe, but a write caught mid-stage or a new PID per tick can fire
+        this path at the doorbell's own rate. Each firing is a full scan
+        that also stamps the probe's clock.
 
         #: The limit is the FALLBACK's own clock rather than the probe's: the
         #: probe's stamp is set by the connection baseline moments before the
@@ -3433,31 +3411,23 @@ class DesktopFeed:
             heartbeat_age_s=age,
         )
 
-    def _reread_moved_records(self) -> list[str]:
-        """Re-read EXACTLY the records whose own file moved, in a worker thread.
+    def _reread_moved_records(self) -> tuple[list[str], bool]:
+        """Return changed status ids and whether the directory needs a probe.
 
-        ZERO READS ON A QUIET TICK, which is the whole point of the extra stat:
-        the run directory's fingerprint says "something in here changed", and
-        this says "and here is which record" — without a ``readdir``, and without
-        opening anything the caller did not need.
-
-        A record whose file is GONE is a change too: ``unpublish`` on a clean exit
-        removes it, and another process's sweep may move it to ``reaped/``. Both
-        drop out of the cache so the pair is recomputed from no record at all,
-        which is what the list will show on its own next read.
-
-        The verdict uses ``check_zombie=False``: a record that just moved was
-        written by a live owner, and this path runs on a file write. A ``ps``
-        fork per write would be a new cost on the commonest event in the system —
-        every 15 s per live session — to re-answer a question the write itself
-        just answered.
+        The cache tracks one representative per session. If it vanishes,
+        changes session, or no longer has a fresh beat, another record may
+        take its place. Publishing "recent" or "wedged" from just the former
+        winner would contradict the list. Leave that decision to the batched
+        scan, which also checks process identity for quiet records. An ordinary
+        heartbeat still costs only a stat per cached path and a read of the
+        changed file, without an extra process sample or directory walk.
 
         FINGERPRINT BEFORE READ is the safe order: a write landing in between
         leaves a stale cached fingerprint, and the next tick re-reads. The
         reverse order would cache a value the file had already moved past.
         """
         moved: list[str] = []
-        saw_file_move = False
+        saw_file_move = needs_probe = False
         for session_id in list(self._records):
             path = self._record_paths.get(session_id)
             if path is None:
@@ -3467,37 +3437,38 @@ class DesktopFeed:
                 continue
             saw_file_move = True
             if fingerprint is None:
-                self._records.pop(session_id, None)
-                self._record_paths.pop(session_id, None)
-                self._record_fingerprints.pop(session_id, None)
-                moved.append(session_id)
+                needs_probe = True
                 continue
             try:
                 record = SessionRecord.from_json(json.loads(path.read_text()))
             except (OSError, ValueError, TypeError):
-                # Unreadable is not a status. Treated as NO RECORD, which is what
-                # the list shows for the same file (its scan deletes an
-                # unparseable record; this one leaves the file alone because it
-                # is a reader) and what the next successful write corrects.
                 logger.debug("desktop feed could not read record %s", path, exc_info=True)
-                self._records.pop(session_id, None)
-                self._record_paths.pop(session_id, None)
-                self._record_fingerprints.pop(session_id, None)
-                moved.append(session_id)
+                needs_probe = True
                 continue
             prev_pair = self._records.get(session_id)
+            if (
+                record.session_id != session_id
+                or prev_pair is None
+                or record.pid != prev_pair[0].pid
+            ):
+                needs_probe = True
+                continue
             verdict = registry.classify(record, check_zombie=False)
+            if verdict.state != "live":
+                needs_probe = True
+                continue
             self._records[session_id] = (record, verdict.state)
             self._record_fingerprints[session_id] = fingerprint
-            if prev_pair is not None and _record_status_identity(
-                prev_pair[0], prev_pair[1]
-            ) == _record_status_identity(record, verdict.state):
+            if _record_status_identity(prev_pair[0], prev_pair[1]) == _record_status_identity(
+                record, verdict.state
+            ):
                 # Heartbeat-only timestamp touch: keep the fresh record cached
                 # without triggering downstream _publish_status_changes churn.
                 continue
             moved.append(session_id)
-        self._last_reread_saw_file_move = saw_file_move
-        return moved
+        # Directory motion without a changed cached path includes the first
+        # publication from a new owner. Heartbeat-only rewrites do not.
+        return moved, needs_probe or not saw_file_move
 
     async def _maybe_probe_status(self) -> None:
         """The one-second gate in front of :meth:`_probe_status`."""
@@ -3505,6 +3476,27 @@ class DesktopFeed:
         if now - self._status_probed_at < STATUS_PROBE_INTERVAL_S:
             return
         await self._probe_status()
+
+    def _display_records(
+        self,
+    ) -> tuple[
+        dict[str, tuple[Any, str]],
+        dict[str, Path],
+        dict[str, tuple[int, int, int] | None],
+    ]:
+        """Bind each displayed owner to its own doorbell on connect and rescan."""
+        records: dict[str, tuple[Any, str]] = {}
+        paths: dict[str, Path] = {}
+        fingerprints: dict[str, tuple[int, int, int] | None] = {}
+        if self._registry_dir.is_dir():
+            scanned = registry.scan(self.root, check_zombie=None, reap=False, for_display=True)
+            for record, state in registry.display_records(scanned):
+                session_id = record.session_id
+                path = self._registry_dir / f"{record.pid}.json"
+                records[session_id] = (record, state)
+                paths[session_id] = path
+                fingerprints[session_id] = _fingerprint(path)
+        return records, paths, fingerprints
 
     def _scan_registry_off_loop(
         self,
@@ -3519,22 +3511,8 @@ class DesktopFeed:
         Also stats ``title.json`` for the live record ids ONLY (never a walk of
         ``sessions/``): the loop side compares and commits the returned stamps.
         """
-        records: dict[str, tuple[Any, str]] = {}
-        paths: dict[str, Path] = {}
-        fingerprints: dict[str, tuple[int, int, int] | None] = {}
+        records, paths, fingerprints = self._display_records()
         title_stamps: dict[str, tuple[int, int] | None] = {}
-        if not self._registry_dir.is_dir():
-            return records, paths, fingerprints, title_stamps
-        scanned = registry.scan(self.root, check_zombie=None, reap=False)
-        for record, state in scanned:
-            session_id = str(getattr(record, "session_id", "") or "")
-            if not session_id:
-                continue
-            path = self._registry_dir / f"{record.pid}.json"
-            # Last-wins, exactly like ``decorate_rows``'s ``live[session_id]``.
-            records[session_id] = (record, state)
-            paths[session_id] = path
-            fingerprints[session_id] = _fingerprint(path)
         for session_id in records:
             try:
                 info = os.stat(self.sessions_dir / session_id / "title.json")
