@@ -269,7 +269,11 @@ from local_operator.session.runtime.inline_ui_egress import (
     strip_durable_inline_ui_nulls,
     without_desktop_inline_ui,
 )
-from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT, SERVE_RUN_DIRNAME
+from local_operator.session.runtime.types import (
+    JOURNAL_ORDER_EVENT,
+    PREWARM_HANDOFF_FILENAME,
+    SERVE_RUN_DIRNAME,
+)
 from local_operator.session.session_search import SessionMatch, search_store
 from local_operator.session.temporary import CHANGES_NAME as _TEMPORARY_CHANGES_NAME
 from local_operator.session.temporary import STATE_NAME as _TEMPORARY_STATE_NAME
@@ -13737,7 +13741,8 @@ def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
 #: could read it (review round 1 BLOCKER). The ``generation`` boot counter
 #: beside the records lives under its own non-``.json`` name for the same
 #: reason; the scanners filter on the suffix, not on the directory.
-PREWARM_HANDOFF_FILENAME = "prewarm-handoff"
+#: (The constant itself lives in ``session.runtime.types`` so the app lifespan
+#: can test for the marker without importing this module.)
 
 #: Observe-only outcome record beside the one-shot marker (same run dir, same
 #: non-``.json`` basename shape for the serve-record scanner reason above):
@@ -14155,6 +14160,21 @@ class DesktopSessions:
         #: painted since. Every other carried id waits for that paint.
         self._handoff_served_gate = 0
         self._handoff_first_id: str | None = None
+        #: BOOT HANDOFF WARM SETTLE SIGNAL (``await_handoff_warm_settled``):
+        #: armed (False) by :meth:`seed_prewarm_handoff`, settled (True) the
+        #: moment the prewarm pass reaches its first-paint gate or exits — the
+        #: carried on-screen conversation's facade build is done and the pass is
+        #: idle. The boot's speculative warmups (lazy-route hydration,
+        #: first-request dispatch warm, the aida/librarian/connector boot tasks)
+        #: wait on it instead of running beside that build and stretching it
+        #: under the one GIL (0.136.14 live receipt, 05:16 serve move). True
+        #: when no handoff warm was ever seeded. Keyed with its loop, as
+        #: ``_interactive_served_event`` is, so a torn-down test loop reads as
+        #: absent rather than as a future bound to a dead loop.
+        self._handoff_warm_settled: bool = True
+        self._handoff_warm_settled_event: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = (
+            None
+        )
         self._locate_flights: dict[
             str, tuple[asyncio.AbstractEventLoop, asyncio.Task[_LocatedSession]]
         ] = {}
@@ -17619,6 +17639,75 @@ class DesktopSessions:
             held = self._interactive_served_event = (loop, asyncio.Event())
         return held[1]
 
+    def _handoff_warm_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        held = self._handoff_warm_settled_event
+        if held is None or held[0] is not loop:
+            event = asyncio.Event()
+            if self._handoff_warm_settled:
+                event.set()
+            held = self._handoff_warm_settled_event = (loop, event)
+        return held[1]
+
+    def _arm_handoff_warm_settle(self) -> None:
+        """Arm the handoff-warm settle signal (:meth:`seed_prewarm_handoff`)."""
+        self._handoff_warm_settled = False
+        held = self._handoff_warm_settled_event
+        if held is not None:
+            held[1].clear()
+
+    def _note_handoff_warm_settled(self) -> None:
+        """Record that the boot handoff warm settled; idempotent, loop-only.
+
+        Called by :meth:`_run_facade_prewarm` where the speculative pass gives
+        way to the first interactive paint (``_await_first_interactive_open``)
+        and on every exit of the pass: at that point the carried on-screen
+        conversation's facade build and its follow-up page read are done and
+        the pass is parked, so the boot warmups that waited on this signal can
+        start without contending with it.
+        """
+        if self._handoff_warm_settled:
+            return
+        self._handoff_warm_settled = True
+        held = self._handoff_warm_settled_event
+        if held is not None:
+            held[1].set()
+
+    def handoff_warm_settled(self) -> bool:
+        """Whether the boot handoff's pre-first-paint warm has settled."""
+        return self._handoff_warm_settled
+
+    async def await_handoff_warm_settled(self, timeout: float | None = None) -> bool:
+        """Wait until the boot handoff facade warm settles; True once settled.
+
+        THE BOOT ORDERING SIGNAL (0.136.14 live receipt, 05:16 serve move). The
+        serve-move handoff warms the on-screen conversation's facade ahead of
+        everything else (``seed_prewarm_handoff``); every other speculative boot
+        warmup -- the lazy-route hydration, the first-request dispatch warm, the
+        aida/librarian/connector boot tasks -- runs on the one GIL and running
+        beside that build stretched it from ~228 ms to 2 283.7 ms while the
+        arriving client's click joined mid-warm. "Settled" means the pass has
+        reached its first-paint gate (the carried first id is built and the
+        pass is idle until an interactive open paints) or has exited; it says
+        nothing about the parked tail, which the paint gate already holds.
+
+        ``timeout`` bounds the wait: False means the budget ran out first and
+        the warm keeps running in the background (callers proceed best-effort).
+        A process with no handoff warm returns True at once.
+        """
+        if self._handoff_warm_settled:
+            return True
+        if timeout is not None and timeout <= 0:
+            return False
+        event = self._handoff_warm_event()
+        if self._handoff_warm_settled:
+            return True
+        try:
+            await asyncio.wait_for(event.wait(), timeout)
+        except asyncio.TimeoutError:
+            return self._handoff_warm_settled
+        return True
+
     async def _await_first_interactive_open(self) -> None:
         """Wait until an interactive open has painted since the gate was armed.
 
@@ -17944,6 +18033,9 @@ class DesktopSessions:
         # current completed-open serial.
         self._handoff_first_id = clean[0]
         self._handoff_served_gate = self._interactive_served
+        # The boot warmups wait on this until the pass reaches its first-paint
+        # gate (see ``await_handoff_warm_settled``).
+        self._arm_handoff_warm_settle()
         head = clean[:WARM_FACADE_FOCUS_LIMIT]
         tail = clean[WARM_FACADE_FOCUS_LIMIT:]
         self.schedule_facade_prewarm(head, focus=True, delay_s=0.0, reason="handoff")
@@ -18268,6 +18360,10 @@ class DesktopSessions:
                 if peek is None or peek not in self._prewarm_candidates:
                     peek = self._prewarm_candidates[0]
                 if peek != self._handoff_first_id:
+                    # The pre-gate warm is done: the pass is about to park on the
+                    # first interactive paint. Boot warmups waiting on
+                    # ``await_handoff_warm_settled`` can start now.
+                    self._note_handoff_warm_settled()
                     await self._await_first_interactive_open()
                     if self._closed or self.retiring_probe():
                         return
@@ -18286,6 +18382,7 @@ class DesktopSessions:
                 # or a clicked tail id promoted while the gate was closed) still
                 # obeys the first-paint gate unless it is the carried on-screen id.
                 if session_id != self._handoff_first_id:
+                    self._note_handoff_warm_settled()
                     await self._await_first_interactive_open()
                     if self._closed or self.retiring_probe():
                         return
@@ -18457,6 +18554,7 @@ class DesktopSessions:
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("desktop facade prewarm queue failed", exc_info=True)
         finally:
+            self._note_handoff_warm_settled()
             if self._prewarm_task is asyncio.current_task():
                 self._prewarm_task = None
 

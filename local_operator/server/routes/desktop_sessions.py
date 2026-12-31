@@ -1903,6 +1903,10 @@ def _bump_list_epoch(pool: Any) -> None:
         bump()
 
 
+def _noop_release() -> None:
+    """Idempotent release for a paint hold a non-paint ``/events`` open never took."""
+
+
 def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
     """Schedule coalesced background watch refresh; returns awaitable only for legacy doubles."""
     schedule = getattr(bridge, "schedule_refresh_watch", None)
@@ -10283,13 +10287,27 @@ async def events(
         )
 
         return await cloud_session_stream(session_id)
+    # WHETHER THIS OPEN PAINTS THE PAGE (``open_frame=1`` / ``condensed=1``) OR
+    # IS A BARE SUBSCRIPTION. A bare ``GET .../events`` with neither is a
+    # headless lease/watch stream -- the desktop main process's computer-use
+    # lease opens it with NO query -- and is NOT an interactive paint: it takes
+    # no admission hold (``hold_interactive_open``), its release must not bump
+    # the boot first-paint gate's ``_interactive_served``, and its acquire
+    # passes ``interactive_open=False`` so a non-paint read on a session whose
+    # warm is queued/in flight joins the single-flight build or yields to
+    # in-flight paint opens instead of cold-building inside a click's wait
+    # window (0.136.14 live receipt, 05:16: a bare lease stream cold-built
+    # 1 208.4 ms inside the click's 2 283.7 ms open, opened the first-paint
+    # gate and stretched the handoff warm). One predicate for all four uses,
+    # computed once at route entry.
+    paint_open = bool(open_frame == 1 or condensed == 1)
     # Per-open stage marks (always on, a few monotonic reads): the first
     # snapshot's slow-open warning is logged from this carrier.
     open_timing = OpenFrameTiming(time.monotonic())
     scope = getattr(request, "scope", None)
     ingress_trace = (
         scope.get(early_paint_hold.TRACE_SCOPE_KEY)
-        if open_trace.enabled() and scope is not None and (open_frame == 1 or condensed == 1)
+        if open_trace.enabled() and scope is not None and paint_open
         else None
     )
     if ingress_trace is not None:
@@ -10318,15 +10336,18 @@ async def events(
     # because the reduction some callers build is a request whose state carries
     # only the pool (`SimpleNamespace`), and the app-state attribute is not part
     # of what this route needs.
+    # A PAINT OPEN ONLY (``paint_open``) for the ADMISSION hold: it exists for
+    # the renderer's first paint of a conversation (``open_frame`` /
+    # ``condensed``), and a bare headless lease/watch stream must not take it
+    # -- nor bump the first-paint gate through its release. The transcript
+    # index paint hold above stays for every ``/events`` open: a lease stream
+    # still writes its snapshot frame, and the hold only defers that
+    # journal's background index scans for the frame's own read.
     release_index_hold = transcript_index.hold_paint(pool.root, session_id)
-    # INTERACTIVE-FIRST ADMISSION (``DesktopSessions.hold_interactive_open``):
-    # the same span, the same exits, a different resource. The paint hold makes
-    # index SCANS give way; this makes another session's background read that
-    # would COLD-BUILD a bridge wait (bounded) until this snapshot is written,
-    # because that build holds the GIL for 1-1.5 s on a large roster. Folded
-    # into ``release_paint`` so every exit that releases one releases both --
-    # the snapshot frame, a refusal, a disconnect, a never-iterated body.
-    release_admission = pool.hold_interactive_open()
+    if paint_open:
+        release_admission = pool.hold_interactive_open()
+    else:
+        release_admission = _noop_release
     # THE SESSION BEING OPENED NOW: if it is parked in the boot-handoff tail (a
     # click on a carried id that was not the first carried id), promote it to the
     # front of the warm queue and focus-protect it ahead of the rest of the tail.
@@ -10355,7 +10376,7 @@ async def events(
         session_id,
         read=True,
         allow_draft=True,
-        interactive_open=True,
+        interactive_open=paint_open,
         timing=open_timing,
         **session_options,
     )
@@ -10413,12 +10434,12 @@ async def events(
     # stamped when a stream ENDS and so can name a session the user already
     # left): the warm queue keeps this id sticky and warms it ahead of the
     # sidebar list, and the serve-move handoff leads with it. ONLY a first-paint
-    # open counts: ``open_frame`` / ``condensed`` ask for the page the renderer
-    # paints, while a bare ``/events`` subscription with neither is a headless
-    # lease/watch stream (the desktop main process's computer-use lease opens
-    # ``.../events`` with NO query) and must not displace the conversation on
-    # screen in that ordering. Must never fail an open.
-    paint_open = bool(open_frame == 1 or condensed == 1)
+    # open counts: ``paint_open`` (``open_frame`` / ``condensed``) asks for the
+    # page the renderer paints, while a bare ``/events`` subscription with
+    # neither is a headless lease/watch stream (the desktop main process's
+    # computer-use lease opens ``.../events`` with NO query) and must not
+    # displace the conversation on screen in that ordering. Must never fail an
+    # open.
     note_view_open = getattr(pool, "note_view_open", None)
     if callable(note_view_open) and paint_open:
         note_view_open(session_id)

@@ -123,10 +123,15 @@ def _gated_events(
     monkeypatch.setattr(module.DesktopSessionBridge, "events", frames)
 
 
-async def _open_until_snapshot(client: AsyncClient, sid: str, seen: asyncio.Event) -> None:
+async def _open_until_snapshot(
+    client: AsyncClient, sid: str, seen: asyncio.Event, *, paint: bool = True
+) -> None:
     # httpx's ASGITransport may buffer a streamed body, so tests observe the
     # snapshot through the server-side ``log`` rather than through ``seen``.
-    async with client.stream("GET", f"/v1/desktop/sessions/{sid}/events") as response:
+    # A paint open is the renderer's ``open_frame=1`` request; a bare
+    # ``/events`` (no query) is the desktop main process's headless lease.
+    path = f"/v1/desktop/sessions/{sid}/events" + ("?open_frame=1" if paint else "")
+    async with client.stream("GET", path) as response:
         assert response.status_code == 200
         async for line in response.aiter_lines():
             if '"snapshot"' in line:
@@ -222,7 +227,7 @@ async def test_an_events_open_never_waits_on_another_open(api, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_failed_open_releases_the_admission_hold(api):
     client, app, _root = api
-    response = await client.get("/v1/desktop/sessions/ffffffff9999/events")
+    response = await client.get("/v1/desktop/sessions/ffffffff9999/events?open_frame=1")
     assert response.status_code == 404
     pool: DesktopSessions = app.state.desktop_sessions
     assert pool._interactive_opens == 0
@@ -240,13 +245,93 @@ async def test_a_client_gone_before_the_snapshot_releases_the_admission_hold(api
 
     monkeypatch.setattr(module.DesktopSessionBridge, "events", no_frames)
     with pytest.raises(BaseException):
-        await client.get(f"/v1/desktop/sessions/{CLICKED}/events")
+        await client.get(f"/v1/desktop/sessions/{CLICKED}/events?open_frame=1")
     pool: DesktopSessions = app.state.desktop_sessions
     assert pool._interactive_opens == 0, "a disconnected open leaked its admission hold"
     started = time.monotonic()
     response = await client.get(f"/v1/desktop/sessions/{BACKGROUND}/history")
     assert response.status_code == 200
     assert time.monotonic() - started < 1.5
+
+
+@pytest.mark.asyncio
+async def test_a_bare_lease_stream_is_not_an_interactive_open(api, monkeypatch):
+    """A bare ``/events`` (no open_frame/condensed) is a lease, not a paint.
+
+    0.136.14 live receipt (05:16 serve move): the computer-use lease's bare
+    ``GET .../events`` took ``hold_interactive_open`` and passed
+    ``interactive_open=True`` like a renderer paint -- it cold-built a session
+    1 208.4 ms inside the click's open and bumped the first-paint gate's
+    ``_interactive_served``, opening the boot handoff tail behind the click.
+    """
+    client, app, _root = api
+    log: list[tuple[str, str]] = []
+    gates = {CLICKED: asyncio.Event()}
+    _record_builds(monkeypatch, log)
+    _gated_events(monkeypatch, log, gates)
+    pool: DesktopSessions = app.state.desktop_sessions
+    opener = asyncio.create_task(
+        _open_until_snapshot(client, CLICKED, asyncio.Event(), paint=False)
+    )
+    await asyncio.wait_for(_until(lambda: ("build", CLICKED) in log), 10)
+    assert pool._interactive_opens == 0, "a bare lease must take no interactive admission hold"
+    # A cold background read on another session is NOT held behind the lease:
+    # with the lease treated as a paint this waited INTERACTIVE_ADMISSION_WAIT_S.
+    started = time.monotonic()
+    response = await asyncio.wait_for(client.get(f"/v1/desktop/sessions/{BACKGROUND}/history"), 10)
+    assert response.status_code == 200, response.text
+    assert time.monotonic() - started < 1.0, "a bare lease held a background read"
+    gates[CLICKED].set()
+    await asyncio.wait_for(_until(lambda: ("snapshot", CLICKED) in log), 10)
+    await asyncio.sleep(0.05)
+    assert pool._interactive_served == 0, "a bare lease must not credit the first-paint gate"
+    assert pool._interactive_opens == 0
+    await _cancel(opener)
+
+
+@pytest.mark.asyncio
+async def test_a_paint_open_still_takes_the_hold_and_credits_the_gate(api, monkeypatch):
+    """``open_frame=1`` keeps the admission hold and opens the first-paint gate."""
+    client, app, _root = api
+    log: list[tuple[str, str]] = []
+    gates = {CLICKED: asyncio.Event()}
+    _record_builds(monkeypatch, log)
+    _gated_events(monkeypatch, log, gates)
+    pool: DesktopSessions = app.state.desktop_sessions
+    opener = asyncio.create_task(_open_until_snapshot(client, CLICKED, asyncio.Event()))
+    await asyncio.wait_for(_until(lambda: pool._interactive_opens == 1), 10)
+    assert pool._interactive_served == 0
+    gates[CLICKED].set()
+    await asyncio.wait_for(_until(lambda: pool._interactive_served == 1), 10)
+    assert pool._interactive_opens == 0
+    await _cancel(opener)
+
+
+@pytest.mark.asyncio
+async def test_a_bare_lease_yields_to_an_in_flight_paint_open_instead_of_cold_building(
+    api, monkeypatch
+):
+    """``interactive_open=False``: the lease waits behind the click instead of building."""
+    client, app, _root = api
+    monkeypatch.setattr(module, "INTERACTIVE_ADMISSION_WAIT_S", 5.0)
+    log: list[tuple[str, str]] = []
+    gates = {CLICKED: asyncio.Event()}
+    _record_builds(monkeypatch, log)
+    _gated_events(monkeypatch, log, gates)
+    pool: DesktopSessions = app.state.desktop_sessions
+    paint = asyncio.create_task(_open_until_snapshot(client, CLICKED, asyncio.Event()))
+    await asyncio.wait_for(_until(lambda: pool._interactive_opens == 1), 10)
+    lease = asyncio.create_task(
+        _open_until_snapshot(client, BACKGROUND, asyncio.Event(), paint=False)
+    )
+    await asyncio.sleep(0.3)
+    assert ("build", BACKGROUND) not in log, f"the lease cold-built behind the paint: {log}"
+    gates[CLICKED].set()
+    await asyncio.wait_for(_until(lambda: ("snapshot", CLICKED) in log), 10)
+    await asyncio.wait_for(_until(lambda: ("build", BACKGROUND) in log), 10)
+    await _cancel(lease)
+    await _cancel(paint)
+    assert pool._interactive_opens == 0
 
 
 async def _until(predicate: Any) -> None:

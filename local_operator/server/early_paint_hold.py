@@ -130,7 +130,8 @@ def _needs_paint_hold(route: str, query: bytes) -> bool:
         return b"condensed=1" in parts and any(
             part.startswith(b"before_id=") and part != b"before_id=" for part in parts
         )
-    # A reconnect without a first-paint flag still takes the route's own hold.
+    # Only a paint open (``open_frame=1`` / ``condensed=1``) takes the route's
+    # own hold; a bare lease/watch subscription is not a paint.
     return b"open_frame=1" in parts or b"condensed=1" in parts
 
 
