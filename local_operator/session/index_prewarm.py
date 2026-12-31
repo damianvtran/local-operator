@@ -1230,6 +1230,9 @@ async def _in_daemon_thread(fn: Callable[[], _T]) -> _T:
             outcome()
 
     def run() -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         try:
             result = fn()
         except BaseException as exc:  # noqa: BLE001 — relayed to the awaiting task

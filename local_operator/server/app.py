@@ -815,6 +815,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # can read it even when startup raised before that point.
     org_hub_thread: threading.Thread | None = None
     boot_warmup_task: asyncio.Task[None] | None = None
+    boot_ssl_prewarm_task: asyncio.Task[None] | None = None
     boot_listed_prewarm_task: asyncio.Task[int] | None = None
     boot_hydration_task: asyncio.Task[Any] | None = None
 
@@ -1533,7 +1534,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — SSL prewarm is strictly best-effort
             logger.debug("bundled SSL context prewarm unavailable", exc_info=True)
 
-    boot_ssl_prewarm_task: asyncio.Task[None] = asyncio.create_task(
+    boot_ssl_prewarm_task = asyncio.create_task(
         _prewarm_ssl_context(),
         name="boot-ssl-context-prewarm",
     )
@@ -1655,10 +1656,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
             app.state.boot_warmup_task = None
-        if not boot_ssl_prewarm_task.done():
-            boot_ssl_prewarm_task.cancel()
-        await asyncio.gather(boot_ssl_prewarm_task, return_exceptions=True)
-        app.state.boot_ssl_prewarm_task = None
+        if boot_ssl_prewarm_task is not None:
+            if not boot_ssl_prewarm_task.done():
+                boot_ssl_prewarm_task.cancel()
+            await asyncio.gather(boot_ssl_prewarm_task, return_exceptions=True)
+            app.state.boot_ssl_prewarm_task = None
         boot_peer_warm_task = getattr(app.state, "boot_peer_warm_task", None)
         if boot_peer_warm_task is not None:
             boot_peer_warm_task.cancel()
@@ -1787,6 +1789,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
         app.state.boot_warmup_task = None
+        if boot_ssl_prewarm_task is not None and not boot_ssl_prewarm_task.done():
+            boot_ssl_prewarm_task.cancel()
+            await asyncio.gather(boot_ssl_prewarm_task, return_exceptions=True)
+        app.state.boot_ssl_prewarm_task = None
         if boot_listed_prewarm_task is not None and not boot_listed_prewarm_task.done():
             boot_listed_prewarm_task.cancel()
             await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)

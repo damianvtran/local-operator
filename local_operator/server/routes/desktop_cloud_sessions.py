@@ -22,6 +22,7 @@ and `message` carrying only locked safe copy — never raw server error prose.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -91,7 +92,9 @@ async def _acquire_client() -> CloudComputeClient:
             or os.environ.get("SSL_CERT_DIR")
             or bundled_ssl_context.cache_info().currsize == 0
         ):
-            return await to_thread.run_sync(_client_factory)
+            # Use asyncio.to_thread so construction runs on the QoS-promoted
+            # ``lop-io-default`` pool instead of an unpromoted AnyIO thread.
+            return await asyncio.to_thread(_client_factory)
     return _client_factory()
 
 
@@ -533,8 +536,6 @@ async def cloud_session_stream(session_id: str) -> Any:
         return _refusal(exc)
 
     async def _gen():
-        import asyncio
-
         client = await _acquire_client()
         queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
         _DONE = object()

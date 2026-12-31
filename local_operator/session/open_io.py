@@ -52,6 +52,13 @@ _blocking_pool: ThreadPoolExecutor | None = None
 _lane = threading.local()
 
 
+def _prioritize_open_io_worker() -> None:
+    """Promote ``lop-io-open`` / ``lop-io-block`` workers inside ``lop serve`` (no-op elsewhere)."""
+    from local_operator.server.serve_qos import prioritize_worker_thread
+
+    prioritize_worker_thread()
+
+
 def _fallback_pool() -> ThreadPoolExecutor:
     global _pool
     pool = _pool
@@ -59,7 +66,9 @@ def _fallback_pool() -> ThreadPoolExecutor:
         with _pool_lock:
             if _pool is None:
                 _pool = ThreadPoolExecutor(
-                    max_workers=_FALLBACK_WORKERS, thread_name_prefix="lop-io-open"
+                    max_workers=_FALLBACK_WORKERS,
+                    thread_name_prefix="lop-io-open",
+                    initializer=_prioritize_open_io_worker,
                 )
             pool = _pool
     return pool
@@ -72,7 +81,9 @@ def _blocking_lane() -> ThreadPoolExecutor:
         with _pool_lock:
             if _blocking_pool is None:
                 _blocking_pool = ThreadPoolExecutor(
-                    max_workers=_BLOCKING_WORKERS, thread_name_prefix="lop-io-block"
+                    max_workers=_BLOCKING_WORKERS,
+                    thread_name_prefix="lop-io-block",
+                    initializer=_prioritize_open_io_worker,
                 )
             pool = _blocking_pool
     return pool

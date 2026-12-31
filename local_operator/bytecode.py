@@ -445,6 +445,12 @@ def _run_child() -> None:
     cannot reach here without a prefix; this guard is what makes that true of
     ANY caller, including a future one and a test.
     """
+    try:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
+    except Exception:  # noqa: BLE001 — QoS is strictly best-effort
+        pass
     if not sys.pycache_prefix:
         logger.debug("bytecode cache warm needs a redirect; declining")
         return

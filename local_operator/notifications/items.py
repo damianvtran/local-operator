@@ -783,6 +783,9 @@ def warm_shared_project_registry(config_dir: Path | str) -> threading.Thread:
     """
 
     def _warm() -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         try:
             shared_project_registry(config_dir)
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure

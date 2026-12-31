@@ -499,6 +499,9 @@ class LoopWatchdog:
         return self.dump_signal
 
     def _run(self) -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         while not self._stop.wait(CHECK_S):
             try:
                 self.check()

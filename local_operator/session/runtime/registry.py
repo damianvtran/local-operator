@@ -1531,6 +1531,9 @@ class RecordPublisher:
 
     def _writer_loop(self) -> None:
         """The one background writer: parked on the condition, never polling."""
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         while True:
             with self._state:
                 while self._written >= self._requested and not self._closed:

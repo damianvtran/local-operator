@@ -5922,6 +5922,9 @@ def start_temporary_sweeper(
         stop = threading.Event()
 
         def loop() -> None:
+            from local_operator.server.serve_qos import prioritize_worker_thread
+
+            prioritize_worker_thread()
             last_wall, last_mono = time.time(), time.monotonic()
             while not stop.wait(TEMPORARY_SWEEP_S):
                 wall, mono = time.time(), time.monotonic()

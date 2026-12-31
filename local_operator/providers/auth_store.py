@@ -1132,11 +1132,22 @@ _SELECTION_LANE: ThreadPoolExecutor | None = None
 _SELECTION_LANE_LOCK = threading.Lock()
 
 
+def _prioritize_auth_worker() -> None:
+    """Promote ``lop-auth-read`` to user-initiated QoS inside ``lop serve`` (no-op elsewhere)."""
+    from local_operator.server.serve_qos import prioritize_worker_thread
+
+    prioritize_worker_thread()
+
+
 def _selection_lane() -> ThreadPoolExecutor:
     global _SELECTION_LANE
     with _SELECTION_LANE_LOCK:
         if _SELECTION_LANE is None:
-            _SELECTION_LANE = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-auth-read")
+            _SELECTION_LANE = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="lop-auth-read",
+                initializer=_prioritize_auth_worker,
+            )
         return _SELECTION_LANE
 
 

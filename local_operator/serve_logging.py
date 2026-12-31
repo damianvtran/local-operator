@@ -96,6 +96,9 @@ class ServeLogHandler(logging.Handler):
             data = data[os.write(self._fd, data) :]
 
     def _consume(self) -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         reported = 0
         try:
             while True:

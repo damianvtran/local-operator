@@ -37,7 +37,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from local_operator import async_http, gc_policy
+from local_operator import async_http, bytecode, gc_policy, serve_logging
 from local_operator.asks import orphans as asks_orphans
 from local_operator.config import ConfigManager
 from local_operator.library import indexer as library_indexer_mod
@@ -45,17 +45,20 @@ from local_operator.library import session_watch
 from local_operator.monitors import store as monitor_store
 from local_operator.notifications import items as notif_items
 from local_operator.notifications import remote_attention
+from local_operator.providers import auth_store
 from local_operator.remote_compute.cloud_client import CloudComputeClient
 from local_operator.server import app as app_module
 from local_operator.server import desktop as desktop_mod
-from local_operator.server import peer_check, serve_qos
+from local_operator.server import loop_watchdog, peer_check, serve_qos
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.routes import credentials as credentials_route
 from local_operator.server.routes import desktop_cloud_sessions as cloud_bff
 from local_operator.server.utils import cloud_facade
 from local_operator.server.utils.desktop_feed import DesktopFeed
 from local_operator.server.utils.executors import ServerExecutors
-from local_operator.session import peer_rows
+from local_operator.session import cleanup as session_cleanup
+from local_operator.session import index_prewarm, open_io, peer_rows
+from local_operator.session.runtime import registry as runtime_registry
 from local_operator.session.runtime import standby
 from local_operator.wakes import store as wake_store
 from tests.unit.server.app_state import restored_app_state
@@ -242,6 +245,183 @@ def test_serve_daemon_threads_promote_iff_serve_qos_active(
         assert all(qos == serve_qos._USER_INITIATED and rel == 0 for _, qos, rel in qos_calls)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [False, True])
+async def test_remaining_serve_pools_and_daemons_promote_iff_serve_qos_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, active: bool
+) -> None:
+    """Verify Wave 1 MAJOR-1 pools/daemons promote iff ``_SERVE_QOS_ACTIVE``."""
+    import io
+
+    qos_calls: list[tuple[str, int, int]] = []
+
+    def fake_set_qos(qos: int, rel: int) -> int:
+        qos_calls.append((threading.current_thread().name, qos, rel))
+        return 0
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(serve_qos, "_SERVE_QOS_ACTIVE", active)
+    monkeypatch.setattr(serve_qos, "_WORKER_SET_QOS", fake_set_qos)
+    monkeypatch.setattr(serve_qos, "_WORKER_SET_QOS_CHECKED", True)
+
+    # Reset singleton pools so fresh worker threads spawn under our spy.
+    auth_store.shutdown_selection_lane(wait=True)
+    open_io.shutdown_fallback_pool(wait=True)
+    open_io.shutdown_blocking_pool(wait=True)
+    try:
+        # 1. lop-auth-read (providers/auth_store.py)
+        auth_name = auth_store._selection_lane().submit(lambda: threading.current_thread().name)
+        assert auth_name.result(timeout=5.0).startswith("lop-auth-read")
+
+        # 2. lop-io-open + lop-io-block (session/open_io.py)
+        open_name = open_io._fallback_pool().submit(lambda: threading.current_thread().name)
+        block_name = open_io._blocking_lane().submit(lambda: threading.current_thread().name)
+        assert open_name.result(timeout=5.0).startswith("lop-io-open")
+        assert block_name.result(timeout=5.0).startswith("lop-io-block")
+
+        # 3. serve-loop-watchdog (server/loop_watchdog.py)
+        wd = loop_watchdog.LoopWatchdog(dump_path=tmp_path / "stall.log", restart=None)
+        wd._stop.set()
+        wd.start()
+        assert wd._thread is not None
+        wd._thread.join(timeout=5.0)
+        assert not wd._thread.is_alive()
+
+        # 4. serve-log-sink (serve_logging.py)
+        log_handler = serve_logging.ServeLogHandler(io.StringIO(), capacity=4)
+        log_handler.close()
+        log_handler._worker.join(timeout=5.0)
+        assert not log_handler._worker.is_alive()
+
+        # 5. lop-temporary-sweeper (session/cleanup.py)
+        session_cleanup.stop_temporary_sweeper()
+        cfg = ConfigManager(config_dir=tmp_path)
+        assert session_cleanup.start_temporary_sweeper(cfg, tmp_path) is True
+        # Give thread a moment to enter loop() before stopping cleanly.
+        sweeper_thread = session_cleanup._TEMPORARY_SWEEPER.get("thread")
+        assert sweeper_thread is not None
+        await asyncio.sleep(0.05)
+        session_cleanup.stop_temporary_sweeper()
+        assert not sweeper_thread.is_alive()
+
+        # 6. lop-record-writer (session/runtime/registry.py)
+        pub = object.__new__(runtime_registry.RecordPublisher)
+        pub._state = threading.Condition()
+        pub._written = 0
+        pub._requested = 0
+        pub._closed = True
+        pub._writer = None
+        assert pub._ensure_writer() is True
+        assert pub._writer is not None
+        pub._writer.join(timeout=5.0)
+        assert not pub._writer.is_alive()
+
+        # 7. lop-inbox-projects-warm (notifications/items.py)
+        warm_t = notif_items.warm_shared_project_registry(tmp_path)
+        warm_t.join(timeout=5.0)
+        assert not warm_t.is_alive()
+
+        # 8. lop-model-prewarm (session/index_prewarm.py)
+        prewarm_name = await index_prewarm._in_daemon_thread(
+            lambda: threading.current_thread().name
+        )
+        assert prewarm_name == "lop-model-prewarm"
+
+        # 9. lop-bytecode-warm (bytecode.py)
+        monkeypatch.setattr(sys, "pycache_prefix", None)
+        t_bc = threading.Thread(target=bytecode._run_child, name="lop-bytecode-warm", daemon=True)
+        t_bc.start()
+        t_bc.join(timeout=5.0)
+        assert not t_bc.is_alive()
+    finally:
+        auth_store.shutdown_selection_lane(wait=True)
+        open_io.shutdown_fallback_pool(wait=True)
+        open_io.shutdown_blocking_pool(wait=True)
+        session_cleanup.stop_temporary_sweeper()
+
+    if not active:
+        assert qos_calls == []
+    else:
+        seen_prefixes = {name.rsplit("_", 1)[0] for name, _, _ in qos_calls}
+        expected = {
+            "lop-auth-read",
+            "lop-io-open",
+            "lop-io-block",
+            "serve-loop-watchdog",
+            "serve-log-sink",
+            "lop-temporary-sweeper",
+            "lop-record-writer",
+            "lop-inbox-projects-warm",
+            "lop-model-prewarm",
+            "lop-bytecode-warm",
+        }
+        assert expected <= seen_prefixes, f"missing promoted threads: {expected - seen_prefixes}"
+        assert all(qos == serve_qos._USER_INITIATED and rel == 0 for _, qos, rel in qos_calls)
+
+
+@pytest.mark.asyncio
+async def test_every_lop_or_serve_thread_spawned_during_lifespan_invokes_prioritize_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every newly spawned ``lop-*`` / ``serve-*`` thread in ``lifespan()`` promotes QoS."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
+    monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
+
+    # Ensure singleton lanes spawn freshly inside this lifespan.
+    auth_store.shutdown_selection_lane(wait=True)
+    open_io.shutdown_fallback_pool(wait=True)
+    open_io.shutdown_blocking_pool(wait=True)
+    session_cleanup.stop_temporary_sweeper()
+
+    qos_lock = threading.Lock()
+    promoted_threads: set[str] = set()
+    spawned_threads: list[threading.Thread] = []
+
+    def fake_set_qos(qos: int, rel: int) -> int:
+        assert qos == serve_qos._USER_INITIATED and rel == 0
+        with qos_lock:
+            promoted_threads.add(threading.current_thread().name)
+        return 0
+
+    real_start = threading.Thread.start
+
+    def spy_start(self: threading.Thread) -> None:
+        spawned_threads.append(self)
+        real_start(self)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(serve_qos, "_SERVE_QOS_ACTIVE", True)
+    monkeypatch.setattr(serve_qos, "_WORKER_SET_QOS", fake_set_qos)
+    monkeypatch.setattr(serve_qos, "_WORKER_SET_QOS_CHECKED", True)
+    monkeypatch.setattr(threading.Thread, "start", spy_start)
+
+    try:
+        with restored_app_state(app_module.app):
+            async with app_module.lifespan(app_module.app):
+                # Allow early background boot threads to enter their entrypoints.
+                await asyncio.sleep(0.15)
+        # Wait briefly for any just-started daemon thread to execute its first line.
+        lop_serve_names = {t.name for t in spawned_threads if t.name.startswith(("lop-", "serve-"))}
+        assert lop_serve_names, "expected lifespan to spawn lop-*/serve-* threads"
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            with qos_lock:
+                missing = lop_serve_names - promoted_threads
+            if not missing:
+                break
+            await asyncio.sleep(0.02)
+        with qos_lock:
+            missing = lop_serve_names - promoted_threads
+        assert not missing, f"unpromoted lop-*/serve-* threads from lifespan: {sorted(missing)}"
+    finally:
+        auth_store.shutdown_selection_lane(wait=True)
+        open_io.shutdown_fallback_pool(wait=True)
+        open_io.shutdown_blocking_pool(wait=True)
+        session_cleanup.stop_temporary_sweeper()
+
+
 # ---------------------------------------------------------------------------
 # 2. MainThread SSL context elimination (CloudComputeClient, app.py, BFF)
 # ---------------------------------------------------------------------------
@@ -333,8 +513,14 @@ async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_m
 
     monkeypatch.setattr(httpx, "create_ssl_context", spy_create_ssl)
 
+    loop = asyncio.get_running_loop()
+    default_pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="lop-io-default"
+    )
+    monkeypatch.setattr(loop, "_default_executor", default_pool)
     try:
-        # 1. Cold cache: _with_client offloads default factory so MainThread never parses CA roots.
+        # 1. Cold cache: _with_client offloads default factory via asyncio.to_thread
+        #    onto QoS-promoted ``lop-io-default`` (never MainThread or unpromoted AnyIO).
         async def _inspect(client: CloudComputeClient) -> CloudComputeClient:
             return client
 
@@ -342,6 +528,8 @@ async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_m
         assert isinstance(client1, CloudComputeClient)
         assert len(ssl_threads) == 1
         assert ssl_threads[0] != threading.main_thread().name
+        assert ssl_threads[0].startswith("lop-io-default"), ssl_threads
+        assert "AnyIO" not in ssl_threads[0]
 
         # 2. Warm cache: subsequent _with_client calls perform zero SSL context builds.
         client2 = await cloud_bff._with_client(_inspect)
@@ -390,7 +578,63 @@ async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_m
             assert cap_resp.json()["enabled"] is True
         assert len(ssl_threads) == 1
     finally:
+        loop._default_executor = None  # type: ignore[attr-defined]
+        default_pool.shutdown(wait=True, cancel_futures=True)
         async_http.bundled_ssl_context.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_finally_cancels_boot_ssl_prewarm_task_when_teardown_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``finally:`` cancels & clears ``boot_ssl_prewarm_task`` even if earlier teardown raises."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
+    monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
+
+    gate = threading.Event()
+
+    def slow_ssl_context() -> Any:
+        gate.wait(timeout=5.0)
+        return None
+
+    monkeypatch.setattr(async_http, "bundled_ssl_context", slow_ssl_context)
+
+    captured_ssl_task: asyncio.Task[None] | None = None
+    captured_warmup_task: asyncio.Task[None] | None = None
+    real_gather = asyncio.gather
+    raised_once = False
+
+    def spy_gather(*aws: Any, **kwargs: Any) -> Any:
+        nonlocal raised_once
+        if (
+            not raised_once
+            and captured_warmup_task is not None
+            and len(aws) == 1
+            and aws[0] is captured_warmup_task
+        ):
+            raised_once = True
+            # Release worker so ``finally:`` can cleanly finish cancelling/gathering ssl task.
+            gate.set()
+            raise RuntimeError("forced-teardown-boom")
+        return real_gather(*aws, **kwargs)
+
+    try:
+        with restored_app_state(app_module.app):
+            with pytest.raises(RuntimeError, match="forced-teardown-boom"):
+                async with app_module.lifespan(app_module.app):
+                    captured_warmup_task = app_module.app.state.boot_warmup_task
+                    captured_ssl_task = app_module.app.state.boot_ssl_prewarm_task
+                    assert captured_warmup_task is not None
+                    assert captured_ssl_task is not None
+                    monkeypatch.setattr(asyncio, "gather", spy_gather)
+            assert raised_once is True
+            assert captured_ssl_task is not None
+            assert captured_ssl_task.done()
+            assert getattr(app_module.app.state, "boot_ssl_prewarm_task", None) is None
+    finally:
+        gate.set()
 
 
 # ---------------------------------------------------------------------------
