@@ -67,6 +67,7 @@ class DirectControl:
     """Proof of every control in a non-navigation batch, without moving points."""
 
     command: str
+    require_input: bool = False
 
     def verify(
         self,
@@ -88,7 +89,7 @@ class DirectControl:
             hit = _ax_hit(action, geometry, tree)
             if hit is not None:
                 label = hit.name or ""
-                editable = hit.role in {"AXTextField", "AXSearchField", "AXComboBox"}
+                editable = hit.role in _INPUT_ROLES
             else:
                 point = _proposed_point(geometry, action)
                 if "ref" in action or point is None:
@@ -106,16 +107,25 @@ class DirectControl:
                 if len(hits) != 1 or hits[0].confidence < 0.8:
                     raise TargetingError("The point does not identify one readable control.")
                 label = hits[0].text
-                editable = True
+                # OCR lacks AX roles. Only an independently named search
+                # control can host a query, not an arbitrary matching word.
+                editable = _label(label) == "search"
                 _check_landing(tree, point, None)
-            if label.lstrip().startswith("#") or not _mentions(self.command, _label(label)):
+            # Legacy plans can identify a text field by AX ref alone (e.g.
+            # a localized search box). Remember that binding for the next
+            # step, never treat an arbitrary point or composer as a field.
+            field_only = self.require_input and len(actions) == 1 and hit and editable
+            if label.lstrip().startswith("#") or not (
+                field_only or _mentions(self.command, _label(label))
+            ):
                 raise TargetingError("The proposed control is not named in the command.")
             selected = _label(label) if editable else ""
-        _check_submission(self.command, actions, selected)
+        _check_input(self.command, actions, selected, require_input=self.require_input)
         return selected
 
 
 _CLICKS = {"click", "double_click", "triple_click"}
+_INPUT_ROLES = {"AXTextField", "AXSearchField", "AXComboBox"}
 
 
 def _ax_hit(
@@ -135,23 +145,30 @@ def _submits(actions: Sequence[Mapping[str, Any]]) -> bool:
     )
 
 
-def _check_submission(command: str, actions: Sequence[Mapping[str, Any]], selected: str) -> None:
-    if not _submits(actions):
+def _check_input(
+    command: str, actions: Sequence[Mapping[str, Any]], selected: str, *, require_input: bool
+) -> None:
+    submit = _submits(actions)
+    if not require_input and not submit:
         return
     steps = [a for a in actions if a.get("kind") != "wait"]
     if steps and steps[0].get("kind") == "click":
         steps = steps[1:]
-    if (
-        selected
-        and len(steps) == 2
-        and steps[0].get("kind") == "type"
-        and steps[1].get("kind") == "key"
-        and len(steps[1].get("keys") or ()) == 1
-    ):
-        payload = _label(str(steps[0].get("text", "")))
-        if payload != selected and _mentions(command, payload):
+        if not steps and selected:
             return
-    raise TargetingError("A submit requires a verified input control and requested text.")
+    if submit and steps[-1].get("kind") == "key" and len(steps[-1].get("keys") or ()) == 1:
+        steps = steps[:-1]
+    if selected and len(steps) == 1 and steps[0].get("kind") == "type":
+        payload = " ".join(str(steps[0].get("text", "")).casefold().split())
+        # A role or a previous focus click proves where input would go,
+        # not that the user requested it. The field or query operation must
+        # be independent of the payload (including a same-named #label).
+        before = command.partition(payload)[0] if payload else ""
+        if _mentions(command, payload) and (
+            _mentions(before, selected) or _mentions(before, "search")
+        ):
+            return
+    raise TargetingError("Input requires a verified field and requested text.")
 
 
 def _proposed_point(
@@ -164,6 +181,79 @@ def _proposed_point(
 
 def _mentions(text: str, name: str) -> bool:
     return bool(name and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)", text))
+
+
+def edit_payload(action: Mapping[str, Any]) -> str | None:
+    """All planner actions capable of supplying text, including AX writes."""
+    if action.get("kind") in {"type", "paste_text"}:
+        return str(action.get("text") or "")
+    if action.get("kind") == "ax_action" and action.get("ax_op") == "set_value":
+        return str(action.get("value") or "")
+    return None
+
+
+def _literal_edit(
+    command: str, action: Mapping[str, Any], names: set[str], *, typed: set[str], verified: bool
+) -> bool:
+    """Distinguish an authored payload from a proposed destination query.
+
+    The text is only the object of the request. Neither its contents nor a
+    mention of an edit elsewhere in the command authorizes writing it.
+    """
+    if action.get("kind") not in {"type", "paste_text"}:
+        return False
+    payload = " ".join((edit_payload(action) or "").casefold().split())
+    if not _mentions(command, payload):
+        return False
+    before, _, after = command.partition(payload)
+    # Use the names already parsed with their view type. Reconstructing a
+    # bare 'name type' string misses quoted names and reordered modifiers.
+    if not verified and (
+        any(_mentions(before, name) for name in typed)
+        or any(_mentions(before, "#" + name) for name in names)
+    ):
+        return False
+    operation = str(action.get("kind", "")).removesuffix("_text")
+    # Require an imperative governing this literal, not a verb inside a
+    # quotation, question or negation. Only discard an earlier action once
+    # its destination was verified. A leading location is not an action.
+    instruction = before.rstrip(" \"“'‘")
+    if verified:
+        instruction = re.split(r"(?:,|\b(?:and|then)) ", instruction)[-1]
+    elif instruction.startswith("in "):
+        instruction = instruction.partition(", ")[2]
+    instruction = instruction.removeprefix("please ")
+    if instruction == "escribe":
+        instruction = "type"
+    if instruction == operation or instruction == "draft":
+        return True
+    # Insertion into a draft requires both an action and a recipient. An
+    # incidental mention of the draft after a navigation is not a request.
+    return instruction == "add" and after.lstrip().startswith("to ") and _mentions(after, "draft")
+
+
+def _focused_input(tree: Tree | None, selected: str, command: str) -> str:
+    """Use the field's observed role or independent name, never a composer."""
+    focused = (
+        [n for n in tree.nodes if n.focused and n.role in _INPUT_ROLES | {"AXTextArea"}]
+        if tree
+        else []
+    )
+    if not focused:
+        return selected
+    node = focused[0]
+    if len(focused) != 1 or not node.enabled or is_hard_denied_node(node):
+        raise TargetingError("No unique usable input field is focused.")
+    label = _label(node.name or "")
+    if selected and (node.role not in _INPUT_ROLES or label != selected):
+        raise TargetingError("The active input no longer matches the selected field.")
+    if node.role in _INPUT_ROLES and (
+        selected
+        or _mentions(command, label)
+        or (node.role == "AXSearchField" and _mentions(command, "search"))
+    ):
+        return label
+    return ""
 
 
 def _picker_shortcut(action: Mapping[str, Any]) -> bool:
@@ -213,8 +303,7 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     """
     steps = [a for a in plan.actions if a.get("kind") != "wait"]
     if steps and not any(
-        a.get("kind") in {"type", "paste_text"} and _label(str(a.get("text"))) == selected.name
-        for a in steps
+        (payload := edit_payload(a)) is not None and _label(payload) == selected.name for a in steps
     ):
         if not _submits(steps):
             return False
@@ -248,6 +337,7 @@ def command_destination(
     *,
     previously_verified: bool,
     previously_completed: bool,
+    previously_entered: bool,
     input_label: str,
 ) -> Destination | DirectControl | None:
     """Bind a named selection to the command before interpreting its actions.
@@ -313,26 +403,34 @@ def command_destination(
         # A split plan can propose just the opening chord first. A spoken
         # name/type can prove a *visible row* below, never keyboard permission.
         picker = any(_picker_shortcut(a) for a in actions)
-        if not clicks and actions and not (typed and picker):
-            if candidates and picker:
-                raise TargetingError("A picker requires an explicit destination.")
-            if _submits(actions) and (candidates or input_label):
-                if tree and any(
-                    node.focused
-                    and (
-                        node.role == "AXTextArea"
-                        or (
-                            node.role in {"AXTextField", "AXSearchField", "AXComboBox"}
-                            and _label(node.name or "") != input_label
-                        )
-                    )
-                    for node in tree.nodes
-                ):
-                    raise TargetingError("The active input no longer matches the selected field.")
-                _check_submission(text, actions, input_label)
-            if not plan.done or any(a.get("kind") != "wait" for a in actions):
+        if candidates and picker and (clicks or not typed):
+            raise TargetingError("A picker requires a single named selection.")
+        # A picker proposal must reach _check_picker below in its entirety,
+        # even after earlier actions. Positioning is never input evidence.
+        steps = [a for a in actions if a.get("kind") != "wait"]
+        if not actions and (previously_entered or (not candidates and previously_completed)):
+            return None
+        if candidates and not picker and actions:
+            if len(steps) == 1 and _literal_edit(
+                text, steps[0], typed | marked, typed=typed, verified=previously_verified
+            ):
                 return None
-        if not clicks and previously_completed and not candidates:
+            # Check the whole batch before dispatch: a click cannot authorize
+            # a following paste, shortcut or unrelated AX mutation.
+            if any(a.get("kind") not in _CLICKS | {"hover", "scroll", "zoom"} for a in steps):
+                if clicks:
+                    return DirectControl(text, require_input=True)
+                selected = _focused_input(tree, input_label, text)
+                _check_input(text, actions, selected, require_input=True)
+                return None
+            if not clicks:
+                if not plan.done or previously_verified:
+                    return None
+                raise TargetingError("The action cannot prove the requested selection.")
+        elif not candidates and actions and not clicks:
+            if input_label and _submits(actions):
+                selected = _focused_input(tree, input_label, text)
+                _check_input(text, actions, selected, require_input=True)
             return None
 
         if clicks:
@@ -345,19 +443,15 @@ def command_destination(
                 and _mentions(text, _label(control.name or ""))
             ):
                 return None
-            if plan.destination_supplied:
-                # Disambiguate only possible payloads and submissions. Plain
-                # control batches (including unlabeled icons) pass unchanged.
-                editing = any(a.get("kind") == "type" for a in actions)
-                if previously_verified or editing or (not typed and not plan.done):
-                    return DirectControl(text)
-            elif (
-                control
-                and len(actions) == 1
-                and not typed
-                and control.role in {"AXTextField", "AXTextArea", "AXComboBox", "AXSlider"}
-            ):
-                return None
+            if plan.destination_supplied and (previously_verified or not candidates):
+                return DirectControl(text)
+            if len(steps) == 1 and not plan.done and not typed:
+                if control and control.role in _INPUT_ROLES:
+                    return DirectControl(text, require_input=True)
+                if plan.destination_supplied and _mentions(text, "search"):
+                    return DirectControl(text, require_input=True)
+                if not candidates and control and control.role in {"AXTextArea", "AXSlider"}:
+                    return None
 
         if not candidates:
             if title or tree is None or re.search(r'["“”]', text):
@@ -384,6 +478,15 @@ def command_destination(
     return selection
 
 
+def _unique_ocr_label(blocks: Sequence[OcrBlock], name: str) -> OcrBlock | None:
+    # As with AX, prove uniqueness before checking the point. The model's
+    # distance to a row is a sanity check, not evidence against a second row.
+    matches = [b for b in blocks if _label(b.text) == name]
+    if len(matches) > 1:
+        raise TargetingError("Multiple labels match the requested destination.")
+    return matches[0] if matches else None
+
+
 def picker_ocr_row(
     destination: Destination, title: str | None, blocks: Sequence[OcrBlock]
 ) -> dict[str, float] | None:
@@ -396,12 +499,11 @@ def picker_ocr_row(
     active, category, _ = _title_parts(title)
     if not active or category != "channel" or category != destination.category:
         return None
-    matches = [b for b in blocks if _label(b.text) == destination.name]
-    if not matches:
+    row = _unique_ocr_label(blocks, destination.name)
+    if row is None:
         return None
-    if len(matches) != 1 or not matches[0].text.lstrip().startswith("#"):
+    if not row.text.lstrip().startswith("#"):
         raise TargetingError("No unique marked destination is visible.")
-    row = matches[0]
     rect = row.bounds
     aligned = [
         b
@@ -649,17 +751,13 @@ def destination_click(
                 raise TargetingError("The toolbar does not identify a destination.")
             result.update(row)
         x, y = result["u"] * width, result["v"] * height
-        matches = [
-            block
-            for block in blocks
-            if _label(block.text) == destination.name and _near_row(x, y, block.bounds)
-        ]
-        if len(matches) != 1 or matches[0].confidence < 0.8:
+        match = _unique_ocr_label(blocks, destination.name)
+        if match is None or match.confidence < 0.8 or not _near_row(x, y, match.bounds):
             raise TargetingError("No unique, high-confidence label near the proposed click.")
-        b = matches[0].normalized_bounds
+        b = match.normalized_bounds
         u, v = b.x + b.width / 2, b.y + b.height / 2
         # Normalized and compatibility coordinates must describe the same row.
-        rect = matches[0].bounds
+        rect = match.bounds
         if not rect.y <= y <= rect.y + rect.height:
             # A lone word close to a guessed point might be a non-actionable
             # heading, status, or message. A move between rows needs evidence
@@ -667,7 +765,7 @@ def destination_click(
             # A miss can be on a third row, not the active one. In the
             # absence of AX roles, also require the same list marker on the
             # target, source and the independently identified active item.
-            marked_list = matches[0].text.lstrip().startswith("#") and any(
+            marked_list = match.text.lstrip().startswith("#") and any(
                 block.confidence >= 0.8
                 and block.text.lstrip().startswith("#")
                 and _label(block.text) == destination.from_row
@@ -675,7 +773,7 @@ def destination_click(
                 for block in blocks
             )
             if not any(
-                other is not matches[0]
+                other is not match
                 and (
                     not destination.from_row
                     or _label(other.text) == destination.from_row
