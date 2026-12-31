@@ -54,12 +54,17 @@ Org owners and admins can query org-wide read-only Guard insights directly:
   Returns usage totals, per-model and per-harness adoption breakdown, cache hit
   rate, latency, and day-quantized member summaries.
 - **Q3 — Poor agent performance & harness health diagnostics:**
-  `guard(action="diagnostics", from_day="...", to_day="...", account_id=..., harness=..., team=...)`
+  `guard(action="diagnostics", from_day="...", to_day="...", account_id=..., harness=..., team=..., cursor=...)`
   Returns per-member harness version drift, stale org teams/skills, weakened
   guardrails, cache hit issues, error/retry spikes, MCP health, and advisories.
 - **Work-session traces:**
-  `guard(action="traces", from_day="...", to_day="...", account_id=..., model=..., provider=..., harness=..., effort=..., team=..., limit=...)`
+  `guard(action="traces", from_day="...", to_day="...", account_id=..., model=..., provider=..., harness=..., effort=..., team=..., limit=..., cursor=...)`
   Returns normalized work-session traces and latency breakdowns (limit 1–50).
+  When a result carries a `next_cursor`, repeat the same call with that value as
+  `cursor` to read the next (older) page; `model="unknown"` or
+  `provider="unknown"` selects rows whose model or provider is empty. A cursor
+  the tool reports as not in the expected format was withheld: narrow
+  `from_day`/`to_day` instead of guessing one.
 - **Console handoff link:**
   `guard(action="open_insights")` mints a short-lived first-party Console
   handoff URL (`/guard/open/<receipt>`) when the user wants to open the

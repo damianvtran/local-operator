@@ -82,6 +82,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
+from local_operator.clients.radient import is_valid_guard_cursor
 from local_operator.harness.types import AbortSignal, AgentTool, ToolContext, ToolResult
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ _ADMIN_ONLY_FIELDS = (
     "guardrail_id",
     "account_id",
     "outcome",
+    "cursor",
 )
 
 _DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -122,6 +124,9 @@ _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # Matches agent-server ``guardTraceMaxLimit = 50`` and user-console ``MAX_TRACES_LIMIT = 50``;
 # higher limits fail with HTTP 400 ``guard_invalid_request``.
 _MAX_TRACES_LIMIT = 50
+# Stands in for a server ``next_cursor`` outside the signed cursor grammar, so a
+# paged read still reports more rows without echoing an unparseable value (S-1).
+_UNUSABLE_CURSOR = "<unusable-cursor>"
 
 _SAFE_BILLING_MODES = frozenset({"billed", "subscription", "mixed", "local", "unknown"})
 _TIER_TAGS = {
@@ -481,6 +486,13 @@ class GuardParams(BaseModel):
             "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50)."
         ),
     )
+    cursor: str | None = Field(
+        default=None,
+        description=(
+            "traces / diagnostics: opaque next_cursor from a previous page to continue "
+            "reading older rows."
+        ),
+    )
     days: int | None = Field(
         default=None,
         ge=1,
@@ -608,6 +620,18 @@ class GuardParams(BaseModel):
             raise ValueError("days must be an integer between 1 and 90")
         return value
 
+    @field_validator("cursor")
+    @classmethod
+    def _check_cursor(cls, value: str | None) -> str | None:
+        # The server issues a signed opaque cursor; only that exact grammar is
+        # accepted (no trimming: whitespace is not part of the alphabet), so a
+        # model-supplied value can never smuggle anything onto the wire (S-1).
+        if value is None:
+            return None
+        if not is_valid_guard_cursor(value):
+            raise ValueError("cursor must be the opaque next_cursor from a previous page")
+        return value
+
     @field_validator("repo_path")
     @classmethod
     def _check_repo_path(cls, value: str | None) -> str | None:
@@ -669,6 +693,8 @@ class GuardParams(BaseModel):
                 raise ValueError("friction_kind is only valid when kind='unnecessary_blocking'")
         if "outcome" in self.model_fields_set and (self.action != "traces" or self.outcome is None):
             raise ValueError("outcome requires a terminal state and action='traces'")
+        if self.cursor is not None and self.action not in ("traces", "diagnostics"):
+            raise ValueError("cursor is only valid for action='traces' or 'diagnostics'")
         if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
             raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
         if self.action == "advisory_history":
@@ -1129,6 +1155,17 @@ def _sanitize_data(
         for k, v in list(value.items())[:_MAX_DETAIL_ITEMS]:
             key = _safe_text(k, cap=64)
             if key.lower() in _SECRET_DETAIL_KEYS:
+                continue
+            if key == "next_cursor" and isinstance(v, str):
+                # A signed continuation cursor is base64url + one dot, at most
+                # 512 chars; the generic 240-char text cap would truncate a
+                # valid token into a different one. Carry a well-formed cursor
+                # through whole and replace anything else with a marker that
+                # still reads as "present" but can never pass the grammar.
+                if not v:
+                    clean[key] = v  # empty means no next page
+                else:
+                    clean[key] = v if is_valid_guard_cursor(v) else _UNUSABLE_CURSOR
                 continue
             # Even malformed advisories must not fall through to generic
             # sanitization and carry raw MCP arguments into tool details.
@@ -2479,10 +2516,12 @@ def _format_insight_view(
     *breakdowns: _InsightRows,
     health: list[str] | None = None,
     events: _InsightRows | None = None,
+    footer: list[str] | None = None,
 ) -> str:
     from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
 
     advisories = _format_advisory_sections(data)
+    footer_lines = footer or []
     full_lines = [*lead]
     for section in breakdowns:
         # The row cap can hide supplied data even when every rendered byte fits.
@@ -2491,7 +2530,7 @@ def _format_insight_view(
         full_lines.extend(health)
     if events:
         full_lines.extend(events.render(events.rows))
-    full = "\n".join([*full_lines, *advisories])
+    full = "\n".join([*full_lines, *advisories, *footer_lines])
     if len(full.encode()) <= TOOL_OUTPUT_LIMIT_CHARS:
         return full
 
@@ -2509,7 +2548,13 @@ def _format_insight_view(
     health_omitted = "Health: omitted by the display limit."
     if health:
         reserved += len(health_omitted) + 1
-    budget = _InsightBudget(TOOL_OUTPUT_LIMIT_CHARS - len(limited) - reserved)
+    # A continuation hint (possibly carrying an opaque cursor token) is reserved
+    # whole so display truncation never cuts a token in half; a hint that alone
+    # overflows the cap is dropped rather than printed partially.
+    footer_reserved = sum(len(line.encode()) + 1 for line in footer_lines)
+    if footer_reserved > TOOL_OUTPUT_LIMIT_CHARS - len(limited) - reserved:
+        footer_lines, footer_reserved = [], 0
+    budget = _InsightBudget(TOOL_OUTPUT_LIMIT_CHARS - len(limited) - reserved - footer_reserved)
     lines: list[str] = []
     for line in lead:
         budget.take(lines, line)
@@ -2532,6 +2577,7 @@ def _format_insight_view(
             lines.append(health_omitted)
     if events:
         lines.extend(events.render(events.shown))
+    lines.extend(footer_lines)
     return "\n".join(lines)
 
 
@@ -3020,6 +3066,22 @@ def _format_diagnostic_member_breakdowns(m: Mapping[str, Any]) -> tuple[list[str
     return key_rows, lines
 
 
+def _pagination_hint(action: str, next_cursor: Any, *, suggest_narrowing: bool = True) -> str:
+    """Continuation hint for a paged read; echoes only a strictly valid cursor (S-1)."""
+
+    if is_valid_guard_cursor(next_cursor):
+        return (
+            f"More {action}: call again with the same filters plus "
+            f"cursor={next_cursor} to read the next page."
+        )
+    hint = (
+        f"More {action} exist, but the server's cursor was not in the expected format "
+        "and was not printed."
+    )
+    # Diagnostics always append its own narrowing line next to this hint.
+    return f"{hint} Narrow from_day/to_day to read older rows." if suggest_narrowing else hint
+
+
 def _format_diagnostics(
     org_name: str, data: Mapping[str, Any], *, max_chars: int | None = None
 ) -> str:
@@ -3081,10 +3143,16 @@ def _format_diagnostics(
             f"displayed={displayed}, total={total}."
         )
 
-    # The server has cursors, but native Guard has no cursor argument. Never
-    # print the opaque token or suggest replaying it through this tool.
-    has_next_page = isinstance(cursor := data.get("next_cursor"), str) and bool(cursor)
-    paging = "Server has more rows. This tool cannot continue the page." if has_next_page else ""
+    # The tool now continues the page with ``cursor``: point at the server's
+    # next_cursor only when it passes the strict cursor grammar (S-1), and
+    # report an unrecognized value without printing it.
+    next_cursor = data.get("next_cursor")
+    has_next_page = bool(next_cursor)
+    paging = (
+        _pagination_hint("diagnostics", next_cursor, suggest_narrowing=False)
+        if has_next_page
+        else ""
+    )
     if paging:
         lines.append(paging)
 
@@ -3423,6 +3491,10 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
 
 def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
     lead = [f"Guard traces for {_org_label(org_name)}:"]
+    # Rendered after the rows: a continuation hint only for a cursor that passes
+    # the strict grammar, otherwise a safe "more rows" notice without the token.
+    next_cursor = data.get("next_cursor")
+    footer = [_pagination_hint("traces", next_cursor)] if next_cursor else []
     traces = data.get("traces")
     if isinstance(traces, list) and traces:
         rows: list[str] = []
@@ -3503,8 +3575,8 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
             rows.append(f"- {day} | " + ", ".join(parts))
         # Keep each trace and its counters together; only project trace fields.
         section = _InsightRows(f"Traces ({len(traces)}):", rows, len(traces))
-        return _format_insight_view({}, lead, section)
-    return "\n".join([*lead, "Traces: none in this window."])
+        return _format_insight_view({}, lead, section, footer=footer)
+    return "\n".join([*lead, "Traces: none in this window.", *footer])
 
 
 def _confined_diagnosis(tool_call_id: str, action: str) -> ToolResult:
@@ -3966,6 +4038,7 @@ def _execute(
                         account_id=params.account_id,
                         harness=params.harness,
                         team=params.team,
+                        cursor=params.cursor,
                     ),
                     formatter=partial(
                         _format_diagnostics, max_chars=TOOL_OUTPUT_LIMIT_CHARS - reserve
@@ -3996,6 +4069,7 @@ def _execute(
                 workflow_class=params.workflow_class,
                 outcome=params.outcome,
                 limit=params.limit,
+                cursor=params.cursor,
             ),
             formatter=_format_traces,
         )

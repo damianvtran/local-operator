@@ -37,6 +37,25 @@ CORRELATION_HEADER_SESSION_ID = _correlation.CORRELATION_HEADER_SESSION_ID
 _correlation_headers = _correlation._correlation_headers
 new_correlation_id = _correlation.new_correlation_id
 
+# Radient Guard continuation cursor grammar (agent-server signed cursor codec):
+# base64.RawURLEncoding(payloadJSON) + "." + base64.RawURLEncoding(hmac16). That
+# admits only the base64url alphabet with exactly one ".", and the server refuses
+# anything longer than 512 chars. Validating here, before any HTTP call, keeps an
+# untrusted server string (or model-supplied text) from becoming an opaque
+# replayed wire argument (S-1).
+GUARD_CURSOR_MAX_LEN = 512
+_GUARD_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,510}\.[A-Za-z0-9_-]{1,510}$")
+
+
+def is_valid_guard_cursor(value: object) -> bool:
+    """True for an opaque Guard continuation cursor in the server's signed grammar."""
+
+    return (
+        isinstance(value, str)
+        and len(value) <= GUARD_CURSOR_MAX_LEN
+        and _GUARD_CURSOR_RE.fullmatch(value) is not None
+    )
+
 
 class ImageSize(str, Enum):
     """Image size options for the FAL API."""
@@ -1878,6 +1897,7 @@ class RadientClient:
         account_id: str | None = None,
         harness: str | None = None,
         team: str | None = None,
+        cursor: str | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/diagnostics``: admin harness health & advisories (Q3)."""
 
@@ -1892,6 +1912,10 @@ class RadientClient:
             params["harness"] = harness
         if team:
             params["team"] = team
+        if cursor is not None:
+            if not is_valid_guard_cursor(cursor):
+                raise ValueError("Invalid Guard cursor")
+            params["cursor"] = cursor
         return self._guard_call(
             "GET",
             "insights/diagnostics",
@@ -1914,11 +1938,15 @@ class RadientClient:
         workflow_class: str | None = None,
         outcome: str | None = None,
         limit: int | None = None,
+        cursor: str | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/traces``: admin work-session traces & latency breakdown."""
 
         # Closed server query grammar (agent-server tracesFixedParams): wire keys are
         # ``model_id`` and ``team_label`` (not ``model``/``team``); unknown keys 400.
+        # ``cursor`` is the opaque ``next_cursor`` from a previous page (validated
+        # locally first), and ``model_id=unknown`` / ``provider=unknown`` select the
+        # rows whose model/provider is empty (the unknown/unknown bucket).
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if from_day:
             params["from"] = from_day
@@ -1946,6 +1974,10 @@ class RadientClient:
             params["outcome"] = outcome
         if limit is not None:
             params["limit"] = int(limit)
+        if cursor is not None:
+            if not is_valid_guard_cursor(cursor):
+                raise ValueError("Invalid Guard cursor")
+            params["cursor"] = cursor
         return self._guard_call(
             "GET",
             "insights/traces",

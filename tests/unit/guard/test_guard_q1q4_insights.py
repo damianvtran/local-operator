@@ -1396,6 +1396,162 @@ def test_guard_trace_outcome_is_a_closed_admin_only_filter(insight_wire: SimpleN
     assert not insight_wire.requests
 
 
+#: Shaped like the server's signed cursor: base64url payload + "." + base64url HMAC.
+CURSOR_TOKEN = "eyJmcm9tIjoiMjAyNi0xMi0wMiJ9.AAAAAAAAAAAAAAAAAAAAAA"
+#: A server cursor can outrun the generic 240-char server-text cap (up to 512).
+LONG_CURSOR_TOKEN = "a" * 480 + "." + "b" * 30
+
+
+def test_guard_cursor_continues_the_traces_and_diagnostics_pages(
+    insight_wire: SimpleNamespace,
+) -> None:
+    """traces/diagnostics forward the opaque cursor alongside the closed grammar."""
+
+    insight_wire.result = {"traces": [{"outcome": "done"}], "next_cursor": CURSOR_TOKEN}
+    result = _run_tool(
+        {
+            "action": "traces",
+            "model": "unknown",
+            "provider": "unknown",
+            "team": "Platform",
+            "limit": 50,
+            "cursor": CURSOR_TOKEN,
+        }
+    )
+    assert not result.is_error
+    assert insight_wire.requests[-1][:2] == ("GET", "/v1/guard/insights/traces")
+    traces_qs = insight_wire.requests[-1][2]
+    assert traces_qs == {
+        "tenant_id": [ORG_A],
+        "model_id": ["unknown"],
+        "provider": ["unknown"],
+        "team_label": ["Platform"],
+        "limit": ["50"],
+        "cursor": [CURSOR_TOKEN],
+    }
+    # The unknown/unknown bucket still travels as model_id/provider, never the
+    # model/team aliases the server's closed grammar rejects, and the page hint
+    # hands the server's cursor back verbatim.
+    assert "model" not in traces_qs and "team" not in traces_qs
+    assert f"cursor={CURSOR_TOKEN}" in _text(result)
+
+    insight_wire.result = {
+        "members": [],
+        "total_members": 0,
+        "summary": {"members_assessed": 0},
+        "next_cursor": CURSOR_TOKEN,
+    }
+    result = _run_tool({"action": "diagnostics", "team": "Platform", "cursor": CURSOR_TOKEN})
+    assert not result.is_error
+    assert insight_wire.requests[-1] == (
+        "GET",
+        "/v1/guard/insights/diagnostics",
+        {"tenant_id": [ORG_A], "team": ["Platform"], "cursor": [CURSOR_TOKEN]},
+    )
+    assert f"cursor={CURSOR_TOKEN}" in _text(result)
+
+
+def test_guard_cursor_is_validated_locally_before_any_http_call(
+    insight_wire: SimpleNamespace,
+) -> None:
+    """An untrusted cursor is never replayed: bad input fails before any request."""
+
+    bad_cursors = (
+        "",  # empty
+        "opaque-page-token",  # no separator dot
+        "a.b.c",  # more than one dot
+        "abc..def",  # empty signature half
+        "abc.def.",  # trailing dot
+        "abcdef.",  # missing signature half
+        ".abcdef",  # missing payload half
+        "abc def.ghi",  # whitespace inside
+        " abc.def",  # leading whitespace
+        "abc.def ",  # trailing whitespace
+        "abc.def\n",  # trailing newline
+        'abc."ef',  # quote
+        "abc.def;drop",  # punctuation outside the base64url alphabet
+        "caf\u00e9.def",  # non-ASCII alphabet
+        "a" * 511 + "." + "b",  # 513 chars: over the server's 512 cap
+        "a" * 511 + ".",  # 512 chars but an empty signature half
+    )
+    for bad in bad_cursors:
+        assert _run_tool({"action": "traces", "cursor": bad}).is_error, bad
+        assert _run_tool({"action": "diagnostics", "cursor": bad}).is_error, bad
+        client = RadientClient(None, "https://guard.invalid/v1")
+        with pytest.raises(ValueError, match="cursor"):
+            client.get_guard_insights_traces(ORG_A, cursor=bad)
+        with pytest.raises(ValueError, match="cursor"):
+            client.get_guard_insights_diagnostics(ORG_A, cursor=bad)
+    # Non-string values are refused by the params model as well.
+    for bad in (123, True, ["a.b"], {"cursor": "a.b"}):
+        assert _run_tool({"action": "traces", "cursor": bad}).is_error
+    # cursor pages only the two paged reads.
+    for action in (
+        "status",
+        "my_insights",
+        "usage_adoption",
+        "security_events",
+        "advisory_history",
+        "notification_rules",
+        "open_insights",
+    ):
+        refused = _run_tool({"action": action, "cursor": CURSOR_TOKEN})
+        assert refused.is_error
+        assert "cursor is only valid for action='traces' or 'diagnostics'" in _text(refused)
+    assert insight_wire.requests == []
+
+
+@pytest.mark.parametrize("action", ["traces", "diagnostics"])
+def test_guard_page_hint_echoes_only_a_strictly_valid_cursor(
+    action: str, insight_wire: SimpleNamespace
+) -> None:
+    def run(next_cursor: Any) -> Any:
+        if action == "traces":
+            insight_wire.result = {
+                "traces": [{"outcome": "done"}],
+                "next_cursor": next_cursor,
+            }
+        else:
+            insight_wire.result = {
+                "members": [],
+                "total_members": 0,
+                "summary": {"members_assessed": 0},
+                "next_cursor": next_cursor,
+            }
+        return _run_tool({"action": action})
+
+    # A valid cursor is handed back verbatim, including one longer than the
+    # generic 240-char server-text cap (truncating it would corrupt the page).
+    for token in (CURSOR_TOKEN, LONG_CURSOR_TOKEN):
+        result = run(token)
+        assert not result.is_error
+        assert f"cursor={token}" in _text(result)
+        assert "was not in the expected format" not in _text(result)
+        assert result.details["data"]["next_cursor"] == token
+
+    # An unrecognized server string still reports more rows, but is never
+    # printed, never suggested for replay, and never carried in the details.
+    for bad in (
+        "opaque-page-token",
+        'bad"token with spaces',
+        "line-one\nline-two",
+        "a.b.c",
+        "a" * 513,
+    ):
+        result = run(bad)
+        text = _text(result)
+        assert not result.is_error
+        assert "was not in the expected format" in text
+        assert "call again with the same filters" not in text
+        assert bad not in text and bad not in json.dumps(result.details)
+
+    # No cursor (or an empty one) means there is no next page to continue.
+    for empty in (None, ""):
+        text = _text(run(empty))
+        assert "call again with the same filters" not in text
+        assert "was not in the expected format" not in text
+
+
 @pytest.mark.parametrize("action", ["usage_adoption", "diagnostics", "my_insights"])
 def test_guard_surfaces_reported_drops_without_inferring_missing_counts(
     action: str, insight_wire: SimpleNamespace
@@ -3955,7 +4111,11 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         in text
     ) == (returned < assessed)
     assert "opaque-page-token" not in text and "not-a-projected-handoff-id" not in text
-    paging_note = "Server has more rows. This tool cannot continue the page."
+    # "opaque-page-token" is not in the signed cursor grammar, so the page hint
+    # reports more rows without echoing it or ever suggesting a replay.
+    paging_note = guard_tool._pagination_hint(
+        "diagnostics", "opaque-page-token", suggest_narrowing=False
+    )
     assert (paging_note in text.splitlines()) == (returned < assessed)
     if returned == 9:
         for i in range(1, 10):
