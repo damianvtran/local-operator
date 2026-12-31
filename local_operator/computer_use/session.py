@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import json
 import logging
 import time
@@ -54,6 +55,7 @@ from local_operator.computer_use.dual_process import (
     initial_ack_step,
     invoke_reflex_model,
     mint_receipt_id,
+    order_reflex_routes,
     reflex_handoff,
     snapshot_grounding,
 )
@@ -430,6 +432,7 @@ class ComputerSession(Session):
         self._held_steer_card: ComputerHudDisplayEvent | None = None
         self._hud_tail: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._reflex_prewarm: asyncio.Task[None] | None = None
         self._desktop_context_cache: DesktopContextCache | None = DesktopContextCache(
             config_dir=self._config_dir,
             session_id=self._session_id,
@@ -544,6 +547,38 @@ class ComputerSession(Session):
         except RuntimeError:
             return
         cache.start_prewarm()
+        # The first actual turn can also re-advertise the companion. Its
+        # resolver already ran, so avoid a second probe on that path.
+        if self._reflex_prewarm is None:
+            self._prewarm_reflex_dependencies()
+
+    def _prewarm_reflex_dependencies(self) -> None:
+        """Populate the resolver's local cache during attach and speech onset.
+
+        No classification, live provider lookup or model invocation here.
+        Always resolve again on admission: the resolver checks the current
+        model, credential and usage stamps before accepting a cache hit.
+        """
+        if self._reflex_prewarm is not None and not self._reflex_prewarm.done():
+            return
+        resolve = self.resolve_model_tiers
+        has_computer = any(tool.name == "computer" for tool in self._tools)
+
+        async def warm() -> None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(resolve)
+            if has_computer:
+                # The first real action can otherwise block the loop for
+                # ~100 ms importing the guard checkpoint. Warm only the code:
+                # the runner still checks every call against live policy.
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        importlib.import_module, "local_operator.guardrails.check"
+                    )
+
+        self._reflex_prewarm = task = asyncio.create_task(warm())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def trigger_context_prewarm(
         self,
@@ -560,6 +595,7 @@ class ComputerSession(Session):
         except RuntimeError:
             return False
         task = cache.start_prewarm(force=force, include_observation=include_observation)
+        self._prewarm_reflex_dependencies()
         return task is not None
 
     def _computer_policy_store(self) -> ComputerPolicyStore:
@@ -1869,7 +1905,15 @@ class ComputerSession(Session):
         """
         seen: set[tuple[str, str]] = set()
         if tiers.fast is not None:
-            for target in (tiers.fast, *tiers.fast_fallbacks):
+            candidates = (tiers.fast, *tiers.fast_fallbacks)
+            if tiers.fast_fallbacks:
+                candidates = await asyncio.to_thread(
+                    order_reflex_routes,
+                    candidates,
+                    config_dir=self._config_dir,
+                    session_id=self._session_id,
+                )
+            for target in candidates:
                 key = (target.provider, target.model_id)
                 if key not in seen:
                     seen.add(key)
