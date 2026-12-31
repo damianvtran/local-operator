@@ -6,16 +6,20 @@ the module graph). ``utils.lazy_routes`` replaces that with an ``APIRouter``
 that adopts its module's routes on first resolution. These tests pin what the
 change must NOT alter — the routing table (paths, methods, order, who answers),
 the legacy managed-mode gate, 404/405 behaviour, the startup hooks — and that
-the gate still covers a route whose module nobody has imported yet.
+the gate still covers a route whose module nobody has imported yet: it fails
+CLOSED while any lazy router is unresolved (and imports nothing to decide), and
+is the exact router-derived view once hydration completes.
 """
 
 from __future__ import annotations
 
 import importlib
+import os
 import re
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +27,14 @@ import httpx
 import pytest
 from fastapi import APIRouter, FastAPI
 
-from local_operator.server.app import _legacy_desktop_gated, _iter_routes
+from local_operator.server.app import _iter_routes, _legacy_desktop_gated
 from local_operator.server.app import app as server_app
 from local_operator.server.utils.lazy_routes import (
     LazyRouteModule,
     LazyRouter,
+    hydrate_lazy_routers,
     include_lazy_router,
+    iter_lazy_routers,
     lazy_route_module,
 )
 
@@ -178,6 +184,56 @@ def test_hydration_adopts_the_source_routers_routes_and_settings(probe_modules: 
     assert [route.endpoint for route in lazy.routes] == [route.endpoint for route in source.routes]
     assert lazy.default_response_class == source.default_response_class
     assert lazy.generate_unique_id_function == source.generate_unique_id_function
+    assert lazy.strict_content_type == source.strict_content_type
+
+
+def test_hydration_adopts_a_non_default_router_setting_and_router_metadata(
+    probe_modules: Any,
+) -> None:
+    """Router-level settings, prefix, tags and dependencies survive the lazy include."""
+    from starlette.routing import Match
+
+    module_name = probe_modules(
+        "router_meta",
+        """
+        from fastapi import APIRouter, Depends
+
+        def gate() -> None:
+            return None
+
+        router = APIRouter(
+            prefix="/v1/meta-probe",
+            tags=["MetaProbe"],
+            dependencies=[Depends(gate)],
+            strict_content_type=False,
+        )
+
+        @router.get("/thing")
+        def thing() -> dict:
+            return {"ok": True}
+        """,
+    )
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    entry = next(route for route in app.routes if getattr(route, "original_router", None) is lazy)
+    lazy.hydrate()
+
+    source = sys.modules[module_name].router
+    assert source.strict_content_type is False
+    assert lazy.strict_content_type is False
+    [route] = list(lazy.routes)
+    # fastapi bakes a module router's own prefix, tags and dependencies into its
+    # routes when they are declared — they survive adoption unchanged.
+    assert route.path == "/v1/meta-probe/thing"
+    assert route.tags == ["MetaProbe"]
+    assert [dependency.dependency for dependency in route.dependencies] == [
+        dependency.dependency for dependency in source.routes[0].dependencies
+    ]
+    assert route.dependencies and route.dependencies[0].dependency.__name__ == "gate"
+    # ...and the app's include entry resolves that path with the adopted table.
+    match, _child = entry.matches(_scope("GET", "/v1/meta-probe/thing"))
+    assert match is Match.FULL
+    assert "/v1/meta-probe/thing" in app.openapi()["paths"]
 
 
 def test_lazy_route_module_resolves_on_attribute_access(probe_modules: Any) -> None:
@@ -204,6 +260,231 @@ def test_lazy_route_module_resolves_on_attribute_access(probe_modules: Any) -> N
     handle.arm = lambda: "patched"  # type: ignore[method-assign]
     assert sys.modules[module_name].arm() == "patched"
     assert "lazy route module" in repr(handle)
+
+
+def test_iter_lazy_routers_lists_the_entries_without_hydrating(probe_modules: Any) -> None:
+    """The completeness probe reads links, never a route table: it imports nothing."""
+    first = probe_modules("iter_one", _PROBE_ROUTER % {"who": "one"})
+    second = probe_modules("iter_two", _PROBE_ROUTER % {"who": "two"})
+    app = FastAPI()
+    lazy_one = include_lazy_router(app, first)
+    lazy_two = include_lazy_router(app, second)
+
+    found = list(iter_lazy_routers(app.routes))
+    assert found == [lazy_one, lazy_two]
+    assert not lazy_one.hydrated and not lazy_two.hydrated
+    assert first not in sys.modules and second not in sys.modules
+
+
+def test_hydrate_lazy_routers_resolves_every_module_and_skips_a_broken_one(
+    probe_modules: Any,
+) -> None:
+    """Best-effort hydration: every readable module resolves, a broken one is left cold."""
+    good = probe_modules("hydrate_good", _PROBE_ROUTER % {"who": "good"})
+    app = FastAPI()
+    lazy = include_lazy_router(app, good)
+    broken = include_lazy_router(app, "lazy_route_probe_does_not_exist_xyz")
+
+    assert hydrate_lazy_routers(app.routes) == 1
+    assert lazy.hydrated and good in sys.modules
+    assert not broken.hydrated, "a module that cannot import must stay unresolved"
+    # Idempotent: nothing is left to resolve, and the broken router never raises.
+    assert hydrate_lazy_routers(app.routes) == 0
+
+
+def test_hydrate_lazy_routers_honours_cancellation(probe_modules: Any) -> None:
+    """A cancelled warm resolves nothing and leaves the router cold."""
+    module_name = probe_modules("hydrate_cancel", _PROBE_ROUTER % {"who": "cancel"})
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    cancelled = threading.Event()
+    cancelled.set()
+
+    assert hydrate_lazy_routers(app.routes, cancelled) == 0
+    assert not lazy.hydrated and module_name not in sys.modules
+
+
+@pytest.mark.asyncio
+async def test_lazy_route_module_resolved_off_loop_returns_the_module(
+    probe_modules: Any,
+) -> None:
+    """The async call sites' handle: import on a worker thread, then a plain module."""
+    module_name = probe_modules(
+        "off_loop_handle",
+        'import threading\nVALUE = "resolved"\nTHREAD = threading.get_ident()\n',
+    )
+    handle = lazy_route_module(module_name)
+    assert module_name not in sys.modules
+
+    module = await handle.resolved_off_loop()
+    assert module.VALUE == "resolved"
+    assert module_name in sys.modules
+    assert module.THREAD != threading.get_ident(), "the module body ran on the event-loop thread"
+    # Resident: the second call is the same module with no thread hop.
+    assert await handle.resolved_off_loop() is module
+
+
+def test_a_router_setting_an_include_time_attribute_is_refused_not_dropped(
+    probe_modules: Any,
+) -> None:
+    """fastapi reads some router settings at include time: adopting later cannot."""
+    if not hasattr(APIRouter(), "max_body_size"):
+        pytest.skip("this fastapi reads no extra include-time router attributes")
+    module_name = probe_modules(
+        "max_body",
+        """
+        from fastapi import APIRouter
+
+        router = APIRouter(max_body_size=1024)
+
+        @router.get("/v1/max-body-probe")
+        def probe() -> dict:
+            return {}
+        """,
+    )
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    with pytest.raises(RuntimeError, match="max_body_size"):
+        lazy.hydrate()
+
+
+def test_warm_route_contexts_hydrates_the_routers_before_building_contexts(
+    probe_modules: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The warm resolves lazy modules first, so the table is complete before the build."""
+    from local_operator.server.utils.first_request_warm import warm_route_contexts
+
+    module_name = probe_modules("warm_order", _PROBE_ROUTER % {"who": "warm"})
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    order: list[str] = []
+    real_hydrate = LazyRouter.hydrate
+
+    def recording_hydrate(self: LazyRouter) -> None:
+        order.append("hydrate")
+        real_hydrate(self)
+
+    monkeypatch.setattr(LazyRouter, "hydrate", recording_hydrate)
+    included: Any = next(route for route in app.routes if hasattr(route, "effective_candidates"))
+    real_candidates = included.effective_candidates
+
+    def recording_candidates() -> Any:
+        order.append("contexts")
+        return real_candidates()
+
+    monkeypatch.setattr(included, "effective_candidates", recording_candidates)
+    assert warm_route_contexts(app) >= 1
+    assert lazy.hydrated
+    assert order and order[0] == "hydrate", order
+    assert "contexts" in order
+
+
+def test_a_reentrant_route_table_read_during_the_import_does_not_deadlock(
+    probe_modules: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock is held across the import: same-thread re-entry returns, then adopts."""
+    from local_operator.server.utils import lazy_routes as lazy_routes_module
+
+    module_name = probe_modules("reentrant", _PROBE_ROUTER % {"who": "reentrant"})
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    real_import = lazy_routes_module.importlib.import_module
+    reentered: list[bool] = []
+
+    def reentering_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        # What a module body (or a hook it calls) reading the same router's table
+        # during its own import would do: must return, not self-deadlock.
+        reentered.append(True)
+        lazy.hydrate()
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(lazy_routes_module.importlib, "import_module", reentering_import)
+    lazy.hydrate()
+    assert reentered, "the re-entrant probe did not run"
+    assert lazy.hydrated, "the outer hydrate did not finish after the re-entry returned"
+    assert len(list(lazy.routes)) == len(sys.modules[module_name].router.routes)
+
+
+def test_a_second_thread_waits_for_the_import_and_then_sees_the_routes(
+    probe_modules: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the importing thread short-circuits; every other thread waits it out."""
+    from local_operator.server.utils import lazy_routes as lazy_routes_module
+
+    module_name = probe_modules("blocking", _PROBE_ROUTER % {"who": "blocking"})
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    real_import = lazy_routes_module.importlib.import_module
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        started.set()
+        release.wait(10)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(lazy_routes_module.importlib, "import_module", slow_import)
+    first = threading.Thread(target=lazy.hydrate, name="hydrate-first")
+    first.start()
+    assert started.wait(10), "the first thread never reached the import"
+    seen: dict[str, Any] = {}
+
+    def second_thread() -> None:
+        lazy.hydrate()  # must block until the first thread adopted the routes
+        seen["hydrated"] = lazy.hydrated
+        seen["routes"] = len(lazy.routes)
+
+    second = threading.Thread(target=second_thread, name="hydrate-second")
+    second.start()
+    second.join(timeout=0.2)
+    assert second.is_alive(), "a second thread returned from hydrate mid-import"
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert seen["hydrated"] is True
+    assert seen["routes"] == len(sys.modules[module_name].router.routes)
+
+
+def test_four_threads_hydrate_once_and_list_the_routes_once(probe_modules: Any) -> None:
+    """Concurrent hydration: one import, one adoption, every thread sees it done."""
+    module_name = probe_modules(
+        "threads",
+        """
+        from fastapi import APIRouter
+
+        RUNS = 0
+        RUNS += 1
+        router = APIRouter(tags=["Probe"])
+
+        @router.get("/v1/probe/{item_id}")
+        def get_item(item_id: str) -> dict:
+            return {"item_id": item_id, "who": "threads"}
+        """,
+    )
+    app = FastAPI()
+    lazy = include_lazy_router(app, module_name)
+    barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            lazy.hydrate()
+        except BaseException as exc:  # noqa: BLE001 — surfaced by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, name=f"hydrate-{i}") for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors, errors
+    assert not any(thread.is_alive() for thread in threads), "a hydrating thread hung"
+    module = sys.modules[module_name]
+    assert module.RUNS == 1, f"the module body ran {module.RUNS} times"
+    assert [id(route) for route in lazy.routes] == [id(route) for route in module.router.routes]
+    assert len(lazy.routes) == len(module.router.routes)
 
 
 # --------------------------------------------------------------------------- #
@@ -267,6 +548,15 @@ def test_hydrated_table_is_the_source_routers_table(module_name: str, attribute:
     ]
     # The same route objects, in the module's own declaration order.
     assert [id(route) for route in lazy.routes] == [id(route) for route in source.routes]
+    # Router-level metadata fastapi baked into the routes (prefix, tags,
+    # dependencies) is carried by those very objects, so it survives too.
+    assert [
+        (tuple(getattr(route, "tags", ()) or ()), len(getattr(route, "dependencies", ()) or ()))
+        for route in lazy.routes
+    ] == [
+        (tuple(getattr(route, "tags", ()) or ()), len(getattr(route, "dependencies", ()) or ()))
+        for route in source.routes
+    ]
 
 
 @pytest.mark.parametrize("module_name,attribute", _lazy_include_params())
@@ -316,7 +606,13 @@ def test_the_published_route_table_descends_into_every_lazy_router() -> None:
 
 
 def test_unknown_paths_are_neither_routed_nor_gated() -> None:
-    """A lazy table must not gate a path no route publishes (unknown stays 404)."""
+    """A lazy table must not gate a path no route publishes (unknown stays 404).
+
+    Exactness requires a complete table: while any lazy router is unresolved the
+    gate fails closed instead (see the cold-app probe below).
+    """
+    hydrate_lazy_routers(server_app.routes)
+    assert all(router.hydrated for router in iter_lazy_routers(server_app.routes))
     unknown_agent_child = "/v1/agents/11111111-2222-3333-4444-555555555555/not-a-child"
     assert _legacy_desktop_gated(unknown_agent_child, "GET") is False
     assert _legacy_desktop_gated("/v1/jobs/no-such-job/not-a-child", "DELETE") is False
@@ -327,23 +623,59 @@ def test_unknown_paths_are_neither_routed_nor_gated() -> None:
     assert _legacy_desktop_gated("/v1/chat", "POST") is True
 
 
+def test_the_gate_table_is_the_router_derived_set() -> None:
+    """The gate's table is the complete router-derived set: 56 entries, 55 matchers."""
+    from local_operator.server.app import (
+        _LEGACY_GATE_EXCEPTIONS,
+        _legacy_gate_matchers,
+        legacy_gate_routes,
+    )
+
+    hydrate_lazy_routers(server_app.routes)
+    entries = legacy_gate_routes()
+    assert len(entries) == 56, f"gate entries changed: {len(entries)}"
+    matchers = _legacy_gate_matchers()
+    assert len(matchers) == 55, f"gate matchers changed: {len(matchers)}"
+    # Every gated entry answers True for its methods, and each matcher is the
+    # compiled form of one entry's path.
+    for path, methods in entries:
+        concrete = re.sub(r"\{[^}]+\}", "x", path)
+        for method in methods:
+            if f"{method} {path}" in _LEGACY_GATE_EXCEPTIONS:
+                continue
+            assert _legacy_desktop_gated(concrete, method) is True, f"{method} {path}"
+    entry_paths = {path for path, _methods in entries}
+    for regex, _methods in matchers:
+        assert any(regex.match(re.sub(r"\{[^}]+\}", "x", path)) for path in entry_paths)
+
+
 def test_no_route_module_declares_startup_shutdown_or_lifespan() -> None:
     """The invariant ``LazyRouter.hydrate`` refuses on: no module carries hooks."""
-    default_lifespan: type = type(APIRouter().lifespan_context)
+    from local_operator.server.utils.lazy_routes import _INCLUDE_TIME_ATTRIBUTES
+
+    defaults = APIRouter()
+    default_lifespan: type = type(defaults.lifespan_context)
     offenders = []
     for _entry, lazy in _included_routers():
         lazy.hydrate()
         module = importlib.import_module(lazy.lazy_module_name)
         source = getattr(module, lazy.lazy_attribute)
+        include_time_changed = [
+            name
+            for name in _INCLUDE_TIME_ATTRIBUTES
+            if hasattr(defaults, name) and getattr(source, name, None) != getattr(defaults, name)
+        ]
         if (
             source.on_startup
             or source.on_shutdown
             or not isinstance(source.lifespan_context, default_lifespan)
+            or include_time_changed
         ):
             offenders.append(lazy.lazy_module_name)
     assert not offenders, (
-        "route modules declare startup/shutdown handlers or a custom lifespan, which "
-        f"include_lazy_router cannot adopt after include time: {offenders}"
+        "route modules declare startup/shutdown handlers, a custom lifespan or an "
+        "include-time router setting, which include_lazy_router cannot adopt after "
+        f"include time: {offenders}"
     )
 
 
@@ -384,13 +716,13 @@ def _run_fresh(probe: str) -> None:
     )
 
 
-def test_the_gate_covers_a_lazily_imported_route_on_a_cold_app() -> None:
-    """The legacy gate must see a route whose module nobody imported yet."""
-    _run_fresh(
-        """
+def test_the_gate_fails_closed_while_the_table_is_incomplete_and_is_exact_once_complete() -> None:
+    """The legacy gate covers lazily imported routes without walking — or importing."""
+    _run_fresh("""
         import sys
 
         import local_operator.server.app as app_module
+        from local_operator.server.utils.lazy_routes import iter_lazy_routers
 
         route_modules = sorted(
             name for name in sys.modules if name.startswith("local_operator.server.routes.")
@@ -398,27 +730,37 @@ def test_the_gate_covers_a_lazily_imported_route_on_a_cold_app() -> None:
         assert route_modules == [], (
             f"server.app imported route modules eagerly: {route_modules[:5]}"
         )
+        cold = list(iter_lazy_routers(app_module.app.routes))
+        assert cold and not any(router.hydrated for router in cold)
+
+        # COLD: every gated-prefix path is treated as gated (fail closed) and the
+        # gate does NOT walk the table: nothing is imported, no router resolved.
+        assert app_module._legacy_desktop_gated("/v1/schedules", "GET") is True
+        assert app_module._legacy_desktop_gated("/v1/schedules/not/a/route", "GET") is True
+        assert not any(router.hydrated for router in iter_lazy_routers(app_module.app.routes)), (
+            "the gate hydrated (walked) the route table on the caller's thread"
+        )
         assert "local_operator.server.routes.schedules" not in sys.modules
 
-        # The gate's walk resolves the route modules it needs; the route is gated.
-        assert app_module._legacy_desktop_gated("/v1/schedules", "GET") is True
-        assert app_module._legacy_desktop_gated("/v1/schedules/sched-1", "PATCH") is True
-        assert "local_operator.server.routes.schedules" in sys.modules
-
+        # COMPLETE: the owner walk resolves every module; the gate is then the
+        # exact router-derived view, a lazily imported route included.
         gated = {(path, methods) for path, methods in app_module.legacy_gate_routes()}
+        assert all(router.hydrated for router in iter_lazy_routers(app_module.app.routes))
         assert ("/v1/schedules", frozenset({"GET"})) in gated
         assert ("/v1/schedules/{schedule_id}", frozenset({"PATCH"})) in gated
+        assert "local_operator.server.routes.schedules" in sys.modules
 
-        # ...and a path under a gated prefix that no route publishes stays open-404.
+        assert app_module._legacy_desktop_gated("/v1/schedules", "GET") is True
+        assert app_module._legacy_desktop_gated("/v1/schedules/sched-1", "PATCH") is True
+        # ...and a path under a gated prefix that no route publishes is not
+        # gated once the table is complete: unknown paths stay open-404.
         assert app_module._legacy_desktop_gated("/v1/schedules/not/a/route", "GET") is False
-        """
-    )
+        """)
 
 
 def test_the_gate_fails_closed_when_a_route_module_cannot_be_read() -> None:
     """A route module that cannot resolve must never widen the gate."""
-    _run_fresh(
-        """
+    _run_fresh("""
         import local_operator.server.app as app_module
         from local_operator.server.utils.lazy_routes import LazyRouter
 
@@ -427,14 +769,162 @@ def test_the_gate_fails_closed_when_a_route_module_cannot_be_read() -> None:
             for route in app_module.app.router.routes
             if isinstance(getattr(route, "original_router", None), LazyRouter)
         )
-        # The module behind the first lazy include becomes unreadable.
+        # The module behind the first lazy include becomes unreadable: the table
+        # can never become complete.
         entry.original_router._lazy_module_name = "local_operator.server.routes.does_not_exist_xyz"
-        app_module._legacy_gate_matchers.cache_clear()
 
-        # Gated prefixes refuse (gated = True) instead of answering ungated.
+        # Gated prefixes refuse (gated = True) instead of answering ungated, and
+        # the gate neither raises nor walks (imports) on the caller's thread.
         assert app_module._legacy_desktop_gated("/v1/agents", "GET") is True
         assert app_module._legacy_desktop_gated("/v1/schedules/sched-1", "PATCH") is True
+        assert not entry.original_router.hydrated
         # A prefix the gate never covers is unaffected.
         assert app_module._legacy_desktop_gated("/v1/desktop/sessions", "GET") is False
-        """
+        """)
+
+
+def test_all_64_routers_hydrate_off_the_loop_without_any_request() -> None:
+    """No request needed: one hydration pass on a worker resolves the whole table."""
+    _run_fresh("""
+        import threading
+
+        import local_operator.server.app as app_module
+        from local_operator.server.utils import lazy_routes
+
+        threads: list[str] = []
+        real_hydrate = lazy_routes.LazyRouter.hydrate
+
+        def recording_hydrate(self) -> None:
+            threads.append(threading.current_thread().name)
+            real_hydrate(self)
+
+        lazy_routes.LazyRouter.hydrate = recording_hydrate
+        routers = list(lazy_routes.iter_lazy_routers(app_module.app.routes))
+        assert len(routers) == 64
+        assert not any(router.hydrated for router in routers)
+
+        worker = threading.Thread(
+            target=lazy_routes.hydrate_lazy_routers,
+            args=(app_module.app.routes,),
+            name="probe-hydrate",
+        )
+        worker.start()
+        worker.join(timeout=120)
+        assert not worker.is_alive()
+        assert all(router.hydrated for router in routers), "not every lazy router resolved"
+        assert len(threads) == 64, f"hydrated {len(threads)} routers"
+        assert set(threads) == {"probe-hydrate"}, f"hydration ran on {sorted(set(threads))}"
+        """)
+
+
+_LIFESPAN_PROBE = """
+import asyncio
+import builtins
+import importlib
+import sys
+import threading
+
+main_thread = threading.current_thread().name
+# Every way a route module can be resolved: ``importlib.import_module`` (the
+# hydration pass, ``import_off_loop``) and a statement-level ``from ... import``
+# inside another module body.
+import_threads = {}
+real_import_module = importlib.import_module
+
+
+def recording_import_module(name, *args, **kwargs):
+    if name.startswith("local_operator.server.routes") and name not in sys.modules:
+        import_threads.setdefault(name, threading.current_thread().name)
+    return real_import_module(name, *args, **kwargs)
+
+
+importlib.import_module = recording_import_module
+builtins_import_threads = {}
+real_import = builtins.__import__
+
+
+def recording_import(name, *args, **kwargs):
+    if name.startswith("local_operator.server.routes") and name not in sys.modules:
+        builtins_import_threads.setdefault(name, threading.current_thread().name)
+    return real_import(name, *args, **kwargs)
+
+
+builtins.__import__ = recording_import
+
+import local_operator.server.app as app_module
+from local_operator.server.utils import lazy_routes
+
+hydration_calls = []
+hydrated_on = {}
+real_hydrate = lazy_routes.LazyRouter.hydrate
+
+
+def recording_hydrate(self):
+    hydrated_on[self._lazy_module_name] = threading.current_thread().name
+    return real_hydrate(self)
+
+
+lazy_routes.LazyRouter.hydrate = recording_hydrate
+real_hydrate_pass = app_module.hydrate_lazy_routers
+
+
+def recording_hydrate_pass(routes, cancelled=None):
+    hydration_calls.append(threading.current_thread().name)
+    return real_hydrate_pass(routes, cancelled)
+
+
+app_module.hydrate_lazy_routers = recording_hydrate_pass
+
+
+async def main():
+    lifespan = app_module._lifespan(app_module.app)
+    await lifespan.__aenter__()
+    try:
+        assert hydration_calls, "the lifespan never scheduled the route hydration"
+        assert hydration_calls[0] != main_thread, (
+            f"hydration was scheduled on the event loop thread: {hydration_calls}"
+        )
+        resolved_on = {**import_threads, **builtins_import_threads, **hydrated_on}
+        on_loop = sorted(name for name, thread in resolved_on.items() if thread == main_thread)
+        assert not on_loop, f"route modules resolved on the event loop: {on_loop}"
+        sessions = "local_operator.server.routes.desktop_sessions"
+        assert sessions in sys.modules, "desktop_sessions was not imported by readiness"
+        sessions_thread = import_threads.get(sessions) or builtins_import_threads.get(sessions)
+        assert sessions_thread not in (None, main_thread), (
+            f"desktop_sessions was imported on {sessions_thread!r}"
+        )
+        assert resolved_on, "nothing was resolved by the time startup completed"
+    finally:
+        await lifespan.__aexit__(None, None, None)
+
+
+asyncio.run(main())
+print("OK", len(hydrated_on), "routers hydrated, all off the event loop")
+"""
+
+
+def test_the_real_lifespan_hydrates_route_modules_off_the_event_loop(tmp_path: Path) -> None:
+    """The lifespan starts hydration on a worker; no route module imports on the loop.
+
+    The acceptance check MAJOR-1/2 missed: run the real lifespan in a virgin
+    interpreter and record the thread that resolved every lazy router (and that
+    ran ``desktop_sessions``' module body). None may be the event-loop thread.
+    """
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "LOCAL_OPERATOR_HOME": str(tmp_path / "home"),
+        "LOCAL_OPERATOR_CONFIG_DIR": str(tmp_path / "config"),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(_LIFESPAN_PROBE)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        env=env,
+        timeout=300,
+    )
+    assert proc.returncode == 0, (
+        f"lifespan probe failed:\nSTDOUT:\n{proc.stdout[-2000:]}"
+        f"\nSTDERR:\n{proc.stderr[-3000:]}"
     )

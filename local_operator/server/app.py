@@ -52,6 +52,7 @@ from local_operator.server.desktop import (
     require_desktop,
     standalone_write_admitted,
 )
+
 # ROUTE MODULES ARE IMPORTED ON FIRST RESOLUTION, NOT HERE.
 #
 # These 63 ``server.routes.*`` modules were 1.41-1.50 s CPU of this module's
@@ -60,13 +61,16 @@ from local_operator.server.desktop import (
 # local_operator.server.app`` needs none of them: the app object, the include
 # calls and the middleware are ~3 ms. Each router is included through
 # ``include_lazy_router`` (``utils.lazy_routes``): the app records the same
-# include context, and the module is imported by the first thing that resolves
-# its route table — the announced daemon's boot warm on a background lane, or
-# a request that lands first. The six names below are the modules ``app.py``
-# itself calls into outside their include site (the lifespan arms
-# ``desktop_sessions``' handoff prewarm, resumes the intent appliers, drains
-# the tunnel/approval services); ``lazy_route_module`` keeps those call sites
-# unchanged and imports on first attribute access.
+# include context, and the module is imported by the boot hydration thread the
+# lifespan starts (``hydrate_lazy_routers``, first thing in setup), by the
+# first-request warm on the background lane, or — if a request beats both — by
+# the matcher that walks its router, synchronously on the event loop (the
+# import cost the eager import used to pay at boot). The six names below are
+# the modules ``app.py`` itself calls into outside their include site (the
+# lifespan arms ``desktop_sessions``' handoff prewarm, resumes the intent
+# appliers, drains the tunnel/approval services); ``lazy_route_module`` keeps
+# those call sites unchanged, and every awaited one resolves the module with
+# ``resolved_off_loop`` so the import never runs on the event-loop thread.
 from local_operator.server.utils import local_tokens
 from local_operator.server.utils.event_broker import EventBroker
 from local_operator.server.utils.executors import (
@@ -74,7 +78,12 @@ from local_operator.server.utils.executors import (
     run_background,
     run_mesh,
 )
-from local_operator.server.utils.lazy_routes import include_lazy_router, lazy_route_module
+from local_operator.server.utils.lazy_routes import (
+    hydrate_lazy_routers,
+    include_lazy_router,
+    iter_lazy_routers,
+    lazy_route_module,
+)
 from local_operator.server.utils.static_roots import (
     host_is_acceptable,
     is_static_path,
@@ -360,10 +369,10 @@ async def _boot_warmup_coordinator(
             warm_first_request_dispatch(app, cancelled=cancelled)
             # The legacy managed-mode gate compiles its matchers FROM THE ROUTER,
             # and the route modules resolve lazily (``utils.lazy_routes``): the
-            # dispatch warm above has just hydrated every one of them. Build the
-            # matchers HERE, on the boot thread, so the first gated request reads
-            # a cached table instead of walking (and, on a cold boot, importing)
-            # the routing table on the event loop.
+            # dispatch warm above drains the hydration of every one of them
+            # first. Build the matchers HERE, on the boot thread, so the first
+            # gated request reads a cached table instead of compiling (and, if
+            # anything was missed, importing) on the event loop.
             if not cancelled.is_set():
                 try:
                     _legacy_gate_matchers()
@@ -466,7 +475,8 @@ async def _boot_warmup_coordinator(
             if not cancelled.is_set() and desktop_posture().enabled:
                 await _wait_for_paint_clear(paint_cap)
                 if not cancelled.is_set():
-                    service = desktop_imports.service_for_app(app, config_dir)
+                    desktop_imports_routes = await desktop_imports.resolved_off_loop(app)
+                    service = desktop_imports_routes.service_for_app(app, config_dir)
                     await run_background(executors, service.warm_browse, cancelled)
             # The tunnel setup routes import `tunnels.setup` lazily to keep the
             # tunnel gateway off the boot import graph. Warm it here — LAST, so
@@ -658,6 +668,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.default_executor = default_fallback
     app.state._prior_default_executor = prior_default_executor
     warmup_cancelled = threading.Event()
+    # HYDRATE THE LAZILY INCLUDED ROUTE MODULES OFF THE EVENT LOOP, STARTING NOW.
+    # ``import local_operator.server.app`` no longer imports the 63 route
+    # modules (``utils.lazy_routes``): that graph is ~1.3-1.5 s CPU, and it
+    # must be back before readiness without sitting on the event-loop thread.
+    # Started here — ahead of every other pre-yield step, never awaited — so it
+    # imports CONCURRENTLY with the rest of the boot setup, on the background
+    # lane. Readiness does not wait for it; the first-request warm drains it
+    # again (idempotent) before building route contexts, and a request that
+    # beats both resolves the routers its matcher walks itself. Nothing in the
+    # lifespan resolves a lazy route module synchronously: the three it calls
+    # pre-yield await ``LazyRouteModule.resolved_off_loop`` (a worker thread,
+    # instant once this pass holds the module).
+    running_loop.run_in_executor(
+        executors.background, hydrate_lazy_routers, app.routes, warmup_cancelled
+    )
     # One-element list so Wave 2 inside ``_boot_warmup_coordinator`` can record
     # ownership of a library indexer started by THIS boot, which ``finally:``
     # stops cleanly (preventing SIGBUS on deleted ``tmp_path`` roots).
@@ -734,9 +759,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # task or a zero-delay timer turn (measured 0.136.3 move: the task got
         # its first loop turn only at readiness; the open then joined the
         # in-flight build for its whole ~1,153 ms duration).
-        boot_handoff_carried = desktop_sessions.arm_boot_handoff_prewarm(app)
+        # ``desktop_sessions`` is lazily included (``utils.lazy_routes``) and
+        # its import is ~0.4-0.9 s of module work: resolve it OFF the event loop
+        # (the hydration thread above may already hold it; the await returns at
+        # once then). The arm itself stays synchronous here, as designed.
+        desktop_sessions_routes = await desktop_sessions.resolved_off_loop(app)
+        boot_handoff_carried = desktop_sessions_routes.arm_boot_handoff_prewarm(app)
         boot_listed_prewarm_task = asyncio.create_task(
-            desktop_sessions.arm_boot_listed_facade_prewarm(app, carried=boot_handoff_carried),
+            desktop_sessions_routes.arm_boot_listed_facade_prewarm(
+                app, carried=boot_handoff_carried
+            ),
             name="boot-listed-facade-prewarm",
         )
         app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
@@ -1268,8 +1300,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # needs nothing that is not already up.
     settings_intents_resume: asyncio.Task[int] | None = None
     try:
+        # Lazily included module: resolve it off the event loop before the
+        # applier is built and the resume task is created (unchanged otherwise).
+        desktop_settings_intents_routes = await desktop_settings_intents.resolved_off_loop(app)
         settings_intents_resume = asyncio.create_task(
-            desktop_settings_intents.ensure_applier(app).resume(),
+            desktop_settings_intents_routes.ensure_applier(app).resume(),
             name="settings-intents-resume",
         )
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup
@@ -1282,8 +1317,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # when a retiring daemon handed over) is re-armed here.
     answer_intents_resume: asyncio.Task[int] | None = None
     try:
+        desktop_answer_intents_routes = await desktop_answer_intents.resolved_off_loop(app)
         answer_intents_resume = asyncio.create_task(
-            desktop_answer_intents.resume_answer_intents(app),
+            desktop_answer_intents_routes.resume_answer_intents(app),
             name="answer-intents-resume",
         )
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup
@@ -1492,11 +1528,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await asyncio.gather(org_team_check_task, return_exceptions=True)
         app.state.hub_sync = None
         # Remote onboarding keeps SSH workers/target leases across UI close.
-        await desktop_approvals.drain(app)
+        # Resolved off the loop like the other lazy route-module calls (a
+        # resident module returns at once; a cold one imports on a worker).
+        desktop_approvals_routes = await desktop_approvals.resolved_off_loop(app)
+        await desktop_approvals_routes.drain(app)
         # Setup owns blocking service work; join it before closing auth or
         # allowing event-loop teardown to cancel the worker under its lease.
         try:
-            await desktop_tunnel_setup.drain(app)
+            desktop_tunnel_setup_routes = await desktop_tunnel_setup.resolved_off_loop(app)
+            await desktop_tunnel_setup_routes.drain(app)
         except (ValueError, OSError, KeyError, TypeError):
             logger.warning(
                 "Desktop tunnel setup finished with an unavailable response during shutdown"
@@ -1986,9 +2026,11 @@ def _legacy_gate_matchers() -> tuple[tuple[Pattern[str], frozenset[str]], ...]:
     hand-written ``len(parts) == 4`` check did.
 
     Cached because it would otherwise recompile on every request; the routing
-    table is fixed once the app is constructed (a lazy route module importing
-    later only ADDS its routes to a table whose walk hydrates every module, so
-    the first build already saw them all).
+    table is fixed once the app is constructed. The walk reads every route
+    table, so it RESOLVES every lazily included route module
+    (``utils.lazy_routes``) — ``_legacy_desktop_gated`` only calls this once
+    ``iter_lazy_routers`` reports the table complete, so building the matchers
+    never imports on the request path.
     """
     matchers: list[tuple[Pattern[str], frozenset[str]]] = []
     for path, methods in legacy_gate_routes():
@@ -2029,20 +2071,32 @@ def _legacy_desktop_gated(path: str, method: str) -> bool:
     something actually attaches, and a claim TIGHTENS the surface it finds
     rather than inheriting the standalone posture. See
     :func:`managed_desktop_boundary`.
+
+    Fails CLOSED while the lazily included route modules are not all resolved
+    (``utils.lazy_routes``): a gated-prefix path is treated as gated without
+    walking — or importing — the routing table on the caller's thread.
     """
     if path in _LEGACY_CONTROL_PATHS:
         return True
     if not path.startswith(_LEGACY_GATED_PREFIXES):
         return False
+    if any(not router.hydrated for router in iter_lazy_routers(app.routes)):
+        # The matchers are built FROM THE ROUTER, and the route modules resolve
+        # lazily (``utils.lazy_routes``): while any of them is unresolved the
+        # table cannot prove this path is NOT a route of one of the gated
+        # families — and walking it here would import the modules on the
+        # caller's thread (measured 3-4 s of event-loop stall on an early
+        # request). Fail CLOSED instead: treat it as gated, import nothing, and
+        # answer exactly once the table is complete (the boot hydration
+        # resolves it within the first moments after readiness).
+        return True
     try:
         matchers = _legacy_gate_matchers()
     except Exception:  # noqa: BLE001 — a gate that cannot see its table must still refuse
-        # The matchers are built from the router, and the routers resolve their
-        # modules lazily (``utils.lazy_routes``): a route module that cannot be
-        # imported leaves the table incomplete, so the gate cannot prove this
-        # path is NOT a route of one of the gated families. Fail CLOSED — refuse
-        # it as gated (a lazy route must never answer ungated because its
-        # module was unreadable).
+        # A route module that could not be imported leaves the table
+        # incomplete, so the gate cannot prove this path is NOT a route of one
+        # of the gated families. Fail CLOSED — refuse it as gated (a lazy route
+        # must never answer ungated because its module was unreadable).
         logger.warning(
             "legacy gate matchers unavailable; refusing %s %s as gated",
             method,
@@ -2050,9 +2104,7 @@ def _legacy_desktop_gated(path: str, method: str) -> bool:
             exc_info=True,
         )
         return True
-    return any(
-        method in methods and regex.match(path) for regex, methods in matchers
-    )
+    return any(method in methods and regex.match(path) for regex, methods in matchers)
 
 
 def _scope_header(scope: Scope, name: bytes) -> str | None:

@@ -43,6 +43,8 @@ import logging
 import threading
 from typing import Any
 
+from local_operator.server.utils.lazy_routes import hydrate_lazy_routers
+
 logger = logging.getLogger(__name__)
 
 #: The anyio async-library name the server event loop resolves to: asyncio and
@@ -86,8 +88,19 @@ def warm_route_contexts(app: Any, *, cancelled: threading.Event | None = None) -
     not held up by the walk. A router whose build raises is left unbuilt — the
     request path then builds it exactly as it did before.
 
+    Resolves the lazily included route modules first
+    (``utils.lazy_routes.hydrate_lazy_routers``), so the routing table is
+    complete before the per-route context work starts.
+
     Returns the number of router caches built.
     """
+    # Resolve the lazily included route modules FIRST (``utils.lazy_routes``):
+    # the context build below reads every router's route table, and a table
+    # read hydrates — interleaved with the pydantic context work router by
+    # router. Draining hydration here means the routing table is complete after
+    # just the import cost, and the boot hydration thread the lifespan started
+    # shares this pass (it holds the lock of the module it is importing).
+    hydrate_lazy_routers(_app_routes(app), cancelled)
     built = 0
     seen: set[int] = set()
     pending: list[Any] = list(_app_routes(app))
