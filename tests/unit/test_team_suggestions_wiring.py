@@ -456,6 +456,43 @@ async def _settle_hooks(hooks: Any, *, cancel: bool = False) -> None:
     await asyncio.sleep(0)
 
 
+@pytest.mark.parametrize(
+    "query,cwd,expected",
+    [
+        ("Fix the forecast in this screenshot", "/home", []),
+        ("Fix Minerva usage projections", "/home", ["minervadev"]),
+        ("Fix Local Operator usage projections", "/home", ["lopdev"]),
+        ("Fix the lop chart", "/home", ["lopdev"]),
+        ("Use minervadev", "/home", ["minervadev"]),
+        ("Use chart-team", "/home", ["lopdev"]),
+        ("Fix this chart", "/work/local-operator", ["lopdev"]),
+    ],
+)
+def test_image_team_shortlist_requires_visible_identity(
+    query: str, cwd: str, expected: list[str]
+) -> None:
+    teams = [
+        SimpleNamespace(name="minervadev", description="Minerva user data and usage projections"),
+        SimpleNamespace(
+            name="lopdev",
+            label="Local Operator Development",
+            aliases=["chart-team"],
+            description="Local Operator (lop)",
+        ),
+    ]
+    hooks = _hooks(SimpleNamespace(list_teams=lambda: teams))
+    hooks.cwd = cwd
+    hooks.classification_shortlist = shortlist
+    hooks.current_user_image = True
+    hooks.image_routing_context = "Reference image user data; unseen pixels"
+    request = session_factory._classification_request(hooks, query)
+    assert [row.name for row in _team_rows(request.candidates)] == expected
+    # A subsequent text-only turn keeps ordinary semantic routing even though
+    # recent images remain in the classifier context for follow-up edits.
+    hooks.current_user_image = False
+    assert len(_team_rows(session_factory._classification_request(hooks, query).candidates)) == 2
+
+
 def test_team_shortlist_cap_keeps_six_teams_and_matching_question_options() -> None:
     rows = [_no_brief_touch_team(f"team-{i:02d}", f"group {i}", "manager") for i in range(19)]
     lop = _no_brief_touch_team("lopdev", "local-operator harness feature development")

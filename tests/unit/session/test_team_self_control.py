@@ -26,6 +26,7 @@ from local_operator.classification.context import Candidate
 from local_operator.classification.recommend import Recommendation, render_block
 from local_operator.config import ConfigManager
 from local_operator.harness.types import (
+    ImageContent,
     Message,
     StreamEndEvent,
     StreamTextDelta,
@@ -890,6 +891,61 @@ def _real_prompt_session(
     return _build_session(
         tmp_path, registries, tools=[team_tool, build_read_tool()], directory=directory
     )
+
+
+@pytest.mark.asyncio
+async def test_unseen_target_hands_off_to_deferred_team_tool(
+    tmp_path: Path, registries: Any
+) -> None:
+    """A visually identified target can be outside the text model's shortlist."""
+    session = _real_prompt_session(tmp_path, registries)
+    classifier = _SignalClassifier(Recommendation(resources=()), delay=0, timeout_s=1)
+    calls = [
+        ("read", '{"path":"tool://team"}'),
+        ("team", '{"op":"list"}'),
+        ("team", '{"op":"attach","name":"lopdev"}'),
+    ]
+
+    async def respond(request: Any, step: int) -> Any:
+        if step <= len(calls):
+            name, args = calls[step - 1]
+            yield StreamToolCallDelta(index=0, id=f"c{step}", name=name, argument_delta=args)
+            yield StreamEndEvent(stop_reason="toolUse")
+        else:
+            yield StreamTextDelta(delta="Done")
+            yield StreamEndEvent(stop_reason="stop")
+
+    stream = _CustomStream(respond)
+    try:
+        session._stream_fn = stream
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        hooks.classifier = classifier
+        hooks.classification_team_auto_attach = True
+        hooks.classification_team_auto_attach_timeout_s = 1
+        hooks.index = cast(Any, _DelayedIndex())
+        image = ImageContent(
+            data="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAA"
+            "AC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+        )
+        await asyncio.wait_for(
+            session.prompt("This forecast seems off. Investigate and fix it.", images=[image]),
+            timeout=20,
+        )
+        assert len(classifier.requests) == 1
+        assert not any(row.kind == "team" for row in classifier.requests[0].candidates)
+        assert len(stream.requests) == 4
+        first, activated, listed, attached = stream.requests
+        assert "identify the target from request + image" in _request_text(first)
+        assert "team(op='list')" in _request_text(first)
+        assert not hooks.classification_team_auto_attach_attempted
+        assert "team" not in {tool.name for tool in first.tools}
+        assert "`team` schema loaded" in _request_text(activated)
+        assert "Ship local-operator features" in _request_text(listed)
+        assert "[team: lopdev]" in _request_text(attached)
+        assert _persisted_team_name(session) == "lopdev"
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio

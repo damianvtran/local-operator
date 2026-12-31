@@ -1366,6 +1366,10 @@ def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
 
 
 def _image_routing_context(transcript: Any) -> str | None:
+    return _image_routing_inputs(transcript)[0]
+
+
+def _image_routing_inputs(transcript: Any) -> tuple[str | None, bool]:
     """Bounded reference metadata and user context, never pixels or file names.
 
     The reasoning classifier cannot see multimodal blocks. Supplying their
@@ -1386,14 +1390,20 @@ def _image_routing_context(transcript: Any) -> str | None:
             count = sum(
                 1
                 for block in payload.get("content", [])
-                if isinstance(block, dict) and str(block.get("mime_type", "")).startswith("image/")
+                if isinstance(block, dict)
+                and (
+                    str(block.get("mime_type", "")).startswith("image/")
+                    # Compact inline PNG rows omit both default discriminants;
+                    # transcript stamps audio and document types explicitly.
+                    or ("data" in block and not block.get("type") and not block.get("mime_type"))
+                )
             )
             users.append((text[-400:], count))
             if len(users) == 4:
                 break
         if not any(count for _, count in users):
-            return None
-        return (
+            return None, False
+        context = (
             "Reference images may imply creative edits, including multilingual follow-ups; "
             "analysis, OCR, downloads and explicitly deterministic pixels "
             "do not imply generation.\n"
@@ -1401,8 +1411,9 @@ def _image_routing_context(transcript: Any) -> str | None:
         ) + "\n".join(
             f"{count} attached reference image(s): {text}" for text, count in reversed(users)
         )
+        return context, bool(users[0][1])
     except Exception:  # noqa: BLE001 — optional routing cannot break a turn
-        return None
+        return None, False
 
 
 def _latest_user_query(transcript: Any) -> str:
@@ -2373,6 +2384,9 @@ class _KnowledgeHooks:
     # Rebuilt from durable user rows at task boundaries, not provider state: a
     # resume or model failover must not erase the reference behind "that one".
     image_routing_context: str | None = None
+    # Historical images inform edit intent but must not gate a later text-only task.
+    current_user_image: bool = False
+    image_team_deferred: bool = False
     #: The task id whose in-turn answer has already been harvested. The freeze is not the
     #: only thing a later render of the same message can have lost — a skill-tree change
     #: mid-turn invalidates it — so the skip of the classification leg keys on THIS rather
@@ -4214,6 +4228,28 @@ async def _classification_request_async(
         _PREFETCHED_ROSTER_IO.reset(token)
 
 
+def _target_words(query: str, cwd: str | None) -> set[str]:
+    return set(re.findall(r"[^\W_]+", f"{query} {_workspace_dir_hint(cwd)}".casefold()))
+
+
+def _image_team_grounded(row: _ClassificationCandidate, words: set[str]) -> bool:
+    """Require a team identity in visible text before acting on an unseen image.
+
+    Full names/aliases and labels count, as do product words corroborated by
+    the slug (including an abbreviation in the summary). Generic prose in a
+    description or the image-routing boilerplate must not nominate a team.
+    """
+    slug = row.name.casefold()
+    for key in (row.name, row.label, *row.aliases):
+        parts = set(re.findall(r"[^\W_]+", key.casefold()))
+        if parts and (parts <= words or len(parts & words) >= 2):
+            return True
+    return any(
+        len(word) >= 3 and slug.startswith(word) and word in words
+        for word in re.findall(r"[^\W_]+", row.description.casefold())
+    )
+
+
 def _classification_request(hooks: _KnowledgeHooks, query: str) -> _RecommendationRequest:
     """The request for one user message, over the CACHED roster.
 
@@ -4232,6 +4268,13 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
     # no shortlist and gets the roster unchanged, which is the pre-shortlist
     # behaviour rather than a degraded one.
     ws_hint = _workspace_dir_hint(hooks.cwd)
+    if hooks.current_user_image:
+        # Filter BEFORE both caps: generated image context can otherwise displace
+        # a named target, even when it occurs only as an abbreviation.
+        words = _target_words(query, hooks.cwd)
+        roster = tuple(
+            row for row in roster if row.kind != "team" or _image_team_grounded(row, words)
+        )
     roster_has_teams = any(getattr(row, "kind", None) == "team" for row in roster)
     team_text = "\n".join(part for part in (query, hooks.image_routing_context, ws_hint) if part)
     plain_shortlist_text = "\n".join(part for part in (query, hooks.image_routing_context) if part)
@@ -4703,7 +4746,16 @@ async def _classification_recommendation(
         try:
             # `TeamRegistry.list_teams` defaults to a non-blocking refresh check
             # and is already called from event-loop handlers (TUI `/team`).
-            return bool(reg.list_teams())
+            teams = reg.list_teams()
+            if hooks.current_user_image and teams:
+                # No grounded option means no pre-call pick. Keep the ordinary
+                # wait budget and leave the next text turn's attempt intact.
+                words = _target_words(query, hooks.cwd)
+                hooks.image_team_deferred = not any(
+                    _image_team_grounded(row, words) for row in _team_candidates_from_teams(teams)
+                )
+                return not hooks.image_team_deferred
+            return bool(teams)
         except Exception:  # noqa: BLE001 — roster fault defers to preflight
             return True
 
@@ -6748,8 +6800,9 @@ def _make_system_blocks_provider(
         )
         query = "" if unchanged or peer is not None else _latest_user_query(transcript)
         if not unchanged:
-            hooks.image_routing_context = (
-                None if peer is not None else _image_routing_context(transcript)
+            hooks.image_team_deferred = False
+            hooks.image_routing_context, hooks.current_user_image = (
+                (None, False) if peer is not None else _image_routing_inputs(transcript)
             )
         # Keep held/activatable tool inventory synced with live session tools so
         # eligibility gating sees the actual tool surface even before/without
@@ -6832,6 +6885,21 @@ def _make_system_blocks_provider(
             )
         except Exception:  # noqa: BLE001 — prompt probe faults fail closed to silent
             team_self_control_ops = frozenset()
+        # Only the primary model can see the screenshot. Point it at the scoped
+        # tool, not a guessed product (which might not even be on the shortlist).
+        if (
+            hooks.image_team_deferred
+            and {"list", "attach"} <= team_self_control_ops
+            and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+        ):
+            # The tool attach changes team eligibility, invalidating the knowledge
+            # freeze. Do not ask again for the same task on the next model step.
+            hooks.classification_answered_task_id = task_id
+            handoff = (
+                "For substantial work unless solo: identify the target from request + image; "
+                "team(op='list'), then team(op='attach', name=...) only on a clear match."
+            )
+            knowledge_block = "\n".join(filter(None, (knowledge_block, handoff)))
         cos_probe = getattr(provider, "cos_display_name", None)
         try:
             live_name = str(cos_probe() or "") if callable(cos_probe) else ""
