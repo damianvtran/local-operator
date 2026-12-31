@@ -230,7 +230,27 @@ class TierTarget:
         """
         from local_operator.model.configure import build_model_spec
 
-        spec = build_model_spec(self.provider, self.model_id)
+        return self._apply_effort(build_model_spec(self.provider, self.model_id))
+
+    def to_reflex_model_spec(self) -> ModelSpec:
+        """Serve a short, isolated reflex from the local catalogue when possible.
+
+        Unlike a full turn, this request doesn't need a freshly discovered
+        context window or pricing. Respect account and shared-catalogue scope
+        through the same cache as model switching. Unknown targets still need
+        the normal resolver, subject to the reflex lane's time budget.
+        """
+        from local_operator.model.configure import (
+            build_model_spec,
+            cached_model_info_stale_ok,
+        )
+
+        info = cached_model_info_stale_ok(self.provider, self.model_id)
+        if info is None:
+            return self.to_model_spec()
+        return self._apply_effort(build_model_spec(self.provider, self.model_id, info=info))
+
+    def _apply_effort(self, spec: ModelSpec) -> ModelSpec:
         effort = self.reasoning_effort
         if effort not in spec.reasoning_efforts:
             effort = None

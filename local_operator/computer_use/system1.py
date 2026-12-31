@@ -169,6 +169,11 @@ class CommandStepDecision(BaseModel):
 
     done: bool
     actions: list[dict[str, Any]] = Field(default_factory=list)
+    destination: str | None = None
+    destination_type: str | None = None
+    # A missing field is a legacy point plan, not an explicit statement that
+    # this step edits text or operates an ordinary control.
+    destination_supplied: bool = False
     note: str | None = None
     vendor: str | None = None
     model: str | None = None
@@ -727,7 +732,14 @@ _COMMAND_SYSTEM_PROMPT = (
     "You drive a desktop through a strict action API. You see ONE screenshot of the "
     "screen with the target window on it. Translate the user's command into the next "
     "small batch of actions. Return ONLY a compact JSON object with no markdown or prose:\n"
-    '{"done": <bool>, "actions": [<action>, ...], "note": "<short reason>"}\n'
+    '{"done": <bool>, "actions": [<action>, ...], "destination": <string or null>, '
+    '"note": "<short reason>"}\n'
+    'When selecting a named view, set "destination" to the exact name in the command '
+    'and "destination_type" to the kind of view if the user specified it. Use ONE '
+    "left click on the matching visible row, or no actions if already open. Never "
+    "type or submit a name into a possibly focused editor. Set done=true if nothing "
+    "else remains. The runtime verifies the active view. For other steps, including "
+    "controls, search and text editing, set destination=null.\n"
     "Coordinates are normalized fractions of the screenshot: x 0.0 (left) .. 1.0 (right), "
     "y 0.0 (top) .. 1.0 (bottom). Give at least 4 decimal places (e.g. 0.5123): "
     "fractions are carried at full precision to the companion, so a fraction addresses "
@@ -1111,6 +1123,16 @@ class System1VisualAdapter:
                 ("No configured vision model is available for System 1."),
             )
         trace: dict[str, Any] = {"vendor": spec.provider, "model": spec.model_id}
+        # A short command step shares its 512 output tokens with hidden reasoning.
+        # Omitting effort can enable thinking by default, leaving no usable plan.
+        # Let the client translate its advertised off level to the wire dialect.
+        # Keep explicit effort and the cached grounding/vetting spec untouched.
+        if (
+            system_prompt == _COMMAND_SYSTEM_PROMPT
+            and spec.reasoning_effort is None
+            and "none" in spec.reasoning_efforts
+        ):
+            spec = spec.model_copy(update={"reasoning_effort": "none"})
         images = (
             [ImageContent(data=base64.b64encode(image_bytes).decode("ascii"), mime_type=mime_type)]
             if image_bytes
@@ -1397,6 +1419,7 @@ class System1VisualAdapter:
         )
         prompt_parts.append(
             'Respond ONLY with JSON: {"done": <bool>, "actions": [...], "note": "..."}'
+            ' plus "destination" (literal view name or null) and any requested "destination_type".'
         )
         user_prompt = "\n".join(prompt_parts)
         spec = await self._vision_model_spec_async()
@@ -1450,6 +1473,15 @@ class System1VisualAdapter:
             return _invalid("Vision response is neither done nor carries actions.")
         raw_note = raw_json.get("note")
         note = raw_note.strip()[:200] if isinstance(raw_note, str) and raw_note.strip() else None
+        destination = raw_json.get("destination")
+        destination_type = raw_json.get("destination_type")
+        for value in (destination, destination_type):
+            if value is not None and (
+                not isinstance(value, str) or not value.strip() or len(value) > 128
+            ):
+                return _invalid("Vision destination and type must be short literal names.")
+        if destination_type and not destination:
+            return _invalid("Vision destination type requires a destination.")
         field_map = _action_field_map()
         max_duration_ms = COMMAND_MAX_ACTION_DURATION_MS
         if max_action_duration_ms is not None:
@@ -1477,6 +1509,9 @@ class System1VisualAdapter:
         return CommandStepDecision(
             done=done_flag,
             actions=actions,
+            destination=destination,
+            destination_type=destination_type,
+            destination_supplied="destination" in raw_json,
             note=note,
             vendor=vendor,
             model=model,

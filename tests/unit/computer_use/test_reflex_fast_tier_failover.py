@@ -9,21 +9,29 @@ reflex receipt (design §4.12).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator.analytics.store import AnalyticsStore
 from local_operator.computer_use.dual_process import (
+    DesktopContextCache,
     FrontmostContextSnapshot,
     ReflexActionReceipt,
     TurnActionLedger,
+    invoke_reflex_model,
+    order_reflex_routes,
 )
 from local_operator.computer_use.session import ComputerSession
 from local_operator.harness.types import (
+    AbortSignal,
     StreamEndEvent,
     StreamStartEvent,
     StreamTextDelta,
@@ -128,6 +136,247 @@ _REFLEX_ANSWER = {
 }
 
 
+def _seed_routes(
+    root: Path,
+    *,
+    outcome: str = "ProviderError",
+    repeats: int = 2,
+    age_days: int = 1,
+    purpose: str = "computer_reflex",
+) -> None:
+    ts = time.time_ns() // 1_000_000 - age_days * 86_400_000
+    with contextlib.closing(AnalyticsStore(root / "analytics.db")) as store:
+        conn = store._connect()
+        assert conn is not None
+        conn.executemany(
+            "INSERT INTO calls (session_id, ts_ms, purpose,"
+            " provider, model_id, outcome, duration_ms)"
+            " VALUES ('resumed', ?, ?, ?, ?, ?, ?)",
+            [
+                (ts, purpose, "anthropic", "claude-fast", outcome, 410),
+                (ts, purpose, "openai", "gpt-fast", "stop", 825),
+            ]
+            * repeats,
+        )
+        conn.commit()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"repeats": 1},
+        {"age_days": 8},
+        {"purpose": "turn"},
+        {"outcome": "CancelledError"},  # user Stop before the timeout
+        {"outcome": "stop"},
+    ],
+)
+def test_weak_or_unrelated_evidence_preserves_routing(
+    isolated_env: Path, options: dict[str, Any]
+) -> None:
+    _seed_routes(isolated_env, **options)
+    assert _TIERS.fast is not None
+    routes = (_TIERS.fast, *_TIERS.fast_fallbacks)
+    assert order_reflex_routes(routes, config_dir=isolated_env, session_id="resumed") == routes
+
+
+def test_only_eligible_unpinned_routes_can_move(isolated_env: Path) -> None:
+    assert _TIERS.fast is not None
+    first, second = _TIERS.fast, _TIERS.fast_fallbacks[0]
+
+    def rank(*routes: TierTarget, session: str = "resumed") -> tuple[TierTarget, ...]:
+        return order_reflex_routes(routes, config_dir=isolated_env, session_id=session)
+
+    assert rank(first, second) == (first, second)
+    assert not (isolated_env / "analytics.db").exists()
+    _seed_routes(isolated_env)
+    assert rank(first, second) == (second, first)
+    assert rank(first, second, session="new") == (first, second)
+    override = replace(first, source="effort_tier_override")
+    assert rank(override, second) == (override, second)
+    changed = replace(second, provider="different")
+    assert rank(first, changed) == (first, changed)
+    # A busy session ages old failures out of the bounded lookup even within
+    # the time window. No unbounded scans of chat or planner activity.
+    _seed_routes(isolated_env, purpose="turn", repeats=32)
+    assert rank(first, second) == (first, second)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("owned", [False, True])
+async def test_reflex_prewarm_is_single_flight_session_work_until_teardown(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, owned: bool
+) -> None:
+    """An attach probe can outlast a turn without being a queued steer."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    cancelling = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    final_hook: list[bool] = []
+
+    def resolve(_: ComputerSession) -> ResolvedModelTiers:
+        loop.call_soon_threadsafe(started.set)
+        if release.wait(30):
+            finished.set()
+        return _TIERS
+
+    async def observe_shutdown() -> None:
+        # A sibling cancellation signals the actual disposal checkpoint. No
+        # sleeps or assumptions about how quickly the local resolver runs.
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling.set()
+
+    monkeypatch.setattr(ComputerSession, "resolve_model_tiers", resolve)
+    monkeypatch.setattr(DesktopContextCache, "start_prewarm", lambda *a, **kw: None)
+    directory = isolated_env / "sessions" / "prewarm"
+    directory.mkdir(parents=True)
+    session = ComputerSession(
+        transcript=Transcript(directory),
+        model=_TIERS.large.to_model_spec(),
+        stream_fn=lambda *_: pytest.fail("unexpected model call"),
+        tools=[],
+        system_blocks_provider=lambda *_: [],
+        cwd=str(isolated_env),
+    )
+    session.add_dispose_hook(lambda: final_hook.append(finished.is_set()), last=True)
+    session._spawn_background(observe_shutdown())
+    try:
+        async with asyncio.timeout(20):
+            await started.wait()
+            assert not session._bg_tasks
+            warm = session._reflex_prewarm
+            assert warm is not None and warm in session._background_tasks
+            session.trigger_context_prewarm()
+            assert session._reflex_prewarm is warm and not warm.done()
+
+            shutdown = asyncio.create_task(
+                session.shutdown_owned_work("test") if owned else session.dispose()
+            )
+            await cancelling.wait()
+            assert warm.cancelling() and not warm.done()
+            assert not session.trigger_context_prewarm()
+            release.set()
+            result = await shutdown
+            if owned:
+                assert result is not None and result.complete
+            assert warm.cancelled() and warm not in session._background_tasks
+            assert final_hook == [True]
+    finally:
+        release.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_mini_promotion_preserves_lazy_classification_and_distinct_fallbacks(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_routes(isolated_env)
+    first, working = _TIERS.fast, _TIERS.fast_fallbacks[0]
+    assert first is not None
+    untried = TierTarget("test", "untried")
+    classified = TierTarget("test", "classified")
+    tiers = replace(
+        _TIERS,
+        fast_fallbacks=(),
+        mini=replace(first, reasoning_effort="low"),
+        mini_fallbacks=(working, untried),
+    )
+    forks: list[ResolvedModelTiers] = []
+
+    async def classify(resolved: ResolvedModelTiers) -> tuple[TierTarget, ...]:
+        forks.append(resolved)
+        return first, classified, working, untried
+
+    directory = isolated_env / "sessions" / "resumed"
+    directory.mkdir(parents=True)
+    session = ComputerSession(
+        transcript=Transcript(directory),
+        model=_TIERS.large.to_model_spec(),
+        stream_fn=lambda *_: pytest.fail("unexpected model call"),
+        tools=[],
+        system_blocks_provider=lambda *_: [],
+        cwd=str(isolated_env),
+    )
+    monkeypatch.setattr(session._tier_resolver, "resolve_reflex_candidates", classify)
+    try:
+        routes = session._ordered_reflex_candidates(tiers)
+        assert await anext(routes) == working
+        assert await anext(routes) == first
+        assert not forks
+        assert [t async for t in routes] == [classified, untried]
+        assert forks == [tiers]
+
+        monkeypatch.setattr(
+            "local_operator.computer_use.session.order_reflex_routes",
+            lambda *a, **kw: pytest.fail("consulted history before explicit selection"),
+        )
+        pinned = replace(first, source="effort_tier_override")
+        async with contextlib.aclosing(
+            session._ordered_reflex_candidates(replace(tiers, fast=pinned))
+        ) as routes:
+            assert await anext(routes) == pinned
+        assert forks == [tiers]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_slow_catalogue_miss_cannot_launch_a_late_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.harness.types import ModelSpec
+
+    release = threading.Event()
+    finished = threading.Event()
+    calls: list[str] = []
+
+    def resolve(tier: TierTarget) -> ModelSpec:
+        release.wait(2)
+        finished.set()
+        return ModelSpec(provider=tier.provider, model_id=tier.model_id)
+
+    def stream(*args: Any) -> None:
+        calls.append("sent")
+
+    monkeypatch.setattr(
+        "local_operator.model.configure.cached_model_info_stale_ok", lambda *_: None
+    )
+    monkeypatch.setattr(TierTarget, "to_model_spec", resolve)
+    assert _TIERS.fast is not None
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await invoke_reflex_model(
+                stream,
+                tier=_TIERS.fast,
+                utterance="Switch windows",
+                snapshot=_snap(),
+                abort=AbortSignal(),
+                timeout_s=0.15,
+            )
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 2)
+    assert calls == []
+
+
+def test_reflex_cache_hit_keeps_effort_without_live_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.model.registry import get_model_info
+
+    target = TierTarget("anthropic", "claude-haiku-5-5", reasoning_effort="low")
+    info = get_model_info(target.provider, target.model_id)
+    monkeypatch.setattr(
+        "local_operator.model.configure.cached_model_info_stale_ok", lambda *_: info
+    )
+    monkeypatch.setattr(TierTarget, "to_model_spec", lambda _: pytest.fail("live discovery"))
+    assert target.to_reflex_model_spec().reasoning_effort == "low"
+    assert replace(target, reasoning_effort=None).to_reflex_model_spec().reasoning_effort is None
+
+
 async def _run_reflex_session(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -181,9 +430,22 @@ async def _run_reflex_session(
     try:
         await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
     finally:
+        await cs.dispose()
         if real_cache is not None:
             await real_cache.aclose()
     return seen, captured
+
+
+@pytest.mark.asyncio()
+async def test_resumed_route_still_asks_for_intent_on_an_information_request(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_routes(isolated_env)
+    seen, captured = await _run_reflex_session(
+        isolated_env, monkeypatch, name="resumed", tiers=_TIERS, failing_models={"claude-fast"}
+    )
+    assert seen["reflex_models"] == ["gpt-fast"]
+    assert [receipt.action_kind for receipt in captured] == ["hud_answer"]
 
 
 @pytest.mark.asyncio()

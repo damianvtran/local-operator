@@ -25,6 +25,8 @@ from typing import Any
 import pytest
 
 from local_operator.analytics import recorder
+from local_operator.analytics.model import CallSnapshot
+from local_operator.analytics.store import AnalyticsStore
 from local_operator.computer_use.backend import ComputerHostClient
 from local_operator.computer_use.dual_process import TurnActionLedger
 from local_operator.computer_use.policy import ComputerPolicyStore
@@ -37,10 +39,12 @@ from local_operator.harness.types import (
     StreamStartEvent,
     StreamTextDelta,
 )
+from local_operator.providers import model_fast_tier, model_tiers
 from local_operator.providers.model_tiers import (
     ProviderModelTierResolver,
     ResolvedModelTiers,
     TierTarget,
+    reflex_candidates,
 )
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -58,7 +62,9 @@ pytestmark = pytest.mark.e2e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["idle", "steer", "blocked", "missing_roster"])
+@pytest.mark.parametrize(
+    "case", ["idle", "resumed", "resumed_pending", "steer", "blocked", "missing_roster"]
+)
 async def test_computer_audio_reaches_app_before_background_response(
     headless_tui_env: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -115,13 +121,52 @@ async def test_computer_audio_reaches_app_before_background_response(
         return SttOutcome(text=utterance, path=AudioPath.PROVIDER_STT_GROQ, attempts=())
 
     monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
-    tiers = ResolvedModelTiers(
-        large=TierTarget("test", "mock", source="session_default"),
-        fast=TierTarget("test", "fast", source="same_provider"),
-        mid=None,
-        mini=None,
-    )
-    monkeypatch.setattr(ComputerSession, "resolve_model_tiers", lambda _: tiers)
+    # In a fresh process the in-memory bench is empty. A resumed session
+    # already tried this provider chain twice before it was detached.
+    history = {
+        "unavailable": ("openai", "ProviderError", 718),
+        "unavailable2": ("openai", "ProviderError", 293),
+        "slow": ("openai", "CancelledError", 1501),
+        "fast": ("openrouter", "stop", 890),
+    }
+    large = TierTarget("test", "mock", source="session_default")
+    resumed = case in ("resumed", "resumed_pending")
+    if resumed:
+        # Exercise the resolver with a cold aggregator catalogue. Its working
+        # route exists only on the eligible mini roster, which also overlaps
+        # the first provider's metadata. Never consult the host's accounts.
+        listing = tuple(
+            model_fast_tier.ModelMetadata(
+                provider=provider,
+                model_id=name,
+                supports_vision=True,
+                supports_tools=True,
+                tier_hint="fast" if name != "slow" else None,
+            )
+            for name, (provider, _, _) in history.items()
+            if provider == "openai"
+        )
+        monkeypatch.setattr(
+            model_fast_tier,
+            "provider_model_metadata",
+            lambda provider, **kw: listing if provider == "openai" else (),
+        )
+        monkeypatch.setattr(
+            model_tiers,
+            "MINI_TIER_ROSTER",
+            {"openai": (("slow", "low"),), "openrouter": (("fast", "none"),)},
+        )
+        monkeypatch.setattr(ProviderModelTierResolver, "_provider_credentials", lambda *_: [])
+        monkeypatch.setattr(
+            ProviderModelTierResolver,
+            "_has_env_or_secret",
+            lambda _, provider, memo: provider in {"openai", "openrouter"},
+        )
+    else:
+        tiers = ResolvedModelTiers(
+            large=large, fast=TierTarget("test", "fast"), mid=None, mini=None
+        )
+        monkeypatch.setattr(ComputerSession, "resolve_model_tiers", lambda _: tiers)
     monkeypatch.setattr(
         TierTarget, "to_model_spec", lambda t: ModelSpec(provider=t.provider, model_id=t.model_id)
     )
@@ -151,12 +196,39 @@ async def test_computer_audio_reaches_app_before_background_response(
 
     release_background = asyncio.Event()
     background_started = asyncio.Event()
+    background_stopped = asyncio.Event()
+    background_calls: list[tuple[str, float]] = []
+    opened_after_focus: list[float] = []
+    focus_reply: list[float] = []
+
+    if case == "resumed_pending":
+        # The host changes foreground before its HTTP reply reaches the tool.
+        # Reproduce a backend turn opening in that gap without delaying the
+        # effect or bypassing the real companion, lease and policy checks.
+        apps = ComputerHostClient.apps
+
+        async def hold_focus_reply(client: ComputerHostClient, **kwargs: Any) -> dict[str, Any]:
+            result = await apps(client, **kwargs)
+            if kwargs["operation"] == "focus":
+                await asyncio.wait_for(background_started.wait(), timeout=6)
+                focus_reply.append(time.perf_counter())
+            return result
+
+        monkeypatch.setattr(ComputerHostClient, "apps", hold_focus_reply)
 
     async def stream(request: Any, signal: Any = None):
+        if request.purpose != "computer_reflex":
+            background_calls.append((request.purpose, time.perf_counter()))
         yield StreamStartEvent()
         if request.purpose == "computer_reflex":
             prompt = str(request.messages[-1].content)
             reflex_requests.append((time.perf_counter(), prompt))
+            if resumed:
+                provider, outcome, duration = history[request.model.model_id]
+                assert request.model.provider == provider
+                await asyncio.sleep(duration / 1000)
+                if outcome != "stop":
+                    raise RuntimeError("model unavailable")
             decision: dict[str, Any] = {"intent_class": "delegate_or_plan"}
             if utterance in prompt and APP_MAIL in prompt and request.model.model_id == "fast":
                 decision = dict(
@@ -172,10 +244,14 @@ async def test_computer_audio_reaches_app_before_background_response(
             # An acknowledgment or a claim by the slow loop cannot pass this
             # check. The app must change before it is allowed to answer.
             background_started.set()
-            while not release_background.is_set():
-                if signal is not None and signal.aborted:
-                    return
-                await asyncio.sleep(0.02)
+            try:
+                while not release_background.is_set():
+                    if signal is not None and signal.aborted:
+                        return
+                    await asyncio.sleep(0.02)
+            finally:
+                if not release_background.is_set():
+                    background_stopped.set()
             answer = "Done." if companion.focus_changes else "I could not switch apps."
             yield StreamTextDelta(delta=answer)
         yield StreamEndEvent(stop_reason="stop")
@@ -193,12 +269,52 @@ async def test_computer_audio_reaches_app_before_background_response(
         )
         assert created.status_code == 200, created.text
         sid = created.json()["result"]["session_id"]
+        if resumed:
+            # Exercise the real store and pre-turn metadata refresh. Holding
+            # only the slow stream open would hide an admission-time stall.
+            calls = [
+                CallSnapshot(
+                    ts_ms=time.time_ns() // 1_000_000 - age_ms,
+                    session_id=sid,
+                    provider=provider,
+                    model_id=model_id,
+                    purpose="computer_reflex",
+                    outcome=outcome,
+                    duration_ms=duration,
+                    ok=outcome == "stop",
+                    priced=True,
+                    input_tokens=0,
+                    output_tokens=0,
+                    reasoning_tokens=0,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                    context_tokens=0,
+                )
+                for age_ms in (86_400_000, 3_600_000)
+                for model_id, (provider, outcome, duration) in history.items()
+            ]
+            with contextlib.closing(AnalyticsStore(root / "analytics.db")) as store:
+                assert store.record_batch(calls) == len(calls)
+
+            async def wait_at_turn_open(model: ModelSpec) -> None:
+                async with asyncio.timeout(6):
+                    # In the confirmed case S1 must finish the receipt before
+                    # the turn opens. In the pending case only the foreground
+                    # has changed, so S2 may start before S1 can preempt it.
+                    active, _ = await asyncio.shield(take_ack)
+                    while not companion.focus_changes or (
+                        case == "resumed" and not active.receipts
+                    ):
+                        await asyncio.sleep(0.01)
+                opened_after_focus.append(time.perf_counter())
+
+            monkeypatch.setattr(stream, "resolve_context_model", wait_at_turn_open, raising=False)
         directory = root / "sessions" / sid
         tool = build_computer_tool(None)
         assert tool is not None
         session = ComputerSession(
             transcript=Transcript(directory),
-            model=tiers.large.to_model_spec(),
+            model=large.to_model_spec(),
             stream_fn=stream,
             tools=[tool],
             system_blocks_provider=lambda *_: [],
@@ -245,8 +361,9 @@ async def test_computer_audio_reaches_app_before_background_response(
                     reflex_requests and app.state.desktop_sessions.bridges[sid].remote.is_streaming
                 ):
                     await asyncio.sleep(0.02)
-            # Only this warm case fires the desktop's speech-onset request.
-            # The idle case measures the first take immediately after enable.
+        if case == "steer" or resumed:
+            # Only warm cases fire the desktop's speech-onset request. The
+            # idle case measures the first take immediately after enable.
             onset = await client.post("/v1/desktop/computer/prewarm", json={})
             assert onset.status_code == 200 and onset.json()["result"]["prewarmed"], onset.text
             cache = session._desktop_context_cache
@@ -280,7 +397,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                     assert APP_MAIL in reflex_requests[-1][1], reflex_requests
                 await asyncio.sleep(0.02)
         assert len(reflex_requests) == (2 if case == "steer" else 1)
-        assert ledger.reflex_route == "test/fast"
+        assert ledger.reflex_route == ("openrouter/fast" if resumed else "test/fast")
         foreground = (await host.status(session_id=sid)).frontmost_app_id
         if case == "missing_roster":
             # An admitted turn is not a switch. Unknown desktop facts require
@@ -300,6 +417,21 @@ async def test_computer_audio_reaches_app_before_background_response(
             assert foreground == APP_MAIL
             [(target, landed)] = companion.focus_changes
             assert target == APP_MAIL
+            if resumed:
+                # Inspect only after dispatch: an extra resolver call before
+                # the take would prewarm more than the desktop actually does.
+                resolved = await asyncio.to_thread(session.resolve_model_tiers)
+                assert [t.model_id for t in reflex_candidates(resolved)] == list(history)
+                assert [t.model_id for t in resolved.mini_fallbacks] == ["fast"]
+                assert opened_after_focus and landed <= opened_after_focus[0]
+                if case == "resumed_pending":
+                    # The in-flight turn must be cut before any slow answer.
+                    await asyncio.wait_for(background_stopped.wait(), timeout=6)
+                    [(purpose, began)] = background_calls
+                    [returned] = focus_reply
+                    assert purpose == "turn" and opened_after_focus[0] <= began <= returned
+                else:
+                    assert not background_started.is_set()
             print(
                 f"{case} fixture session setup {setup_ms:.1f} ms, "
                 f"upload to transcript {(transcript_times[0]-started)*1000:.1f} ms, "
@@ -327,7 +459,14 @@ async def test_computer_audio_reaches_app_before_background_response(
                 await asyncio.sleep(0.02)
         assert hud[0]["state"] == "ack" and hud[0]["await_settlement"]
         assert hud[-1]["outcome"] == "complete", hud
-        assert len(companion.focus_changes) == (1 if case in ("idle", "steer") else 0)
+        if resumed:
+            assert ledger.reflex_outcome == "skipped_s2"
+            assert len(ledger.receipts) == 1
+            assert len(background_calls) == (1 if case == "resumed_pending" else 0)
+            assert [
+                r["operation"] for r in companion.wire("/apps") if r["operation"] != "list"
+            ] == ["focus"]
+        assert len(companion.focus_changes) == (1 if resumed or case in ("idle", "steer") else 0)
         assert not companion.leases
     finally:
         release_background.set()

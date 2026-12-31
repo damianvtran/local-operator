@@ -26,6 +26,7 @@ import contextlib
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1950,6 +1951,75 @@ class TurnActionLedger:
         return rendered
 
 
+def order_reflex_routes(
+    candidates: tuple[TierTarget, ...], *, config_dir: Path, session_id: str
+) -> tuple[TierTarget, ...]:
+    """Prefer a proven fast route over repeated failures after a runtime restart.
+
+    A metadata ranking can include models a particular subscription cannot
+    serve. The in-memory bench below forgets those failures after a minute.
+    Use only this session's recent reflex outcomes to *reorder* the resolver's
+    currently eligible candidates. No request data, new routes, paid probes or
+    persistent health state. An explicit effort selection keeps priority.
+    """
+    if not session_id or len(candidates) < 2:
+        return candidates
+    try:
+        # Restrict scans BEFORE filtering on purpose. A dormant Computer session
+        # may have thousands of unrelated calls in a multi-GB ledger. Never
+        # create a missing store or wait for a writer on the input path.
+        uri = (config_dir / "analytics.db").resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            now = time.time_ns() // 1_000_000
+            rows = conn.execute(
+                "SELECT provider, model_id, outcome, duration_ms FROM ("
+                " SELECT id, ts_ms, purpose, provider, model_id, outcome, duration_ms"
+                " FROM calls INDEXED BY idx_calls_session WHERE session_id = ?"
+                " ORDER BY id DESC LIMIT 64"
+                ") WHERE purpose = 'computer_reflex' AND ts_ms BETWEEN ? AND ? ORDER BY id DESC",
+                (session_id, now - 7 * 86_400_000, now),
+            ).fetchall()
+    except (OSError, sqlite3.Error, ValueError, RuntimeError):
+        return candidates
+
+    history: dict[tuple[str, str], list[bool]] = {}
+    for provider, model_id, outcome, duration in rows:
+        if not isinstance(duration, (int, float)) or duration < 0:
+            continue
+        if outcome == "stop" and duration < REFLEX_OUTER_TIMEOUT_S * 1000:
+            delivered = True
+        elif outcome == "ProviderError" or (
+            outcome == "CancelledError" and duration >= REFLEX_OUTER_TIMEOUT_S * 1000
+        ):
+            # Cancellation can be a Stop or steer, not a provider fault. Only
+            # a call that consumed the whole reflex budget lost the race.
+            delivered = False
+        else:
+            continue
+        history.setdefault((provider, model_id), []).append(delivered)
+
+    # Preserve untried routes, policy ordering and recovery opportunities.
+    # Only swap repeatedly unsuccessful slots with repeatedly successful ones.
+    slots: list[int] = []
+    hits: list[TierTarget] = []
+    misses: list[TierTarget] = []
+    for index, target in enumerate(candidates):
+        if target.source == "effort_tier_override":
+            continue
+        recent = history.get((target.provider, target.model_id), [])[:2]
+        if recent == [False, False]:
+            misses.append(target)
+        elif recent == [True, True]:
+            hits.append(target)
+        else:
+            continue
+        slots.append(index)
+    ordered = list(candidates)
+    for slot, target in zip(slots, hits + misses, strict=True):
+        ordered[slot] = target
+    return tuple(ordered)
+
+
 class ReflexRouteBench:
     """Local per-session 60 s bench for failing Lane 1 ``mini`` targets."""
 
@@ -2091,35 +2161,28 @@ async def invoke_reflex_model(
     zero interference with System 2's active ``AccountRequestBoundary``,
     sticky failover ``route_state``, or ``prompt_cache_key``.
     """
-    # Build the ModelSpec via build_model_spec() so supports_sampling_params,
-    # reasoning_efforts, and supports_prompt_cache reflect the catalog (avoids
-    # sending temperature=0.0 to models that reject sampling params, and keeps
-    # adaptive thinking off when tier.reasoning_effort is None).
-    #
-    # ... in a worker thread. ``build_model_spec`` resolves the model's metadata
-    # through ``resolve_model_info``, which is SYNCHRONOUS and may fetch the
-    # provider listing and the price catalogues (measured 0.85 s warm-cache and
-    # 2.6 s cold on this host, up to the listing timeout). The reflex lane runs
-    # as a task beside the turn's own admission, so resolving inline stalled the
-    # whole event loop — the live Option+Space turn spent 1.7 s between
-    # ``attention_started`` and its user row while this call sat in the loop,
-    # with the metadata log lines for the tier candidates interleaved in that
-    # window. ``asyncio.to_thread`` keeps the loop free; the await only delays
-    # this reflex candidate, which nothing else waits on.
-    model_spec = await asyncio.to_thread(tier.to_model_spec)
-    request = ChatRequest(
-        model=model_spec,
-        system_blocks=[REFLEX_SYSTEM_PROMPT],
-        messages=[Message.user(build_reflex_user_prompt(utterance, snapshot, directive=directive))],
-        tools=[],
-        max_tokens=384,
-        temperature=None,
-        tool_choice="none",
-        isolated=True,
-        purpose="computer_reflex",
-    )
 
     async def _collect() -> str:
+        # Include synchronous metadata resolution in this candidate's deadline.
+        # A cache miss may take seconds. The thread can finish warming the
+        # catalogue, but a timed-out or superseded turn must never send a call.
+        build = getattr(tier, "to_reflex_model_spec", None) or tier.to_model_spec
+        model_spec = await asyncio.to_thread(build)
+        if abort.aborted:
+            return ""
+        request = ChatRequest(
+            model=model_spec,
+            system_blocks=[REFLEX_SYSTEM_PROMPT],
+            messages=[
+                Message.user(build_reflex_user_prompt(utterance, snapshot, directive=directive))
+            ],
+            tools=[],
+            max_tokens=384,
+            temperature=None,
+            tool_choice="none",
+            isolated=True,
+            purpose="computer_reflex",
+        )
         stream = stream_fn(request, abort)
         if asyncio.iscoroutine(stream):
             stream = await stream
