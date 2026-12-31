@@ -59,7 +59,7 @@ class _FakeAppHost:
         OperatorApp._cmd_network_cloud(cast(Any, self), arg, notice)
 
     def _create_and_open_cloud(
-        self, mode: str | None, prompt: str, notice: Any, *, model: str = ""
+        self, mode: str | None, prompt: str, notice: Any, *, model: str = "", preview: Any = None
     ):
         self.created.append((mode, prompt))
         self.models.append(model)
@@ -240,7 +240,8 @@ class _FakeCloudCreateHost:
         self.adopted: list[Any] = []
         self.notices: list[tuple[str, str]] = []
 
-    async def _adopt_built_viewer(self, facade: Any) -> None:
+    async def _adopt_built_viewer(self, facade: Any, *, before_adopt: Any) -> None:
+        before_adopt()
         self.adopted.append(facade)
 
     def _system_notice(self, body: str, kind: str = "info") -> None:
@@ -258,8 +259,9 @@ def _run_cloud_create(
     seen: list[dict[str, Any]] = []
 
     async def fake_open(
-        cloud_id: str, *, client: Any = None, config_dir: Any = None, summary: Any = None
+        cloud_id: str, *, expected_login: Any, config_dir: Any = None, summary: Any = None
     ):
+        assert expected_login == login
         seen.append({"cloud_id": cloud_id, "summary": summary})
         return sentinel
 
@@ -314,10 +316,11 @@ def test_new_and_network_cloud_share_the_last_deliberate_speed(
     from unittest.mock import AsyncMock
 
     from local_operator.remote_compute import cloud_client as cc
+    from local_operator.remote_compute.cloud_speed import CloudSpeedPreview
     from local_operator.server.utils import cloud_facade as cf
 
     class Host(_FakeCloudCreateHost):
-        _cloud_speed_preview: str | None = None
+        _cloud_speed_preview: CloudSpeedPreview | None = None
         _cmd_new_cloud = OperatorApp._cmd_new_cloud
         _run_session_transition = _FakeAppHost._run_session_transition
         _create_and_open_cloud = OperatorApp._create_and_open_cloud
@@ -334,7 +337,7 @@ def test_new_and_network_cloud_share_the_last_deliberate_speed(
     OperatorApp._cmd_new(cast(Any, host), "cloud cheap", notice)
     # Another window changed the preference after this picker painted Faster.
     # Retrying with a fresh preview is safe; silently changing the tier is not.
-    host._cloud_speed_preview = "fast"
+    host._cloud_speed_preview = CloudSpeedPreview(login, "fast")
     OperatorApp._cmd_new(cast(Any, host), "cloud", notice)
     assert len(_FakeCloudClient.calls) == 1 and host.notices.pop()[1] == "warning"
     OperatorApp._cmd_network_cloud(cast(Any, host), "cloud new model vendor/chat", notice)
@@ -345,6 +348,69 @@ def test_new_and_network_cloud_share_the_last_deliberate_speed(
     assert _FakeCloudClient.calls[1]["model"] == "vendor/chat"
     assert [call.kwargs["summary"]["compute_mode"] for call in opened.await_args_list] == modes
     assert "Cheaper" in host.notices[1][0] and "Faster" in host.notices[3][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_at", ["save", "hydrate", "adopt", "completion"])
+async def test_cloud_create_never_opens_one_owners_session_as_another(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, switch_at: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from local_operator.remote_compute import cloud_client as cc
+    from local_operator.remote_compute import cloud_speed
+    from local_operator.server.utils import cloud_facade as cf
+
+    original = cf.CloudLogin(1, "a", "first", "https://a.invalid")
+    replacement = cf.CloudLogin(1, "b", "second", original.api_url)
+    login = original
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(cf, "cloud_login", lambda: login)
+    monkeypatch.setattr(cc, "CloudComputeClient", _FakeCloudClient)
+    monkeypatch.setattr(_FakeCloudClient, "calls", [])
+    save = cloud_speed._remember_speed
+    opened = cf.open_cloud_facade
+    detail = AsyncMock(return_value={"session_id": "cs-abc123"})
+    history = AsyncMock(return_value={"messages": []})
+    monkeypatch.setattr(_FakeCloudClient, "get_session", detail, raising=False)
+    monkeypatch.setattr(_FakeCloudClient, "history", history, raising=False)
+
+    def save_then_switch(owner, mode):
+        nonlocal login
+        save(owner, mode)
+        if switch_at == "save":
+            login = replacement
+
+    async def switch_around_open(*args, **kwargs):
+        nonlocal login
+        if switch_at == "hydrate":
+            login = replacement
+        facade = await opened(*args, **kwargs)
+        if switch_at == "adopt":
+            login = replacement
+        return facade
+
+    monkeypatch.setattr(cloud_speed, "_remember_speed", save_then_switch)
+    monkeypatch.setattr(cf, "open_cloud_facade", switch_around_open)
+
+    class Host(_FakeCloudCreateHost):
+        async def _adopt_built_viewer(self, facade: Any, *, before_adopt: Any) -> None:
+            nonlocal login
+            await super()._adopt_built_viewer(facade, before_adopt=before_adopt)
+            if switch_at == "completion":
+                login = replacement
+
+    host = Host(None, None)
+    await OperatorApp._create_and_open_cloud(cast(Any, host), "cheap", "", host._system_notice)
+    assert len(_FakeCloudClient.calls) == 1
+    if switch_at == "completion":
+        assert len(host.adopted) == 1 and host.adopted[0].summary is None
+    else:
+        assert not host.adopted
+    assert host.notices[-1][1] == "warning" and "cs-abc123" not in host.notices[-1][0]
+    assert cloud_speed._saved_speed(original) == "cheap"
+    assert cloud_speed._saved_speed(replacement) == "fast"
+    assert detail.await_count == history.await_count == int(switch_at in ("adopt", "completion"))
 
 
 def test_network_cloud_works_with_zero_mesh_networks(monkeypatch: pytest.MonkeyPatch) -> None:

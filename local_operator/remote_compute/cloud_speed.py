@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,12 +45,20 @@ def _saved_speed(login: CloudLogin) -> str:
     return saved if is_valid_compute_mode(saved) else FIRST_CLOUD_SPEED
 
 
-def preview_terminal_speed() -> str:
+@dataclass(frozen=True)
+class CloudSpeedPreview:
+    # A speed alone cannot distinguish different accounts, an origin switch,
+    # or a second login to the same account. None records a signed-out picker.
+    login: CloudLogin | None
+    speed: str
+
+
+def preview_terminal_speed() -> CloudSpeedPreview:
     """Read local metadata once on picker entry; never list, quote or start a VM."""
     from local_operator.server.utils.cloud_facade import cloud_login
 
     login = cloud_login()
-    return _saved_speed(login) if login is not None else FIRST_CLOUD_SPEED
+    return CloudSpeedPreview(login, _saved_speed(login) if login is not None else FIRST_CLOUD_SPEED)
 
 
 def _remember_speed(login: CloudLogin, mode: str) -> None:
@@ -64,18 +73,23 @@ def _remember_speed(login: CloudLogin, mode: str) -> None:
 
 
 async def create_terminal_session(
-    *, mode: str | None, model: str | None, prompt: str | None, preview: str | None = None
-) -> tuple[dict[str, Any], str]:
+    *,
+    mode: str | None,
+    model: str | None,
+    prompt: str | None,
+    preview: CloudSpeedPreview | None = None,
+) -> tuple[dict[str, Any], str, CloudLogin]:
     """Resolve once against the login pinned to the POST, outside paid prepare."""
     from local_operator.server.utils.cloud_facade import cloud_login
 
     login = await asyncio.to_thread(cloud_login)
-    if login is None:
+    # Even an explicit speed is a choice made for the *displayed account*.
+    if login is None or (preview is not None and login != preview.login):
         raise LoginRequired("radient_identity_changed")
     chosen = mode if mode is not None else await asyncio.to_thread(_saved_speed, login)
     # Another window may have changed the preference (or login) while the
     # picker was open. Never silently substitute a different tier on Enter.
-    if mode is None and preview is not None and chosen != preview:
+    if mode is None and preview is not None and chosen != preview.speed:
         raise RemoteComputeError("cloud_speed_changed")
     client = login.client()
     try:
@@ -84,6 +98,9 @@ async def create_terminal_session(
         # a user selection. Never infer one from the session listing either.
         if mode is not None and str(result.get("session_id") or "").strip():
             await asyncio.to_thread(_remember_speed, login, mode)
-        return result, chosen
     finally:
         await client.aclose()
+    # The POST may have succeeded before a switch during the local save or
+    # close. Withhold its receipt from the new login; never repeat that POST.
+    login.require_current()
+    return result, chosen, login

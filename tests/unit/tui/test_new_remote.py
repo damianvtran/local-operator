@@ -374,7 +374,8 @@ async def test_the_picker_says_what_to_do_with_no_peers(monkeypatch: pytest.Monk
     from local_operator.remote_compute import cloud_speed
     from local_operator.tui.widgets.editor import Editor
 
-    monkeypatch.setattr(cloud_speed, "preview_terminal_speed", lambda: "cheap")
+    preview = cloud_speed.CloudSpeedPreview(None, "cheap")
+    monkeypatch.setattr(cloud_speed, "preview_terminal_speed", lambda: preview)
     app = _app_fixture()
     async with app.run_test(size=(100, 40)) as pilot:
         await _boot(pilot, app)

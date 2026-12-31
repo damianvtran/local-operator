@@ -760,6 +760,7 @@ if TYPE_CHECKING:  # keeps the provider graph off the TUI's runtime import path
     from local_operator.notifications import ComposedNotification, NotificationKind
     from local_operator.providers.controller import CatalogueEntry
     from local_operator.providers.oauth.callback_server import LoginCallbacks
+    from local_operator.remote_compute.cloud_speed import CloudSpeedPreview
     from local_operator.resume import SessionRow
     from local_operator.session.peer_rows import RemotePark, UnansweredPeer
     from local_operator.session.store_failures import StoreFailure
@@ -20854,7 +20855,13 @@ class OperatorApp(App[None]):
             self._transcript_view().remove_block(retry_notice)
         await self._adopt_built_viewer(remote, attach_behind=attach_behind)
 
-    async def _adopt_built_viewer(self, remote: Any, *, attach_behind: bool = False) -> None:
+    async def _adopt_built_viewer(
+        self,
+        remote: Any,
+        *,
+        attach_behind: bool = False,
+        before_adopt: Callable[[], None] | None = None,
+    ) -> None:
         """Swap an already-built viewer in for the current session, in one frame.
 
         Extracted from :meth:`_attach_or_refuse` so a REMOTE viewer (mesh slice V,
@@ -20899,6 +20906,10 @@ class OperatorApp(App[None]):
         # viewer unable to name it. `_adopt_session` re-stamps on success.
         self._swapping_session = True
         try:
+            # Outgoing-session teardown can suspend across a Cloud login change.
+            # Recheck at the last synchronous boundary before painting the viewer.
+            if before_adopt is not None:
+                before_adopt()
             self._reset_ledger_for_swap()
             self._adopt_session(remote)
             # HER STASHED REQUEST IS SPENT HERE TOO (UX round 1, U1). This is
@@ -21320,7 +21331,10 @@ class OperatorApp(App[None]):
         turn on a provider 500 (E2E-P6). Account-scoped client uses local Radient
         OAuth (never mesh, never local daemon required).
         """
-        from local_operator.remote_compute.cloud_speed import speed_argument
+        from local_operator.remote_compute.cloud_speed import (
+            preview_terminal_speed,
+            speed_argument,
+        )
 
         clean = tail.strip()
         model = ""
@@ -21339,7 +21353,13 @@ class OperatorApp(App[None]):
                 return
             model = choice[0]
             clean = choice[1] if len(choice) > 1 else ""
-        self._run_session_transition(self._create_and_open_cloud(mode, clean, notice, model=model))
+        # Capture before scheduling: by the time the transition worker runs,
+        # the editor can already be displaying a different command or login.
+        preview = getattr(self, "_cloud_speed_preview", None) or preview_terminal_speed()
+        self._cloud_speed_preview = None
+        self._run_session_transition(
+            self._create_and_open_cloud(mode, clean, notice, model=model, preview=preview)
+        )
 
     def _cmd_network_cloud(self, arg: str, notice: NoticeFn) -> None:
         """`/network cloud [cheap|fast|new cheap|fast] [prompt]` — cloud destination in `/network`.
@@ -21417,7 +21437,13 @@ class OperatorApp(App[None]):
         self._cmd_new_cloud(tail, notice)
 
     async def _create_and_open_cloud(
-        self, mode: str | None, prompt: str, notice: NoticeFn, *, model: str = ""
+        self,
+        mode: str | None,
+        prompt: str,
+        notice: NoticeFn,
+        *,
+        model: str = "",
+        preview: CloudSpeedPreview | None = None,
     ) -> None:
         """Create cloud session via `CloudComputeClient` then adopt its cloud facade.
 
@@ -21454,10 +21480,8 @@ class OperatorApp(App[None]):
             provider=getattr(m, "provider", None) if m is not None else None,
             model_id=getattr(m, "model_id", None) if m is not None else None,
         )
-        preview = getattr(self, "_cloud_speed_preview", None)
-        self._cloud_speed_preview = None
         try:
-            res, chosen = await create_terminal_session(
+            res, chosen, login = await create_terminal_session(
                 mode=mode, model=create_model, prompt=prompt or None, preview=preview
             )
             payload = res if isinstance(res, dict) else {}
@@ -21478,11 +21502,17 @@ class OperatorApp(App[None]):
             }
             facade = await open_cloud_facade(
                 f"cloud:{new_id}",
-                client=None,
+                expected_login=login,
                 config_dir=config_dir(),
                 summary=summary,
             )
-            await self._adopt_built_viewer(facade)
+            try:
+                login.require_current()
+                await self._adopt_built_viewer(facade, before_adopt=login.require_current)
+                login.require_current()
+            except LoginRequired:
+                await facade.aclose()
+                raise
             self._system_notice(f"{CLOUD_TUI_NOTICES['starting']} · {tier_label(chosen)}", "info")
         except LoginRequired as exc:
             self._system_notice(cloud_refusal_copy_text(exc), "warning")
@@ -57349,7 +57379,7 @@ class OperatorApp(App[None]):
             # exists. The buffer is the authority on which list is open, here as
             # much as in the editor's own resync.
             return
-        self._cloud_speed_preview: str | None = None
+        self._cloud_speed_preview: CloudSpeedPreview | None = None
         if message.command == "approvals":
             picker.set_choices(self._approval_choices())
             picker.set_notice("")
@@ -57519,7 +57549,7 @@ class OperatorApp(App[None]):
             # beside the bare row, and keep both explicit speeds literal so
             # Enter never discards a deliberate choice.
             self._cloud_speed_preview = preview_terminal_speed()
-            default_label = tier_label(self._cloud_speed_preview)
+            default_label = tier_label(self._cloud_speed_preview.speed)
             descriptions = dict(CLOUD_NETWORK_CHOICES)
             cloud_choices = [
                 ArgumentChoice(  # i18n: ignore completion value assembly
@@ -57961,7 +57991,7 @@ class OperatorApp(App[None]):
         first, space, _rest = arg_str.partition(" ")
         if first.casefold() == CLOUD_LOCALITY and space:
             self._cloud_speed_preview = preview_terminal_speed()
-            default_label = tier_label(self._cloud_speed_preview)
+            default_label = tier_label(self._cloud_speed_preview.speed)
             return [
                 ArgumentChoice(  # i18n: ignore completion value assembly
                     name=f"{CLOUD_LOCALITY} {word}",

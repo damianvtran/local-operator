@@ -16861,7 +16861,10 @@ def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
     import asyncio
 
     from local_operator.remote_compute.cloud_client import CloudComputeClient
-    from local_operator.remote_compute.cloud_speed import create_terminal_session, speed_argument
+    from local_operator.remote_compute.cloud_speed import (
+        create_terminal_session,
+        speed_argument,
+    )
     from local_operator.remote_compute.cloud_tiers import (
         cloud_refusal_copy_text,
         tier_label,
@@ -16898,7 +16901,7 @@ def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
                 else:
                     print(tui_cloud_listing_summary(items))
                 return 0
-            res, mode = await create_terminal_session(
+            res, mode, _ = await create_terminal_session(
                 mode=explicit_mode, model="default", prompt=prompt
             )
             sid = str(res.get("session_id") or (res.get("session") or {}).get("session_id") or "")
