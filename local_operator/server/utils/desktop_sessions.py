@@ -13827,6 +13827,20 @@ class DesktopSessions:
         #: future bound to a dead loop. Loop-only mutation, never across an await.
         self._interactive_opens = 0
         self._interactive_idle: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+        #: Completed interactive ``/events`` opens: incremented by
+        #: :meth:`hold_interactive_open`'s release (the snapshot frame was
+        #: written), plus the event set on every completion so a waiter is
+        #: woken rather than polled. Keyed with its loop like ``_interactive_idle``.
+        self._interactive_served = 0
+        self._interactive_served_event: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = (
+            None
+        )
+        #: BOOT-HANDOFF TAIL GATE (see :meth:`_await_first_interactive_open`):
+        #: the ``_interactive_served`` serial when the carried handoff was seeded,
+        #: and the ONE carried id allowed to warm before an interactive open has
+        #: painted since. Every other carried id waits for that paint.
+        self._handoff_served_gate = 0
+        self._handoff_first_id: str | None = None
         self._locate_flights: dict[
             str, tuple[asyncio.AbstractEventLoop, asyncio.Task[_LocatedSession]]
         ] = {}
@@ -17165,6 +17179,10 @@ class DesktopSessions:
                 return
             released = True
             self._interactive_opens = max(0, self._interactive_opens - 1)
+            self._interactive_served += 1
+            served = self._interactive_served_event
+            if served is not None:
+                served[1].set()
             held = self._interactive_idle
             if self._interactive_opens == 0 and held is not None:
                 held[1].set()
@@ -17185,6 +17203,19 @@ class DesktopSessions:
         bridge = self.bridges.get(session_id)
         if bridge is not None and bridge.remote is not None:
             return
+        await self._wait_for_interactive_idle(session_id=session_id)
+
+    async def _wait_for_interactive_idle(self, *, session_id: str | None = None) -> None:
+        """Wait (bounded) until no ``/events`` open is in flight — unconditionally.
+
+        Unlike :meth:`_yield_to_interactive_opens` there is NO resident-bridge
+        shortcut here: an ahead-of-time warm read runs on the already-built
+        facade (``warm_open_history``), and it must give way to a click's first
+        frame exactly as a cold build does. Bounded by
+        :data:`INTERACTIVE_ADMISSION_WAIT_S`: delay, never starve.
+        """
+        if self._interactive_opens <= 0:
+            return
         started = time.monotonic()
         opens = self._interactive_opens
         timed_out = False
@@ -17200,6 +17231,39 @@ class DesktopSessions:
                 opens=opens,
                 timed_out=timed_out,
             )
+
+    def _served_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        held = self._interactive_served_event
+        if held is None or held[0] is not loop:
+            held = self._interactive_served_event = (loop, asyncio.Event())
+        return held[1]
+
+    async def _await_first_interactive_open(self) -> None:
+        """Wait until an interactive open has painted since the handoff was seeded.
+
+        THE BOOT-HANDOFF TAIL GATE (live receipt, 0.136.7, first desktop switch
+        after a serve move): the handoff pass rebuilt 7 other carried facades
+        while the click's open ran, and its GIL-holding cold builds starved the
+        event loop (stalls of ~387 ms and ~325 ms) and stretched the click's own
+        history worker read 4-5x — an 839.5 ms open where a quiet process opens
+        in 145-190 ms. So ONLY the first carried id (the conversation on screen)
+        warms during boot; the rest of the carried set waits here until an
+        interactive open has COMPLETED (:meth:`hold_interactive_open`'s release,
+        i.e. its snapshot frame was written). Background speculation must never
+        race the first paint. No timeout: a process nobody opens needs no warm,
+        and ``close()`` cancels the pass. Returns immediately once a completed
+        open is on record (serial compare, so a click that already finished
+        before the tail was reached is not waited for twice).
+        """
+        while self._interactive_served <= self._handoff_served_gate:
+            if self._closed or self.retiring_probe():
+                return
+            event = self._served_event()
+            event.clear()
+            if self._interactive_served > self._handoff_served_gate:
+                break
+            await event.wait()
 
     async def _resident_bridge(self, session_id: str) -> DesktopSessionBridge | None:
         """The bridge this session ALREADY has, or ``None`` — never a new one.
@@ -17457,12 +17521,26 @@ class DesktopSessions:
         running, an extra ``call_later(0)`` turn is one more loop pass the
         handoff build waits behind, and the moving client's first open lands
         in exactly that window.
+
+        ONLY THE FIRST ID WARMS BEFORE THE FIRST INTERACTIVE OPEN PAINTS; the
+        carried tail stays queued and its builds wait for that paint (see
+        :meth:`_await_first_interactive_open`). Live 0.136.7: warming the whole
+        carried set during boot starved the first click's open on the event
+        loop and stretched it to 839.5 ms.
         """
         if self._closed or self.retiring_probe():
             return 0
         clean = _clean_handoff_ids(session_ids)
         if not clean:
             return 0
+        # ONLY THE FIRST CARRIED ID WARMS BEFORE THE CLIENT'S FIRST OPEN (see
+        # :meth:`_await_first_interactive_open`): the rest of the carried set is
+        # queued here but its builds wait for the first interactive open to have
+        # painted its snapshot, so no boot-time cold build ever competes with
+        # that paint for the GIL. Re-seeding arms a fresh gate against the
+        # current completed-open serial.
+        self._handoff_first_id = clean[0]
+        self._handoff_served_gate = self._interactive_served
         head = clean[:WARM_FACADE_FOCUS_LIMIT]
         tail = clean[WARM_FACADE_FOCUS_LIMIT:]
         self.schedule_facade_prewarm(head, focus=True, delay_s=0.0, reason="handoff")
@@ -17782,6 +17860,21 @@ class DesktopSessions:
                     session_id = self._prewarm_candidates.pop(0)
                 reason = self._prewarm_reasons.pop(session_id, "list")
                 is_handoff = reason in ("handoff", "handoff-tail")
+                # THE BOOT-HANDOFF TAIL WAITS FOR THE FIRST PAINT (fix A,
+                # 0.136.7 live receipt): only the handoff's FIRST id (the
+                # conversation on screen) warms during boot; any other carried
+                # id waits until an interactive open has completed, so no
+                # speculative cold build races the first click. A click that
+                # already finished before the tail is reached passes at once.
+                if is_handoff and session_id != self._handoff_first_id:
+                    await self._await_first_interactive_open()
+                    if self._closed or self.retiring_probe():
+                        return
+                # NEVER COLD-BUILD UNDER AN IN-FLIGHT INTERACTIVE OPEN: the
+                # build holds the GIL and stretches the click's snapshot.
+                # Bounded wait (delay, never starve); ``session()`` repeats the
+                # gate at the door for every other non-interactive caller.
+                await self._wait_for_interactive_idle(session_id=session_id)
                 is_focus = session_id in self._prewarm_focus_ids or session_id == viewed
                 self._prewarm_focus_ids.discard(session_id)
                 prio = 0 if is_focus else 1
@@ -17875,9 +17968,13 @@ class DesktopSessions:
                 if ok:
                     warmed += 1
                     # The warmed session's first frame also reads its condensed
-                    # page; fill that cache now instead of on the click. Await
-                    # it so only one background page read runs at a time and
-                    # the next candidate's cold build never fights it for GIL.
+                    # page; fill that cache now instead of on the click. Let an
+                    # in-flight interactive open paint FIRST -- the read would
+                    # otherwise run its worker beside the click's own read --
+                    # then await the warm so only one background page read runs
+                    # at a time and the next candidate's cold build never
+                    # fights it for GIL.
+                    await self._wait_for_interactive_idle(session_id=session_id)
                     warm_task = self.warm_open_history(session_id)
                     if warm_task is not None:
                         await asyncio.shield(warm_task)
@@ -17973,7 +18070,12 @@ class DesktopSessions:
 
     #: The desktop renderer's negotiated first-paint read shape, used to warm
     #: the condensed page cache for a session ahead of its first open (the same
-    #: flags ``/events`` receives from the desktop client).
+    #: flags ``/events`` receives from the desktop client). The two inline-UI
+    #: capability flags ride WITH ``inline_ui`` because the desktop sends
+    #: ``inline_ui_provider_login=1`` and ``inline_ui_image_grid=1`` on every
+    #: inline-UI open; the route resolves each against the bridge capability
+    #: before the read, so the warm resolves them through the same property
+    #: (see :meth:`_warm_open_history_task`) or the click's cache key misses.
     _OPEN_HISTORY_SHAPE: dict[str, Any] = {
         "open_frame": True,
         "condensed": True,
@@ -17982,6 +18084,8 @@ class DesktopSessions:
         "supplements": True,
         "diff_bindings": True,
         "inline_ui": True,
+        "inline_ui_provider_login": True,
+        "inline_ui_image_grid": True,
     }
 
     def warm_open_history(self, session_id: str) -> asyncio.Task[Any] | None:
@@ -17994,7 +18098,9 @@ class DesktopSessions:
 
         Runs only after a prewarm build finished, so it never competes with an
         interactive cold acquire: the CPU is spent while nobody is clicking
-        and the click pays the cache-hit path.
+        and the click pays the cache-hit path. Callers wait for no in-flight
+        interactive open first (:meth:`_wait_for_interactive_idle`); an open
+        that is still live here returns ``None`` rather than racing it.
         """
         if self._closed or self._interactive_opens > 0:
             return None
@@ -18042,6 +18148,25 @@ class DesktopSessions:
                     # A click consumed the warm facade while this task queued:
                     # its own read is the one to run, not a duplicate.
                     return
+                inline_ui = bool(read_options.get("inline_ui", False))
+                # THE CLICK'S REAL REQUEST SHAPE (fix C, 0.136.7 live receipt):
+                # the desktop opens with ``inline_ui_provider_login=1`` and
+                # ``inline_ui_image_grid=1`` and the route resolves each through
+                # the bridge's capability property before the history read. A
+                # warm that dropped them filled ``condensed_page_cache`` under a
+                # key the click never asks for -- and without the provider-login
+                # / image-grid placements inlined -- so the click ran the worker
+                # (history_worker_ms 415.6) instead of a cache hit.
+                inline_ui_provider_login = (
+                    inline_ui
+                    and bool(read_options.get("inline_ui_provider_login", False))
+                    and bridge.inline_ui_provider_login_capable
+                )
+                inline_ui_image_grid = (
+                    inline_ui
+                    and bool(read_options.get("inline_ui_image_grid", False))
+                    and bridge.inline_ui_image_grid_capable
+                )
                 await bridge.history(
                     limit=None,
                     entry_times=bool(read_options.get("entry_times", False)),
@@ -18055,7 +18180,9 @@ class DesktopSessions:
                     peer_journal_source=bool(read_options.get("peer_journal_source", False)),
                     supplements=bool(read_options.get("supplements", False)),
                     diff_bindings=bool(read_options.get("diff_bindings", False)),
-                    inline_ui=bool(read_options.get("inline_ui", False)),
+                    inline_ui=inline_ui,
+                    inline_ui_provider_login=inline_ui_provider_login,
+                    inline_ui_image_grid=inline_ui_image_grid,
                 )
         except asyncio.CancelledError:
             raise

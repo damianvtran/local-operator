@@ -44,6 +44,11 @@ _SHAPE: dict[str, Any] = {
     "supplements": True,
     "diff_bindings": True,
     "inline_ui": True,
+    # The desktop's real inline-UI open shape (main relay + dev proxy): the two
+    # capability flags ride with inline_ui, and the route resolves each against
+    # the bridge capability before the history read.
+    "inline_ui_provider_login": True,
+    "inline_ui_image_grid": True,
 }
 
 
@@ -211,6 +216,74 @@ async def test_warm_open_history_fills_the_page_cache_for_a_prewarmed_session(
             assert timing.history_read_s is None
             assert timing.history_size_s is None
             assert condensed_page_cache().hits >= 1
+    finally:
+        await pool.close()
+
+
+async def test_warm_open_history_warms_the_desktop_open_shape_so_the_click_is_a_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix C (0.136.7 live receipt): the warm's request key equals the click's.
+
+    The desktop opens with ``inline_ui_provider_login=1`` and
+    ``inline_ui_image_grid=1``; the route resolves each through the bridge
+    capability before the history read. The warm must resolve the same two
+    through the same property -- a warm that omitted them filled the cache under
+    a key the click never asks for (live: history_worker_ms 415.6 vs a hit).
+    """
+    await _seed(tmp_path)
+    _install_cold_facade(monkeypatch, tmp_path, SID)
+    warm_kwargs: list[dict[str, Any]] = []
+    real_history = module.DesktopSessionBridge.history
+
+    async def spy_history(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("inline_ui"):
+            warm_kwargs.append(dict(kwargs))
+        return await real_history(self, *args, **kwargs)
+
+    monkeypatch.setattr(module.DesktopSessionBridge, "history", spy_history)
+    reads: list[float] = []
+    real_read = module._read_condensed_sized
+
+    def counting(directory: Any, **kwargs: Any) -> Any:
+        reads.append(time.monotonic())
+        return real_read(directory, **kwargs)
+
+    monkeypatch.setattr(module, "_read_condensed_sized", counting)
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        assert await pool.prewarm_facade(SID) is True
+        warm = pool.warm_open_history(SID)
+        assert warm is not None
+        await asyncio.gather(warm)
+        assert len(warm_kwargs) == 1
+        assert warm_kwargs[0]["inline_ui_provider_login"] is True
+        assert warm_kwargs[0]["inline_ui_image_grid"] is True
+        assert len(reads) == 1, "the warm itself ran the worker once"
+        timing = module.OpenFrameTiming(time.monotonic())
+        async with pool.session(
+            SID, read=True, allow_draft=True, interactive_open=True, timing=timing
+        ) as bridge:
+            # Negative control: the OLD warm shape (no capability flags) does
+            # NOT match the warmed key and pays a worker read.
+            old_shape = {
+                k: v
+                for k, v in _SHAPE.items()
+                if k not in ("inline_ui_provider_login", "inline_ui_image_grid")
+            }
+            await bridge.history(limit=None, snapshot_budget=True, **old_shape)
+            assert len(reads) == 2, "the flag-less shape is a different request key"
+            # The click's real shape: the route resolves both capabilities from
+            # this bridge -> the same key the warm filled -> a cache hit.
+            click_shape = {
+                **_SHAPE,
+                "inline_ui_provider_login": bool(
+                    1 and 1 and bridge.inline_ui_provider_login_capable
+                ),
+                "inline_ui_image_grid": bool(1 and 1 and bridge.inline_ui_image_grid_capable),
+            }
+            await bridge.history(limit=None, snapshot_budget=True, **click_shape)
+            assert len(reads) == 2, "the desktop-shaped click reused the warm page"
     finally:
         await pool.close()
 

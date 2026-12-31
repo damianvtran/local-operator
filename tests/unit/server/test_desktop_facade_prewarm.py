@@ -78,6 +78,17 @@ async def _drain_prewarm(pool: Any) -> None:
         await asyncio.sleep(0.01)
 
 
+def _first_open_paints(pool: Any) -> None:
+    """Simulate the desktop's first ``/events`` open completing its snapshot paint.
+
+    The boot-handoff tail waits for this (``_await_first_interactive_open``):
+    only the handoff's first id warms before the first click. Tests that seed a
+    multi-id handoff without opening the route call this so the carried tail
+    proceeds, exactly as the real open's ``release_paint()`` would.
+    """
+    pool.hold_interactive_open()()
+
+
 @pytest.fixture
 def make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     def factory(*, transcript: bool = False, sleep_on_cold: float = 0.0) -> Any:
@@ -1568,6 +1579,14 @@ async def test_a_handoff_larger_than_the_warm_lru_keeps_its_hot_head(
     try:
         # Even a direct caller handing the pool 16 ids keeps the head.
         assert pool.seed_prewarm_handoff(ids) == module.WARM_FACADE_LIMIT
+        for _ in range(50):
+            if pool._warm_facades:
+                break
+            await asyncio.sleep(0.01)
+        assert (
+            list(pool._warm_facades) == ids[:1]
+        ), "only the handoff's first id warms before the first interactive open paints"
+        _first_open_paints(pool)
         for _ in range(500):
             if (
                 pool._prewarm_task is None
@@ -1619,6 +1638,7 @@ async def test_realistic_steady_state_handoff_is_bounded_and_keeps_its_head(
     fresh = module.DesktopSessions(tmp_path)
     try:
         fresh.seed_prewarm_handoff(handoff)
+        _first_open_paints(fresh)
         for _ in range(500):
             if (
                 fresh._prewarm_task is None
@@ -1959,6 +1979,7 @@ async def test_a_list_pass_after_the_handoff_keeps_the_carried_head(
     try:
         handoff = list(reversed(ids[: module.WARM_FACADE_LIMIT]))
         assert pool.seed_prewarm_handoff(handoff) == module.WARM_FACADE_LIMIT
+        _first_open_paints(pool)
         for _ in range(500):
             if (
                 pool._prewarm_task is None
@@ -2245,6 +2266,7 @@ async def test_handoff_record_writes_once_for_the_first_id_and_once_at_pass_end(
     ids = [await pool.create(str(tmp_path)) for _ in range(3)]
     try:
         assert pool.seed_prewarm_handoff(ids) == 3
+        _first_open_paints(pool)
         await _drain_prewarm(pool)
         assert all(sid in pool._warm_facades for sid in ids)
     finally:
@@ -2261,3 +2283,137 @@ async def test_handoff_record_writes_once_for_the_first_id_and_once_at_pass_end(
     assert warmed["first"] == ids[0] and warmed["seen"] == 3 and warmed["warm"] == 3
     assert [row["id"] for row in warmed["ids"]] == ids
     assert all(row["settled"] is True for row in warmed["ids"])
+
+
+async def test_a_click_during_a_multi_id_handoff_pass_is_not_starved_by_the_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix A (0.136.7 live receipt): the carried tail waits for the first paint.
+
+    Only the handoff's FIRST id warms during boot. While an interactive open is
+    in flight no tail facade build STARTS (the tail's GIL-holding cold builds
+    stalled the click's event loop and stretched its history worker read 4-5x),
+    the pass still completes after that open settles, and the pool keeps ONE
+    warm pass and ONE warm read task at a time.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(4)]
+    builds: list[str] = []
+    warm_live = 0
+    warm_peak = 0
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    async def slow_warm(self: Any, session_id: str, read_options: Any) -> None:
+        nonlocal warm_live, warm_peak
+        warm_live += 1
+        warm_peak = max(warm_peak, warm_live)
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            warm_live -= 1
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module.DesktopSessions, "_warm_open_history_task", slow_warm)
+    try:
+        assert pool.seed_prewarm_handoff(ids) == len(ids)
+        pass_task = pool._prewarm_task
+        assert pass_task is not None, "the handoff pass starts synchronously"
+        for _ in range(100):
+            if builds:
+                break
+            await asyncio.sleep(0.01)
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        assert builds == [ids[0]], "only the handoff's first id warms before the first open"
+        assert pool._prewarm_task is pass_task, "the pass stays ONE task, never re-spawned"
+        assert (
+            pool._prewarm_candidates == ids[2:]
+        ), "the tail is still queued (ids[1] is parked in the first-open gate, not dropped)"
+
+        # The first click: route-entry hold taken, snapshot not yet painted.
+        release = pool.hold_interactive_open()
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            assert builds == [ids[0]], "no tail build starts while the first click is in flight"
+            assert pool._prewarm_task is pass_task
+        finally:
+            release()  # the snapshot frame was written
+        await _drain_prewarm(pool)
+        assert builds == ids, "the tail warms in handoff order after the first click painted"
+        assert pass_task.done(), "the pass completes once the click settled"
+        assert warm_peak <= 1, "only one warm read task is ever live"
+    finally:
+        await pool.close()
+
+
+async def test_the_handoff_warm_read_waits_for_an_in_flight_click(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ahead-of-time page read is gated on ``_idle_event`` like a cold build."""
+
+    build_entered = asyncio.Event()
+    build_gate = asyncio.Event()
+
+    async def slow_cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        build_entered.set()
+        await build_gate.wait()
+        return _remote()
+
+    warm_calls: list[str] = []
+
+    async def record_warm(self: Any, session_id: str, read_options: Any) -> None:
+        warm_calls.append(session_id)
+
+    monkeypatch.setattr(module.AttachedSession, "cold", slow_cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module.DesktopSessions, "_warm_open_history_task", record_warm)
+    pool = module.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    try:
+        assert pool.seed_prewarm_handoff([sid]) == 1
+        await asyncio.wait_for(build_entered.wait(), 2.0)
+        release = pool.hold_interactive_open()
+        build_gate.set()
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert warm_calls == [], "the page read must not run beside the click's first paint"
+        release()
+        await _drain_prewarm(pool)
+        assert warm_calls == [sid], "the warm read ran once the click settled"
+    finally:
+        build_gate.set()
+        await pool.close()
+
+
+async def test_a_list_prewarm_does_not_start_a_cold_build_while_a_click_is_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every pass build is gated on ``_idle_event``, not only the handoff tail."""
+    pool = module.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        release = pool.hold_interactive_open()
+        try:
+            pool.schedule_facade_prewarm([sid], delay_s=0.0)
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            assert builds == [], "no cold build starts while a click is in flight"
+        finally:
+            release()
+        await _drain_prewarm(pool)
+        assert builds == [sid], "the deferred build ran once the click settled"
+    finally:
+        await pool.close()
