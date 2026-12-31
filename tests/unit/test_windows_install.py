@@ -152,6 +152,7 @@ class Machine:
             wheels.mkdir()
             for version in ("1", "2"):
                 _wheel(wheels, version)
+        self.wheels = wheels
         cache_dir = uv_cache if uv_cache is not None else (base / "cache")
         (base / "sitecustomize.py").write_text(_KILLER)
         self.base = base
@@ -357,7 +358,7 @@ def test_the_installer_script_repairs_an_interrupted_update(
     if not stand_in_works:
         shutil.rmtree(machine.stable)
     settings = machine.base / "uv.toml"
-    wheels = json.dumps((machine.base / "wheels").as_posix())
+    wheels = json.dumps(machine.wheels.as_posix())
     settings.write_text(f"no-index = true\noffline = true\nfind-links = [{wheels}]\n")
     done = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]

@@ -593,11 +593,15 @@ def _read_git_blobs_batch(root: Path, oids: list[str], ref: str) -> list[bytes]:
         if len(header) != 3 or header[1] != "blob":
             raise ValueError(f"audit base {ref!r} is unreadable: unexpected object {header!r}")
         size = int(header[2])
+        if size < 0:
+            raise ValueError(f"audit base {ref!r} is unreadable: negative blob size for {oid}")
         end = pos + size
         if end >= total or raw_out[end : end + 1] != b"\n":
             raise ValueError(f"audit base {ref!r} is unreadable: truncated blob body for {oid}")
         blobs.append(bytes(view[pos:end]))
         pos = end + 1
+    if pos != total:
+        raise ValueError(f"audit base {ref!r} is unreadable: unexpected trailing batch output")
     return blobs
 
 

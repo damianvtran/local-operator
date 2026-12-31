@@ -865,17 +865,17 @@ jobs:
         env:
           # Pyright 1.1.414 CLI `--threads N` spawns N separate child_process
           # Node workers, each inheriting NODE_OPTIONS independently (no shared
-          # heap cap across CLI workers). Running 4 workers with 3072 MB per
-          # worker (12288 MB combined cap) over balanced 700-file batches keeps
-          # peak RSS bounded on the 16 GB 4-vCPU runner while saturating all 4
-          # cores and resetting V8 heap between batches.
-          NODE_OPTIONS: "--max-old-space-size=3072"
+          # heap cap across CLI workers). Running 2 workers with 6144 MB per
+          # worker (12288 MB combined cap) over balanced 1500-file batches keeps
+          # peak RSS bounded on the 16 GB 4-vCPU runner while avoiding excessive
+          # cold-batch restarts (measured 9.0 m at 4x700 vs ~3.5 m at 2x1500).
+          NODE_OPTIONS: "--max-old-space-size=6144"
           PYRIGHT_MODE: ${{ steps.pyright_targets.outputs.mode }}
-          PYRIGHT_THREADS: "4"
-          PYRIGHT_BATCH_SIZE: "700"
+          PYRIGHT_THREADS: "2"
+          PYRIGHT_BATCH_SIZE: "1500"
           PYRIGHT_AGG_WARN_MB: "12288"
         run: |
-          heap_mb=3072
+          heap_mb=6144
           HEAP_MB="$heap_mb" python3 - <<'PY'
           import os
           import pathlib
@@ -886,9 +886,9 @@ jobs:
           import tomllib
 
           mode = os.environ.get("PYRIGHT_MODE", "full")
-          threads = os.environ.get("PYRIGHT_THREADS", "4")
-          batch_size = int(os.environ.get("PYRIGHT_BATCH_SIZE", "700"))
-          heap_mb = int(os.environ.get("HEAP_MB", "3072"))
+          threads = os.environ.get("PYRIGHT_THREADS", "2")
+          batch_size = int(os.environ.get("PYRIGHT_BATCH_SIZE", "1500"))
+          heap_mb = int(os.environ.get("HEAP_MB", "6144"))
           agg_warn_mb = int(os.environ.get("PYRIGHT_AGG_WARN_MB", "12288"))
           runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")

@@ -685,3 +685,26 @@ class TestCatalogueParity:
         assert any(
             "'demo.deep.y'" in p and "'demo'" in p and "'demo.deep'" in p for p in duplicates
         )
+
+
+def test_git_batch_blobs_rejects_malformed_size_and_trailing_bytes(monkeypatch, i18n_check) -> None:
+    """Malformed headers or extra trailing stdout must fail closed as `None`."""
+
+    class _FakeProc:
+        def __init__(self, stdout: bytes) -> None:
+            self.stdin = object()
+            self.stdout = object()
+            self.stderr = object()
+            self.returncode = 0
+            self._stdout = stdout
+
+        def communicate(self, _data: bytes) -> tuple[bytes, bytes]:
+            return self._stdout, b""
+
+    for bad in (
+        b"deadbeef blob notanint\n{}\n",
+        b"deadbeef blob -1\n\n",
+        b"deadbeef blob 2\n{}\nextra\n",
+    ):
+        monkeypatch.setattr(i18n_check.subprocess, "Popen", lambda *a, _b=bad, **kw: _FakeProc(_b))
+        assert i18n_check._git_batch_blobs(["HEAD:a.json"]) is None

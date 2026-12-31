@@ -464,3 +464,55 @@ def test_fast_import_extractor_matches_full_ast_on_tricky_syntax() -> None:
         "local_operator.pkg.up_pkg.continued_mod",
         "inline_colon_mod",
     } <= actual
+
+
+def test_fast_import_extractor_handles_semicolons_compact_forms_and_pep701() -> None:
+    """Wave-1 regressions: semicolon chains, compact relative/star, PEP 701 f-strings."""
+    import ast
+
+    cases = [
+        # (a) Semicolon-chained imports (top-level, after `:`, and after multiline parens).
+        (
+            "import alpha_mod; import beta_mod\n"
+            "if True: import gamma_mod; import delta_mod\n"
+            "from local_operator.pkg import (\n"
+            "    eps_mod,\n"
+            "); import zeta_mod\n",
+            {
+                "alpha_mod",
+                "beta_mod",
+                "gamma_mod",
+                "delta_mod",
+                "local_operator.pkg.eps_mod",
+                "zeta_mod",
+            },
+        ),
+        # (b) Compact relative and star imports without spaces.
+        (
+            "from.sibling import item_a\n"
+            "from..parent_mod import item_b\n"
+            "from local_operator.star_pkg import*\n"
+            "from.import*\n",
+            {
+                "local_operator.pkg.sub.sibling",
+                "local_operator.pkg.parent_mod",
+                "local_operator.star_pkg",
+            },
+        ),
+        # (c) Python 3.12+ PEP 701 f-strings with nested triple quotes and multiline `{...}`.
+        (
+            'x = f"a {"""\nb\n"""} c"\n'
+            "import after_nested_triple\n"
+            'y = f"start {\n    1 + 2\n} end"; import after_multiline_fstring\n',
+            {"after_nested_triple", "after_multiline_fstring"},
+        ),
+    ]
+    rel = "local_operator/pkg/sub/mod.py"
+    for source, required in cases:
+        expected = pyright_scope._modules_from_import_nodes(
+            list(ast.walk(ast.parse(source))),
+            rel=rel,
+        )
+        actual = pyright_scope.direct_imported_modules(source, rel=rel)
+        assert actual == expected, (source, expected, actual)
+        assert required <= actual

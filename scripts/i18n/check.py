@@ -819,12 +819,19 @@ def _git_batch_blobs(specs: list[str]) -> list[bytes] | None:
         pos = nl + 1
         if len(header) != 3 or header[1] != "blob":
             return None
-        size = int(header[2])
+        try:
+            size = int(header[2])
+        except ValueError:
+            return None
+        if size < 0:
+            return None
         end = pos + size
         if end >= total or raw_out[end : end + 1] != b"\n":
             return None
         blobs.append(bytes(view[pos:end]))
         pos = end + 1
+    if pos != total:
+        return None
     return blobs
 
 

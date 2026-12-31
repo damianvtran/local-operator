@@ -968,21 +968,15 @@ def test_the_makefile_typed_gate_is_the_same_command_as_the_job() -> None:
         if match:
             ci_heaps.append(match)
     assert ci_heaps, "ci.yml's type-check job no longer sets a node old-space NODE_OPTIONS"
-    # CI runs pyright with `--threads N` batched across workers; the combined
-    # heap across workers must cover the single-process local floor, while each
-    # worker keeps at least 3072 MB so batches never regress to Node's default.
-    pyright_step = next(s for s in _steps("type-check") if s.get("name") == "Run pyright")
-    ci_threads = int((pyright_step.get("env") or {}).get("PYRIGHT_THREADS", "1"))
-    ci_per_worker_mb = int(ci_heaps[0].group(1))
-    assert ci_per_worker_mb >= 3072, (
-        f"ci.yml sets only {ci_per_worker_mb} MB per pyright worker — "
-        "must keep at least 3072 MB per batched worker"
-    )
-    assert ci_per_worker_mb * ci_threads >= local_heap, (
+    # CI may exceed the local cap (local runs are deliberately memory-bounded;
+    # CI was raised after a 6 GB OOM, run 42991603157) but must never drop
+    # below it, or the scoped fallback would be stricter than the gate.
+    assert int(ci_heaps[0].group(1)) >= local_heap, (
         f"the wrapper raises node's heap to {local_heap} MB while ci.yml "
-        f"provisions only {ci_per_worker_mb} MB x {ci_threads} workers"
+        f"sets only {ci_heaps[0].group(1)} MB — CI must not fall below the local floor"
     )
     # The pyright step's recorded cap must match the NODE_OPTIONS it measures against.
+    pyright_step = next(s for s in _steps("type-check") if s.get("name") == "Run pyright")
     assert (
         f"heap_mb={ci_heaps[0].group(1)}\n" in pyright_step["run"]
     ), "the pyright step's heap_mb warning threshold drifted from its NODE_OPTIONS"

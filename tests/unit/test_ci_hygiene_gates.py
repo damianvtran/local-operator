@@ -2524,7 +2524,7 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     assert pyright_step is not None
     step_env = pyright_step.get("env") or {}
     threads = int(step_env.get("PYRIGHT_THREADS", "0"))
-    assert threads == 4
+    assert threads == 2
     batch_size = int(step_env.get("PYRIGHT_BATCH_SIZE", "0"))
     assert 500 <= batch_size <= 1500, batch_size
     match = re.search(r"--max-old-space-size=(\d+)", str(step_env.get("NODE_OPTIONS", "")))

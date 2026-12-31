@@ -69,14 +69,17 @@ _IMPORT_LINE_RE = re.compile(
 # or `import` at C speed, skipping ~95% of non-import Python source lines.
 _IMPORT_TRIGGER_RE = re.compile(r'"""|\'\'\'|\bimport\b')
 _IMPORT_LINE_TOK_RE = re.compile(
-    r'"""|\'\'\''
+    r"#[^\n]*"
+    r'|(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])(?="""|\'\'\'|"|\')'
+    r'|"""|\'\'\''
     r'|"(?:[^"\\\n]|\\.)*"'
     r"|'(?:[^'\\\n]|\\.)*'"
-    r"|#[^\n]*"
+    r"""|["']"""
     r"|(?:^|[;:])[ \t]*("
-    r"from(?:(?:[ \t]|\\\r?\n)+(?:\.+[A-Za-z0-9_.]*(?:[ \t]|\\\r?\n)+"
-    r"|\.+|[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]|\\\r?\n)+)|\.+)"
-    r"import(?:(?:[ \t]|\\\r?\n)+|(?=\())"
+    r"from(?:(?:[ \t]|\\\r?\n)*\.+[A-Za-z0-9_.]*(?:[ \t]|\\\r?\n)+"
+    r"|(?:[ \t]|\\\r?\n)*\.+"
+    r"|(?:[ \t]|\\\r?\n)+[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]|\\\r?\n)+)"
+    r"import(?:(?:[ \t]|\\\r?\n)+|(?=[(*]))"
     r"|import(?:[ \t]|\\\r?\n)+"
     r")",
     re.MULTILINE,
@@ -282,7 +285,9 @@ def _read_import_stmt(text: str, start: int, after_kw: int) -> tuple[str, int]:
             continue
         if ch == "\n" or (ch == ";" and depth == 0):
             if depth == 0:
-                return text[start:pos], pos + 1
+                # Keep `;` unconsumed so `_IMPORT_LINE_TOK_RE` sees the statement
+                # boundary before any semicolon-chained follow-up import.
+                return text[start:pos], pos if ch == ";" else pos + 1
             pos += 1
             continue
         pos += 1
@@ -332,6 +337,14 @@ def _extract_import_statements(text: str) -> list[str] | None:
                 lpos = pos
                 continue
             tok = tm.group(0)
+            if tok[0] in "fFrR":
+                # Python 3.12+ PEP 701 allows arbitrary quotes and newlines inside
+                # f-string `{...}` expressions; fall back to full `ast.parse` on any
+                # triple-quoted f-string or interpolated f-string on a triggered line.
+                if "{" in text[tm.end() : line_end] or text.startswith(('"""', "'''"), tm.end()):
+                    return None
+                lpos = tm.end()
+                continue
             if tok == '"""' or tok == "'''":
                 next_pos = _find_triple_end(text, tok, tm.end())
                 if next_pos > line_end:
@@ -340,6 +353,10 @@ def _extract_import_statements(text: str) -> list[str] | None:
                     break
                 lpos = next_pos
                 continue
+            if tok in ('"', "'"):
+                # Unclosed or unpaired quote (e.g. closing half of a multiline
+                # PEP 701 f-string); fall back to full `ast.parse`.
+                return None
             lpos = tm.end()
         if not jumped:
             pos = line_end + 1

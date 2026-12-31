@@ -304,9 +304,10 @@ def _install(
                 str(python),
                 "--default-index",
                 INDEX_URL,
-                "--refresh-package",
-                "local-operator",
-                "--no-cache-package",
+                # `--reinstall-package` implies `--refresh-package` so newly
+                # published releases bypass stale index metadata while keeping
+                # dependency wheels cached across runs.
+                "--reinstall-package",
                 "local-operator",
                 spec,
             ]

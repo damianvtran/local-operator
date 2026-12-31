@@ -366,6 +366,7 @@ def test_fake_api_log_message_accepts_the_base_class_keyword_form():
     api = HttpApi({})
     try:
         handler = api.server.RequestHandlerClass
+        assert isinstance(handler, type) and issubclass(handler, BaseHTTPRequestHandler)
         params = inspect.signature(handler.log_message).parameters
         assert params["format"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
         assert next(iter(params.values())).name == "self"

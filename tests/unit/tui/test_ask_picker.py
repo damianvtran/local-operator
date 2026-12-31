@@ -2550,7 +2550,8 @@ async def test_the_keys_and_an_option_survive_every_terminal_the_card_fits_in() 
         await _settle(baseline_app, pilot)
         for size in SHORT_SIZES:
             await _resize_and_settle(baseline_app, pilot, size)
-            baselines[size] = tuple(baseline_app.screen.virtual_size)
+            vs = baseline_app.screen.virtual_size
+            baselines[size] = (vs.width, vs.height)
 
     app, screen = await _real_app_card(SHORT_SIZES[0], [_long_question()])
     async with app.run_test(size=SHORT_SIZES[0]) as pilot:
