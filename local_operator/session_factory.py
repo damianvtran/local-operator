@@ -225,6 +225,13 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.session.session",
     "local_operator.session.side_conversations",
     "local_operator.session.tail_anchor",
+    # The cold open awaits the interactive-open deferral from ``transcript_index``
+    # (``AttachedSession.cold`` -> ``defer_to_interactive_open_async``), so its
+    # first import would otherwise land inside the click. No module-scope side
+    # effect (definitions and constants only); pulls ``batched_json``,
+    # ``condensed_projection`` and ``row_table``, which the open reaches through
+    # it too.
+    "local_operator.session.transcript_index",
     "local_operator.skills.discovery",
     # Cold goal reconciliation reads the attachment before first paint. Its
     # skill manifest parser has only stdlib imports and no import-time I/O.

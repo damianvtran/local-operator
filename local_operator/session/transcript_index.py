@@ -6497,9 +6497,11 @@ def hold_paint(
     # An interactive open is starting (or continuing): stamp the process-wide
     # activity window so GIL-heavy background builders that no first frame
     # waits on defer (``defer_to_interactive_open``). The session id is kept
-    # so this conversation's own facade build is exempt.
+    # so this conversation's own facade build is exempt; the hold key lets a
+    # hold that goes STALE (older than ``_YIELD_HOLD_STALE_S``) stop counting
+    # as interactive activity, exactly as it stops being yielded to.
     if note_activity:
-        note_interactive_open(session_id)
+        note_interactive_open(session_id, hold_key=key)
     released = False
 
     def release() -> None:
@@ -6512,14 +6514,21 @@ def hold_paint(
             _PAINT_HOLDS[key] = remaining
             return
         _PAINT_HOLDS.pop(key, None)
-        _PAINT_HOLD_SINCE.pop(key, None)
+        since = _PAINT_HOLD_SINCE.pop(key, None)
         current = _PAINT_RELEASED.pop(key, None)
         if current is not None:
             current[1].set()
         # The first frame is written: keep the trailing quiet window so the
-        # renderer's immediate follow-up reads get the interpreter too.
-        if note_activity:
+        # renderer's immediate follow-up reads get the interpreter too -- but
+        # a hold already past the staleness cap was not a first frame, so it
+        # stamps nothing and its own take stamp is cleared if it is still the
+        # one on record (a stale hold is not interactive activity, before or
+        # after its release).
+        still_a_first_frame = since is None or time.monotonic() - since <= _YIELD_HOLD_STALE_S
+        if note_activity and still_a_first_frame:
             note_interactive_open(session_id)
+        elif note_activity and _INTERACTIVE_KEY == key:
+            _clear_interactive_open()
 
     return release
 
@@ -6677,20 +6686,49 @@ _INTERACTIVE_AT = 0.0
 #: Session id of the open that made the last stamp (``None`` for a settings
 #: pick, which exempts nobody). Read-only companion of ``_INTERACTIVE_AT``.
 _INTERACTIVE_SESSION: str | None = None
+#: The paint-hold key that made the last stamp, when it came from a hold
+#: (``None`` once released, or for a direct stamp). A hold older than
+#: :data:`_YIELD_HOLD_STALE_S` is not a first frame still being painted -- the
+#: same rule :func:`_young_hold_besides` applies -- so its stamp stops counting
+#: too: a stale hold must not keep background builders deferred.
+_INTERACTIVE_KEY: tuple[str, str] | None = None
 
 
-def note_interactive_open(session_id: str | None = None) -> None:
+def note_interactive_open(
+    session_id: str | None = None, *, hold_key: tuple[str, str] | None = None
+) -> None:
     """Stamp interactive open activity (see :func:`defer_to_interactive_open`)."""
-    global _INTERACTIVE_AT, _INTERACTIVE_SESSION
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
     _INTERACTIVE_AT = time.monotonic()
     _INTERACTIVE_SESSION = session_id
+    _INTERACTIVE_KEY = hold_key
+
+
+def _clear_interactive_open() -> None:
+    """Drop the interactive-open stamp (a stale hold's stamp must not outlive it)."""
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
+    _INTERACTIVE_AT = 0.0
+    _INTERACTIVE_SESSION = None
+    _INTERACTIVE_KEY = None
 
 
 def interactive_open_remaining(window_s: float | None = None) -> float:
-    """Seconds left in the trailing interactive-open window (0.0 when clear)."""
+    """Seconds left in the trailing interactive-open window (0.0 when clear).
+
+    A stamp made by a paint hold that is already older than
+    :data:`_YIELD_HOLD_STALE_S` reads as clear: it is not an interactive open
+    still being painted (same staleness rule as :func:`_young_hold_besides`).
+    ``_PAINT_HOLD_SINCE.get`` is one C-level read, safe from worker threads
+    like the other hold-table reads.
+    """
     at = _INTERACTIVE_AT
     if at <= 0.0:
         return 0.0
+    key = _INTERACTIVE_KEY
+    if key is not None:
+        since = _PAINT_HOLD_SINCE.get(key)
+        if since is not None and time.monotonic() - since > _YIELD_HOLD_STALE_S:
+            return 0.0
     if window_s is None:
         window_s = _INTERACTIVE_WINDOW_S
     remaining = at + window_s - time.monotonic()
@@ -6717,16 +6755,13 @@ def defer_to_interactive_open(
     """
     if budget_s is None:
         budget_s = _INTERACTIVE_DEFER_BUDGET_S
-    if window_s is None:
-        window_s = _INTERACTIVE_WINDOW_S
     spent = 0.0
     deadline = time.monotonic() + budget_s
     while True:
         now = time.monotonic()
-        at = _INTERACTIVE_AT
-        if at <= 0.0:
-            return spent
-        remaining = at + window_s - now
+        # Staleness-aware: a stamp made by a hold past the staleness cap reads
+        # as clear (``interactive_open_remaining``).
+        remaining = interactive_open_remaining(window_s)
         if remaining <= 0.0:
             return spent
         budget_left = deadline - now
@@ -6752,16 +6787,13 @@ async def defer_to_interactive_open_async(
     """
     if budget_s is None:
         budget_s = _INTERACTIVE_DEFER_BUDGET_S
-    if window_s is None:
-        window_s = _INTERACTIVE_WINDOW_S
     spent = 0.0
     deadline = time.monotonic() + budget_s
     while True:
         now = time.monotonic()
-        at = _INTERACTIVE_AT
-        if at <= 0.0 or (session_id is not None and _INTERACTIVE_SESSION == session_id):
+        if session_id is not None and _INTERACTIVE_SESSION == session_id:
             return spent
-        remaining = at + window_s - now
+        remaining = interactive_open_remaining(window_s)
         if remaining <= 0.0:
             return spent
         budget_left = deadline - now
@@ -8129,11 +8161,13 @@ def _reset_for_tests() -> None:
     :data:`_RESIDENT_SESSIONS` entries alive across them, so a suite must be
     able to start clean.
     """
-    global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES, _INTERACTIVE_AT, _INTERACTIVE_SESSION
+    global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
     _IN_FLIGHT.clear()
     _JOINED.clear()
     _INTERACTIVE_AT = 0.0
     _INTERACTIVE_SESSION = None
+    _INTERACTIVE_KEY = None
     with _PARSED_LOCK:
         _RESIDENT.clear()
         _RESIDENT_SIZES.clear()

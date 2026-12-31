@@ -3655,3 +3655,28 @@ async def test_hold_pick_note_activity_false_pauses_scans_without_rearming_the_w
         assert ti.interactive_open_recent()
     finally:
         release_first()
+
+
+@pytest.mark.asyncio
+async def test_a_stale_hold_is_not_interactive_activity(tmp_path, monkeypatch):
+    """A hold older than the staleness cap stops deferring background work too.
+
+    The interactive window reads as clear while its hold is stale (the same
+    rule ``_young_hold_besides`` applies), and releasing a hold that had gone
+    stale does not open a fresh window either.
+    """
+    release = ti.hold_paint(tmp_path, SID)
+    try:
+        assert ti.interactive_open_recent()
+        ti._PAINT_HOLD_SINCE[ti._key(tmp_path, SID)] -= ti._YIELD_HOLD_STALE_S + 1
+        assert not ti.interactive_open_recent()
+        assert ti.defer_to_interactive_open(budget_s=1.0) == 0.0
+        started = time.monotonic()
+        ti.yield_to_any_open()()
+        assert time.monotonic() - started < 0.05
+        started = time.monotonic()
+        assert await ti.defer_to_interactive_open_async(SID) == 0.0
+        assert time.monotonic() - started < 0.05
+    finally:
+        release()
+    assert not ti.interactive_open_recent(), "a stale hold's release opened a fresh window"
