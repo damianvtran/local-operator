@@ -10088,13 +10088,28 @@ def _slow_open_fields(
 
     Stages are raw milliseconds (the warning formats them with ``%.1f``);
     ``-1.0`` marks a stage that did not run on this open. ``preheader_ms`` is
-    route entry -> response start (gate waits, pool acquire, cold facade build,
-    read-attach grace), ``pool_queue_ms`` is the wait for a ``_snapshot_pool``
-    worker to start the wire build, ``attention_ms``/``history_ms`` are the
-    parallel snapshot reads, ``rest_ms`` is the snapshot total less the longer
-    of those two (capture, wire build, overhead), ``gen_snapshot_ms`` is
-    generator start -> snapshot frame built, and ``encode_ms`` is the SSE
-    encode (``_sse_data``).
+    route entry -> response start (pool acquire, cold facade build, and the
+    inline read-attach grace only on traced opens), ``pool_queue_ms`` is the
+    wait for a ``_snapshot_pool`` worker to start the wire build,
+    ``attention_ms``/``history_ms`` are the parallel snapshot reads,
+    ``rest_ms`` is the snapshot total less the longest parallel wait in the
+    same gather (``attention_ms``, ``history_ms`` and the read-attach gate's
+    completion offset: the real uncovered capture/wire-build time),
+    ``gen_snapshot_ms`` is generator start -> snapshot frame built, and
+    ``encode_ms`` is the SSE encode (``_sse_data``).
+
+    THE READ-ATTACH GRACE LIVES INSIDE THE SNAPSHOT, NOT THE PREHEADER. A
+    normal open's bounded read-attach wait runs as the bridge's gate task
+    (``_await_open_attach_gate``) and the snapshot gather joins it beside the
+    history/attention reads, so its wait is part of ``snap_total_ms`` and
+    counted in ``rest_ms``'s parallel maximum; ``attach_ms`` still spans from
+    the read-attach start mark to the gate's end, now split into
+    ``gate_delay_ms`` (delay before the wait actually began: lock section +
+    event-loop starvation) and ``gate_wait_ms`` (the bounded wait itself),
+    with ``attach_landed`` 1 when the wait ended because the attach task
+    completed, 0 when the grace expired and -1 when no gate wait ran (e.g. the
+    cold-built no-claim-mirror skip). Traced opens keep the inline wait, so
+    their gate wait sits in ``preheader_ms`` instead.
     """
     open_s = now - timing.route_at
     if open_s <= OPEN_SLOW_THRESHOLD_S:
@@ -10104,7 +10119,11 @@ def _slow_open_fields(
         return -1.0 if seconds is None else seconds * 1000.0
 
     snap_total_s = timing.snap_total_s
-    parallel_s = max(timing.attention_s or 0.0, timing.history_s or 0.0)
+    parallel_s = max(
+        timing.attention_s or 0.0,
+        timing.history_s or 0.0,
+        timing.gate_join_s or 0.0,
+    )
     rest_s = None if snap_total_s is None else max(0.0, snap_total_s - parallel_s)
     return {
         "session": session_id,
@@ -10138,6 +10157,11 @@ def _slow_open_fields(
             -1 if timing.history_select_retry is None else timing.history_select_retry
         ),
         "condensed_state": timing.condensed_state or "none",
+        "gate_delay_ms": ms(timing.gate_delay_s),
+        "gate_wait_ms": ms(timing.gate_wait_s),
+        "attach_landed": (
+            -1 if timing.attach_landed is None else (1 if timing.attach_landed else 0)
+        ),
     }
 
 
@@ -10162,7 +10186,7 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         "history_worker_ms=%.1f history_resume_ms=%.1f history_read_ms=%.1f "
         "history_size_ms=%.1f history_select_ms=%.1f history_assemble_ms=%.1f "
         "history_stream_ms=%.1f history_select_cpu_ms=%.1f history_select_retry=%d "
-        "condensed_state=%s",
+        "condensed_state=%s gate_delay_ms=%.1f gate_wait_ms=%.1f attach_landed=%d",
         stages["session"],
         stages["chars"],
         stages["open_ms"],
@@ -10192,6 +10216,9 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         stages["history_select_cpu_ms"],
         stages["history_select_retry"],
         stages["condensed_state"],
+        stages["gate_delay_ms"],
+        stages["gate_wait_ms"],
+        stages["attach_landed"],
     )
     return stages
 

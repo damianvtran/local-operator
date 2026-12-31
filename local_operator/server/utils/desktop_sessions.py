@@ -703,7 +703,15 @@ class OpenFrameTiming:
     wait), ``bridge_lock_s`` (waiting on the bridge's own lock in ``acquire``),
     ``facade_s`` (``_ensure_facade``), ``attach_s`` (the read-attach attempt
     from ``_start_read_attach`` through its grant wait) and ``subscribe_s``
-    (``bridge.subscribe`` in the route). The history split is ``fork_s``
+    (``bridge.subscribe`` in the route). ``gate_delay_s`` is the delay from the
+    read-attach start mark until the grace wait actually began (the lock
+    section plus however long the event loop took to run the gate),
+    ``gate_wait_s`` is the bounded ``asyncio.wait`` itself, ``attach_landed``
+    is True when that wait returned because the attach task completed and
+    False when the grace expired (None when no grace wait ran), and
+    ``gate_join_s`` is the snapshot gather's own offset to the gate's
+    completion (how much of ``snap_total_s`` the gate covered). The history
+    split is ``fork_s``
     (``_fork_metadata``), ``header_s`` (index header + companion stat),
     ``offload_queue_s`` (page-read submission -> worker start),
     ``history_worker_s`` (worker execution) and ``history_resume_s`` (worker
@@ -725,6 +733,10 @@ class OpenFrameTiming:
         "facade_s",
         "facade_cold_open",
         "attach_s",
+        "gate_delay_s",
+        "gate_wait_s",
+        "attach_landed",
+        "gate_join_s",
         "subscribe_s",
         "fork_s",
         "header_s",
@@ -759,6 +771,15 @@ class OpenFrameTiming:
         #: ``[open-slow]`` field: internal decision input only.
         self.facade_cold_open: bool = False
         self.attach_s: float | None = None
+        #: The read-attach grace split into the delay before the wait ran and
+        #: the bounded wait itself, whether the wait ended because the attach
+        #: task completed (True) or the grace expired (False), and how far
+        #: into the snapshot gather the gate finished (seconds since the
+        #: snapshot start; feeds ``rest_ms``). ``None`` = the wait never ran.
+        self.gate_delay_s: float | None = None
+        self.gate_wait_s: float | None = None
+        self.attach_landed: bool | None = None
+        self.gate_join_s: float | None = None
         self.subscribe_s: float | None = None
         self.fork_s: float | None = None
         self.header_s: float | None = None
@@ -3833,11 +3854,22 @@ class DesktopSessionBridge:
                         else:
                             if phases is not None:
                                 phases["selected_grace_ms"] = grace * 1000
-                            wait_at = time.monotonic() if phases is not None else 0.0
+                            wait_at = (
+                                time.monotonic()
+                                if phases is not None or open_timing is not None
+                                else 0.0
+                            )
                             done, _ = await asyncio.wait({task}, timeout=grace)
+                            wait_end = time.monotonic()
                             if phases is not None:
-                                phases["grace_elapsed_ms"] = (time.monotonic() - wait_at) * 1000
+                                phases["grace_elapsed_ms"] = (wait_end - wait_at) * 1000
                             attach_landed = bool(done)
+                            if open_timing is not None:
+                                # Inline wait (traced opens): same delay/wait/
+                                # landed split the deferred gate records.
+                                open_timing.gate_delay_s = wait_at - timing_attach_at
+                                open_timing.gate_wait_s = wait_end - wait_at
+                                open_timing.attach_landed = attach_landed
                             if not done:
                                 self.read_attach_outran.add(task)
                     if open_timing is not None and not deferred_grace:
@@ -3974,10 +4006,16 @@ class DesktopSessionBridge:
         join it inside the parallel-read gather, so the durable reads proceed
         DURING the grace instead of after it while the frame still waits for the
         same bound and stays live when the attach lands inside it. ``attach_s``
-        is stamped when the wait ends, so ``attach_ms`` reports the real wait.
+        is stamped when the wait ends, so ``attach_ms`` reports the real wait;
+        its split -- ``gate_delay_s`` (wait's late start), ``gate_wait_s`` (the
+        bounded wait) and ``attach_landed`` (task completed vs grace expired) --
+        is stamped beside it so a starved loop is not read as grace spent.
         """
+        wait_at = time.monotonic()
+        landed = False
         try:
             done, _ = await asyncio.wait({task}, timeout=grace)
+            landed = bool(done)
             if not done:
                 self.read_attach_outran.add(task)
         except asyncio.CancelledError:
@@ -3985,7 +4023,15 @@ class DesktopSessionBridge:
             # cancelled the attach attempt and cleared the outran ledger.
             pass
         finally:
-            open_timing.attach_s = time.monotonic() - timing_attach_at
+            wait_end = time.monotonic()
+            # The grace split: the delay between the read-attach start mark and
+            # the wait actually beginning (loop starvation / lock section) is
+            # NOT grace spent, and whether the wait ended on the task or the
+            # timeout is what tells a landed attach from an expired grace.
+            open_timing.gate_delay_s = wait_at - timing_attach_at
+            open_timing.gate_wait_s = wait_end - wait_at
+            open_timing.attach_landed = landed
+            open_timing.attach_s = wait_end - timing_attach_at
 
     def _local_owner_claim_possible(self) -> bool:
         """Whether a local runtime could hold this session's claim mirror.
@@ -7254,7 +7300,12 @@ class DesktopSessionBridge:
                 # Shielded: a cancelled snapshot (client gone) must not cancel
                 # the bridge's gate, whose settle bookkeeping runs regardless.
                 await asyncio.shield(gate)
-            return (time.monotonic() - started) * 1000
+            elapsed_ms = (time.monotonic() - started) * 1000
+            if open_timing is not None:
+                # How far into THIS snapshot the gate finished: the rest split
+                # subtracts it so the gate wait is not reported as build time.
+                open_timing.gate_join_s = elapsed_ms / 1000.0
+            return elapsed_ms
 
         with open_io.use_worker(self._open_worker):
             _, attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(

@@ -19,6 +19,7 @@ from typing import Any
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from local_operator.paths import log_dir
+from local_operator.server.early_paint_hold import client_stream_id
 from local_operator.tunnels.request_log import RequestLog
 
 LOG_NAME = "desktop-interactions.log"
@@ -131,9 +132,15 @@ class InteractionTiming:
             ):
                 await self.app(scope, receive, send)
                 return
+            # The renderer receipt's streamId, already sent as the first-paint
+            # header: the join key between this durable row and the
+            # [snapshot-receipt] line (absent when the client sent none/invalid).
+            stream_id = client_stream_id(scope)
         elif scope["method"] != "POST":
             await self.app(scope, receive, send)
             return
+        else:
+            stream_id = None
         start = time.monotonic()
         done = False
 
@@ -146,6 +153,8 @@ class InteractionTiming:
             op = _ROUTES.get((scope["method"], route)) or scope.get(_PICK)
             fields = scope.pop(_FIELDS, None)
             if op and status not in (401, 403):
+                if op == "switch" and stream_id is not None:
+                    fields = {**(fields or {}), "stream_id": stream_id}
                 self._record(op, status, start, fields)
 
         if events:

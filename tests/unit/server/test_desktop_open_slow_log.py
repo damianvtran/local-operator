@@ -70,7 +70,11 @@ _STAGE_FIELDS = {
     "history_stream_ms",
     "history_select_cpu_ms",
     "history_select_retry",
+    "gate_delay_ms",
+    "gate_wait_ms",
+    "attach_landed",
 }
+_GATE_FIELDS = {"gate_delay_ms", "gate_wait_ms", "attach_landed"}
 _PREHEADER_SUBSTAGES = {
     "locate_ms",
     "bridge_lock_ms",
@@ -161,8 +165,15 @@ async def test_a_slow_open_logs_one_line_with_every_stage(
     assert fields["chars"] == len(chunk)
     assert fields["open_ms"] > routes.OPEN_SLOW_THRESHOLD_S * 1000.0
     assert fields["snap_total_ms"] > routes.OPEN_SLOW_THRESHOLD_S * 1000.0
-    for name in _STAGE_FIELDS - {"chars", "open_ms", "snap_total_ms"} - _HISTORY_SUBSTAGES:
+    for name in (
+        _STAGE_FIELDS - {"chars", "open_ms", "snap_total_ms"} - _HISTORY_SUBSTAGES - _GATE_FIELDS
+    ):
         assert fields[name] >= 0.0, (name, fields[name])
+    # The read-attach gate either ran (delay/wait/landed recorded) or was
+    # skipped (the -1 sentinel), never a negative timing.
+    for name in _GATE_FIELDS:
+        assert fields[name] == -1.0 or fields[name] >= 0.0, (name, fields[name])
+    assert fields["attach_landed"] in (-1.0, 0.0, 1.0)
     # A non-condensed first open never runs the condensed-page history split:
     # unrun stages print the -1.0 sentinel.
     for name in _HISTORY_SUBSTAGES:
@@ -207,6 +218,10 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.bridge_lock_s = 0.001
     timing.facade_s = 0.004
     timing.attach_s = 0.002
+    timing.gate_delay_s = 0.0004
+    timing.gate_wait_s = 0.0016
+    timing.attach_landed = True
+    timing.gate_join_s = 0.001
     timing.subscribe_s = 0.001
     timing.fork_s = 0.0005
     timing.header_s = 0.0015
@@ -240,6 +255,7 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "history_select_ms=1.2 history_assemble_ms=0.6 history_stream_ms=0.0 "
         "history_select_cpu_ms=0.9 history_select_retry=1 condensed_state=indexed"
     ) in message
+    assert "gate_delay_ms=0.4 gate_wait_ms=1.6 attach_landed=1" in message
     # Existing fields stay at the original front of the line: byte-compatible.
     fields = [key for key, _value in _NUMERIC_FIELD.findall(message)]
     assert fields[:9] == [
@@ -272,7 +288,45 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "history_stream_ms",
         "history_select_cpu_ms",
         "history_select_retry",
+        "gate_delay_ms",
+        "gate_wait_ms",
+        "attach_landed",
     ]
+
+
+def test_rest_ms_subtracts_the_gate_join_and_gate_fields_default_to_sentinels(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    timing = OpenFrameTiming(route_at=100.0)
+    timing.snap_total_s = 0.200
+    timing.attention_s = 0.053
+    timing.history_s = 0.043
+    timing.gate_join_s = 0.164
+    timing.gate_delay_s = 0.5428
+    timing.gate_wait_s = 0.150
+    timing.attach_landed = False
+    with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+        stages = routes._log_slow_open("sess-2", timing, now=100.4)
+    assert stages is not None
+    # 200 ms snapshot - 164 ms gate join = 36 ms uncovered build/capture time.
+    assert stages["rest_ms"] == pytest.approx(36.0)
+    assert stages["gate_delay_ms"] == pytest.approx(542.8)
+    assert stages["gate_wait_ms"] == pytest.approx(150.0)
+    assert stages["attach_landed"] == 0
+    message = _open_slow_lines(caplog)[0].getMessage()
+    assert "rest_ms=36.0 snap_total_ms=200.0" in message
+    assert "gate_delay_ms=542.8 gate_wait_ms=150.0 attach_landed=0" in message
+
+    # A skip/open without a gate wait prints the unrun sentinels, and rest is
+    # the whole snapshot when nothing else ran in parallel.
+    skipped = OpenFrameTiming(route_at=100.0)
+    skipped.snap_total_s = 0.200
+    stages = routes._slow_open_fields("sess-2", skipped, now=100.4)
+    assert stages is not None
+    assert stages["gate_delay_ms"] == -1.0
+    assert stages["gate_wait_ms"] == -1.0
+    assert stages["attach_landed"] == -1
+    assert stages["rest_ms"] == pytest.approx(200.0)
 
 
 @pytest.mark.asyncio
