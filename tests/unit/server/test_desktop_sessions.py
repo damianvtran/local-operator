@@ -7729,13 +7729,19 @@ async def test_the_list_route_names_what_it_could_not_read(draft_api, monkeypatc
     client, root = draft_api
     _store(root, "aaaaaaaaaaaa", "bbbbbbbbbbbb")
 
-    def explode(_directory):
+    # Catalogue degradation catches any exception. Verify that our injected
+    # I/O failure ran, since a signature error produces the same degraded row.
+    attempts: list[tuple[Path, bool]] = []
+
+    def explode(directory: Path, *, for_display: bool) -> Any:
+        attempts.append((directory, for_display))
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(registry, "scan", explode)
 
     answer = await client.get("/v1/desktop/sessions?limit=500")
 
+    assert (root, True) in attempts
     assert answer.status_code == 200, answer.text
     result = answer.json()["result"]
     assert result["degraded"] == ["liveness"]

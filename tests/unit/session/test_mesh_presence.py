@@ -163,7 +163,12 @@ def test_non_live_pending_is_not_a_claim(state: str) -> None:
 
 def test_wedged_catalogue_drops_phantom_gate(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
     claimed = record(pending="approval", waiting_on=2)
-    monkeypatch.setattr(registry, "scan", lambda *_: [(claimed, "wedged")])
+
+    def display_scan(directory: Path, *, for_display: bool) -> list[tuple[SessionRecord, str]]:
+        assert directory == tmp_path and for_display is True
+        return [(claimed, "wedged")]
+
+    monkeypatch.setattr(registry, "scan", display_scan)
     row = decorate_rows(tmp_path, [SessionRow(SID, 0, "test")])[0]
     assert row.pending is None
     assert CatalogEntry(row).status_code == "wedged"

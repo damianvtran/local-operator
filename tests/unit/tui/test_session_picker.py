@@ -424,7 +424,14 @@ def test_a_draining_record_reaches_the_catalogue_row_and_its_words(
         busy=True,
         leaving=LEAVING_ON_SIGNAL,
     )
-    monkeypatch.setattr(registry, "scan", lambda _directory: [(record, "live")])
+
+    current: SessionRecord | _OldShapedRecord = record
+
+    def display_scan(directory: Path, *, for_display: bool) -> list[tuple[object, str]]:
+        assert directory == tmp_path and for_display is True
+        return [(current, "live")]
+
+    monkeypatch.setattr(registry, "scan", display_scan)
     monkeypatch.setattr(
         "local_operator.wakes.store.read_index", lambda _directory: {}, raising=False
     )
@@ -438,14 +445,13 @@ def test_a_draining_record_reaches_the_catalogue_row_and_its_words(
     assert entry.status_code == "busy", entry.status_code
 
     # An ordinary busy record is untouched by any of this.
-    ordinary = replace(record, leaving="")
-    monkeypatch.setattr(registry, "scan", lambda _directory: [(ordinary, "live")])
+    current = replace(record, leaving="")
     plain = CatalogEntry(decorate_rows(tmp_path, [_row("drain0000001", "uxtuidrain")])[0])
     assert plain.status == "Working", plain.status
 
     # And a record from an OLDER runtime (no such field) lists cleanly: this runs
     # on the poll loop behind `/resume` on a host mid-upgrade.
-    monkeypatch.setattr(registry, "scan", lambda _directory: [(_OldShapedRecord(), "live")])
+    current = _OldShapedRecord()
     old = CatalogEntry(decorate_rows(tmp_path, [_row("drain0000001", "uxtuidrain")])[0])
     assert old.row.leaving == "", old.row.leaving
 

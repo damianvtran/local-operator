@@ -85,7 +85,11 @@ def _live(monkeypatch: pytest.MonkeyPatch, count: int) -> list[str]:
         )
         for index in range(count)
     ]
-    monkeypatch.setattr(registry, "scan", lambda root=None: [(r, "live") for r in records])
+    # The relay scans directly for live rows, then the catalogue uses the
+    # display scan to decorate stored rows. Both read this same population.
+    monkeypatch.setattr(
+        registry, "scan", lambda root=None, *, for_display=False: [(r, "live") for r in records]
+    )
     return [record.session_id for record in records]
 
 
