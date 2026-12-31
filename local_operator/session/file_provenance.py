@@ -326,6 +326,32 @@ def _payload_candidates(payload: Mapping[str, Any]) -> Iterable[Candidate]:
         yield from argument_candidates(str(details.get("tool", "")), details["file_arguments"])
 
 
+_MAX_PENDING_ENTRIES = 512
+
+
+def _bound_dict(mapping: dict[Any, Any], limit: int = _MAX_PENDING_ENTRIES) -> None:
+    """Evict oldest insertion-ordered keys so aborted turns cannot leak memory."""
+    while len(mapping) > limit:
+        mapping.pop(next(iter(mapping)), None)
+
+
+def _stat_token(path: Path) -> tuple[int, int, int, int, int, int, int] | None:
+    """Compact lstat fingerprint for origin-cache validation, or ``None`` if absent."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+        st.st_mode,
+        st.st_nlink,
+    )
+
+
 class OwnerProvenance:
     """One owning Session's short-lived handles, not a consumer authority map.
 
@@ -342,46 +368,115 @@ class OwnerProvenance:
         self.call_sources: dict[str, str] = {}
         self.call_references: dict[str, set[tuple[str, str]]] = {}
         self.native_calls: dict[str, tuple[Any, CaptureTicket]] = {}
+        # Stat-validated cache of ``FrozenOrigin`` for consecutive non-empty
+        # captures on this owner. ``prepare_batch()`` and ``lookup_proof()``
+        # never consult this cache — they always verify authoritatively on disk.
+        self._origin_cache: tuple[tuple[Any, ...], FrozenOrigin] | None = None
+
+    def _origin_stat_key(self) -> tuple[Any, ...] | None:
+        import stat as stat_mod
+
+        from local_operator.network.identity import identity_path
+        from local_operator.session.creation import CREATED_AT_NAME
+
+        directory = self.transcript.directory
+        meta_stat = _stat_token(directory / DIRECTORY / "meta.json")
+        sentinel_stat = _stat_token(directory / SENTINEL)
+        identity_stat = _stat_token(identity_path(self.config_root))
+        # Refuse caching if no real identity file exists on disk (e.g. mocked
+        # identity loaders) or if any tracked path is a symlink.
+        if identity_stat is None:
+            return None
+        created_stat = _stat_token(directory / CREATED_AT_NAME)
+        store_dir_stat = _stat_token(directory / DIRECTORY)
+        dir_stat = _stat_token(directory)
+        config_stat = _stat_token(self.config_root)
+        for token in (
+            meta_stat,
+            sentinel_stat,
+            identity_stat,
+            created_stat,
+            store_dir_stat,
+            dir_stat,
+            config_stat,
+        ):
+            if token is not None and stat_mod.S_ISLNK(token[5]):
+                return None
+        receipt = self.transcript._latest_custom_entries.get(RECEIPT)
+        receipt_id = receipt.id if receipt is not None else None
+        return (
+            meta_stat,
+            sentinel_stat,
+            identity_stat,
+            created_stat,
+            store_dir_stat,
+            dir_stat,
+            config_stat,
+            receipt_id,
+        )
+
+    def _origin(self) -> FrozenOrigin:
+        key = self._origin_stat_key()
+        cached = self._origin_cache
+        if key is not None and cached is not None and cached[0] == key:
+            return cached[1]
+        origin = _capture_origin(self.transcript, self.config_root)
+        if key is not None:
+            self._origin_cache = (key, origin)
+        return origin
 
     def capture(
         self, source: str, candidates: Iterable[Candidate], *, cwd: Path | None = None
     ) -> CaptureTicket:
-        files, unknown, seen = [], [], set()
-        try:
-            context = _capture_origin(self.transcript, self.config_root)
-        except Exception:
-            logger.debug("file provenance owner context unavailable", exc_info=True)
-            return CaptureTicket(
-                _SEAL, source=source, files=(), unknown=("file_provenance_owner_context_unknown",)
-            )
+        deduped: list[Candidate] = []
+        seen: set[tuple[str, str]] = set()
         try:
             for candidate in candidates:
                 key = (candidate.reference, candidate.locator)
                 if key in seen:
                     continue
                 seen.add(key)
-                try:
-                    files.append(
-                        _capture_file(
-                            candidate,
-                            cwd=cwd or self.cwd,
-                            home=self.home,
-                            config_root=self.config_root,
-                        )
-                    )
-                except Exception as failure:
-                    # No ordinary prompt/tool/transcript failure may be caused by
-                    # provenance. Crucially this outcome is never restatted later.
-                    code = getattr(failure, "code", str(failure))
-                    unknown.append(
-                        code if re.fullmatch(r"[a-z_]+", code) else "file_provenance_unproven"
-                    )
+                deduped.append(candidate)
         except Exception:
             # A failing pure parser/producer is UNKNOWN, not a failed prompt and
             # not permission to keep a partially enumerated positive capture.
             logger.debug("file provenance candidate capture unavailable", exc_info=True)
-            files.clear()
-            unknown.append("file_provenance_capture_unavailable")
+            return CaptureTicket(
+                _SEAL,
+                source=source,
+                files=(),
+                unknown=("file_provenance_capture_unavailable",),
+            )
+        # Fast path: 0 literal file candidates -> skip origin checks, O_NOFOLLOW
+        # walks, identity loads and disk reads altogether (prepare_batch already
+        # no-ops on empty ticket.files).
+        if not deduped:
+            return CaptureTicket(_SEAL, source=source, files=(), unknown=())
+        try:
+            context = self._origin()
+        except Exception:
+            logger.debug("file provenance owner context unavailable", exc_info=True)
+            return CaptureTicket(
+                _SEAL, source=source, files=(), unknown=("file_provenance_owner_context_unknown",)
+            )
+        files, unknown = [], []
+        for candidate in deduped:
+            try:
+                files.append(
+                    _capture_file(
+                        candidate,
+                        cwd=cwd or self.cwd,
+                        home=self.home,
+                        config_root=self.config_root,
+                    )
+                )
+            except Exception as failure:
+                # No ordinary prompt/tool/transcript failure may be caused by
+                # provenance. Crucially this outcome is never restatted later.
+                code = getattr(failure, "code", str(failure))
+                unknown.append(
+                    code if re.fullmatch(r"[a-z_]+", code) else "file_provenance_unproven"
+                )
         return CaptureTicket(
             _SEAL, source=source, files=tuple(files), unknown=tuple(unknown), context=context
         )
@@ -389,6 +484,7 @@ class OwnerProvenance:
     def admit(self, text: str, command_id: str) -> CaptureTicket:
         if command_id not in self.admissions:
             self.admissions[command_id] = self.capture("user", text_candidates(text))
+            _bound_dict(self.admissions)
         return self.admissions[command_id]
 
     def continuation(self, command_id: str) -> CaptureTicket | None:
@@ -397,18 +493,32 @@ class OwnerProvenance:
     def bind(self, message_id: str, ticket: Any) -> None:
         if isinstance(ticket, CaptureTicket) and ticket._seal is _SEAL:
             self.messages.setdefault(message_id, []).append(ticket)
+            _bound_dict(self.messages)
 
-    def capture_message(self, message: Any) -> None:
-        from local_operator.session.transcript import encode_message_payload
-
-        payload = encode_message_payload(message)
-        self.bind(message.id, self.capture("assistant", _payload_candidates(payload)))
+    def record_call_metadata(self, message: Any) -> None:
         for call in message.tool_calls:
             self.call_sources[call.id] = message.id
             self.call_references[call.id] = {
                 (hashlib.sha256(c.reference.encode()).hexdigest(), c.locator)
                 for c in argument_candidates(call.name, call.arguments)
             }
+        _bound_dict(self.call_sources)
+        _bound_dict(self.call_references)
+
+    def capture_message(self, message: Any) -> None:
+        from local_operator.session.transcript import encode_message_payload
+
+        payload = encode_message_payload(message)
+        self.bind(message.id, self.capture("assistant", _payload_candidates(payload)))
+        self.record_call_metadata(message)
+
+    def record_native_call(self, call_id: str, call_event: Any, ticket: CaptureTicket) -> None:
+        self.native_calls[call_id] = (call_event, ticket)
+        _bound_dict(self.native_calls)
+
+    def record_call_completion(self, call_id: str, facts: Any, ticket: CaptureTicket) -> None:
+        self.calls[call_id] = (facts, ticket)
+        _bound_dict(self.calls)
 
     def take(self, messages: Iterable[Any]) -> dict[str, list[CaptureTicket]]:
         bindings = {}
@@ -423,12 +533,34 @@ class OwnerProvenance:
                 self.calls.pop(call_id, None)
         return bindings
 
+    def finish_turn(self, *, keep_message_ids: Iterable[str] = ()) -> None:
+        """Drop per-turn call/message bindings left behind by aborted turns.
 
-def _private_read(path: Path) -> dict[str, Any]:
-    from local_operator.network.store import _read_private_json_durable
+        Preserves ``admissions`` (queued/spooled future prompts) and any
+        message IDs explicitly still queued for delivery (e.g. steering queue).
+        """
+        self.calls.clear()
+        self.native_calls.clear()
+        self.call_sources.clear()
+        self.call_references.clear()
+        keep = set(keep_message_ids)
+        if not keep:
+            self.messages.clear()
+        elif self.messages:
+            for msg_id in list(self.messages):
+                if msg_id not in keep:
+                    self.messages.pop(msg_id, None)
+
+
+def _private_read(path: Path, *, durable: bool = False) -> dict[str, Any]:
+    from local_operator.network.store import (
+        _read_private_json_durable,
+        _read_private_json_verified,
+    )
 
     _directory_identity(path.parent)
-    value = _read_private_json_durable(path, max_bytes=512 * 1024)
+    reader = _read_private_json_durable if durable else _read_private_json_verified
+    value = reader(path, max_bytes=512 * 1024)
     if not isinstance(value, dict):
         raise ValueError("file_provenance_metadata_invalid")
     return value
@@ -534,15 +666,15 @@ def _matches_origin(context: Any, meta: Mapping[str, Any]) -> bool:
     )
 
 
-def _meta(directory: Path, config_root: Path) -> dict[str, Any]:
+def _meta(directory: Path, config_root: Path, *, durable: bool = False) -> dict[str, Any]:
     from local_operator.network.identity import load
     from local_operator.session.creation import session_created_at
 
     owner = load(config_root)
     if owner is None:
         raise ValueError("file_provenance_owner_unknown")
-    meta = _private_read(directory / DIRECTORY / "meta.json")
-    marker = _private_read(directory / SENTINEL)
+    meta = _private_read(directory / DIRECTORY / "meta.json", durable=durable)
+    marker = _private_read(directory / SENTINEL, durable=durable)
     if (
         type(meta.get("schema")) is not int
         or meta["schema"] != 1
@@ -581,7 +713,7 @@ def _initialize(transcript: Any, config_root: Path) -> dict[str, Any]:
             raise ValueError("file_provenance_writer_unknown")
         transcript._writer_lock_held = True
     if (directory / DIRECTORY).exists() or (directory / SENTINEL).exists():
-        return _meta(directory, config_root)
+        return _meta(directory, config_root, durable=True)
     previous = transcript._latest_custom_entries.get(RECEIPT)
     if (
         previous is not None
@@ -612,7 +744,7 @@ def _initialize(transcript: Any, config_root: Path) -> dict[str, Any]:
     # or sentinel left by a previous attempt, and never recover from transcript.
     _private_write(directory / SENTINEL, {"schema": 1, "incarnation": meta["incarnation"]})
     _private_write(directory / DIRECTORY / "meta.json", meta)
-    return _meta(directory, config_root)
+    return _meta(directory, config_root, durable=True)
 
 
 def prepare_batch(
@@ -760,7 +892,7 @@ def finish_batch(
             offset += len(raw)
         for proof in pending:
             path = transcript.directory / DIRECTORY / (proof["id"] + ".json")
-            if _private_read(path) != proof:
+            if _private_read(path, durable=True) != proof:
                 continue
             committed = {
                 **proof,

@@ -1241,12 +1241,24 @@ def _cursor_candidates(row_id: str) -> Iterator[str]:
 
 
 _PRUNE_LINE_NEEDLE = b'"type":"prune"'
-#: Share the canonical page reader's source identity so a verified history
-#: read never applies the prune map of a different file state.
+#: Incremental prune-map cache keyed by ``(path, verify)``.
+#: Each entry records the file's ``source_stamp`` ``(dev, ino, size, mtime_ns,
+#: ctime_ns)``, the verified complete-line byte offset already scanned, and the
+#: accumulated prune map up to that offset. Same-inode appends scan only the new
+#: byte span ``[prev_offset, new_size)`` after verifying ``byte[prev_offset - 1]
+#: == b"\n"``; inode replacement, truncation, same-size rewrite, or boundary
+#: mismatch cleanly reset to a full BOF scan.
 _PRUNE_CACHE_MAX = 8
-_PRUNE_CACHE: OrderedDict[
-    tuple[Path, tuple[int, int, int, int, int], bool], dict[str, _JournalPrune]
-] = OrderedDict()
+
+
+@dataclass(frozen=True)
+class _PruneCacheEntry:
+    source: tuple[int, int, int, int, int]
+    offset: int
+    prunes: dict[str, _JournalPrune]
+
+
+_PRUNE_CACHE: OrderedDict[tuple[Path, bool], _PruneCacheEntry] = OrderedDict()
 _PRUNE_CACHE_LOCK = threading.Lock()
 
 
@@ -1310,38 +1322,120 @@ def _remember_journal_prune(
         prunes[key] = _merge_prune_value(prunes.get(key), value)
 
 
+def _store_prune_cache_entry(
+    cache_key: tuple[Path, bool],
+    entry: _PruneCacheEntry,
+    *,
+    only_if_advances: bool = False,
+) -> None:
+    """Persist ``entry`` in ``_PRUNE_CACHE``, maintaining bounded LRU eviction."""
+    with _PRUNE_CACHE_LOCK:
+        existing = _PRUNE_CACHE.get(cache_key)
+        if (
+            only_if_advances
+            and existing is not None
+            and existing.source[:2] == entry.source[:2]
+            and existing.offset >= entry.offset
+        ):
+            _PRUNE_CACHE.move_to_end(cache_key)
+            return
+        _PRUNE_CACHE[cache_key] = entry
+        _PRUNE_CACHE.move_to_end(cache_key)
+        while len(_PRUNE_CACHE) > _PRUNE_CACHE_MAX:
+            _PRUNE_CACHE.popitem(last=False)
+
+
 def _read_journal_prunes(
     path: Path, source: tuple[int, int, int, int, int], *, verify: bool = True
 ) -> Mapping[str, _JournalPrune]:
     # The verified scan also accepts older whitespace layouts and reads full
     # replacements. Never bless the legacy scan's text-only map as that proof.
-    key = (path, source, verify)
+    cache_key = (path, verify)
     with _PRUNE_CACHE_LOCK:
-        cached = _PRUNE_CACHE.get(key)
-        if cached is not None:
-            _PRUNE_CACHE.move_to_end(key)
-            return cached
+        prev = _PRUNE_CACHE.get(cache_key)
+        if prev is not None and prev.source == source and prev.offset == source[2]:
+            _PRUNE_CACHE.move_to_end(cache_key)
+            return prev.prunes
+
     prunes: dict[str, _JournalPrune] = {}
+    complete_prunes: dict[str, _JournalPrune] = prunes
+    start_offset = 0
+    complete_offset = 0
     with path.open("rb") as handle:
         observed = source_stamp(os.fstat(handle.fileno()))
-        for raw in handle:
-            if not (might_be_prune(raw) if verify else _PRUNE_LINE_NEEDLE in raw):
-                continue
-            entry = TranscriptEntry.from_json(
-                raw.decode("utf-8", errors="replace"), warn_malformed=not verify
-            )
-            if entry is not None and entry.type == ENTRY_PRUNE:
-                _remember_journal_prune(prunes, entry, verify=verify)
-        stable = observed == source == source_stamp(os.fstat(handle.fileno()))
+        target_size = observed[2]
+        # Incremental scan only on same (st_dev, st_ino) append past a verified
+        # newline boundary; same-size mtime/ctime rewrites, truncations, and
+        # inode rotations fall back cleanly to a full BOF scan.
+        if (
+            prev is not None
+            and prev.source[:2] == observed[:2]
+            and 0 < prev.offset < target_size
+            and prev.source[2] != target_size
+        ):
+            handle.seek(prev.offset - 1)
+            if handle.read(1) == b"\n":
+                start_offset = prev.offset
+                complete_offset = prev.offset
+                prunes = dict(prev.prunes)
+                complete_prunes = prunes
+            else:
+                handle.seek(0)
+        pos = start_offset
+        while pos < target_size:
+            raw = handle.readline()
+            if not raw:
+                break
+            next_pos = pos + len(raw)
+            if next_pos > target_size:
+                # File grew past ``observed`` mid-read; stop at the verified
+                # complete-line prefix rather than consuming an observed tail.
+                break
+            pos = next_pos
+            is_complete = raw.endswith(b"\n")
+            if not is_complete and complete_prunes is prunes:
+                # Snapshot the map before applying any non-newline-terminated
+                # trailing line so ``complete_offset`` stays paired with exact
+                # complete-line redactions.
+                complete_prunes = dict(prunes)
+            if might_be_prune(raw) if verify else _PRUNE_LINE_NEEDLE in raw:
+                entry = TranscriptEntry.from_json(
+                    raw.decode("utf-8", errors="replace"), warn_malformed=not verify
+                )
+                if entry is not None and entry.type == ENTRY_PRUNE:
+                    _remember_journal_prune(prunes, entry, verify=verify)
+            if is_complete:
+                complete_offset = pos
+                complete_prunes = prunes
+        after = source_stamp(os.fstat(handle.fileno()))
+        stable = observed == source == after
+
     if not stable:
+        # Even if the journal appended further during the scan, retain the
+        # verified complete-line prefix for this inode so the next read scans
+        # only the newly appended delta instead of re-scanning from byte 0.
+        if after[:2] == observed[:2] and after[2] >= complete_offset and complete_offset > 0:
+            _store_prune_cache_entry(
+                cache_key,
+                _PruneCacheEntry(
+                    source=observed,
+                    offset=complete_offset,
+                    prunes=complete_prunes,
+                ),
+                only_if_advances=True,
+            )
         if verify:
             raise OSError("journal changed while reading prunes")
-        return prunes  # Don't cache a raced map.
-    with _PRUNE_CACHE_LOCK:
-        _PRUNE_CACHE[key] = prunes
-        _PRUNE_CACHE.move_to_end(key)
-        while len(_PRUNE_CACHE) > _PRUNE_CACHE_MAX:
-            _PRUNE_CACHE.popitem(last=False)
+        return prunes  # Don't cache the raced tail beyond complete_offset.
+
+    _store_prune_cache_entry(
+        cache_key,
+        _PruneCacheEntry(
+            source=source,
+            offset=complete_offset,
+            prunes=complete_prunes,
+        ),
+    )
     return prunes
 
 

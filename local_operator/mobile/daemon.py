@@ -2939,6 +2939,123 @@ def _session_skill_roots(daemon: "MobileDaemon", session_id: str) -> list[Path]:
     return default_skill_roots(_skill_cwd(daemon, session_id))
 
 
+_SKILLS_CACHE_MAX = 16
+_SKILLS_CACHE_TTL_S = 15.0
+
+
+@dataclass
+class _SkillsCacheEntry:
+    expires_at: float
+    watched_dirs: tuple[tuple[str, tuple[int, int, int] | None], ...]
+    watched_files: tuple[tuple[str, tuple[int, int, int] | None], ...]
+    skills: dict[str, Skill]
+    encoded_by_bounds: dict[tuple[int, int], tuple[bytes, str]] = dataclass_field(
+        default_factory=dict
+    )
+
+
+_SKILLS_CACHE: collections.OrderedDict[tuple[Any, ...], _SkillsCacheEntry] = (
+    collections.OrderedDict()
+)
+_SKILLS_CACHE_LOCK = threading.Lock()
+
+
+def _clear_skills_cache() -> None:
+    """Drop all cached discovered skill catalogues (tests / invalidation)."""
+    with _SKILLS_CACHE_LOCK:
+        _SKILLS_CACHE.clear()
+
+
+def _skills_path_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _skills_entry_fresh(entry: _SkillsCacheEntry, now: float) -> bool:
+    if entry.expires_at <= now:
+        return False
+    for dir_str, expected in entry.watched_dirs:
+        if _skills_path_sig(Path(dir_str)) != expected:
+            return False
+    for file_str, expected in entry.watched_files:
+        if _skills_path_sig(Path(file_str)) != expected:
+            return False
+    return True
+
+
+def _collect_skills_watch_set(roots: list[Path], skills: list[Any]) -> tuple[
+    tuple[tuple[str, tuple[int, int, int] | None], ...],
+    tuple[tuple[str, tuple[int, int, int] | None], ...],
+]:
+    """Snapshot root/group directories and discovered ``SKILL.md`` stats."""
+    dir_paths: dict[str, None] = {}
+    for root in roots:
+        expanded = Path(root).expanduser()
+        dir_paths[str(expanded)] = None
+        try:
+            with os.scandir(expanded) as it:
+                for child in it:
+                    if child.name.startswith("."):
+                        continue
+                    try:
+                        if child.is_dir():
+                            dir_paths[child.path] = None
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    file_paths: dict[str, None] = {}
+    for skill in skills:
+        fpath = getattr(skill, "file_path", None)
+        if fpath is not None:
+            file_paths[str(fpath)] = None
+        bdir = getattr(skill, "base_dir", None)
+        if bdir is not None:
+            dir_paths[str(bdir)] = None
+            parent = Path(bdir).parent
+            dir_paths[str(parent)] = None
+    watched_dirs = tuple((p, _skills_path_sig(Path(p))) for p in sorted(dir_paths))
+    watched_files = tuple((p, _skills_path_sig(Path(p))) for p in sorted(file_paths))
+    return watched_dirs, watched_files
+
+
+def _cached_session_skills_entry(daemon: "MobileDaemon", session_id: str) -> _SkillsCacheEntry:
+    """Return a fresh cached skill discovery entry for ``session_id``."""
+    from local_operator.paths import config_dir
+    from local_operator.skills.discovery import discover_skills
+
+    cfg_dir = config_dir()
+    roots = _session_skill_roots(daemon, session_id)
+    roots_key = tuple(str(Path(r).expanduser()) for r in roots)
+    cache_key = (roots_key, str(cfg_dir), discover_skills)
+    now = time.monotonic()
+    with _SKILLS_CACHE_LOCK:
+        cached = _SKILLS_CACHE.get(cache_key)
+    if cached is not None and _skills_entry_fresh(cached, now):
+        with _SKILLS_CACHE_LOCK:
+            if _SKILLS_CACHE.get(cache_key) is cached:
+                _SKILLS_CACHE.move_to_end(cache_key)
+        return cached
+
+    discovered, _warnings = discover_skills(roots, config_dir=cfg_dir)
+    watched_dirs, watched_files = _collect_skills_watch_set(roots, discovered)
+    entry = _SkillsCacheEntry(
+        expires_at=time.monotonic() + _SKILLS_CACHE_TTL_S,
+        watched_dirs=watched_dirs,
+        watched_files=watched_files,
+        skills={skill.name: skill for skill in discovered},
+    )
+    with _SKILLS_CACHE_LOCK:
+        _SKILLS_CACHE[cache_key] = entry
+        _SKILLS_CACHE.move_to_end(cache_key)
+        while len(_SKILLS_CACHE) > _SKILLS_CACHE_MAX:
+            _SKILLS_CACHE.popitem(last=False)
+    return entry
+
+
 def _session_skills(daemon: "MobileDaemon", session_id: str) -> dict[str, Skill]:
     """Discovered skills by name for this session, shadows already resolved.
 
@@ -2946,13 +3063,19 @@ def _session_skills(daemon: "MobileDaemon", session_id: str) -> dict[str, Skill]
     as the TUI passes its own; ``discover_skills`` already applies the
     earlier-root-wins rule this dict relies on.
     """
-    from local_operator.paths import config_dir
-    from local_operator.skills.discovery import discover_skills
+    return dict(_cached_session_skills_entry(daemon, session_id).skills)
 
-    skills, _warnings = discover_skills(
-        _session_skill_roots(daemon, session_id), config_dir=config_dir()
-    )
-    return {skill.name: skill for skill in skills}
+
+def _skill_rows_from_map(skills: Mapping[str, Skill]) -> list[dict[str, Any]]:
+    rows = [
+        {
+            "name": skill.name,
+            "description": skill.description[:_SKILL_DESCRIPTION_CHARS],
+            "hidden": bool(skill.hide),
+        }
+        for skill in sorted(skills.values(), key=lambda item: item.name)
+    ]
+    return rows[:_SKILL_ROWS_MAX]
 
 
 def _skill_rows(daemon: "MobileDaemon", session_id: str) -> list[dict[str, Any]]:
@@ -2963,16 +3086,21 @@ def _skill_rows(daemon: "MobileDaemon", session_id: str) -> list[dict[str, Any]]
     from a wrong list), and capped at ``_SKILL_ROWS_MAX`` so a pathological tree
     cannot make this answer unbounded.
     """
-    skills = _session_skills(daemon, session_id)
-    rows = [
-        {
-            "name": skill.name,
-            "description": skill.description[:_SKILL_DESCRIPTION_CHARS],
-            "hidden": bool(skill.hide),
-        }
-        for skill in sorted(skills.values(), key=lambda item: item.name)
-    ]
-    return rows[:_SKILL_ROWS_MAX]
+    return _skill_rows_from_map(_session_skills(daemon, session_id))
+
+
+def _session_skills_encoded(daemon: "MobileDaemon", session_id: str) -> tuple[bytes, str]:
+    """Pre-encoded ``({"skills": rows}, weak_etag)`` for ``GET /api/skills``."""
+    entry = _cached_session_skills_entry(daemon, session_id)
+    bounds_key = (_SKILL_ROWS_MAX, _SKILL_DESCRIPTION_CHARS)
+    with _SKILLS_CACHE_LOCK:
+        encoded = entry.encoded_by_bounds.get(bounds_key)
+    if encoded is not None:
+        return encoded
+    encoded = _encode_etag_json({"skills": _skill_rows_from_map(entry.skills)})
+    with _SKILLS_CACHE_LOCK:
+        entry.encoded_by_bounds[bounds_key] = encoded
+    return encoded
 
 
 def _expand_session_skills(
@@ -5354,16 +5482,19 @@ def _journal_page(
     # rows.
     # ``prunes_complete`` is the fold state's own fact (see
     # ``DurableFoldState.scan_from_bof``): with a whole-journal fold its prune map
-    # is the file's own, and with a bounded suffix fold it is not, in which case
-    # the reader rebuilds the map before serving anything.
+    # is the file's own, and with a bounded suffix fold (or when ``state`` is
+    # omitted on a direct ``?before=`` read) the incremental prune cache supplies
+    # the file's prune map without folding ``state.render``.
     from local_operator.mobile.durable import journal_rows_older_than
 
+    prunes = state.prunes if state is not None else {}
+    prunes_complete = bool(getattr(state, "scan_from_bof", True)) if state is not None else False
     rows = journal_rows_older_than(
         directory,
-        state.prunes,
+        prunes,
         before_id=before,
         limit=limit,
-        prunes_complete=bool(getattr(state, "scan_from_bof", True)),
+        prunes_complete=prunes_complete,
     )
     return rows if rows is not None else ([], False)
 
@@ -5710,6 +5841,14 @@ def _history_page(
                 return _ResetPage("cursor not found"), False
             _mark_local_fork_point(directory, canonical[0])
             return canonical
+        if before and not after:
+            # Backward cursor paging reads directly from the journal +
+            # incremental prune cache and never consults ``state.render``:
+            # skip ``_durable_fold_cache().load(directory)`` so scroll-back
+            # never pays an unrelated tail fold rebuild.
+            page, more = _journal_page(directory, None, before=before, limit=limit)
+            _mark_local_fork_point(directory, page)
+            return page, more
         state = _durable_fold_cache().load(directory)
     except compression.ArchiveError as exc:
         # NOT AN EMPTY CONVERSATION: the transcript exists, it just could not be
@@ -9995,7 +10134,10 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
     # One per app: the memo holds the model sheet's last build for THIS daemon,
     # and a fresh app (every test's) starts cold.
-    models_memo = _ModelsMemo(_models_payload, _models_fingerprint)
+    models_memo = _ModelsMemo(
+        _models_payload,
+        lambda: _models_fingerprint(wal_grace_s=_CREDENTIAL_DIGEST_WAL_GRACE_S),
+    )
     # A finished background peer read rings the list, so an open stream repaints
     # with the fresh remote rows instead of waiting for an unrelated ring.
     peer_rows_refresher = _PeerRowsRefresher(daemon.table.notify_list_changed)
@@ -12470,9 +12612,6 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
     ) -> Response:
         # The receipt reader shares cursor/VIEW/render behavior but never the
         # generic session resolver or the generic reader's ETag cache.
-        def history_response(data: dict[str, Any]) -> Response:
-            return JSONResponse(data) if receipt else _etag_json_response(request, data)
-
         before = request.query_params.get("before")
         # FORWARD CURSOR (delta-sync Phase 2b, ``capabilities.history_after``):
         # the rows NEWER than the newest one the phone holds, so a resume reads
@@ -12508,35 +12647,51 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             result = {key: value for key, value in result.items() if key != "mobile_session_read"}
             if result.get("reset"):
                 return JSONResponse(result, status_code=409)
-            return history_response(result)
-        page, has_more = await asyncio.to_thread(
-            _history_page,
-            session_id,
-            before,
-            limit,
-            durable_only=durable_only,
-            after=after,
-            journal=journal,
-        )
-        reset = getattr(page, "reset", "")
-        if reset:
+            if receipt:
+                return JSONResponse(result)
+            raw, etag = await asyncio.to_thread(_encode_etag_json, result)
+            return _etag_preencoded_response(request, raw, etag)
+
+        inline_ui_flag = request.query_params.get("inline_ui") == "1"
+        inline_ui_image_grid_flag = request.query_params.get("inline_ui_image_grid") == "1"
+
+        def _load_and_encode_history() -> tuple[str, Any]:
+            page, has_more = _history_page(
+                session_id,
+                before,
+                limit,
+                durable_only=durable_only,
+                after=after,
+                journal=journal,
+            )
+            reset = getattr(page, "reset", "")
+            if reset:
+                return ("reset", reset)
+            body = _history_response(
+                page,
+                has_more,
+                inline_ui=inline_ui_flag,
+                inline_ui_image_grid=inline_ui_image_grid_flag,
+                journal=journal,
+            )
+            if receipt:
+                return ("json", body)
+            return ("etag", _encode_etag_json(body))
+
+        kind, payload = await asyncio.to_thread(_load_and_encode_history)
+        if kind == "reset":
             # 409, not an empty 200: the cursor no longer names a row this
             # conversation can continue from, and the client's only correct
             # move is a full (cursor-less) read. ``reset`` is in the body too so
             # a client that reads bodies before statuses sees the same answer.
             return JSONResponse(
-                {"error": "history cursor not found", "reset": True, "reason": reset},
+                {"error": "history cursor not found", "reset": True, "reason": payload},
                 status_code=409,
             )
-        return history_response(
-            _history_response(
-                page,
-                has_more,
-                inline_ui=request.query_params.get("inline_ui") == "1",
-                inline_ui_image_grid=request.query_params.get("inline_ui_image_grid") == "1",
-                journal=journal,
-            ),
-        )
+        if kind == "json":
+            return JSONResponse(payload)
+        raw, etag = payload
+        return _etag_preencoded_response(request, raw, etag)
 
     async def api_session_entry_details(request: Request) -> Response:
         """``GET /api/sessions/{session_id}/entries/{entry_id}/details``.
@@ -12646,10 +12801,11 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             return await asyncio.to_thread(_temporary_deleted_response, session_id) or JSONResponse(
                 {"error": "unknown session"}, status_code=404
             )
-        from local_operator.mobile.checkpoints import manifest_payload
+        from local_operator.mobile.checkpoints import manifest_encoded
         from local_operator.paths import config_dir
 
-        return _etag_json_response(request, await manifest_payload(config_dir(), session_id))
+        raw, etag = await manifest_encoded(config_dir(), session_id)
+        return _etag_preencoded_response(request, raw, etag)
 
     def _ranged_media_response(
         request: Request, data: bytes, media_type: str, headers: dict[str, str]
@@ -14398,9 +14554,31 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         try:
             window = _lapsed_window(config_dir())
 
+            # Snapshot the daemon's already-known durable session set (on-loop)
+            # so ``_load_notifications`` skips per-row ``_durable_user_session_dir``
+            # disk stats when ``sessions/`` dir mtime matches the cached scan.
+            cached_durable_rows = (
+                daemon.table._durable_rows_cache
+                if (
+                    daemon.table._durable_rows_cache is not None
+                    and not daemon.table._durable_listing_degraded
+                    and daemon.table._sessions_dir_mtime_ns is not None
+                )
+                else None
+            )
+            cached_sessions_mtime_ns = (
+                daemon.table._sessions_dir_mtime_ns if cached_durable_rows is not None else None
+            )
+            known_durable_ids = (
+                frozenset(str(sid) for sid in cached_durable_rows if sid)
+                if cached_durable_rows is not None
+                else None
+            )
+
             def _load_notifications() -> dict[str, Any]:
+                cfg_root = config_dir()
                 loaded = inbox.list_page(
-                    config_dir(),
+                    cfg_root,
                     state=query.state,
                     source=query.source,
                     priority=query.priority,
@@ -14411,11 +14589,21 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                     through_seq=query.through_seq,
                     include_session_counts=query.include_session_counts,
                 )
+                trusted_durable: frozenset[str] | None = None
+                if known_durable_ids is not None and cached_sessions_mtime_ns is not None:
+                    try:
+                        if os.stat(cfg_root / "sessions").st_mtime_ns == cached_sessions_mtime_ns:
+                            trusted_durable = known_durable_ids
+                    except OSError:
+                        trusted_durable = None
                 durable_cache: dict[str, bool] = {}
                 for row in list(loaded.get("items") or []) + list(loaded.get("waiting") or []):
                     skey = _notification_row_session_id(row)
                     if skey not in durable_cache:
-                        durable_cache[skey] = _durable_user_session_dir(skey) is not None
+                        if trusted_durable is not None and skey in trusted_durable:
+                            durable_cache[skey] = True
+                        else:
+                            durable_cache[skey] = _durable_user_session_dir(skey) is not None
                     row["durable"] = durable_cache[skey]
                 return loaded
 
@@ -14432,7 +14620,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             # so this answer and the DETAIL route cannot disagree again.
             session_key = _notification_row_session_id(row)
             row["runtime_live"] = _session_is_live(daemon, session_key)
-        return JSONResponse(page)
+        return _etag_json_response(request, page)
 
     async def api_notification_detail(request: Request) -> Response:
         """``GET /api/notifications/{id}``: one item, its context and the calls."""
@@ -14756,17 +14944,18 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         session_id = str(request.query_params.get("session_id") or "")
         live = _entry_for_session(daemon, session_id)
 
-        def _load_skills() -> list[dict[str, Any]] | None:
+        def _load_skills() -> tuple[bytes, str] | None:
             if live is None and _durable_user_session_dir(session_id) is None:
                 return None
-            return _skill_rows(daemon, session_id)
+            return _session_skills_encoded(daemon, session_id)
 
-        rows = await asyncio.to_thread(_load_skills)
-        if rows is None:
+        encoded = await asyncio.to_thread(_load_skills)
+        if encoded is None:
             return JSONResponse(
                 {"error": "unknown session", "code": "unknown_session"}, status_code=404
             )
-        return _etag_json_response(request, {"skills": rows})
+        raw, etag = encoded
+        return _etag_preencoded_response(request, raw, etag)
 
     async def _mark_started_temporary(session_id: str) -> Response | None:
         """Mark a session temporary BEFORE its runtime spawns; a refusal, or ``None``."""
@@ -15672,13 +15861,14 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         if denied is not None:
             return denied
         try:
-            # Memoised, single-flight and stale-while-revalidate (see
-            # ``_ModelsMemo``); the payload is the same two keys as before, and
-            # a failed build is never memoised, so the 502 path is unchanged.
-            payload = await models_memo.get()
+            # Memoised, single-flight, stale-while-revalidate, and pre-encoded
+            # (see ``_ModelsMemo``); warm hits and 304s do zero JSON
+            # serialization and zero SHA-256 on the event loop, and a failed
+            # build is never memoised so the 502 path is unchanged.
+            raw, etag = await models_memo.get_encoded()
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"error": str(exc)[:200]}, status_code=502)
-        return _etag_json_response(request, payload)
+        return _etag_preencoded_response(request, raw, etag)
 
     async def api_start_targets(request: Request) -> Response:
         """What a new chat may be bound to: agents and teams, for the phone's
@@ -18097,11 +18287,13 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
     from starlette.middleware import Middleware
 
-    return Starlette(
+    starlette_app = Starlette(
         routes=routes,
         lifespan=lifespan,
         middleware=[Middleware(_GzipMiddleware)],
     )
+    starlette_app.state.models_memo = models_memo
+    return starlette_app
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
@@ -19316,6 +19508,36 @@ def _weak_etag_matches(if_none_match: str, etag: str) -> bool:
     return False
 
 
+def _encode_etag_json(payload: Any, *, etag_payload: Any = None) -> tuple[bytes, str]:
+    """Encode ``payload`` as compact UTF-8 JSON bytes and compute its weak ETag."""
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    hash_raw = (
+        json.dumps(etag_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if etag_payload is not None
+        else raw
+    )
+    etag = f'W/"{hashlib.sha256(hash_raw).hexdigest()[:24]}"'
+    return raw, etag
+
+
+def _etag_preencoded_response(
+    request: Any,
+    raw: bytes,
+    etag: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    """Serve pre-encoded compact JSON bytes with Weak ETag + ``304 Not Modified``."""
+    from starlette.responses import Response
+
+    out_headers = dict(headers) if headers else {}
+    out_headers["ETag"] = etag
+    if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+        out_headers.setdefault("Vary", "Accept-Encoding")
+        return Response(status_code=304, headers=out_headers)
+    return Response(content=raw, media_type="application/json", headers=out_headers)
+
+
 def _etag_json_response(
     request: Any,
     payload: Any,
@@ -19331,24 +19553,20 @@ def _etag_json_response(
     # (e.g. omitting wall-clock ``generated_at`` stamps) while returning ``payload``.
     from starlette.responses import Response
 
-    hash_raw = (
-        json.dumps(etag_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        if etag_payload is not None
-        else None
-    )
-    raw = hash_raw if etag_payload is None else None
-    if hash_raw is None:
+    if etag_payload is not None:
+        hash_raw = json.dumps(etag_payload, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+        etag = f'W/"{hashlib.sha256(hash_raw).hexdigest()[:24]}"'
+        out_headers = dict(headers) if headers else {}
+        out_headers["ETag"] = etag
+        if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+            out_headers.setdefault("Vary", "Accept-Encoding")
+            return Response(status_code=304, headers=out_headers)
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        hash_raw = raw
-    etag = f'W/"{hashlib.sha256(hash_raw).hexdigest()[:24]}"'
-    out_headers = dict(headers) if headers else {}
-    out_headers["ETag"] = etag
-    if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
-        out_headers.setdefault("Vary", "Accept-Encoding")
-        return Response(status_code=304, headers=out_headers)
-    if raw is None:
-        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return Response(content=raw, media_type="application/json", headers=out_headers)
+        return Response(content=raw, media_type="application/json", headers=out_headers)
+    raw, etag = _encode_etag_json(payload)
+    return _etag_preencoded_response(request, raw, etag, headers=headers)
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:
@@ -19716,26 +19934,48 @@ def _file_stat(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-#: ``(config root, auth.db stats) -> credential digest`` for the last read, so
-#: an untouched database answers from a stat. One entry: there is one config
-#: root per daemon. Written from worker threads; a whole-tuple assignment is
-#: atomic, and the worst race is one extra read-only query.
-_CREDENTIAL_DIGEST_MEMO: tuple[Any, Any] | None = None
+#: ``(config root, auth.db stat, wal stat, checked_at, credential digest)`` for
+#: the last read, so an untouched database answers from a stat. One entry: there
+#: is one config root per daemon. Written from worker threads; a whole-tuple
+#: assignment is atomic, and the worst race is one extra read-only query.
+_CREDENTIAL_DIGEST_MEMO: tuple[str, Any, Any, float, Any] | None = None
+#: Avoid churning read-only SQLite opens more than once per 2 s when only
+#: ``auth.db-wal`` moves (refresh leases / blocks from sibling sessions).
+#: Main ``auth.db`` changes and explicit invalidations still bypass immediately.
+_CREDENTIAL_DIGEST_WAL_GRACE_S = 2.0
 
 
-def _credential_digest(root: Path) -> tuple[Any, ...] | None:
+def _invalidate_credential_digest() -> None:
+    """Clear the cached credential digest after an explicit credential update."""
+    global _CREDENTIAL_DIGEST_MEMO
+    _CREDENTIAL_DIGEST_MEMO = None
+
+
+def _credential_digest(root: Path, *, wal_grace_s: float = 0.0) -> tuple[Any, ...] | None:
     """:meth:`AuthStore.credential_identity_digest` over a read-only open.
 
-    The stat pre-check only skips the query: the stats move on every lease
-    and block write (that is R1's whole problem), but the digest under them
-    then comes back equal, which is what keeps the memo key still.
+    The stat pre-check skips the query when both ``auth.db`` and
+    ``auth.db-wal`` are untouched. When ``wal_grace_s > 0`` and only
+    ``auth.db-wal`` moved within the grace window (while main ``auth.db`` did
+    not), reuse the recent digest to avoid churning SQLite opens on lease/block
+    writes; any main ``auth.db`` change or ``_invalidate_credential_digest()``
+    re-reads immediately.
     """
     global _CREDENTIAL_DIGEST_MEMO
+    root_str = str(root)
     db = root / "auth.db"
-    stats = (str(root), _file_stat(db), _file_stat(root / "auth.db-wal"))
+    db_stat = _file_stat(db)
+    wal_stat = _file_stat(root / "auth.db-wal")
+    now = time.monotonic()
     memo = _CREDENTIAL_DIGEST_MEMO
-    if memo is not None and memo[0] == stats:
-        return memo[1]
+    if memo is not None and memo[0] == root_str and memo[1] == db_stat:
+        if memo[2] == wal_stat:
+            return memo[4]
+        if wal_grace_s > 0.0 and (now - memo[3]) < wal_grace_s:
+            return memo[4]
+    if db_stat is None:
+        _CREDENTIAL_DIGEST_MEMO = (root_str, db_stat, wal_stat, now, ())
+        return ()
     from local_operator.providers.auth_store import AuthStore
 
     try:
@@ -19750,11 +19990,11 @@ def _credential_digest(root: Path) -> tuple[Any, ...] | None:
     finally:
         store.close()
     if digest is not None:
-        _CREDENTIAL_DIGEST_MEMO = (stats, digest)
+        _CREDENTIAL_DIGEST_MEMO = (root_str, db_stat, wal_stat, now, digest)
     return digest
 
 
-def _models_fingerprint() -> tuple[Any, ...]:
+def _models_fingerprint(*, wal_grace_s: float = 0.0) -> tuple[Any, ...]:
     """What, having changed, makes a memoised model sheet WRONG rather than old."""
     # What, having changed, makes a memoised model sheet WRONG rather than old.
     # The listing is authorized by the persisted credentials and its default
@@ -19771,7 +20011,7 @@ def _models_fingerprint() -> tuple[Any, ...]:
 
     root = config_dir()
     config = _file_stat(root / "config.yml")
-    digest = _credential_digest(root)
+    digest = _credential_digest(root, wal_grace_s=wal_grace_s)
     if digest is None:
         auth = (_file_stat(root / "auth.db"), _file_stat(root / "auth.db-wal"))
         return (str(root), "stat", auth, config)
@@ -19898,27 +20138,50 @@ class _ModelsMemo:
         self._stale_s = stale_s
         self._clock = clock
         self._value: dict[str, Any] | None = None
+        self._encoded: tuple[bytes, str] | None = None
         self._value_key: Any = None
         self._value_at = 0.0
-        self._task: asyncio.Future[dict[str, Any]] | None = None
+        self._task: asyncio.Future[tuple[dict[str, Any], tuple[bytes, str]]] | None = None
         self._task_key: Any = None
 
     async def get(self) -> dict[str, Any]:
+        value, _encoded = await self._get_both()
+        return value
+
+    async def get_encoded(self) -> tuple[bytes, str]:
+        """Return pre-encoded ``(raw_json_bytes, weak_etag)`` with zero loop JSON/SHA."""
+        _value, encoded = await self._get_both()
+        return encoded
+
+    def warm(self) -> "asyncio.Future[Any]":
+        """Start a fire-and-forget background build at daemon startup."""
+
+        async def _warm() -> None:
+            try:
+                await self._get_both()
+            except Exception:  # noqa: BLE001 — warm failure is never fatal
+                logger.debug("mobile models: background warm failed", exc_info=True)
+
+        task = asyncio.ensure_future(_warm())
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        return task
+
+    async def _get_both(self) -> tuple[dict[str, Any], tuple[bytes, str]]:
         key = await asyncio.to_thread(self._fingerprint)
         fresh_s = MODELS_FRESH_S if self._fresh_s is None else self._fresh_s
         stale_s = MODELS_STALE_S if self._stale_s is None else self._stale_s
-        if self._value is not None and self._value_key == key:
+        if self._value is not None and self._encoded is not None and self._value_key == key:
             age = self._clock() - self._value_at
             if age < fresh_s:
-                return self._value
+                return self._value, self._encoded
             if age < stale_s:
                 self._start(key)
-                return self._value
+                return self._value, self._encoded
         # Shielded: a phone that hangs up must not cancel the build every other
         # waiter (and the memo) is sharing.
         return await asyncio.shield(self._start(key))
 
-    def _start(self, key: Any) -> "asyncio.Future[dict[str, Any]]":
+    def _start(self, key: Any) -> "asyncio.Future[tuple[dict[str, Any], tuple[bytes, str]]]":
         task = self._task
         if task is not None and not task.done() and self._task_key == key:
             return task
@@ -19929,16 +20192,23 @@ class _ModelsMemo:
         self._task, self._task_key = task, key
         return task
 
-    async def _run(self, key: Any) -> dict[str, Any]:
+    async def _run(self, key: Any) -> tuple[dict[str, Any], tuple[bytes, str]]:
+        def _build_and_encode() -> tuple[dict[str, Any], tuple[bytes, str]]:
+            val = self._build()
+            return val, _encode_etag_json(val)
+
         try:
-            value = await asyncio.to_thread(self._build)
+            value, encoded = await asyncio.to_thread(_build_and_encode)
         except Exception:
             logger.warning("mobile models: catalogue build failed", exc_info=True)
             raise
         # The build began under ``key``; a credential change during it shows up
         # as a different fingerprint on the next request, which rebuilds.
-        self._value, self._value_key, self._value_at = value, key, self._clock()
-        return value
+        self._value = value
+        self._encoded = encoded
+        self._value_key = key
+        self._value_at = self._clock()
+        return value, encoded
 
 
 def _configured_start_effort(provider: str, model_id: str) -> str | None:

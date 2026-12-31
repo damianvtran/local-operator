@@ -4442,6 +4442,7 @@ def compress_from_config(
     actor: str = "startup",
     budget_s: float | None = None,
     should_stop: Callable[[], bool] | None = None,
+    respect_freshness: bool = False,
 ) -> CompressionResult:
     """The startup entry point: read the policy, run it, record what it did.
 
@@ -4470,6 +4471,8 @@ def compress_from_config(
                 return CompressionResult(skipped="sweep lock unavailable")
             if lock_fd is None:
                 return CompressionResult(skipped="sweep lock busy")
+            if respect_freshness and _compression_sweep_is_fresh(sessions_dir):
+                return CompressionResult(skipped="sweep fresh")
         result = run_compression(
             config_dir,
             policy,

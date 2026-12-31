@@ -2853,7 +2853,10 @@ async def _setup_knowledge(
             default_skill_roots,
             discover_skills,
         )
-        from local_operator.skills.embeddings import LocalEmbedder
+        from local_operator.skills.embeddings import (
+            LocalEmbedder,
+            is_embedding_auth_backed_off,
+        )
 
         # The SESSION's cwd, not the process's. A session created with an
         # explicit cwd (bootstrap, the scheduler, owned runtimes) otherwise
@@ -2902,7 +2905,15 @@ async def _setup_knowledge(
             backend = default_backend_from_env(
                 functools.partial(_knowledge_credential, config_dir=config_dir)
             )
-            primary_index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
+            cache_dir = config_dir / "cache"
+            if not isinstance(backend, LocalEmbedder) and is_embedding_auth_backed_off(
+                cache_dir, backend
+            ):
+                logger.debug(
+                    "Knowledge embedding backend in cross-process auth backoff; using local routing"
+                )
+                backend = LocalEmbedder()
+            primary_index = SkillIndex(resources, backend, cache_dir=cache_dir)
             hooks.index = primary_index
 
             async def _build_primary(sink: list[str] | None = None) -> None:
@@ -7119,7 +7130,7 @@ _STORE_MAINTENANCE_STAMP_SCHEMA = 1
 #: first maintenance run after an upgrade walk the store once under the new
 #: sequence.
 _STORE_MAINTENANCE_STAMP_VERSION = 3
-_STORE_MAINTENANCE_STAMP_TTL_SECONDS = 60.0
+_STORE_MAINTENANCE_STAMP_TTL_SECONDS = 900.0
 _STORE_MAINTENANCE_PASS_NAMES = (
     # FIRST, deliberately: the census diffs what the store held at the end of
     # the PREVIOUS pass against the disk, so a cleanup pass in this one shows up
@@ -7388,7 +7399,10 @@ def _run_store_maintenance(
         )
         from local_operator.session.census import run_store_census
         from local_operator.session.cleanup import cleanup_from_config
-        from local_operator.session.compression import compress_from_config
+        from local_operator.session.compression import (
+            SWEEP_BUDGET_S,
+            compress_from_config,
+        )
         from local_operator.tools.group_reaper import sweep_orphan_groups
 
         # NO pass here deletes a session directory on its own judgement. The
@@ -7420,7 +7434,9 @@ def _run_store_maintenance(
                     config_manager,
                     config_dir,
                     live_dir=live_dir,
+                    budget_s=SWEEP_BUDGET_S,
                     should_stop=stop.is_set,
+                    respect_freshness=True,
                 ),
             ),
             ("orphan process-group sweep", lambda: sweep_orphan_groups(config_dir)),
@@ -8256,10 +8272,10 @@ async def _prepare(
     # nothing), so this guard covers a genuinely unreadable `projects/`.
     project_registry: ProjectRegistry | None
     try:
-        # Defer full-page project loading off session boot; turn-1 roster reads
-        # use the bounded top-N recency reader and full reads/mutators still
-        # load on first access.
-        project_registry = ProjectRegistry(config_dir, lazy=True)
+        # Defer full-page project loading off session boot and keep cached rows
+        # lite (9x fewer tracked GC objects; addressed reads/mutators still
+        # hydrate full rows on demand via ``_read_full_project_cached``).
+        project_registry = ProjectRegistry(config_dir, lazy=True, lite=True)
     except Exception as exc:  # noqa: BLE001 — one feature must not fail boot
         project_registry = None
         print(

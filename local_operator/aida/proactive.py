@@ -1421,7 +1421,7 @@ def _trigger_project_still_stale(root: Path, project_id: str) -> bool:
             stale_after_s,
         )
 
-        project = ProjectRegistry(root).get_project(project_id)
+        project = ProjectRegistry(root, lazy=True, lite=True).get_project(project_id)
         if project is None:
             return False
         now = time.time()
