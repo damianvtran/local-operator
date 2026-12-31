@@ -1021,59 +1021,89 @@ class CloudSessionFacade:
             if isinstance(exc, LoginRequired) or getattr(exc, "status", None) == 401:
                 raise
         payload = await client.history(self.cloud_session_id, limit=200)
-        entries = cloud_history_entries(payload)
-        if not self._history_entries:
-            if entries:
-                self._apply_history_entries(entries, replace=True)
-        else:
-            # Merge (never wholesale replace) on turn_end / reconnect refetches:
-            # the runner's Mongo `/sync` mirror commits asynchronously, so an
-            # earlier/empty `/history` read must never wipe or shrink live tokens.
-            self._apply_history_entries(entries, replace=False)
+        # Only the initial history is replayed by the TUI. After subscription,
+        # a resync can discover the reply before the next SSE frame does.
+        self._apply_history_entries(
+            self._history_page_entries(payload), notify=bool(self._handlers)
+        )
 
-    def _apply_history_entries(
-        self,
-        entries: list[dict[str, Any]],
-        *,
-        replace: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Upsert mirror entries by stable id preserving order; return newly added rows.
+    def _history_page_entries(self, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Keep the page's ordering and text, not a legacy synthetic assistant role.
 
-        Existing ids update their `text`/`content` in place (assistant text grows
-        across `projection` frames) instead of being skipped. When `replace=False`
-        (merge/poll/refetch), a shorter prefix of already-streamed local text is
-        treated as a stale mirror read and never overwrites the longer local text.
+        Older servers defaulted kind-only daemon rows to assistant in `messages`.
+        The page also carries the original mirror rows. Join only by explicit ID
+        in this session, never by position or text (a reply may echo a prompt).
         """
-        if replace:
-            merged = []
-            seen_ids: set[str] = set()
-            for e in entries:
-                eid = str(e["id"])
-                if eid in seen_ids:
+        entries = cloud_history_entries(payload)
+        # A normalized-only poll must not undo a known prompt's attribution.
+        roles = {e["id"]: e["role"] for e in self._history_entries if e["role"] != "assistant"}
+        events = payload.get("events")
+        for event in events if isinstance(events, list) else ():
+            if (
+                not isinstance(event, Mapping)
+                or event.get("type", "mirror_delta") != "mirror_delta"
+                or event.get("session_id", self.cloud_session_id) != self.cloud_session_id
+            ):
+                continue
+            data = event.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            for key in ("messages_tail", "events"):
+                rows = data.get(key)
+                if not isinstance(rows, list):
                     continue
-                seen_ids.add(eid)
-                merged.append(e)
-            added = list(merged)
-        else:
-            pos_by_id = {str(e["id"]): idx for idx, e in enumerate(self._history_entries)}
-            merged = list(self._history_entries)
-            added = []
-            for e in entries:
-                eid = str(e["id"])
-                if eid not in pos_by_id:
-                    pos_by_id[eid] = len(merged)
-                    merged.append(e)
-                    added.append(e)
+                for row in rows:
+                    if not isinstance(row, Mapping) or not isinstance(row.get("id"), str):
+                        continue
+                    inner = row.get("message")
+                    src = inner if isinstance(inner, Mapping) else row
+                    for field in ("role", "kind", "type"):
+                        token = src.get(field) or row.get(field)
+                        if isinstance(token, str) and token.strip():
+                            roles[row["id"].strip()] = token.strip().casefold()
+                            break
+        for entry in entries:
+            if entry["role"] != "assistant":  # only this label was synthesized
+                continue
+            token = roles.get(entry["id"])
+            if token in ("user", "human", "steer"):
+                entry["role"] = "user"
+            elif token in ("tool", "tool_result", "system"):
+                entry["role"] = "system" if token == "system" else "tool"
+        return entries
+
+    def _apply_history_entries(self, entries: list[dict[str, Any]], *, notify: bool = True) -> None:
+        """Merge and publish the same changes, whether seen first via HTTP or SSE.
+
+        Even a new epoch's snapshot is a byte-bounded tail, not a replacement
+        for the hydrated prefix. The asynchronous mirror can also lag live text.
+        """
+        if not entries:
+            return
+        merged = list(self._history_entries)
+        pos_by_id = {str(e["id"]): idx for idx, e in enumerate(merged)}
+        changes: list[tuple[str, str | None]] = []
+        for entry in entries:
+            eid = str(entry["id"])
+            text = str(entry["text"])
+            idx = pos_by_id.get(eid)
+            previous = None
+            if idx is None:
+                pos_by_id[eid] = len(merged)
+                merged.append(entry)
+            else:
+                previous = str(merged[idx]["text"])
+                if previous == text:
+                    # A typed SSE replay can repair a legacy history row without
+                    # duplicating text the viewer already presented.
+                    if merged[idx]["role"] != entry["role"]:
+                        merged[idx] = entry
                     continue
-                idx = pos_by_id[eid]
-                cur = merged[idx]
-                new_txt = str(e.get("text") or "")
-                cur_txt = str(cur.get("text") or "")
-                if new_txt == cur_txt:
+                if previous.startswith(text):  # stale shorter prefix
                     continue
-                if cur_txt.startswith(new_txt) and len(cur_txt) > len(new_txt):
-                    continue
-                merged[idx] = e
+                merged[idx] = entry
+            if notify and entry["role"] == "assistant":
+                changes.append((text, previous))
         if len(merged) > 1000:
             merged = merged[-1000:]
         self._history_entries = merged
@@ -1085,7 +1115,13 @@ class CloudSessionFacade:
                 ]
             }
         )
-        return added
+        # Publish only after history() reflects the complete batch.
+        for text, previous in changes:
+            message = Message(role="assistant", content=[TextContent(text=text)])
+            if previous is None:
+                self._emit_assistant_snapshot(message)
+            else:
+                self._emit(MessageUpdateEvent(message=message, delta=text.removeprefix(previous)))
 
     async def read(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         payload = await self._get_client().history(self.cloud_session_id, limit=200)
@@ -1380,8 +1416,10 @@ class CloudSessionFacade:
         30s `asyncio.timeout`). Uses a 60s IDLE timeout per frame (P3 sends 15s
         heartbeats); on `CloudStreamGap` or socket drop, resyncs from Mongo mirror and
         reconnects with capped exponential backoff (1s -> 2s -> 4s -> 8s -> 15s).
+        A status-only connection becoming ready gets one immediate runner handoff.
         """
         from local_operator.remote_compute.cloud_client import (
+            CLOUD_SESSION_STATUSES,
             CloudStreamGap,
             StreamEpochTracker,
         )
@@ -1389,16 +1427,21 @@ class CloudSessionFacade:
         cursor: str | None = None
         backoff = 1.0
         tracker = StreamEpochTracker()
+        reattach = False
         while not self._closed and self._handlers:
+            # A replacement replaying the same transition must not hot-loop. Only
+            # a normal (backed-off) reconnect earns another immediate handoff.
+            replacement, reattach = reattach, False
+            previous_status: str | None = None
+            status_only = True
+            gap = False
             had_frame = False
             try:
                 if self.is_sleeping:
                     await self._poll_mirror_once()
                     await asyncio.sleep(self._poll_interval_s)
                     continue
-                stream_iter = (
-                    self._get_client().stream(self.cloud_session_id, cursor=cursor).__aiter__()
-                )
+                stream_iter = self._get_client().stream(self.cloud_session_id, cursor=cursor)
                 while not self._closed and self._handlers:
                     try:
                         ev = await asyncio.wait_for(anext(stream_iter, None), timeout=60.0)
@@ -1407,6 +1450,16 @@ class CloudSessionFacade:
                         break
                     if ev is None:
                         break
+                    session = ev.data.get("session")
+                    projection = ev.data.get("projection")
+                    # A mismatched frame must neither consume the matching
+                    # version/cursor nor redirect readiness to another session.
+                    if any(
+                        isinstance(part, Mapping)
+                        and part.get("session_id", self.cloud_session_id) != self.cloud_session_id
+                        for part in (ev.data, session, projection)
+                    ):
+                        continue
                     had_frame = True
                     backoff = 1.0
                     if getattr(ev, "event_id", None):
@@ -1415,26 +1468,49 @@ class CloudSessionFacade:
                     try:
                         disposition = tracker.accept(ev)
                     except CloudStreamGap:
-                        await self._refresh_mirror_silent()
+                        gap = True
                         tracker = StreamEpochTracker()
+                        await stream_iter.aclose()
                         break
                     if disposition == "stale":
                         continue
-                    if disposition == "snapshot":
-                        # Contract §3.2 item 3: apply frame `messages_tail`/`messages`
-                        # and `session` directly as ground truth rather than
-                        # discarding them for a mandatory HTTP refetch.
-                        self._handle_stream_event(ev)
-                        if not cloud_history_entries(ev.data if isinstance(ev.data, dict) else {}):
-                            await self._refresh_mirror_silent()
-                        continue
                     self._handle_stream_event(ev)
+                    # Open already hydrated the mirror. An empty snapshot is
+                    # normal during provisioning: read the queued status now,
+                    # without a blocking detail/history refetch.
+                    if replacement:
+                        continue
+                    # The server reads snapshot, status and runner separately.
+                    # A running snapshot can precede a reclaim on this socket.
+                    kind = ev.data.get("type") or ev.event
+                    if not status_only or kind in ("heartbeat", "ping", "keepalive"):
+                        continue
+                    if kind not in ("snapshot", "session_status") or isinstance(
+                        projection, Mapping
+                    ):
+                        status_only = False
+                        continue
+                    status = ev.data.get("status")
+                    if not status and isinstance(session, Mapping):
+                        status = session.get("status")
+                    if not isinstance(status, str) or status not in CLOUD_SESSION_STATUSES:
+                        continue
+                    if status == "running" and previous_status not in (None, "running"):
+                        await stream_iter.aclose()
+                        reattach = True
+                        break
+                    previous_status = status
+                if reattach:
+                    continue
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 — stream unavailable/restarting: poll mirror and retry
                 pass
             try:
-                await self._poll_mirror_once()
+                if gap:
+                    await self.hydrate()  # resync summary and history in place of the usual poll
+                else:
+                    await self._poll_mirror_once()
             except Exception:  # noqa: BLE001
                 pass
             if not self._closed and self._handlers:
@@ -1459,13 +1535,6 @@ class CloudSessionFacade:
             or isinstance(data.get("messages_tail"), list)
             or isinstance(data.get("messages"), list)
         ):
-            before_text = {str(e["id"]): str(e.get("text") or "") for e in self._history_entries}
-            entries = cloud_history_entries(data)
-            added = self._apply_history_entries(
-                entries, replace=(raw_kind == "snapshot" and bool(entries))
-            )
-            added_ids = {str(e["id"]) for e in added}
-            current_by_id = {str(e["id"]): e for e in self._history_entries}
             if raw_kind != "snapshot":
                 self._merge_summary_from_mapping(
                     data.get("projection")
@@ -1473,28 +1542,7 @@ class CloudSessionFacade:
                     and isinstance(data["projection"].get("session"), Mapping)
                     else {}
                 )
-            for e in entries:
-                if e["role"] != "assistant":
-                    continue
-                eid = str(e["id"])
-                stored = current_by_id.get(eid)
-                if stored is None or stored.get("text") != e["text"]:
-                    # Monotonic guard skipped a stale shorter write; do not emit it.
-                    continue
-                new_txt = str(e["text"])
-                old_txt = before_text.get(eid)
-                if eid in added_ids or old_txt is None:
-                    self._emit_assistant_snapshot(
-                        Message(role="assistant", content=[TextContent(text=new_txt)])
-                    )
-                elif new_txt != old_txt:
-                    delta = new_txt[len(old_txt) :] if new_txt.startswith(old_txt) else new_txt
-                    self._emit(
-                        MessageUpdateEvent(
-                            message=Message(role="assistant", content=[TextContent(text=new_txt)]),
-                            delta=delta,
-                        )
-                    )
+            self._apply_history_entries(cloud_history_entries(data))
             return
         if raw_kind == "session_status":
             patch: dict[str, Any] = {}
@@ -1532,22 +1580,16 @@ class CloudSessionFacade:
                 self._emit(TurnEndEvent())
             self._emit(AgentEndEvent())
             if self._handlers:
-                asyncio.get_running_loop().create_task(self._refresh_mirror_silent())
+                asyncio.get_running_loop().create_task(self._refresh_mirror_best_effort())
 
     async def _poll_mirror_once(self, seen: set[str] | None = None) -> None:
         try:
             payload = await self._get_client().history(self.cloud_session_id, limit=200)
         except Exception:  # noqa: BLE001
             return
-        entries = cloud_history_entries(payload)
-        added = self._apply_history_entries(entries, replace=False)
-        for e in added:
-            if e["role"] == "assistant":
-                self._emit_assistant_snapshot(
-                    Message(role="assistant", content=[TextContent(text=e["text"])])
-                )
+        self._apply_history_entries(self._history_page_entries(payload))
 
-    async def _refresh_mirror_silent(self) -> None:
+    async def _refresh_mirror_best_effort(self) -> None:
         try:
             await self.hydrate()
         except Exception:  # noqa: BLE001
@@ -1583,6 +1625,14 @@ class CloudSessionFacade:
                 known[k] = patch[k]
         if known:
             try:
+                if "status" in known:
+                    # dataclasses.replace doesn't coerce wire strings. Losing
+                    # the enum breaks to_dict() in is_sleeping on every retry.
+                    from local_operator.remote_compute.cloud_client import (
+                        CloudSessionStatus,
+                    )
+
+                    known["status"] = CloudSessionStatus(known["status"])
                 self._summary = dataclasses.replace(self._summary, **known)
             except Exception:  # noqa: BLE001
                 pass

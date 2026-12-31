@@ -34,7 +34,7 @@ import logging
 import math
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import closing
 from typing import Any
 
@@ -1033,7 +1033,7 @@ class CloudComputeClient:
 
     async def stream(
         self, session_id: str, *, cursor: str | None = None
-    ) -> AsyncIterator[CloudStreamEvent]:
+    ) -> AsyncGenerator[CloudStreamEvent, None]:
         """Yield SSE frames from `/cloud/sessions/:sid/stream` (no cookie exposure)."""
         headers = await self._headers()
         headers["Accept"] = "text/event-stream"
