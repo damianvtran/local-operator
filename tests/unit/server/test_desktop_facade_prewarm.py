@@ -1447,6 +1447,37 @@ async def test_the_moved_images_boot_prewarm_warms_the_handoff_first(
         await pool.close()
 
 
+async def test_the_bounded_boot_warm_wait_swallows_failure_and_never_cancels() -> None:
+    """``_wait_handoff_warm``: done-stays-true on failure, timeout leaves it running.
+
+    The boot yield awaits the handoff warm task; a failed warm must be
+    swallowed exactly as the background pass's own contract does, and an
+    expired budget must return False WITHOUT cancelling the task (the first
+    open after readiness still joins that build).
+    """
+    from local_operator.server import app as app_module
+
+    async def boom() -> None:
+        raise RuntimeError("warm failed")
+
+    failed = asyncio.create_task(boom())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert await app_module._wait_handoff_warm(failed, 1.0) is True
+
+    gate = asyncio.Event()
+
+    async def slow() -> None:
+        await gate.wait()
+
+    slow_task = asyncio.create_task(slow())
+    assert await app_module._wait_handoff_warm(slow_task, 0.02) is False
+    assert not slow_task.done(), "a timed-out wait leaves the warm task running"
+    gate.set()
+    await slow_task
+    assert await app_module._wait_handoff_warm(slow_task, 0.0) is True
+
+
 async def test_prewarm_handoff_ids_orders_viewed_then_focus_warm_then_warm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

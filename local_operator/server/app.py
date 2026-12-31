@@ -533,6 +533,41 @@ async def _boot_warmup_coordinator(
         logger.debug("boot warmup coordinator failed", exc_info=True)
 
 
+#: Boot-wide wall-clock budget for letting the serve-move handoff warm settle
+#: before readiness (``_let_handoff_warm_advance``). A quiet-process cold facade
+#: build of a 725K-char conversation measures ~109-230 ms (real path: 108.6 ms
+#: via ``scripts/bench_cold_open.py --scenario handoff-open``; profiled 9
+#: offload hops: deferred proof 27-56, state synthesis 86-127 incl. the one-time
+#: lazy model-resolution init, restore 42-58, install 3-6, locate + draft
+#: selection 5-10), and the moved client's first open lands ~0.58 s after
+#: consume: 300 ms admits the slowest quiet build with ~70 ms headroom and
+#: still leaves ~280 ms before that open. ONE budget for the whole boot, never
+#: per setup step: once spent, the warm keeps running in the background and
+#: startup stops waiting on it (readiness delay is hard-bounded by this value).
+HANDOFF_WARM_BOOT_BUDGET_S = 0.3
+
+
+async def _wait_handoff_warm(task: asyncio.Task[Any], remaining_s: float) -> bool:
+    """Wait at most ``remaining_s`` for the boot handoff warm ``task`` to settle.
+
+    True once the task is done -- its own failure is swallowed to a debug log,
+    exactly as the background pass's contract -- and False when the budget ran
+    out first. The task is never cancelled: it keeps building for the first
+    open that arrives after readiness.
+    """
+    if not task.done():
+        if remaining_s <= 0:
+            return False
+        done, _ = await asyncio.wait({task}, timeout=remaining_s)
+        if task not in done:
+            return False
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.debug("boot handoff warm failed", exc_info=exc)
+    return True
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize and clean up application state.
@@ -662,22 +697,46 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
 
+    handoff_warm_budget_until: float | None = None
+    handoff_warm_task: asyncio.Task[Any] | None = None
+    handoff_warm_settled = False
+
     async def _let_handoff_warm_advance() -> None:
-        """Yield the loop between boot setup steps while the handoff warm builds.
+        """Let the handoff warm run while boot setup is between steps.
 
         The handoff prewarm's facade build is a chain of off-loop stages
         (journal proof, state synthesis, restore, install); each completed
-        worker stage needs a loop turn to submit the next one. This lifespan
-        body is otherwise one synchronous stretch from the arm to ``yield``,
-        so those turns never come until the boot is over -- exactly when the
-        moving client's first open arrives. Two ``sleep(0)`` passes hand the
-        loop back without adding latency: one to deliver a finished worker
-        result to the prewarm task, one to let the task queue its next stage.
+        worker stage needs a loop turn to hand its result to the prewarm task
+        and let it submit the next one. This lifespan body is otherwise one
+        synchronous stretch from the arm to ``yield``, so those turns barely
+        came until the boot was over -- exactly when the moving client's first
+        open arrived (0.136.6 live: the warm settled 1,321.6 ms after consume
+        while the open came at 0.58 s, joining the in-flight build for
+        ``facade_ms`` 749.8). Waiting the warm TASK itself -- not a fixed
+        number of sleeps -- lets the chain settle before readiness, bounded by
+        ONE boot-wide deadline (``HANDOFF_WARM_BOOT_BUDGET_S``): when the
+        budget runs out the task keeps running in the background and later
+        calls are no-ops, so readiness never waits more than the budget on it.
         """
-        if not boot_handoff_carried:
+        nonlocal handoff_warm_budget_until, handoff_warm_task, handoff_warm_settled
+        if not boot_handoff_carried or handoff_warm_settled:
             return
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        if handoff_warm_task is None:
+            pool = getattr(app.state, "desktop_sessions", None)
+            task = getattr(pool, "_prewarm_task", None)
+            if not isinstance(task, asyncio.Task):
+                # The seed started no warm (e.g. a retiring pool): nothing to wait for.
+                handoff_warm_settled = True
+                return
+            handoff_warm_task = task
+        loop = asyncio.get_running_loop()
+        if handoff_warm_budget_until is None:
+            handoff_warm_budget_until = loop.time() + HANDOFF_WARM_BOOT_BUDGET_S
+        remaining = handoff_warm_budget_until - loop.time()
+        if remaining <= 0:
+            return
+        if await _wait_handoff_warm(handoff_warm_task, remaining):
+            handoff_warm_settled = True
 
     # AIDA'S BOOT ENSURE — SCHEDULED, NEVER AWAITED HERE. A headless install
     # (no TUI ever opened) must still have her session, pinned and with the

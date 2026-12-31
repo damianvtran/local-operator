@@ -244,6 +244,193 @@ async def test_lifespan_freezes_the_heap_before_the_carried_handoff_warm_starts(
 
 
 @pytest.mark.asyncio
+async def test_lifespan_boot_yield_waits_for_the_handoff_warm_to_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The handoff warm settles DURING the boot yield, so readiness opens warm.
+
+    A serve move's first open lands ~0.58 s after consume; before this wait the
+    carried facade chain crawled one offload hop per boot setup step and the
+    open joined the in-flight build (live 0.136.6: warm settled 1,321.6 ms
+    after consume, facade_ms 749.8). One boot-wide bounded await of the warm
+    task lets it finish before readiness, starts exactly one warm task, and
+    emits no per-call top-up.
+    """
+    root = tmp_path / ".local-operator"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
+    root.mkdir(parents=True, exist_ok=True)
+    ids = await _aseed_sessions(root, 1)
+    hot = ids[0]
+    assert module.write_prewarm_handoff(root, [hot]) == 1
+
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _fake_remote()
+
+    warm_tasks: list[str] = []
+    original_run = module.DesktopSessions._run_facade_prewarm
+
+    async def spy_run(self: Any) -> None:
+        warm_tasks.append("pool")
+        await original_run(self)
+
+    monkeypatch.setattr(module.DesktopSessions, "_run_facade_prewarm", spy_run)
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+
+    waits: list[dict[str, Any]] = []
+    original_wait = app_module._wait_handoff_warm
+
+    async def spy_wait(task: asyncio.Task[Any], remaining_s: float) -> bool:
+        started_at = asyncio.get_running_loop().time()
+        settled = await original_wait(task, remaining_s)
+        waits.append(
+            {
+                "remaining_s": remaining_s,
+                "elapsed_s": asyncio.get_running_loop().time() - started_at,
+                "settled": settled,
+            }
+        )
+        return settled
+
+    monkeypatch.setattr(app_module, "_wait_handoff_warm", spy_wait)
+    budget = app_module.HANDOFF_WARM_BOOT_BUDGET_S
+    assert 0.2 <= budget <= 0.3, (
+        "budget is chosen between the measured quiet cold build (~109-230 ms) and "
+        "the moved client's 0.58 s first open"
+    )
+
+    with restored_app_state(app_module.app):
+        async with app_module.lifespan(app_module.app):
+            pool = getattr(app_module.app.state, "desktop_sessions", None)
+            assert isinstance(pool, module.DesktopSessions)
+            assert hot in pool._warm_facades, "the carried facade settled before readiness"
+            assert pool._prewarm_task is None, "the one warm task finished during the boot yield"
+            assert len(waits) == 1, "one boot-wide bounded wait, not one per setup step"
+            assert 0 < waits[0]["remaining_s"] <= budget
+            assert waits[0]["settled"] is True
+            assert waits[0]["elapsed_s"] <= budget + 0.25
+            assert len(warm_tasks) == 1, "exactly one warm task was started"
+            assert builds == [hot], "one facade build served the carried session"
+            warmed = module._read_prewarm_handoff_record(root).get("warmed")
+            assert isinstance(warmed, dict), "the durable outcome landed before readiness"
+            assert warmed["first"] == hot
+            assert warmed["first_settled"] is True
+            assert isinstance(warmed["first_ms"], (int, float))
+            timing = module.OpenFrameTiming(0.0)
+            async with pool.session(hot, control_only=True, timing=timing) as opened:
+                assert opened.remote is not None
+            assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
+            assert timing.facade_cold_open is False, "the first open after readiness was warm"
+            assert builds == [hot], "the open reused the warm facade (no second build)"
+        assert len(warm_tasks) == 1, "no warm task was started by a later boot step"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_boot_yield_is_bounded_when_the_handoff_warm_never_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stuck handoff warm delays readiness by the budget, never more.
+
+    The budget is ONE boot-wide deadline: when it expires the boot proceeds
+    with the warm task still running (never cancelled, never an error), and
+    later between-step calls are no-ops rather than fresh per-call waits.
+    """
+    root = tmp_path / ".local-operator"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
+    budget = 0.12
+    monkeypatch.setattr(app_module, "HANDOFF_WARM_BOOT_BUDGET_S", budget)
+    root.mkdir(parents=True, exist_ok=True)
+    ids = await _aseed_sessions(root, 1)
+    hot = ids[0]
+    assert module.write_prewarm_handoff(root, [hot]) == 1
+
+    builds: list[str] = []
+    release = threading.Event()
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        while not release.is_set():
+            await asyncio.sleep(0.005)
+        return _fake_remote()
+
+    warm_tasks: list[str] = []
+    original_run = module.DesktopSessions._run_facade_prewarm
+
+    async def spy_run(self: Any) -> None:
+        warm_tasks.append("pool")
+        await original_run(self)
+
+    monkeypatch.setattr(module.DesktopSessions, "_run_facade_prewarm", spy_run)
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+
+    waits: list[dict[str, Any]] = []
+    original_wait = app_module._wait_handoff_warm
+
+    async def spy_wait(task: asyncio.Task[Any], remaining_s: float) -> bool:
+        started_at = asyncio.get_running_loop().time()
+        settled = await original_wait(task, remaining_s)
+        waits.append(
+            {
+                "remaining_s": remaining_s,
+                "elapsed_s": asyncio.get_running_loop().time() - started_at,
+                "settled": settled,
+            }
+        )
+        return settled
+
+    monkeypatch.setattr(app_module, "_wait_handoff_warm", spy_wait)
+
+    lifespan_cm = app_module.lifespan(app_module.app)
+    pool: Any = None
+    try:
+        with restored_app_state(app_module.app):
+            # If the wait were unbounded this would never return; wait_for turns
+            # that failure into a clear TimeoutError on the test.
+            await asyncio.wait_for(lifespan_cm.__aenter__(), timeout=10.0)
+            try:
+                pool = getattr(app_module.app.state, "desktop_sessions", None)
+                assert isinstance(pool, module.DesktopSessions)
+                assert builds == [hot], "the carried build started before readiness"
+                task = pool._prewarm_task
+                assert task is not None and not task.done(), "the warm keeps running past the bound"
+                assert len(waits) == 1, "budget is one boot-wide deadline, not per step"
+                assert 0 < waits[0]["remaining_s"] <= budget
+                assert waits[0]["settled"] is False
+                assert waits[0]["elapsed_s"] >= budget * 0.9, "the boot waited its bounded share"
+                assert waits[0]["elapsed_s"] <= budget + 1.5, "and no more than the bound"
+                assert len(warm_tasks) == 1, "exactly one warm task was started"
+                assert hot not in pool._warm_facades, "the build is still in flight"
+                record = module._read_prewarm_handoff_record(root)
+                assert (record.get("warmed") or {}).get("first_settled") is not True
+            finally:
+                release.set()
+            for _ in range(500):
+                if pool._prewarm_task is None and hot in pool._warm_facades:
+                    break
+                await asyncio.sleep(0.01)
+            assert hot in pool._warm_facades, "the task the boot stopped waiting on still settles"
+            assert len(warm_tasks) == 1, "the late settle started no second warm task"
+            warmed = module._read_prewarm_handoff_record(root).get("warmed")
+            assert isinstance(warmed, dict)
+            assert warmed["first"] == hot and warmed["first_settled"] is True
+            await lifespan_cm.__aexit__(None, None, None)
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
 async def test_lifespan_without_a_handoff_starts_no_facade_build_before_readiness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
