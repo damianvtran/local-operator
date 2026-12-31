@@ -5388,11 +5388,35 @@ def _fresh_destination_observation(previous: Sequence[Observation], current: Obs
     )
 
 
+async def _command_control_ocr(
+    oc: _OpContext, target: Target, evidence: list[Observation], digest: str, crop: Rect | None
+) -> Observation | ToolResult:
+    """One unchanged screenshot for all labels in this decision."""
+    observed = evidence[0]
+    if not host_supports_capability(oc.client, "vision_ocr"):
+        raise TargetingError("No matching control or text recognition is available.")
+    shot = await _command_capture_screenshot(oc, target, crop=crop, include_ocr=True)
+    if isinstance(shot, ToolResult):
+        return shot
+    binding, raw, _ = shot
+    if (
+        binding.frame is None
+        or observed.frame is None
+        or not _fresh_destination_observation(evidence, binding)
+        or binding.frame.geometry != observed.frame.geometry
+        or binding.window_title != observed.window_title
+        or _command_frame_digest(binding.frame, raw) != digest
+    ):
+        raise TargetingError("The destination window changed during planning.")
+    evidence.append(binding)
+    return binding
+
+
 async def _command_ground_destination(
     oc: _OpContext,
     target: Target,
     *,
-    destination: Destination | DirectControl,
+    destination: Destination,
     action: Mapping[str, Any],
     evidence: list[Observation],
     tree: Tree | None,
@@ -5408,14 +5432,10 @@ async def _command_ground_destination(
         or (target.window_id is not None and observed.target.window_id != target.window_id)
     ):
         raise TargetingError("The destination requires a window capture.")
-    ax = (
-        destination_ax_target(tree, destination.name)
-        if isinstance(destination, Destination)
-        else None
-    )
+    ax = destination_ax_target(tree, destination.name)
     projected = dict(action)
     binding = observed
-    if ax is not None and isinstance(destination, Destination):
+    if ax is not None:
         # An AX ref belongs to one observation. Re-match the exact name and
         # bounds, never carry the ref into a different snapshot by itself.
         if "ref" in action and action["ref"] != ax.ref:
@@ -5436,21 +5456,13 @@ async def _command_ground_destination(
         if "ref" in action:
             projected["ref"] = ax.ref
     else:
-        if "ref" in action or not host_supports_capability(oc.client, "vision_ocr"):
-            raise TargetingError("No matching control or text recognition is available.")
-        shot = await _command_capture_screenshot(oc, target, crop=crop, include_ocr=True)
+        if "ref" in action:
+            raise TargetingError("The requested accessibility control is not available.")
+        shot = await _command_control_ocr(oc, target, evidence, digest, crop)
         if isinstance(shot, ToolResult):
             return shot
-        binding, raw, _ = shot
-        if (
-            binding.frame is None
-            or not _fresh_destination_observation(evidence, binding)
-            or binding.frame.geometry != frame.geometry
-            or binding.window_title != observed.window_title
-            or _command_frame_digest(binding.frame, raw) != digest
-        ):
-            raise TargetingError("The destination window changed during planning.")
-        evidence.append(binding)
+        binding = shot
+        assert binding.frame
         projected.update(observation_id=binding.observation_id, frame_id=binding.frame.frame_id)
     grounded = destination_click(
         projected, destination, frame.geometry, tree, ax, binding.ocr_blocks or ()
@@ -5466,8 +5478,6 @@ async def _command_ground_destination(
     assert record is not None
     record["index"] = 0
     record["source"] = "destination_ax" if ax else "destination_ocr"
-    if isinstance(destination, DirectControl):
-        record["source"] = "control_ocr"
     if "x" in action and "y" in action:
         record["planned_frame_point"] = [action["x"], action["y"]]
     return resolved, record, binding
@@ -5696,6 +5706,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     stop_reason = "max_steps"
     stop_error: ToolResult | None = None
     last_observation: Observation | None = None
+    input_label = ""
+    input_target: Target | None = None
     # Structure (AX tree) state: refreshed whenever the screen changed, used to
     # aim clicks by element ref and to snap a vision point onto the element it
     # landed on. Optional refinement: no usable tree degrades to vision-only.
@@ -5904,6 +5916,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         # Only the planner knows if other work remains after this step.
         grounded_click = None
         click_record: dict[str, Any] = {}
+        planned_actions = plan.actions
+        next_input = ""
         try:
             check = command_destination(
                 command_text,
@@ -5912,7 +5926,11 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 ax_tree,
                 frame.geometry,
                 previously_verified=any(step.get("verified_by") for step in steps),
-                previously_completed=any(step.get("completed") for step in steps),
+                previously_completed=any(
+                    step.get("completed") and any(k != "wait" for k in step["actions"])
+                    for step in steps
+                ),
+                input_label=input_label if input_target == observation.target else "",
             )
             destination = check if isinstance(check, Destination) else None
             if check:
@@ -5941,7 +5959,34 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                             continue
                         stop_reason = "done"
                         break
-                    if plan.actions[0].get("kind") == "click":
+                    if isinstance(check, DirectControl):
+                        label = check.verify(plan.actions, frame.geometry, ax_tree)
+                        if label is None:
+                            proof = await _command_control_ocr(
+                                oc, target, evidence, shot_digest, active_crop
+                            )
+                            if isinstance(proof, ToolResult):
+                                stop_error, stop_reason = proof, "observe_failed"
+                                break
+                            label = check.verify(
+                                plan.actions, frame.geometry, ax_tree, proof.ocr_blocks or ()
+                            )
+                            last_observation = proof
+                            assert proof.frame is not None
+                            planned_actions = [
+                                {
+                                    **action,
+                                    "observation_id": proof.observation_id,
+                                    **(
+                                        {"frame_id": proof.frame.frame_id}
+                                        if "frame_id" in action
+                                        else {}
+                                    ),
+                                }
+                                for action in plan.actions
+                            ]
+                        next_input = label or ""
+                    elif plan.actions[0].get("kind") == "click":
                         prepared = await _command_ground_destination(
                             oc,
                             target,
@@ -6091,7 +6136,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             clicks, resolve_error = [click_record], None
         else:
             resolved_actions, clicks, resolve_error = _command_resolve_planned_actions(
-                plan.actions,
+                planned_actions,
                 tree=ax_tree,
                 geometry=frame.geometry,
                 normalized_points=host_supports_capability(oc.client, NORMALIZED_POINTS_CAPABILITY),
@@ -6197,6 +6242,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             code = str(step_details.get("code") or "")
             stop_reason = _command_stop_reason_for_code(code, default="action_failed")
             break
+        input_label, input_target = next_input, observation.target
         if destination:
             try:
                 async with asyncio.timeout(min(1.5, deadline - time.monotonic())):

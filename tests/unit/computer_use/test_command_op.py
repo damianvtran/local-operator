@@ -461,6 +461,166 @@ async def test_command_does_not_accept_empty_false_done(
 
 
 _ROW_MISS = {"kind": "click", "x": 87 / 1023, "y": 468 / 588}
+_SECOND_ROW = {"kind": "click", "x": 87 / 1023, "y": 484 / 588}
+_WAIT = {"kind": "wait", "duration_ms": 20}
+_SUBMIT = {"kind": "key", "keys": ["enter"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,title,steps",
+    [
+        ("Go to the general channel", "Home", [[_ROW_MISS]]),
+        ("Go to the general channel", "Home", [[]]),
+        ("Go to the general channel", "Home - Workspace", [[_WAIT], []]),
+        ("Go to the general channel", "Home - Workspace", [[_ROW_MISS]]),
+        ("Go to the general channel", "other (DM) - Workspace", [[_ROW_MISS]]),
+    ],
+)
+async def test_null_plan_cannot_assume_a_typed_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    title: str,
+    steps: list[list[dict[str, Any]]],
+) -> None:
+    replies = [
+        {"done": i == len(steps) - 1, "destination": None, "actions": actions}
+        for i, actions in enumerate(steps)
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        hits = _install_list_window(
+            monkeypatch, host, start_title=title, use_ax=title != "Home", row_role="AXButton"
+        )
+        res = await tool.execute(
+            "null", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert res.is_error and _err_details(res)["stop_reason"] == "unverified_target"
+        assert not hits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,initial,post",
+    [
+        ("Open #general", "general (Direct Message) - Workspace", None),
+        ("Go to the general channel, please", "general (DM) - Workspace", None),
+        ("Open #general", "other (Channel) - Workspace", "general (DM) - Workspace"),
+    ],
+)
+async def test_view_type_survives_an_omitted_type_field(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    initial: str,
+    post: str | None,
+) -> None:
+    reply = {"done": True, "destination": "general", "actions": [_ROW_MISS]}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        hits = _install_list_window(monkeypatch, host, start_title=initial, post_title=post)
+        res = await tool.execute(
+            "type", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert res.is_error and _err_details(res)["stop_reason"] == "unverified_target"
+        assert hits == (["# general"] if post else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,role,labels,steps",
+    [
+        ("Click Save", None, ("Save",), [[_ROW_MISS, _WAIT]]),
+        ("Click Allow and Save", None, ("Allow", "Save"), [[_ROW_MISS, _SECOND_ROW]]),
+        ("Click Help", "AXLink", ("Help",), [[_ROW_MISS]]),
+        ("Double-click Report", "AXRow", ("Report",), [[dict(_ROW_MISS, kind="double_click")]]),
+        ("Close this window", "AXButton", ("",), [[_ROW_MISS]]),
+        ("Save these changes", None, ("",), [[_ROW_MISS]]),
+        (
+            "Search for invoices",
+            None,
+            ("Search",),
+            [[_ROW_MISS, {"kind": "type", "text": "invoices"}, _SUBMIT]],
+        ),
+        (
+            "Search for #general",
+            "AXTextField",
+            ("Search", "#general"),
+            [[_ROW_MISS, {"kind": "type", "text": "#general"}, _SUBMIT]],
+        ),
+        (
+            "Search for #general",
+            None,
+            ("Search", "#general"),
+            [[_ROW_MISS], [{"kind": "type", "text": "#general"}, _SUBMIT]],
+        ),
+    ],
+)
+async def test_null_control_batch_keeps_each_intended_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    role: str | None,
+    labels: tuple[str, ...],
+    steps: list[list[dict[str, Any]]],
+) -> None:
+    replies = [
+        {"done": i == len(steps) - 1, "destination": None, "actions": actions}
+        for i, actions in enumerate(steps)
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        _install_list_window(
+            monkeypatch,
+            host,
+            start_title="Invoice - Editor",
+            labels=labels,
+            use_ax=role is not None,
+            row_role=role or "AXRow",
+        )
+        res = await tool.execute(
+            "batch", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert not res.is_error, res.text
+        actual = [
+            action
+            for req in _wire_paths(host, "/batch")
+            for action in req["envelope"]["params"]["actions"]
+        ]
+        expected = [a for step in steps for a in step]
+        if not any(a["kind"] == "type" for a in expected):
+            assert not any(
+                req["envelope"]["params"].get("include_ocr")
+                for req in _wire_paths(host, "/observe")
+            )
+        assert [a["kind"] for a in actual] == [a["kind"] for a in expected]
+        for dispatched, requested in zip(actual, expected, strict=True):
+            if "x" in requested:
+                assert (dispatched["u"], dispatched["v"]) == (requested["x"], requested["y"])
+            if "text" in requested:
+                assert dispatched["text"] == requested["text"]
+
+
+@pytest.mark.asyncio
+async def test_null_navigation_cannot_commit_to_a_composer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reply = {
+        "done": True,
+        "destination": None,
+        "actions": [_ROW_MISS, {"kind": "type", "text": "#general"}, _SUBMIT],
+    }
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(
+            monkeypatch, host, use_ax=True, row_role="AXTextArea", labels=("Message",)
+        )
+        res = await tool.execute(
+            "unsafe",
+            {"op": "command", "command": "Open #general", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error and not _wire_paths(host, "/batch")
 
 
 @pytest.mark.asyncio
