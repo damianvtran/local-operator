@@ -1241,12 +1241,29 @@ def _cursor_candidates(row_id: str) -> Iterator[str]:
 
 
 _PRUNE_LINE_NEEDLE = b'"type":"prune"'
-#: Share the canonical page reader's source identity so a verified history
-#: read never applies the prune map of a different file state.
+#: Incremental prune-map cache keyed by ``(path, verify)``.
+#: Each entry records the file's ``source_stamp`` ``(dev, ino, size, mtime_ns,
+#: ctime_ns)``, the verified complete-line byte offset already scanned, and the
+#: accumulated prune map up to that offset. Same-inode appends scan only the new
+#: byte span ``[prev_offset, new_size)`` after verifying ``byte[prev_offset - 1]
+#: == b"\n"``; inode replacement, truncation, same-size rewrite, or boundary
+#: mismatch cleanly reset to a full BOF scan.
 _PRUNE_CACHE_MAX = 8
-_PRUNE_CACHE: OrderedDict[
-    tuple[Path, tuple[int, int, int, int, int], bool], dict[str, _JournalPrune]
-] = OrderedDict()
+#: Number of trailing prefix bytes verified ending at ``prev.offset`` before
+#: resuming an incremental scan on the same inode. Always ends with ``b"\n"``
+#: when ``offset > 0`` so same-inode prefix rewrites are rejected cleanly.
+_PRUNE_PREFIX_WITNESS_BYTES = 64
+
+
+@dataclass(frozen=True)
+class _PruneCacheEntry:
+    source: tuple[int, int, int, int, int]
+    offset: int
+    tail_witness: bytes
+    prunes: dict[str, _JournalPrune]
+
+
+_PRUNE_CACHE: OrderedDict[tuple[Path, bool], _PruneCacheEntry] = OrderedDict()
 _PRUNE_CACHE_LOCK = threading.Lock()
 
 
@@ -1310,38 +1327,141 @@ def _remember_journal_prune(
         prunes[key] = _merge_prune_value(prunes.get(key), value)
 
 
+def _store_prune_cache_entry(
+    cache_key: tuple[Path, bool],
+    entry: _PruneCacheEntry,
+    *,
+    only_if_advances: bool = False,
+) -> None:
+    """Persist ``entry`` in ``_PRUNE_CACHE``, maintaining bounded LRU eviction."""
+    with _PRUNE_CACHE_LOCK:
+        existing = _PRUNE_CACHE.get(cache_key)
+        if (
+            only_if_advances
+            and existing is not None
+            and existing.source[:2] == entry.source[:2]
+            and existing.offset >= entry.offset
+        ):
+            _PRUNE_CACHE.move_to_end(cache_key)
+            return
+        _PRUNE_CACHE[cache_key] = entry
+        _PRUNE_CACHE.move_to_end(cache_key)
+        while len(_PRUNE_CACHE) > _PRUNE_CACHE_MAX:
+            _PRUNE_CACHE.popitem(last=False)
+
+
 def _read_journal_prunes(
     path: Path, source: tuple[int, int, int, int, int], *, verify: bool = True
 ) -> Mapping[str, _JournalPrune]:
     # The verified scan also accepts older whitespace layouts and reads full
     # replacements. Never bless the legacy scan's text-only map as that proof.
-    key = (path, source, verify)
+    cache_key = (path, verify)
     with _PRUNE_CACHE_LOCK:
-        cached = _PRUNE_CACHE.get(key)
-        if cached is not None:
-            _PRUNE_CACHE.move_to_end(key)
-            return cached
+        prev = _PRUNE_CACHE.get(cache_key)
+        if prev is not None and prev.source == source and prev.offset == source[2]:
+            _PRUNE_CACHE.move_to_end(cache_key)
+            return prev.prunes
+
     prunes: dict[str, _JournalPrune] = {}
+    complete_prunes: dict[str, _JournalPrune] = prunes
+    start_offset = 0
+    complete_offset = 0
+    tail_witness = b""
     with path.open("rb") as handle:
         observed = source_stamp(os.fstat(handle.fileno()))
-        for raw in handle:
-            if not (might_be_prune(raw) if verify else _PRUNE_LINE_NEEDLE in raw):
-                continue
-            entry = TranscriptEntry.from_json(
-                raw.decode("utf-8", errors="replace"), warn_malformed=not verify
-            )
-            if entry is not None and entry.type == ENTRY_PRUNE:
-                _remember_journal_prune(prunes, entry, verify=verify)
-        stable = observed == source == source_stamp(os.fstat(handle.fileno()))
+        target_size = observed[2]
+        # Incremental scan ONLY on strict same-(st_dev, st_ino) growth past the
+        # previous observed file size (``target_size > prev.source[2]``) AND an
+        # exact prefix-tail byte witness match ending at ``prev.offset``.
+        # Post-partial-tail truncations (``prev.offset < target_size < prev.source[2]``),
+        # same-size rewrites, same-inode prefix rewrites, and inode rotations
+        # all reset cleanly to a full BOF scan.
+        if (
+            prev is not None
+            and prev.source[:2] == observed[:2]
+            and 0 < prev.offset <= prev.source[2] < target_size
+            and prev.tail_witness
+            and prev.tail_witness.endswith(b"\n")
+            and prev.offset >= len(prev.tail_witness)
+        ):
+            wlen = len(prev.tail_witness)
+            handle.seek(prev.offset - wlen)
+            if handle.read(wlen) == prev.tail_witness:
+                start_offset = prev.offset
+                complete_offset = prev.offset
+                prunes = dict(prev.prunes)
+                complete_prunes = prunes
+                tail_witness = prev.tail_witness
+            else:
+                handle.seek(0)
+        pos = start_offset
+        while pos < target_size:
+            raw = handle.readline()
+            if not raw:
+                break
+            next_pos = pos + len(raw)
+            if next_pos > target_size:
+                # File grew past ``observed`` mid-read; stop at the verified
+                # complete-line prefix rather than consuming an observed tail.
+                break
+            pos = next_pos
+            is_complete = raw.endswith(b"\n")
+            if not is_complete and complete_prunes is prunes:
+                # Snapshot the map before applying any non-newline-terminated
+                # trailing line so ``complete_offset`` stays paired with exact
+                # complete-line redactions.
+                complete_prunes = dict(prunes)
+            if might_be_prune(raw) if verify else _PRUNE_LINE_NEEDLE in raw:
+                entry = TranscriptEntry.from_json(
+                    raw.decode("utf-8", errors="replace"), warn_malformed=not verify
+                )
+                if entry is not None and entry.type == ENTRY_PRUNE:
+                    _remember_journal_prune(prunes, entry, verify=verify)
+            if is_complete:
+                complete_offset = pos
+                complete_prunes = prunes
+        if complete_offset > 0:
+            wlen = min(complete_offset, _PRUNE_PREFIX_WITNESS_BYTES)
+            handle.seek(complete_offset - wlen)
+            tail_witness = handle.read(wlen)
+        after = source_stamp(os.fstat(handle.fileno()))
+        stable = observed == source == after
+
     if not stable:
+        # Verified scans never publish unverified bytes into ``_PRUNE_CACHE``:
+        # fail closed immediately on any concurrent modification.
         if verify:
             raise OSError("journal changed while reading prunes")
-        return prunes  # Don't cache a raced map.
-    with _PRUNE_CACHE_LOCK:
-        _PRUNE_CACHE[key] = prunes
-        _PRUNE_CACHE.move_to_end(key)
-        while len(_PRUNE_CACHE) > _PRUNE_CACHE_MAX:
-            _PRUNE_CACHE.popitem(last=False)
+        # For best-effort legacy cursor scans (``verify=False``), retain the
+        # verified complete-line prefix only on strict same-inode append growth
+        # so the next scan resumes from ``complete_offset`` instead of byte 0.
+        if (
+            after[:2] == observed[:2]
+            and after[2] >= target_size
+            and complete_offset > 0
+            and tail_witness.endswith(b"\n")
+        ):
+            _store_prune_cache_entry(
+                cache_key,
+                _PruneCacheEntry(
+                    source=observed,
+                    offset=complete_offset,
+                    tail_witness=tail_witness,
+                    prunes=complete_prunes,
+                ),
+                only_if_advances=True,
+            )
+        return prunes  # Don't cache the raced tail beyond complete_offset.
+
+    _store_prune_cache_entry(
+        cache_key,
+        _PruneCacheEntry(
+            source=source,
+            offset=complete_offset,
+            tail_witness=tail_witness,
+            prunes=complete_prunes,
+        ),
+    )
     return prunes
 
 

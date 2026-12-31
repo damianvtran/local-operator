@@ -133,13 +133,10 @@ class _FakeUploadClient:
 @pytest.fixture()
 def bff_app(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, _FakeUploadClient, FastAPI]:
     fake = _FakeUploadClient()
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
 
-    async def _wc(fn):
-        return await fn(fake)
-
-    if hasattr(bff, "_with_client"):
-        monkeypatch.setattr(bff, "_with_client", _wc, raising=False)
     app = FastAPI()
     app.include_router(bff.router)
     app.dependency_overrides[require_desktop] = lambda: None
@@ -225,7 +222,9 @@ def test_camel_case_create_and_patch_bodies_forward_new_fields(bff_app) -> None:
 @pytest.mark.asyncio
 async def test_patch_cloud_session_forwards_fallback_and_operation(monkeypatch) -> None:
     fake = _FakeUploadClient()
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     seen_ops: list[str | None] = []
     real_refusal = bff._refusal
 
@@ -347,7 +346,9 @@ def test_runner_upload_module_writes_only_under_uploads(tmp_path, monkeypatch) -
 @pytest.mark.asyncio
 async def test_proxy_canonical_envelopes_match_real_response_models(monkeypatch) -> None:
     fake = _FakeUploadClient()
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     snap = await bff.proxy_cloud_snapshot("cloud:cs-1")
     CRUDResponse[SessionSnapshot].model_validate(snap.model_dump())
     assert snap.result["type"] == "snapshot" and isinstance(snap.result["epoch"], str)

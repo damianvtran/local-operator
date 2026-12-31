@@ -35,9 +35,12 @@ from typing import Any
 
 from local_operator.skills.discovery import Skill
 from local_operator.skills.embeddings import (
+    EmbeddingAuthError,
     EmbeddingBackend,
     EmbeddingTimeoutError,
     LocalEmbedder,
+    is_embedding_auth_backed_off,
+    record_embedding_auth_backoff,
 )
 from local_operator.skills.protocol import resource_url
 from local_operator.skills.vectors import VectorMatrix, deserialize
@@ -103,6 +106,8 @@ def _looks_like_auth_failure(exc: BaseException) -> bool:
     already reported elsewhere). Being wrong is cheap in both directions: a
     false positive hides one redundant warning, a false negative shows it.
     """
+    if isinstance(exc, EmbeddingAuthError):
+        return True
     haystack = f"{type(exc).__name__}: {exc}".lower()
     status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
     if status in (401, 403):
@@ -489,8 +494,35 @@ class SkillIndex:
         if own_backend and self._try_load_cache(content_hash):
             return
 
+        if (
+            own_backend
+            and not isinstance(backend, LocalEmbedder)
+            and is_embedding_auth_backed_off(self.cache_dir, backend)
+        ):
+            self._backend_failed = True
+            self._last_backend_auth_failure = True
+            logger.debug("Embedding backend in cross-process auth backoff; skipping remote build")
+            raise EmbeddingAuthError(
+                "Embedding backend skipped during cross-process auth backoff",
+                status_code=401,
+            )
+
         texts = [f"{skill.name}: {skill.description}" for skill in self.skills]
-        vectors = await backend.embed(texts)
+        try:
+            vectors = await backend.embed(texts)
+        except Exception as exc:
+            if (
+                own_backend
+                and not isinstance(backend, LocalEmbedder)
+                and _looks_like_auth_failure(exc)
+            ):
+                status_code = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+                record_embedding_auth_backoff(
+                    self.cache_dir,
+                    backend,
+                    status_code=int(status_code) if isinstance(status_code, int) else None,
+                )
+            raise
         if len(vectors) != len(self.skills):
             raise RuntimeError(
                 f"Embedding backend returned {len(vectors)} vectors for "
@@ -745,6 +777,15 @@ class SkillIndex:
         """Score with ``backend``; None on any failure (caller degrades)."""
         if threshold is None:
             threshold = backend.default_threshold
+        if (
+            not use_fallback_matrix
+            and not isinstance(backend, LocalEmbedder)
+            and is_embedding_auth_backed_off(self.cache_dir, backend)
+        ):
+            self._last_backend_timed_out = False
+            self._last_backend_auth_failure = True
+            logger.debug("Embedding backend in cross-process auth backoff; using local embedder")
+            return None
         try:
             if use_fallback_matrix:
                 matrix = await self._build_fallback_matrix(backend)
@@ -764,6 +805,17 @@ class SkillIndex:
                 exc, (EmbeddingTimeoutError, asyncio.TimeoutError)
             )
             self._last_backend_auth_failure = _looks_like_auth_failure(exc)
+            if (
+                self._last_backend_auth_failure
+                and not use_fallback_matrix
+                and not isinstance(backend, LocalEmbedder)
+            ):
+                status_code = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+                record_embedding_auth_backoff(
+                    self.cache_dir,
+                    backend,
+                    status_code=int(status_code) if isinstance(status_code, int) else None,
+                )
             if not self._last_backend_timed_out:
                 logger.warning("Skill selection failed: %s", exc)
             return None

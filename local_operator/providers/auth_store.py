@@ -2757,6 +2757,40 @@ class AuthStore:
             return None
         return tuple(tuple(row) for row in rows)
 
+    def radient_login_binding(self, api_endpoint: str) -> tuple[int, str, str] | None:
+        """Unique OAuth row, owner and login incarnation in ONE metadata snapshot.
+
+        Match the implicit selection rule in tunnels.api.credential_id *before*
+        checking the endpoint or grant: a second login must make this ambiguous,
+        not silently turn one person's Cloud listing into another's. Never read
+        a bearer or use updated_at (which changes during ordinary token refresh).
+        """
+        conn = self._ro_conn if self._read_only else self._conn
+        if conn is None or (self._read_only and self.read_only_sidecar_present()):
+            return None
+        rows = conn.execute(
+            "SELECT id, json_extract(data, '$.account_id'), login_incarnation,"
+            " json_extract(data, '$.api_endpoint'), json_type(data, '$.mesh_origin'),"
+            " json_extract(data, ?), json_extract(data, ?) FROM auth_credentials"
+            " WHERE provider = 'radient' AND credential_type = 'oauth'"
+            " AND disabled_cause IS NULL LIMIT 2",
+            (f"$.{GRANT_DEAD_AT_KEY}", f"$.{REFRESH_FAMILY_MOVED_KEY}"),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row_id, owner, incarnation, endpoint, mesh, dead, moved = rows[0]
+        if (
+            not isinstance(owner, str)
+            or not owner.strip()
+            or not incarnation
+            or endpoint != api_endpoint
+            or mesh is not None
+            or dead is not None
+            or moved is not None
+        ):
+            return None
+        return row_id, owner, incarnation
+
     def retained_radient_login_ids(self) -> tuple[int, ...]:
         """Safe status references, never a route back into credential selection.
 

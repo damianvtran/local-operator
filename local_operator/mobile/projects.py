@@ -56,6 +56,10 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from local_operator.notifications.items import (
+    invalidate_shared_project_registry,
+    shared_project_registry,
+)
 from local_operator.projects import (
     MilestoneEdit,
     Project,
@@ -124,13 +128,20 @@ class ProjectRouteError(Exception):
 
 
 def _registry(config_dir: Path) -> ProjectRegistry:
-    """A fresh adapter over ``<config_dir>/projects`` for one operation.
+    """Reuse the process-wide warmed ``SharedProjectRegistry`` for ``config_dir``.
 
-    Fresh metadata per call (the ``desktop_profiles`` convention): another
-    process's write is visible without waiting out a polling interval. This is
-    an adapter over the same directory the tool writes, not a second registry.
+    Matches ``desktop_projects._registry``: stat-validates ``projects/``
+    (including per-file stat signatures) before returning the underlying
+    ``ProjectRegistry`` so unchanged rows hit its stat-keyed cache instead of
+    doing an eager full-directory JSON parse per request, while external writes
+    remain visible immediately.
     """
-    return ProjectRegistry(config_dir)
+    return shared_project_registry(config_dir).registry_for_read()
+
+
+def _project_for_read(config_dir: Path, key: str) -> tuple[ProjectRegistry, Project | None]:
+    """Resolve one full project via ``SharedProjectRegistry.project_for_read``."""
+    return shared_project_registry(config_dir).project_for_read(key)
 
 
 def _find(registry: ProjectRegistry, key: str) -> Project | None:
@@ -310,8 +321,7 @@ def list_payload(config_dir: Path) -> dict[str, Any]:
 
 def detail_payload(config_dir: Path, key: str) -> dict[str, Any]:
     """``GET /api/projects/{key}`` — one project plus its linked sessions."""
-    registry = _registry(config_dir)
-    found = _find(registry, key)
+    registry, found = _project_for_read(config_dir, key)
     if found is None:
         raise _not_found(registry, key)
     view = build_project_view(found, config_dir=registry.config_dir)
@@ -336,6 +346,7 @@ def create_payload(config_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
         created = registry.create_project(fields)
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     # A created project starts unlinked (the desktop create body carries no
     # sessions either), so the live count is 0 without a scan.
     return {
@@ -368,6 +379,7 @@ def patch_payload(config_dir: Path, key: str, body: dict[str, Any]) -> dict[str,
         )
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     updated = outcome.project
     live = _live_counts(registry, [updated])
     return {
@@ -408,6 +420,7 @@ def delete_payload(config_dir: Path, key: str, body: dict[str, Any]) -> dict[str
         registry.delete_project(found.id)
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     return {"ok": True, "deleted": True}
 
 
@@ -431,6 +444,7 @@ def milestone_payload(config_dir: Path, key: str, body: dict[str, Any]) -> dict[
         project, _action = registry.set_milestone(found.id, fields)
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     return {
         "ok": True,
         "project": project_view(project, window=stale_after_s(registry.config_dir)).model_dump(
@@ -449,6 +463,7 @@ def milestone_remove_payload(config_dir: Path, key: str, name: str) -> dict[str,
         project, _action = registry.set_milestone(found.id, MilestoneEdit(name=name, remove=True))
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     return {
         "ok": True,
         "project": project_view(project, window=stale_after_s(registry.config_dir)).model_dump(
@@ -471,6 +486,7 @@ def link_payload(config_dir: Path, key: str, body: dict[str, Any]) -> dict[str, 
         project, _added = registry.link_session(found.id, session_id)
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     live = _live_counts(registry, [project])
     return {
         "ok": True,
@@ -492,6 +508,7 @@ def unlink_payload(config_dir: Path, key: str, session_id: str) -> dict[str, Any
         project, _removed = registry.unlink_session(found.id, session_id)
     except _STORE_REFUSALS as exc:
         raise _refusal(exc) from exc
+    invalidate_shared_project_registry(config_dir)
     live = _live_counts(registry, [project])
     return {
         "ok": True,

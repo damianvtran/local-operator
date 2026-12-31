@@ -2767,7 +2767,11 @@ class AttachedSession:
             from local_operator.projects import ProjectRegistry
 
             try:
-                self._project_registry_cache = ProjectRegistry(self._config_dir)
+                # Lazy + lite so first access on a viewer never pays an eager
+                # full-directory JSON parse across all project records.
+                self._project_registry_cache = ProjectRegistry(
+                    self._config_dir, lazy=True, lite=True
+                )
             except Exception:  # noqa: BLE001 — one feature must not break the session
                 self._project_registry_failed_at = time.monotonic()
                 return None

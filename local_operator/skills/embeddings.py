@@ -27,12 +27,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
 import math
 import re
+import time
+from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
 
 import httpx
 
+from local_operator.atomic_files import atomic_write_bytes
 from local_operator.clients.radient_attribution import (
     is_radient_url,
     radient_client_headers,
@@ -49,6 +54,8 @@ from local_operator.providers.openrouter_attribution import (
     openrouter_attribution_headers,
 )
 
+logger = logging.getLogger(__name__)
+
 #: Same-endpoint attempts for one embedding request. Small on purpose: the
 #: index degrades to :class:`LocalEmbedder` when this gives up, so the cost of
 #: stopping is worse routing rather than a broken session, and this call sits on
@@ -56,10 +63,23 @@ from local_operator.providers.openrouter_attribution import (
 #: lag. Three attempts covers the single-blip case that used to be terminal.
 EMBED_MAX_ATTEMPTS = 3
 EMBED_BASE_DELAY_MS = 250
+#: Cross-process cooldown after an HTTP 401/403 authentication failure on an
+#: embedding endpoint (30 minutes). Keyed by ``(base_url, model, sha256(key)[:16])``
+#: so rotating the key or changing provider/model bypasses the stamp immediately.
+EMBED_AUTH_BACKOFF_TTL_S = 1800.0
+_EMBED_AUTH_BACKOFF_MAX_ENTRIES = 16
 
 
 class EmbeddingError(RuntimeError):
     """Raised by backends when embedding fails; index degrades gracefully."""
+
+
+class EmbeddingAuthError(EmbeddingError):
+    """Raised when an embedding endpoint rejects credentials (HTTP 401/403)."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class EmbeddingTimeoutError(EmbeddingError):
@@ -394,6 +414,12 @@ class ApiEmbedder:
                         f"Embedding request timed out: {wrap_transport_error(exc)}"
                     ) from exc
             except ProviderError as exc:
+                status = getattr(exc, "status", None)
+                if status in (401, 403):
+                    raise EmbeddingAuthError(
+                        f"Embedding request failed: {exc}",
+                        status_code=int(status),
+                    ) from exc
                 if last or not is_transient_error(exc):
                     raise EmbeddingError(f"Embedding request failed: {exc}") from exc
             except httpx.TransportError as exc:
@@ -419,6 +445,127 @@ class ApiEmbedder:
         owned by the caller)."""
         if self._owns_client:
             await self._client.aclose()
+
+
+def _auth_backoff_location(cache_dir: Path) -> Path:
+    return Path(cache_dir) / "embedding-auth-backoff.json"
+
+
+def embedding_auth_fingerprint(backend: EmbeddingBackend) -> tuple[str, str, str, str] | None:
+    """Return ``(key, base_url, model, key_hash_16)`` for an API backend, or ``None``.
+
+    Only a truncated SHA-256 digest of ``api_key`` is returned; raw credentials
+    are never persisted to disk.
+    """
+    base_url = getattr(backend, "base_url", None)
+    model = getattr(backend, "model", None)
+    api_key = getattr(backend, "api_key", None)
+    if (
+        not isinstance(base_url, str)
+        or not base_url
+        or not isinstance(model, str)
+        or not model
+        or not isinstance(api_key, str)
+        or not api_key
+    ):
+        return None
+    normalized_url = base_url.rstrip("/")
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return (f"{normalized_url}|{model}|{key_hash}", normalized_url, model, key_hash)
+
+
+def is_embedding_auth_backed_off(
+    cache_dir: Path,
+    backend: EmbeddingBackend,
+    *,
+    now: float | None = None,
+    ttl_s: float = EMBED_AUTH_BACKOFF_TTL_S,
+) -> bool:
+    """Whether ``backend``'s ``(base_url, model, key_hash)`` recently failed auth."""
+    identity = embedding_auth_fingerprint(backend)
+    if identity is None:
+        return False
+    fp = identity[0]
+    try:
+        raw = _auth_backoff_location(cache_dir).read_text(encoding="utf-8")
+        doc = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        return False
+    entries = doc.get("entries")
+    if not isinstance(entries, dict):
+        return False
+    record = entries.get(fp)
+    if not isinstance(record, dict):
+        return False
+    failed_at = record.get("failed_at")
+    if isinstance(failed_at, bool) or not isinstance(failed_at, (int, float)):
+        return False
+    current = time.time() if now is None else float(now)
+    age = current - float(failed_at)
+    return 0.0 <= age < ttl_s
+
+
+def record_embedding_auth_backoff(
+    cache_dir: Path,
+    backend: EmbeddingBackend,
+    *,
+    status_code: int | None = None,
+    now: float | None = None,
+    ttl_s: float = EMBED_AUTH_BACKOFF_TTL_S,
+) -> bool:
+    """Atomically record a cross-process auth-backoff stamp for ``backend``."""
+    identity = embedding_auth_fingerprint(backend)
+    if identity is None:
+        return False
+    fp, normalized_url, model, key_hash = identity
+    current = time.time() if now is None else float(now)
+    target = _auth_backoff_location(cache_dir)
+    entries: dict[str, dict[str, Any]] = {}
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and existing.get("version") == 1:
+            raw_entries = existing.get("entries")
+            if isinstance(raw_entries, dict):
+                for key, item in raw_entries.items():
+                    if not isinstance(key, str) or not isinstance(item, dict):
+                        continue
+                    ts = item.get("failed_at")
+                    if (
+                        not isinstance(ts, bool)
+                        and isinstance(ts, (int, float))
+                        and 0.0 <= (current - float(ts)) < ttl_s
+                    ):
+                        entries[key] = item
+    except (OSError, ValueError):
+        pass
+    entries[fp] = {
+        "base_url": normalized_url,
+        "model": model,
+        "key_hash": key_hash,
+        "failed_at": current,
+        "status": status_code,
+    }
+    if len(entries) > _EMBED_AUTH_BACKOFF_MAX_ENTRIES:
+        ordered = sorted(
+            entries.items(),
+            key=lambda kv: float(kv[1].get("failed_at", 0.0)),
+            reverse=True,
+        )
+        entries = dict(ordered[:_EMBED_AUTH_BACKOFF_MAX_ENTRIES])
+    payload = json.dumps(
+        {"version": 1, "entries": entries},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(target, payload, mode=0o600)
+        return True
+    except OSError:
+        logger.debug("could not persist embedding auth backoff stamp", exc_info=True)
+        return False
 
 
 def default_backend_from_env(

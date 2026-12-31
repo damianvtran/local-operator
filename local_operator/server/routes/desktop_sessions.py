@@ -255,10 +255,9 @@ def _cloud_cache():
     return cloud_listing_cache()
 
 
-def _has_radient_login() -> bool:
-    from local_operator.remote_compute.cloud_client import has_radient_login
-
-    return has_radient_login()
+def _has_radient_login():
+    # Retain the exact selection through the final asynchronous encoding step.
+    return _cloud_cache().selected_login()
 
 
 if TYPE_CHECKING:
@@ -4228,21 +4227,23 @@ async def list_sessions(
         # the marker answers "was every read behind this row the one that
         # produced it" — a listing can be fully stamped and still be degraded.
         degraded = sorted({source for row in sessions for source in row.get("degraded") or ()})
+        local_count = len(sessions)
+        listing_login = None
         if include_cloud:
             # Bound cloud login/cache checks like search_sessions: a slow keyring
             # lock or multi-page upstream fetch must never hold local sidebar rows.
             try:
-                _logged_in = await asyncio.wait_for(
+                listing_login = await asyncio.wait_for(
                     asyncio.to_thread(_has_radient_login), timeout=2.0
                 )
             except Exception:  # noqa: BLE001 — cloud merge is best-effort beside local rows
-                _logged_in = False
+                listing_login = None
             _cs: list[Any] = []
             _cdeg = False
-            if _logged_in:
+            if listing_login:
                 try:
                     _cs, _cdeg = await asyncio.wait_for(
-                        asyncio.to_thread(_cloud_cache().list_sync, limit=100), timeout=3.0
+                        asyncio.to_thread(_cloud_cache().list_sync), timeout=3.0
                     )
                 except Exception:  # noqa: BLE001 — degrade to local rows on timeout/failure
                     _cs, _cdeg = [], True
@@ -4256,7 +4257,7 @@ async def list_sessions(
             for _s in _cs:
                 _cd = cloud_summary_to_desktop_row(_s)
                 if _cd["id"] not in _existing:
-                    sessions = [*list(sessions), _cd]
+                    sessions.append(_cd)
                     _existing.add(_cd["id"])
             if _cdeg and "cloud_listing" not in degraded:
                 degraded = [*degraded, "cloud_listing"]
@@ -4284,6 +4285,14 @@ async def list_sessions(
     encoded = await run_interactive(
         request, _encode_crud_json, _session_list_crud_adapter(), list_result
     )
+    # The cleanup read and encoding can both suspend after Cloud rows were
+    # merged. Drop just that suffix on logout, preserving the complete local page.
+    if len(sessions) > local_count and listing_login != await asyncio.to_thread(_has_radient_login):
+        sessions = sessions[:local_count]
+        list_result["sessions"] = sessions
+        encoded = await run_interactive(
+            request, _encode_crud_json, _session_list_crud_adapter(), list_result
+        )
     # THE WARM HEAD IS THE SIDEBAR'S OWN HEAD ORDER, NOT WHOEVER ASKED.
     # ``sort=activity`` is the sidebar's head order and the same order the boot
     # head is derived in (``listed_facade_head_ids``). A listing read in
@@ -4308,7 +4317,7 @@ async def list_sessions(
             for row in sessions
             if isinstance(row, dict)
             and isinstance(row.get("id"), str)
-            and row.get("locality") != "remote"
+            and row.get("locality") not in ("remote", "cloud")
             and not row.get("archived")
             and not row.get("temporary")
         ]
@@ -4418,7 +4427,7 @@ async def search_sessions(
             if _logged_in and not cancel.is_set():
                 try:
                     _cs, _cdeg = await asyncio.wait_for(
-                        asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit),
+                        _cloud_cache().alist(query=q, limit=limit),
                         timeout=3.0,
                     )
                 except Exception:  # noqa: BLE001 — cloud merge degrades to local rows

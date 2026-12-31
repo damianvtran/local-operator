@@ -223,7 +223,10 @@ def test_serve_daemon_threads_promote_iff_serve_qos_active(
         async def _noop() -> str:
             return threading.current_thread().name
 
-        assert cache._run_on_sync_loop(_noop()) == "cloud-listing-loop"
+        with cache._sync_loop_lock:
+            sync_loop = cache._sync_loop_locked()
+            fut_loop = asyncio.run_coroutine_threadsafe(_noop(), sync_loop)
+        assert fut_loop.result(timeout=5.0) == "cloud-listing-loop"
     finally:
         cache.close()
 
@@ -508,18 +511,25 @@ async def test_lifespan_prewarms_bundled_ssl_context_off_mainthread_on_backgroun
 async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_monkeypatchable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``_with_client`` keeps SSL parsing off ``MainThread`` even when cache is cold."""
+    """``_with_client`` runs ``cloud_login`` & ``login.client`` on ``lop-io-default``."""
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
     async_http.bundled_ssl_context.cache_clear()
 
+    login = cloud_facade.CloudLogin(1, "owner-phase11", "gen-1", "https://api.radienthq.com")
+    login_threads: list[str] = []
     ssl_threads: list[str] = []
     real_create_ssl = httpx.create_ssl_context
+
+    def spy_cloud_login() -> cloud_facade.CloudLogin:
+        login_threads.append(threading.current_thread().name)
+        return login
 
     def spy_create_ssl(*args: Any, **kwargs: Any) -> ssl.SSLContext:
         ssl_threads.append(threading.current_thread().name)
         return real_create_ssl(*args, **kwargs)
 
+    monkeypatch.setattr(cloud_bff, "cloud_login", spy_cloud_login)
     monkeypatch.setattr(httpx, "create_ssl_context", spy_create_ssl)
 
     loop = asyncio.get_running_loop()
@@ -528,7 +538,7 @@ async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_m
     )
     monkeypatch.setattr(loop, "_default_executor", default_pool)
     try:
-        # 1. Cold cache: _with_client offloads default factory via asyncio.to_thread
+        # 1. Cold cache: _with_client offloads login & login.client via asyncio.to_thread
         #    onto QoS-promoted ``lop-io-default`` (never MainThread or unpromoted AnyIO).
         async def _inspect(client: CloudComputeClient) -> CloudComputeClient:
             return client
@@ -539,33 +549,20 @@ async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_m
         assert ssl_threads[0] != threading.main_thread().name
         assert ssl_threads[0].startswith("lop-io-default"), ssl_threads
         assert "AnyIO" not in ssl_threads[0]
+        assert login_threads
+        assert all(t.startswith("lop-io-default") for t in login_threads), login_threads
 
         # 2. Warm cache: subsequent _with_client calls perform zero SSL context builds.
         client2 = await cloud_bff._with_client(_inspect)
         assert isinstance(client2, CloudComputeClient)
         assert len(ssl_threads) == 1
 
-        # 3. Monkeypatching _client_factory continues to work cleanly on the event loop.
-        fake_called_on: list[str] = []
-
-        class _FakeClient:
-            async def aclose(self) -> None:
-                pass
-
-        def fake_factory() -> Any:
-            fake_called_on.append(threading.current_thread().name)
-            return _FakeClient()
-
-        monkeypatch.setattr(cloud_bff, "_client_factory", fake_factory)
-        result = await cloud_bff._with_client(lambda c: asyncio.sleep(0, result=c))
-        assert isinstance(result, _FakeClient)
-        assert fake_called_on == [threading.main_thread().name]
-
-        # 4. Real GET /v1/desktop/cloud-capacity route keeps _client_factory monkeypatchable
-        #    and returns 200 without invoking ssl.create_default_context on MainThread.
+        # 3. Real GET /v1/desktop/cloud-capacity route runs login.client off MainThread
+        #    on ``lop-io-default`` and returns 200 without re-parsing SSL roots.
         probe_app = FastAPI()
         probe_app.dependency_overrides[desktop_mod.require_desktop] = lambda: None
         probe_app.include_router(cloud_bff.router)
+        client_factory_threads: list[str] = []
 
         class _FakeCapClient:
             async def capacity(self) -> Any:
@@ -578,13 +575,19 @@ async def test_desktop_cloud_sessions_never_parses_ssl_on_mainthread_and_stays_m
             async def aclose(self) -> None:
                 pass
 
-        monkeypatch.setattr(cloud_bff, "_client_factory", lambda: _FakeCapClient())
+        def fake_login_client(_self: cloud_facade.CloudLogin) -> Any:
+            client_factory_threads.append(threading.current_thread().name)
+            return _FakeCapClient()
+
+        monkeypatch.setattr(cloud_facade.CloudLogin, "client", fake_login_client)
         async with AsyncClient(
             transport=ASGITransport(app=probe_app), base_url="http://127.0.0.1"
         ) as http_client:
             cap_resp = await http_client.get("/v1/desktop/cloud-capacity")
             assert cap_resp.status_code == 200, cap_resp.text
             assert cap_resp.json()["enabled"] is True
+        assert client_factory_threads
+        assert all(t.startswith("lop-io-default") for t in client_factory_threads)
         assert len(ssl_threads) == 1
     finally:
         loop._default_executor = None  # type: ignore[attr-defined]

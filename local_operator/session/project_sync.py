@@ -798,7 +798,12 @@ def build_sync_prompt(
             if project.title and project.title.casefold() != project.name.casefold()
             else project.name
         )
-        bits = [f"status={project.status}", f"updates={len(project.updates)}"]
+        update_count = (
+            project._updates_count
+            if getattr(project, "_updates_omitted", False)
+            else len(project.updates)
+        )
+        bits = [f"status={project.status}", f"updates={update_count}"]
         if project.milestones:
             done_m = sum(1 for m in project.milestones if m.completed_at)
             bits.append(f"M {done_m}/{len(project.milestones)}")

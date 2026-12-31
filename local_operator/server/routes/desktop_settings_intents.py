@@ -21,6 +21,11 @@ it keeps today's ``/commands`` and ``/working-directory`` path byte for byte.
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -143,6 +148,98 @@ def _generation_moved() -> HTTPException:
     )
 
 
+_MODEL_VALIDATION_CACHE_MAX = 32
+_MODEL_VALIDATION_CACHE_TTL_S = 15.0
+_MODEL_VALIDATION_FALLBACK_LADDERS_MAX = 512
+
+
+@dataclass
+class _ProviderValidationCacheEntry:
+    expires_at: float
+    offered: frozenset[str] | None
+    ladders: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+_MODEL_VALIDATION_CACHE: OrderedDict[tuple[Any, ...], _ProviderValidationCacheEntry] = OrderedDict()
+_MODEL_VALIDATION_CACHE_LOCK = threading.Lock()
+
+
+def _clear_model_validation_cache() -> None:
+    """Drop all cached provider validation entries (tests / invalidation)."""
+    with _MODEL_VALIDATION_CACHE_LOCK:
+        _MODEL_VALIDATION_CACHE.clear()
+
+
+def _stat_tuple(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _provider_catalogue_fingerprint(provider: str) -> tuple[Any, ...]:
+    """Lightweight stat fingerprint of disk catalogues affecting ``provider``.
+
+    Stats only the cache directory, ``models.dev`` / provider listing files
+    under ``default_cache_dir()``, and ``config.yml`` (plus the shared OpenAI
+    catalogue receipt when applicable) so effort chip clicks reuse parsed
+    offerings and ladders without masking any catalogue write or test patch.
+    """
+    from local_operator.model.catalogue import default_cache_dir
+    from local_operator.paths import config_dir
+    from local_operator.providers.registry import credential_provider_id
+
+    cache_root = default_cache_dir()
+    cfg_root = config_dir()
+    storage_id = credential_provider_id(provider)
+    prefixes = {provider, storage_id, "models-dev", "models_dev", "models.dev"}
+    dir_stat = _stat_tuple(cache_root)
+    files: list[tuple[str, int, int, int]] = []
+    if dir_stat is not None:
+        try:
+            with os.scandir(cache_root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".json"):
+                        continue
+                    if any(name.startswith(prefix) for prefix in prefixes):
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        files.append((name, st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    files.sort()
+    shared_stat: tuple[Any, ...] | None = None
+    if provider == "openai":
+        try:
+            from local_operator.providers import shared_catalogue
+
+            found = shared_catalogue.source(cfg_root)
+            if found is not None:
+                client, epoch, revision = found
+                receipt_path = shared_catalogue._path(client, cfg_root, None)
+                net_root = receipt_path.parent.parent
+                shared_stat = (
+                    epoch,
+                    revision,
+                    _stat_tuple(receipt_path),
+                    _stat_tuple(net_root),
+                )
+        except Exception:  # noqa: BLE001 — degrade to uncached receipt marker
+            shared_stat = ("err", time.monotonic())
+    return (
+        str(cache_root),
+        dir_stat,
+        tuple(files),
+        str(cfg_root),
+        _stat_tuple(cfg_root / "config.yml"),
+        shared_stat,
+    )
+
+
 async def _validate_model(
     provider_model: str, effort: str | None, *, executors: Any = None
 ) -> None:
@@ -186,27 +283,65 @@ async def _validate_model(
             raise HTTPException(
                 422, _wd.desktop_refusal(error=provider_model).envelope(code="model_unknown")
             )
-        offered = offered_model_ids(provider)
-        if offered is not None and model_id not in offered:
+        fingerprint = _provider_catalogue_fingerprint(provider)
+        cache_key = (
+            provider,
+            fingerprint,
+            offered_model_ids,
+            cached_available_models,
+            resolve_model_info_paint,
+            build_model_spec,
+            with_router_sentinels,
+        )
+        now = time.monotonic()
+        entry: _ProviderValidationCacheEntry | None = None
+        with _MODEL_VALIDATION_CACHE_LOCK:
+            candidate = _MODEL_VALIDATION_CACHE.get(cache_key)
+            if candidate is not None and candidate.expires_at > now:
+                _MODEL_VALIDATION_CACHE.move_to_end(cache_key)
+                entry = candidate
+            elif candidate is not None:
+                _MODEL_VALIDATION_CACHE.pop(cache_key, None)
+
+        if entry is None:
+            raw_offered = offered_model_ids(provider)
+            offered_set = frozenset(raw_offered) if raw_offered is not None else None
+            # Do NOT call validate_model_selection here: its build_model_spec path
+            # enriches unlisted metadata over HTTP (up to 13 s). This admission is
+            # cache-only; a missing row is not evidence of an invalid pick. The
+            # cached listing's stated ladder wins over static metadata, just as it
+            # does for the picker that offered this effort level.
+            rows, _ = cached_available_models(provider)
+            ladders: dict[str, tuple[str, ...]] = {}
+            for row in rows:
+                if row.reasoning_efforts is not None and row.id not in ladders:
+                    ladders[row.id] = tuple(
+                        with_router_sentinels(provider, row.id, row.reasoning_efforts)
+                    )
+            entry = _ProviderValidationCacheEntry(
+                expires_at=now + _MODEL_VALIDATION_CACHE_TTL_S,
+                offered=offered_set,
+                ladders=ladders,
+            )
+            with _MODEL_VALIDATION_CACHE_LOCK:
+                _MODEL_VALIDATION_CACHE[cache_key] = entry
+                _MODEL_VALIDATION_CACHE.move_to_end(cache_key)
+                while len(_MODEL_VALIDATION_CACHE) > _MODEL_VALIDATION_CACHE_MAX:
+                    _MODEL_VALIDATION_CACHE.popitem(last=False)
+
+        if entry.offered is not None and model_id not in entry.offered:
             refused = model_unknown_refusal(provider, model_id)
             raise HTTPException(
                 422, _wd.desktop_refusal(error=refused.message).envelope(code="model_unknown")
             )
-        # Do NOT call validate_model_selection here: its build_model_spec path
-        # enriches unlisted metadata over HTTP (up to 13 s). This admission is
-        # cache-only; a missing row is not evidence of an invalid pick. The
-        # cached listing's stated ladder wins over static metadata, just as it
-        # does for the picker that offered this effort level.
-        rows, _ = cached_available_models(provider)
-        row = next((r for r in rows if r.id == model_id), None)
-        ladder = (
-            with_router_sentinels(provider, model_id, row.reasoning_efforts)
-            if row is not None and row.reasoning_efforts is not None
-            else None
-        )
+        with _MODEL_VALIDATION_CACHE_LOCK:
+            ladder = entry.ladders.get(model_id)
         if ladder is None:
             info, _ = resolve_model_info_paint(provider, model_id)
-            ladder = build_model_spec(provider, model_id, info=info).reasoning_efforts
+            ladder = tuple(build_model_spec(provider, model_id, info=info).reasoning_efforts or ())
+            with _MODEL_VALIDATION_CACHE_LOCK:
+                if len(entry.ladders) < _MODEL_VALIDATION_FALLBACK_LADDERS_MAX:
+                    entry.ladders[model_id] = ladder
         if effort and effort not in ladder:
             message = (
                 _wd.effort_not_in_levels(model=model_id, levels=", ".join(ladder), effort=effort)

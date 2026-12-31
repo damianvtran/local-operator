@@ -12,11 +12,15 @@ import concurrent.futures
 import os
 import threading
 from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import pytest
 
+from local_operator.providers.auth_store import AuthStore
 from local_operator.remote_compute.cloud_client import CloudSessionSummary
 from local_operator.server.utils import cloud_facade as cf
 
@@ -44,6 +48,204 @@ def _reset_global_cloud_cache() -> Iterator[None]:
     cf.reset_cloud_listing_cache_for_tests()
     yield
     cf.reset_cloud_listing_cache_for_tests()
+
+
+def _sign_in(account: str) -> None:
+    with closing(AuthStore()) as store:
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "account_id": account,
+                "api_endpoint": "https://api.radienthq.com/v1",
+                "access": f"fixture-{account}",
+            },
+        )
+
+
+@pytest.fixture
+def cloud_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Real login database, owner guard and HTTP codec; no external traffic."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.delenv("LOP_REMOTE_COMPUTE_API_URL", raising=False)
+    _sign_in("A")
+    calls: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path.endswith("/cloud/sessions")
+        account = request.headers["Authorization"].removeprefix("Bearer fixture-")
+        calls.append(account)
+        return httpx.Response(200, json={"sessions": [_make_summary(account).to_dict()]})
+
+    original = httpx.AsyncClient
+    transport = httpx.MockTransport(serve)
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs)
+    )
+    return calls
+
+
+def test_cloud_cache_rechecks_login_even_on_hits(
+    cloud_origin: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = cf.cloud_listing_cache()
+    assert cache.list_sync(force=True) == ([_make_summary("A")], False)
+    assert cache.find_cached("cloud:A") is not None
+    # A different profile can reuse numeric row 1. Both fresh and expired
+    # lookups (including offline previews) must check the current login first.
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "other"))
+    _sign_in("B")
+    assert cache.snapshot()[0] == []
+    assert cache.find_cached("A") is None
+    assert cache.find_sync("cloud:A") is None
+    assert cache.find_cached("B") is not None
+    assert cloud_origin == ["A", "B"]
+    _sign_in("B")  # Re-login, same row and owner but a new incarnation.
+    assert cache.snapshot()[0] == []
+    assert cache.list_sync(force=True) == ([_make_summary("B")], False)
+    _sign_in("C")  # No ambiguous implicit default.
+    assert cache.snapshot()[0] == []
+    assert cache.list_sync(force=True)[0] == []
+    assert cloud_origin == ["A", "B", "B"]
+
+
+def test_expired_nonempty_listing_revalidates_without_waiting() -> None:
+    cache = cf.cloud_listing_cache()
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    class Client:
+        async def list_sessions(self, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return SimpleNamespace(sessions=[_make_summary(str(calls))], next_cursor=None)
+
+        async def aclose(self) -> None:
+            pass
+
+    factory = cast(Any, Client)
+    assert cache.list_sync(force=True, client_factory=factory) == ([_make_summary("1")], False)
+    assert cache._listing is not None
+    cache._listing.checked_at -= 60
+    try:
+        for _ in range(3):
+            assert cache.list_sync(client_factory=factory) == ([_make_summary("1")], True)
+        assert entered.wait(timeout=5.0)
+        refresh = cache._listing.refresh
+        assert refresh is not None
+    finally:
+        release.set()
+    refresh.result(timeout=5.0)
+    assert cache.list_sync(client_factory=factory) == ([_make_summary("2")], False)
+    assert calls == 2
+    # A new explicit source cannot inherit even a still-fresh hit.
+    assert cache.find_sync("cloud:2", client_factory=lambda: cast(Any, Client())) is None
+
+
+def test_switch_during_http_rejects_late_page_and_keeps_new_owner(
+    cloud_origin: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from local_operator.remote_compute.cloud_client import CloudComputeClient
+
+    cache = cf.cloud_listing_cache()
+    entered = threading.Event()
+    original = CloudComputeClient.list_sessions
+    gates: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    async def gated(self: Any, **kwargs: Any) -> Any:
+        page = await original(self, **kwargs)
+        if not gates:
+            gate = asyncio.Event()
+            gates.append((asyncio.get_running_loop(), gate))
+            entered.set()
+            await gate.wait()
+        return page
+
+    monkeypatch.setattr(CloudComputeClient, "list_sessions", gated)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(cache.list_sync, force=True)
+        try:
+            assert entered.wait(timeout=5.0)
+            monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "second"))
+            _sign_in("B")
+            assert cache.list_sync(force=True) == ([_make_summary("B")], False)
+        finally:
+            for loop, event in gates:
+                loop.call_soon_threadsafe(event.set)
+        assert first.result(timeout=5.0) == ([], True)
+    assert cache.snapshot() == ([_make_summary("B")], False)
+    assert cloud_origin == ["A", "B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_only_transient_errors_retain_same_login_rows(
+    cloud_origin: list[str], monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    from local_operator.remote_compute.cloud_client import CloudComputeClient
+    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.tunnels.errors import LoginRequired
+
+    cache = cf.cloud_listing_cache()
+    assert await cache.alist() == ([_make_summary("A")], False)
+    failures = iter([503, status])
+
+    async def fail(self: Any, **kwargs: Any) -> Any:
+        raise RemoteComputeError("unavailable", status=next(failures))
+
+    monkeypatch.setattr(CloudComputeClient, "list_sessions", fail)
+    assert await cache.alist(force=True) == ([_make_summary("A")], True)
+    with pytest.raises((LoginRequired, RemoteComputeError)):
+        await cache.alist(force=True)
+    assert cache.find_cached("cloud:A") is None
+    assert cache.snapshot()[0] == []
+
+
+def test_cloud_walk_retains_partial_then_prunes_deduplicated_complete_pages() -> None:
+    cache = cf.cloud_listing_cache()
+    calls: list[str | None] = []
+    stage = "baseline"
+
+    class Client:
+        async def list_sessions(self, *, cursor: str | None, limit: int, **kw: Any) -> Any:
+            calls.append(cursor)
+            if stage == "baseline":
+                return SimpleNamespace(sessions=[_make_summary("gone")], next_cursor=None)
+            if stage == "cycle":
+                return SimpleNamespace(sessions=[_make_summary("current")], next_cursor="same")
+            offset = int(cursor or 0)
+            page = [_make_summary(str(n)) for n in range(offset, offset + limit)]
+            if offset == 0:
+                page[0] = _make_summary("0", "Manual title")
+            if offset == 100:
+                page[0] = _make_summary("0", "Stale duplicate")
+            next_cursor = str(offset + limit) if offset < 500 else None
+            return SimpleNamespace(sessions=page, next_cursor=next_cursor)
+
+        async def aclose(self) -> None:
+            pass
+
+    factory = cast(Any, Client)
+    assert cache.list_sync(force=True, client_factory=factory) == ([_make_summary("gone")], False)
+    stage = "many"
+    first, degraded = cache.list_sync(force=True, client_factory=factory)
+    assert degraded and first[-1].session_id == "gone"
+    assert calls[1:] == [None, "100", "200", "300", "400"]
+    second, degraded = cache.list_sync(force=True, client_factory=factory)
+    assert not degraded and len(second) == len({s.session_id for s in second}) == 599
+    assert second[0].title == "Manual title" and second[-1].session_id == "599"
+    assert calls[-2:] == [None, "500"]
+    match, degraded = cache.list_sync(query="599", limit=1, client_factory=factory)
+    assert not degraded and match == [_make_summary("599")]
+    stage = "cycle"
+    rows, degraded = cache.list_sync(force=True, client_factory=factory)
+    assert degraded and rows[-1].session_id == "599"
+    assert calls[-2:] == [None, "same"]
 
 
 def test_list_sync_reuses_single_event_loop_across_repeated_calls(
@@ -95,10 +297,7 @@ def test_list_sync_reuses_single_event_loop_across_repeated_calls(
         assert cache._sync_loop_thread is None
 
         for idx in range(1, 6):
-            rows, degraded = cache.list_sync(
-                force=True,
-                client_factory=lambda: cast(Any, _FakeClient()),
-            )
+            rows, degraded = cache.list_sync(force=True, client_factory=cast(Any, _FakeClient))
             if idx == 3:
                 assert degraded is True
                 assert [r.session_id for r in rows] == ["cs-2"]
@@ -132,15 +331,16 @@ def test_list_sync_concurrent_callers_share_single_loop(
     monkeypatch.setattr(asyncio, "new_event_loop", spy_new_event_loop)
 
     observed_loops: list[asyncio.AbstractEventLoop] = []
-    obs_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
 
     class _FakeClient:
         async def list_sessions(
             self, *, cursor: str | None = None, limit: int = 100, include_archived: bool = False
         ) -> Any:
-            await asyncio.sleep(0.01)
-            with obs_lock:
-                observed_loops.append(asyncio.get_running_loop())
+            observed_loops.append(asyncio.get_running_loop())
+            entered.set()
+            assert release.wait(timeout=5.0)
             return SimpleNamespace(sessions=[_make_summary("cs-shared")], next_cursor=None)
 
         async def aclose(self) -> None:
@@ -148,22 +348,20 @@ def test_list_sync_concurrent_callers_share_single_loop(
 
     cache = cf.CloudListingCache(ttl_s=8.0)
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [
-                pool.submit(
-                    cache.list_sync,
-                    force=True,
-                    client_factory=lambda: cast(Any, _FakeClient()),
-                )
-                for _ in range(4)
-            ]
-            results = [f.result(timeout=5.0) for f in futures]
-
-        assert all(
-            not deg and [r.session_id for r in rows] == ["cs-shared"] for rows, deg in results
-        )
+        factory = cast(Any, _FakeClient)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            waiter = pool.submit(cache.list_sync, force=True, client_factory=factory)
+            try:
+                assert entered.wait(timeout=5.0)
+                # Neither a cold sidebar nor concurrent searches wait behind HTTP.
+                for _ in range(3):
+                    assert cache.list_sync(client_factory=factory) == ([], True)
+            finally:
+                release.set()
+            rows, degraded = waiter.result(timeout=5.0)
+        assert not degraded and [r.session_id for r in rows] == ["cs-shared"]
         assert len(created_loops) == 1
-        assert len(observed_loops) == 4
+        assert len(observed_loops) == 1
         assert all(loop is created_loops[0] for loop in observed_loops)
     finally:
         cache.close()

@@ -48,6 +48,7 @@ from local_operator.remote_compute.runner import (
 )
 from local_operator.server.desktop import require_desktop
 from local_operator.server.routes import desktop_cloud_sessions as bff
+from local_operator.server.utils import cloud_facade as cf
 from local_operator.tunnels.errors import LoginRequired
 
 CLI_SIGN_IN_COPY = "Sign in with Radient to run on Radient Cloud. Run lop login radient to sign in."
@@ -58,6 +59,9 @@ class _PatchFakeClient:
     def __init__(self, exc: BaseException) -> None:
         self.exc = exc
         self.seen: list[tuple[str, dict[str, Any]]] = []
+
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        return {"session_id": session_id}
 
     async def patch_session(self, bare: str, **kw: Any) -> dict[str, Any]:
         self.seen.append((bare, kw))
@@ -73,7 +77,9 @@ class _PatchFakeClient:
 
 def _bff_client(monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> TestClient:
     fake = _PatchFakeClient(exc)
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     app = FastAPI()
     app.include_router(bff.router)
     app.dependency_overrides[require_desktop] = lambda: None
@@ -163,7 +169,9 @@ def test_c11_bff_non_patch_409_steer_session_running_unchanged(
 ) -> None:
     exc = cc._cloud_failed(httpx.Response(409, json={"code": "session_running"}))
     fake = _PatchFakeClient(exc)
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     app = FastAPI()
     app.include_router(bff.router)
     app.dependency_overrides[require_desktop] = lambda: None

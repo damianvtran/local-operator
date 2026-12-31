@@ -25,8 +25,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from collections.abc import Mapping
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal
 
 from anyio import CancelScope, to_thread
@@ -34,7 +34,6 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from local_operator.async_http import bundled_ssl_context
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_COPY_EN,
     cloud_refusal_mapping,
@@ -43,7 +42,10 @@ from local_operator.remote_compute.errors import InvalidRequest, RemoteComputeEr
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.utils.cloud_facade import (
+    CloudLogin,
     bare_cloud_session_id,
+    cloud_listing_cache,
+    cloud_login,
     cloud_summary_to_desktop_row,
 )
 from local_operator.tunnels.errors import LoginRequired
@@ -65,37 +67,6 @@ _NO_STORE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
 }
-
-
-def _client_factory() -> CloudComputeClient:
-    """Overridable per-test factory hook (default constructs `CloudComputeClient`)."""
-    from local_operator.remote_compute.cloud_client import CloudComputeClient
-
-    return CloudComputeClient()
-
-
-_DEFAULT_CLIENT_FACTORY = _client_factory
-
-
-async def _acquire_client() -> CloudComputeClient:
-    """Construct a cloud client without ever parsing TLS CA roots on ``MainThread``.
-
-    Preserves monkeypatching of :func:`_client_factory` in unit tests. For the
-    default factory, once :func:`bundled_ssl_context` is warm (and no
-    ``SSL_CERT_FILE`` / ``SSL_CERT_DIR`` override forces a per-client CA load),
-    ``CloudComputeClient()`` performs zero disk I/O and runs inline; otherwise
-    offload construction off the event loop.
-    """
-    if _client_factory is _DEFAULT_CLIENT_FACTORY:
-        if (
-            os.environ.get("SSL_CERT_FILE")
-            or os.environ.get("SSL_CERT_DIR")
-            or bundled_ssl_context.cache_info().currsize == 0
-        ):
-            # Use asyncio.to_thread so construction runs on the QoS-promoted
-            # ``lop-io-default`` pool instead of an unpromoted AnyIO thread.
-            return await asyncio.to_thread(_client_factory)
-    return _client_factory()
 
 
 def _ok(payload: Any, *, status_code: int = 200) -> JSONResponse:
@@ -263,15 +234,55 @@ def _camel_body_aliases(data: Any) -> Any:
     return out
 
 
-async def _with_client(fn):
-    client = await _acquire_client()
+def _require_login(expected: CloudLogin | None = None) -> CloudLogin:
+    login = cloud_login()
+    if login is None or (expected is not None and login != expected):
+        raise LoginRequired("radient_identity_changed")
+    return login
+
+
+async def _require_login_offloop(expected: CloudLogin | None = None) -> CloudLogin:
+    """Run ``_require_login`` on QoS-promoted ``lop-io-default`` so SQLite never blocks the loop."""
+    return await asyncio.to_thread(_require_login, expected)
+
+
+async def _with_client(
+    fn, *, sid: str = "", write: bool = False, expected: CloudLogin | None = None
+):
+    # Capture before any preparation. The client checks again after bearer
+    # refresh; the final check also covers local work and closing the client.
+    login = await _require_login_offloop(expected)
+    cache = cloud_listing_cache()
+    unknown = sid and cache.needs_owner_read(login, sid)
+    cancelled = False
     try:
-        return await fn(client)
+        # Construct ``CloudComputeClient`` off-loop on QoS-promoted
+        # ``lop-io-default`` so cold/custom-CA TLS setup never stalls MainThread.
+        client = await asyncio.to_thread(login.client)
+        async with aclosing(client):
+            if unknown and write:
+                # After a daemon restart no renderer id is evidence of ownership.
+                # Detail is an owner-authorized mirror read and never wakes a VM.
+                detail = await client.get_session(sid)
+                await _require_login_offloop(login)
+                session = detail.get("session", detail)
+                if not isinstance(session, Mapping) or session.get("session_id") != sid:
+                    raise LoginRequired("radient_identity_changed")
+                cache.observe(login, [sid])
+            result = await fn(client)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except (RemoteComputeError, LoginRequired) as exc:
+        if isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403):
+            cache.invalidate(login)
+        raise
     finally:
-        try:
-            await client.aclose()
-        except Exception:  # noqa: BLE001 — best-effort close
-            pass
+        if not cancelled:
+            await _require_login_offloop(login)
+    if sid and not write:
+        cache.observe(login, [sid])
+    return result
 
 
 class CreateCloudSessionBody(BaseModel):
@@ -379,13 +390,23 @@ async def list_cloud_sessions(
     include_archived: bool = Query(default=False),
     q: str | None = Query(default=None, max_length=200),
 ) -> JSONResponse:
-    async def _do(client: CloudComputeClient) -> JSONResponse:
+    # The renderer owns this cursor, never the shared sidebar walk. Pin the
+    # request before fetching and drop a late page even on same-row re-login.
+    login = await asyncio.to_thread(cloud_login)
+    if login is None:
+        return _refusal(LoginRequired("radient_identity_changed"), operation="list")
+    try:
         from local_operator.remote_compute.cloud_client import CloudSessionSummary
 
-        page = await client.list_sessions(
-            cursor=cursor, limit=limit, include_archived=include_archived
-        )
+        client = await asyncio.to_thread(login.client)
+        async with aclosing(client):
+            page = await client.list_sessions(
+                cursor=cursor, limit=limit, include_archived=include_archived
+            )
+        if await asyncio.to_thread(cloud_login) != login:
+            raise LoginRequired("radient_identity_changed")
         summaries = list(page.sessions)
+        cloud_listing_cache().observe(login, [s.session_id for s in summaries])
         next_cursor = page.next_cursor
         if q and q.strip():
             needle = q.strip().casefold()
@@ -407,9 +428,9 @@ async def list_cloud_sessions(
             }
         )
 
-    try:
-        return await _with_client(_do)
     except (RemoteComputeError, LoginRequired) as exc:
+        if isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403):
+            cloud_listing_cache().invalidate(login)
         return _refusal(exc, operation="list")
 
 
@@ -440,6 +461,8 @@ async def create_cloud_session(body: CreateCloudSessionBody) -> JSONResponse:
         )
         out: dict[str, Any] = dict(res) if isinstance(res, dict) else {"result": res}
         if isinstance(out.get("session_id"), str):
+            await _require_login_offloop(login)
+            cloud_listing_cache().observe(login, [out["session_id"]])
             out["id"] = f"cloud:{out['session_id']}"
             out["locality"] = "cloud"
             out["host_kind"] = "radient_cloud"
@@ -447,7 +470,8 @@ async def create_cloud_session(body: CreateCloudSessionBody) -> JSONResponse:
         return _ok(out, status_code=202)
 
     try:
-        return await _with_client(_do)
+        login = await _require_login_offloop()
+        return await _with_client(_do, expected=login)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="create")
 
@@ -461,11 +485,14 @@ async def prepare_cloud_session(body: PrepareCloudSessionBody) -> JSONResponse:
         )
         out = dict(res) if isinstance(res, dict) else {}
         if isinstance(out.get("session_id"), str):
+            await _require_login_offloop(login)
+            cloud_listing_cache().observe(login, [out["session_id"]])
             out["id"] = f"cloud:{out['session_id']}"
         return _ok(out, status_code=202)
 
     try:
-        return await _with_client(_do)
+        login = await _require_login_offloop()
+        return await _with_client(_do, expected=login)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="create")
 
@@ -485,7 +512,7 @@ async def get_cloud_session(session_id: str) -> JSONResponse:
         return _ok(out)
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="get")
 
@@ -524,7 +551,7 @@ async def cloud_session_history(
         )
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="history")
 
@@ -535,14 +562,22 @@ async def cloud_session_stream(session_id: str) -> Any:
     except RemoteComputeError as exc:
         return _refusal(exc)
 
+    try:
+        login = await _require_login_offloop()
+        cloud_listing_cache().needs_owner_read(login, bare)
+    except LoginRequired as exc:
+        return _refusal(exc)
+
     async def _gen():
-        client = await _acquire_client()
+        client = await asyncio.to_thread(login.client)
         queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
         _DONE = object()
 
         async def _produce() -> None:
             try:
+                await _require_login_offloop(login)
                 async for ev in client.stream(bare):
+                    await _require_login_offloop(login)
                     await queue.put(ev)
             except Exception as exc:  # noqa: BLE001
                 await queue.put(exc)
@@ -553,13 +588,17 @@ async def cloud_session_stream(session_id: str) -> Any:
         task = asyncio.create_task(_produce())
         try:
             # Flush headers immediately so SSE clients connect without waiting on first frame.
+            await _require_login_offloop(login)
             yield ": connected\n\n"
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=15.0)
                 except asyncio.TimeoutError:
+                    await _require_login_offloop(login)
                     yield ": heartbeat\n\n"
                     continue
+                # Already queued frames can outlive their account too.
+                await _require_login_offloop(login)
                 if item is _DONE:
                     break
                 if isinstance(item, Exception):
@@ -587,6 +626,9 @@ async def cloud_session_stream(session_id: str) -> Any:
                 lines.append(f"data: {data_s}")
                 lines.append("\n")
                 yield "\n".join(lines)
+        except LoginRequired:
+            cloud_listing_cache().invalidate(login)
+            yield 'event: error\ndata: {"code": "login_required"}\n\n'
         except Exception:  # noqa: BLE001 — never leak bearer or raw upstream error on SSE stream
             err = json.dumps({"code": "stream_interrupted"}, sort_keys=True)
             yield f"event: error\ndata: {err}\n\n"
@@ -636,7 +678,7 @@ async def steer_cloud_session(session_id: str, body: SteerCloudSessionBody) -> J
         return _ok(dict(res) if isinstance(res, dict) else {}, status_code=202)
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="steer")
 
@@ -653,7 +695,7 @@ async def wake_cloud_session(session_id: str) -> JSONResponse:
         return _ok(dict(res) if isinstance(res, dict) else {}, status_code=202)
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="wake")
 
@@ -673,7 +715,7 @@ async def stop_cloud_session(
         return _ok(dict(res) if isinstance(res, dict) else {})
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="stop")
 
@@ -713,7 +755,7 @@ async def cloud_session_settings(session_id: str) -> JSONResponse:
         return _ok(settings)
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="settings")
 
@@ -747,7 +789,7 @@ async def change_cloud_session_settings(session_id: str, body: CloudSettingsBody
         return _ok(result)
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="settings")
 
@@ -774,7 +816,7 @@ async def patch_cloud_session(session_id: str, body: PatchCloudSessionBody) -> J
         return _ok(out)
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         op = "patch_compute_mode" if body.compute_mode is not None else "patch"
         return _refusal(exc, operation=op)
@@ -792,7 +834,7 @@ async def delete_cloud_session(session_id: str) -> JSONResponse:
         return _ok(dict(res) if isinstance(res, dict) else {"deleted": True})
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="delete")
 
@@ -809,7 +851,7 @@ async def list_cloud_session_files(session_id: str) -> JSONResponse:
         return _ok(res if isinstance(res, (dict, list)) else {"files": []})
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="files")
 
@@ -826,7 +868,7 @@ async def cloud_session_download_url(session_id: str, body: DownloadUrlBody) -> 
         return _ok(dict(res) if isinstance(res, dict) else {"url": res})
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="files")
 
@@ -900,7 +942,7 @@ async def proxy_cloud_snapshot(session_id: str) -> Any:
                 },
             }
 
-        return _crud_reply(await _with_client(_do))
+        return _crud_reply(await _with_client(_do, sid=bare))
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="snapshot")
 
@@ -943,7 +985,7 @@ async def proxy_cloud_history(
                 "next_before_id": next_before,
             }
 
-        return _crud_reply(await _with_client(_do))
+        return _crud_reply(await _with_client(_do, sid=bare))
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="history")
 
@@ -972,7 +1014,7 @@ async def proxy_cloud_prompt(session_id: str, text: str) -> Any:
             }
             return _crud_reply(result)
 
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="steer")
 
@@ -999,7 +1041,7 @@ async def proxy_cloud_interrupt(session_id: str) -> Any:
                 }
             )
 
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="interrupt")
 
@@ -1017,7 +1059,7 @@ async def proxy_cloud_pin(session_id: str, pinned: bool) -> Any:
             row_id = f"cloud:{bare}"
             return _crud_reply({"session_id": row_id, "pinned": bool(out.get("pinned", pinned))})
 
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="patch")
 
@@ -1035,7 +1077,7 @@ async def proxy_cloud_delete(session_id: str) -> Any:
             row_id = f"cloud:{bare}"
             return _crud_reply({"session_id": row_id, "deleted": bool(out.get("deleted", True))})
 
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="delete")
 
@@ -1078,6 +1120,10 @@ async def cloud_session_upload_file(session_id: str, request: Request) -> JSONRe
     except RemoteComputeError as exc:
         return _refusal(exc, operation="upload_file")
 
+    try:
+        login = await _require_login_offloop()
+    except LoginRequired as exc:
+        return _refusal(exc, operation="upload_file")
     raw: bytes | None = None
     path: str | None = None
     filename: str | None = None
@@ -1175,6 +1221,6 @@ async def cloud_session_upload_file(session_id: str, request: Request) -> JSONRe
         )
 
     try:
-        return await _with_client(_do)
+        return await _with_client(_do, sid=bare, write=True, expected=login)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="upload_file")
