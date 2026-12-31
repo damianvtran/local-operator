@@ -666,11 +666,16 @@ def hub_item_path(
     """
     if family not in HUB_FAMILY_ROUTES:
         raise ValueError(f"unknown hub family: {family!r}")
-    params = (
-        team_target_params(visibility, tenant_id)
-        if family == "team"
-        else org_target_params(visibility, tenant_id)
-    )
+    if family == "team":
+        # History/archive/delete address ONE item, so the absent target is the
+        # public hub for teams too (team_target_params' "tenant required" rule
+        # belongs to the publish paths, not to item reads/lifecycle).
+        if visibility in (None, "") and not tenant_id:
+            params = {}
+        else:
+            params = team_target_params(visibility, tenant_id)
+    else:
+        params = org_target_params(visibility, tenant_id)
     ident = str(item_id or "").strip()
     if not ident or ident in (".", "..") or "/" in ident or any(c.isspace() for c in ident):
         raise ValueError(f"invalid {family} id")
@@ -2571,7 +2576,7 @@ class RadientClient:
             raise api_error_from_response(
                 e.response,
                 fallback_message=(
-                    "Could not read the skill capability contract from the Radient Agent Hub"
+                    f"Could not read the {stem} capability contract from the Radient Agent Hub"
                 ),
                 secrets=self._credential_values(),
             ) from e
@@ -2584,7 +2589,7 @@ class RadientClient:
             # reported without echoing a body that may be someone else's HTML.
             raise APIError(
                 "The Radient Agent Hub returned an unrecognised response while "
-                f"reading its skill contract (HTTP {response.status_code}).",
+                f"reading its {stem} contract (HTTP {response.status_code}).",
                 status_code=response.status_code,
             )
         result = body.get("result")
@@ -3023,7 +3028,7 @@ class RadientClient:
         url = f"{self.base_url}{path}"
         headers = self._get_headers(content_type="application/json")
         headers.update(if_match_headers(if_match))
-        kwargs: Dict[str, Any] = {"headers": headers, "allow_redirects": False}
+        kwargs: Dict[str, Any] = {"headers": headers, "allow_redirects": False, "timeout": 30}
         if params:
             kwargs["params"] = dict(params)
         if payload is not None:
@@ -3046,7 +3051,7 @@ class RadientClient:
         url = f"{self.base_url}{path}"
         headers = self._get_headers(content_type=None)
         try:
-            response = requests.delete(url, headers=headers, allow_redirects=False)
+            response = requests.delete(url, headers=headers, allow_redirects=False, timeout=30)
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:

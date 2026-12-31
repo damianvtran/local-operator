@@ -250,14 +250,16 @@ def _delete(
 
 def command(family: str, action: str, args: argparse.Namespace, base_dir: Path) -> int:
     """Run one hub history/archive verb for ``family`` (``agent|team|skill``)."""
-    client = _client(base_dir)
-    if client is None:
-        return 1
-    visibility, tenant = _target(args)
+    # Validate the id BEFORE resolving the client: a missing id is a usage error,
+    # never something that should first demand a sign-in.
     hub_id = _hub_id(args, family)
     if not hub_id:
         _err(f"a hub {family} id is required")
         return 1
+    client = _client(base_dir)
+    if client is None:
+        return 1
+    visibility, tenant = _target(args)
     if action == "revisions":
         return _revisions(client, family, hub_id, visibility, tenant, args)
     if action == "rollback":
@@ -347,7 +349,10 @@ def add_skill_parsers(subparsers: Any, *, parent_parser: Any) -> None:
         "delete",
         parents=[parent_parser],
         # i18n: ignore hub history CLI
-        help="Archive a hub skill (--permanent deletes it after archiving)",
+        help=(
+            "Archive a hub skill (--permanent deletes it after archiving); "
+            "requires Radient sign-in (lop login radient)"
+        ),
     )
     delete.add_argument("hub_id", help="Hub skill id")
     delete.add_argument(

@@ -772,7 +772,10 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "--permanent",
         action="store_true",
         # i18n: ignore hub history CLI copy pending translation
-        help="Permanently delete the archived hub agent (the default archives it)",
+        help=(
+            "Permanently delete the archived hub agent (the default archives it). "
+            "Hub actions require Radient sign-in (lop login radient)"
+        ),
     )
     delete_parser.add_argument("--if-match", default=None)
     delete_parser.add_argument("--json", action="store_true")
@@ -922,7 +925,10 @@ def build_cli_parser() -> LocalizedArgumentParser:
         nargs="?",
         default=None,
         # i18n: ignore hub history CLI copy pending translation
-        help="Hub team id: archives it (or deletes it with --permanent)",
+        help=(
+            "Hub team id: archives it (or deletes it with --permanent); "
+            "requires Radient sign-in (lop login radient)"
+        ),
     )
     teams_delete.add_argument(
         "--org",
@@ -20645,6 +20651,7 @@ def _dispatch_agents_cli(args: argparse.Namespace, base_dir: Path, parser: Any) 
         return agents_sync_command(args, agent_registry, base_dir)
     else:
         parser.fail_invalid_command("agents", args.agents_command)
+        return 2
 
 
 def _dispatch_teams_cli(args: argparse.Namespace, base_dir: Path, parser: Any) -> int:
@@ -20703,9 +20710,11 @@ def _dispatch_teams_cli(args: argparse.Namespace, base_dir: Path, parser: Any) -
             return teams_link_command(args, team_registry, base_dir)
         else:
             parser.fail_invalid_command("teams", args.teams_command)
+            return 2
     except (TeamRegistryLockTimeout, TeamRegistryRecoveryError) as e:
         print(f"\n\033[1;31mError: {str(e)}\033[0m", file=sys.stderr)
         return 1
+    return 2
 
 
 def main() -> int:

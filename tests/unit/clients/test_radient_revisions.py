@@ -387,3 +387,15 @@ def test_helpers_are_total_and_refuse_malformed_inputs() -> None:
         hub_item_path("agent", "ag-1", visibility="org")
     with pytest.raises(ValueError, match="unknown hub family"):
         hub_item_path("model", "m-1")
+    # Team history/archive/delete default to the public hub when no target is given.
+    assert hub_item_path("team", "tm-1") == "/teams/tm-1"
+    assert hub_item_path("team", "tm-1", tenant_id="t-1") == "/tenants/t-1/teams/tm-1"
+
+
+def test_hub_history_requests_carry_a_timeout(radient_client: RadientClient) -> None:
+    with patch("requests.post", return_value=_envelope({})) as mock_post:
+        radient_client.archive_agent("ag-1")
+    assert mock_post.call_args.kwargs["timeout"] == 30
+    with patch("requests.delete", return_value=MagicMock(status_code=204)) as mock_delete:
+        radient_client.delete_agent("ag-1")
+    assert mock_delete.call_args.kwargs["timeout"] == 30

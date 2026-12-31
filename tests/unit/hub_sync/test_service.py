@@ -2633,3 +2633,28 @@ def test_an_archived_check_refuses_push_eligibility(env) -> None:
         "can_auto_push": False,
         "reason": "item-archived",
     }
+
+
+def test_links_snapshot_exposes_source_history_and_archive_capabilities(env) -> None:
+    ctx, _hub, _agents, _t, root = env
+    identity, _record = _org_record(root)
+    svc.record_checks(
+        ctx,
+        [
+            chk.ItemCheck(
+                "agent",
+                "a1",
+                "a",
+                "h1",
+                "t1",
+                "up-to-date",
+                remote_revision='"rev-1"',
+                sync_contract={"revision_cas": 1, "history": 1, "archive": 1},
+                served_by=identity.hub_source,
+            )
+        ],
+    )
+    snapshot = svc.links_snapshot(ctx)
+    link = next(row for row in snapshot["links"] if row["local_id"] == "a1")
+    assert link["hub_history"] is True
+    assert link["hub_archive"] is True

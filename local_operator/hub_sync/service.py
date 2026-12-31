@@ -2884,6 +2884,8 @@ def links_snapshot(ctx: HubSyncContext, *, kinds: Sequence[str] | None = None) -
         policy = snapshot.policy
         eligibility = _eligibility(ctx, identity, policy, values, record, doc)
         capability = _capability_auto_push(doc, identity)
+        history_capability = _capability_history(doc, identity)
+        archive_capability = _capability_archive(doc, identity)
         content_present = record.content_state != "absent"
         links.append(
             {
@@ -2901,6 +2903,11 @@ def links_snapshot(ctx: HubSyncContext, *, kinds: Sequence[str] | None = None) -
                 "tenant_name": _tenant_name(values, identity),
                 "policy": snapshot.to_json(),
                 "eligibility": eligibility,
+                # The source's observed history/archive contracts (additive,
+                # read from the same sync_contract attestation as the policy
+                # capabilities above; an unattested source reads False).
+                "hub_history": history_capability,
+                "hub_archive": archive_capability,
                 # Where the managed copy lives, when it exists. A client needs this
                 # to tell the operator where the bytes are without re-deriving the
                 # managed root; an absent link has no local copy at all.

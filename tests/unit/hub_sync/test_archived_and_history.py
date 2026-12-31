@@ -134,3 +134,83 @@ def test_fake_hub_serves_archived_rows_only_on_the_opt_in_list() -> None:
     assert body["archived"] is True
     assert len(body["skills"]) == 1 and body["skills"][0]["archived_at"]
     assert body["sync_contract"]["history"] == 1 and body["sync_contract"]["archive"] == 1
+
+
+def test_an_archived_remote_agent_is_unavailable_with_its_own_reason(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(id="a1", name="agent-a", description="d", tags=["hub:h1"])
+
+    class _Registry:
+        config_dir = str(tmp_path / "profile")
+
+        def list_agents(self):
+            return [agent]
+
+        def get_agent_system_prompt(self, _id):
+            return "body"
+
+    class _Client:
+        base_url = "https://hub.test/v1"
+
+        def get_agent(self, hub_id, **_kw):
+            return {
+                "instructions": "body",
+                "description": "d",
+                "revision": '"r1"',
+                "sync_contract": {"revision_cas": 1},
+                "archived_at": "2026-12-31T00:00:00Z",
+            }
+
+    (check,) = chk.check_hub_agents(_Registry(), client_for_tenant=lambda _t: _Client())
+    assert check.verdict == "unavailable"
+    assert check.reason == "archived"
+    assert "archived" in check.detail
+
+
+def test_an_archived_remote_team_is_unavailable_with_its_own_reason(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from local_operator.hub_sync import provenance as prov
+
+    team = SimpleNamespace(
+        id="tm-1",
+        name="team-a",
+        description="d",
+        manager="m",
+        members=[],
+        instructions="i",
+        project="",
+    )
+    fields = {"description": "d", "manager": "m", "members": [], "instructions": "i", "project": ""}
+    prov.write_baseline(tmp_path, make_record("team", "tm-1", "h1", None, fields, "pull"))
+
+    class _Registry:
+        config_dir = tmp_path
+
+        def list_teams(self):
+            return [team]
+
+        def get_team(self, _id):
+            return team
+
+    class _Client:
+        base_url = "https://hub.test/v1"
+
+        def get_team(self, team_id, **_kw):
+            return {
+                "id": "h1",
+                "name": "team-a",
+                "description": "d",
+                "manager": "m",
+                "members": [],
+                "instructions": "i",
+                "project": "",
+                "tenant_id": "",
+                "archived_at": "2026-12-31T00:00:00Z",
+            }
+
+    (check,) = chk.check_hub_teams(_Registry(), client_for_tenant=lambda _t: _Client())
+    assert check.verdict == "unavailable"
+    assert check.reason == "archived"
+    assert "archived" in check.detail
