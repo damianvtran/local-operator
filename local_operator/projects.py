@@ -813,6 +813,7 @@ class Project(BaseModel):
     # retains the compact joined prose so search ranking stays identical.
     _updates_omitted: bool = PrivateAttr(default=False)
     _updates_search_text: str = PrivateAttr(default="")
+    _updates_count: int = PrivateAttr(default=0)
 
     @property
     def read_degradation(self) -> _ProjectReadDegradation | None:
@@ -1027,10 +1028,12 @@ def _to_lite_project(project: Project) -> Project:
     if project._updates_omitted:
         return project
     search_text = _extract_updates_search_text(project.updates)
+    updates_count = len(project.updates)
     lite_proj = project.model_copy(update={"updates": []})
     lite_proj._read_degradation = project._read_degradation
     lite_proj._updates_omitted = True
     lite_proj._updates_search_text = search_text
+    lite_proj._updates_count = updates_count
     return lite_proj
 
 
@@ -1057,16 +1060,20 @@ def _validate_stored_project(data: dict[str, Any], *, lite: bool = False) -> Pro
     ``ProjectUpdateEntry`` / ``ProjectAttachment`` models.
     """
     if lite:
-        search_text = _extract_updates_search_text(data.get("updates"))
+        raw_updates = data.get("updates")
+        search_text = _extract_updates_search_text(raw_updates)
+        updates_count = len(raw_updates) if isinstance(raw_updates, list) else 0
         payload: dict[str, Any] = {**data, "updates": []}
     else:
         search_text = ""
+        updates_count = 0
         payload = data
     try:
         project = Project.model_validate(payload)
         if lite:
             project._updates_omitted = True
             project._updates_search_text = search_text
+            project._updates_count = updates_count
         return project
     except ValidationError as exc:
         fields = {error["loc"] for error in exc.errors(include_input=False)}
@@ -1100,6 +1107,7 @@ def _validate_stored_project(data: dict[str, Any], *, lite: bool = False) -> Pro
     if lite:
         project._updates_omitted = True
         project._updates_search_text = search_text
+        project._updates_count = updates_count
     return project
 
 
@@ -1860,7 +1868,7 @@ def active_projects_fingerprint(
                 project.id,
                 project.status,
                 int(round(project.updated_at * 1000)),
-                len(project.updates),
+                project._updates_count if project._updates_omitted else len(project.updates),
                 sum(1 for milestone in project.milestones if milestone.completed_at),
                 int(round((project.progress_refreshed_at or 0.0) * 1000)),
             )
@@ -4660,7 +4668,10 @@ def migrate_coordination_links(
 
         cos_display_name = aida_display_name(root)
 
-    registry = ProjectRegistry(root)
+    # Use lazy/lite loading so startups with 0 remaining schema-1 rows avoid
+    # hydrating nested update histories across every project on disk; matching
+    # schema-1 rows are hydrated individually before rule evaluation / save.
+    registry = ProjectRegistry(root, lazy=True, lite=True)
 
     def plan_row(project: Project) -> dict[str, Any] | None:
         # A startup rewrite must not convert a recovered read projection into
@@ -4671,6 +4682,17 @@ def migrate_coordination_links(
             or cos_session_id not in project.sessions
         ):
             return None
+        if project._updates_omitted:
+            try:
+                project = registry.get_project(project.id)
+            except KeyError:
+                return None
+            if (
+                project.read_degradation is not None
+                or project.schema_version != 1
+                or cos_session_id not in project.sessions
+            ):
+                return None
         rule = _coordination_keep_rule(
             project, cos_session_id=cos_session_id, cos_display_name=cos_display_name
         )
@@ -4703,18 +4725,32 @@ def migrate_coordination_links(
         # Re-derive under the lock: the pre-lock scan chose the backup-dir
         # decision only; the rows actually rewritten are TODAY's, from this
         # read, with the same clauses applied (a frame that moved in between
-        # must not be re-kinded on a stale decision).
-        targets = [
-            project
-            for project in registry._projects.values()
-            if project.read_degradation is None
-            and project.schema_version == 1
-            and cos_session_id in project.sessions
-            and _coordination_keep_rule(
-                project, cos_session_id=cos_session_id, cos_display_name=cos_display_name
+        # must not be re-kinded on a stale decision). Hydrate each matching
+        # schema-1 row to a full model before evaluating authors and saving.
+        targets: list[Project] = []
+        for candidate_row in registry._projects.values():
+            if (
+                candidate_row.read_degradation is not None
+                or candidate_row.schema_version != 1
+                or cos_session_id not in candidate_row.sessions
+            ):
+                continue
+            full_row = (
+                registry._read_row_from_disk(candidate_row.id)
+                if candidate_row._updates_omitted
+                else candidate_row
             )
-            is None
-        ]
+            if (
+                full_row is not None
+                and full_row.read_degradation is None
+                and full_row.schema_version == 1
+                and cos_session_id in full_row.sessions
+                and _coordination_keep_rule(
+                    full_row, cos_session_id=cos_session_id, cos_display_name=cos_display_name
+                )
+                is None
+            ):
+                targets.append(full_row)
         if not targets:
             return plan
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -5030,7 +5066,7 @@ def sweep_project_attachments(
     except OSError:
         return result
 
-    registry = ProjectRegistry(root, lazy=True)
+    registry = ProjectRegistry(root, lazy=True, lite=True)
     skip_state = _load_project_skip_state(attachments_root)
     skip_dirty = False
     seen_skip_keys: set[str] = set()

@@ -622,9 +622,11 @@ _LEASE_WARM_POLL_S = 1.0
 
 #: How long a snapshot waits for the attention store before it answers with the
 #: last known receipt state (B-F6). An uncontended read of ``attention.db``
-#: is ~1 ms, so this is only ever spent against a writer holding the lock; the
-#: refresh keeps going and publishes an ``attention`` frame when it lands.
-ATTENTION_SNAPSHOT_WAIT_S = 0.05
+#: is ~1 ms, so 20 ms lets healthy reads land in Frame 1 while preventing a cold
+#: contended or slow sidecar read from burning 55-82 ms on an asynchronously
+#: delivered badge; the refresh keeps going and publishes an ``attention``
+#: frame when it lands.
+ATTENTION_SNAPSHOT_WAIT_S = 0.02
 
 #: How old a store-confirmed attention value may be and still answer the
 #: snapshot's first frame without starting another read (``_attention_fresh``).
@@ -657,7 +659,12 @@ OPENING_CUT_WAIT_S = 0.035
 #: GIL share a burst of opens can take from the loop; opens of the SAME state
 #: coalesce onto one build (``DesktopSessionBridge._wire_state_off_loop``).
 SNAPSHOT_BUILD_WORKERS: Final = 4
+#: Dedicated interactive open snapshot workers so an interactive conversation
+#: click (``timing is not None``) never queues behind background
+#: ``frontend.update``/``replace`` wire-state builds on ``_snapshot_pool()``.
+INTERACTIVE_SNAPSHOT_BUILD_WORKERS: Final = 2
 _snapshot_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_interactive_snapshot_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
 
 def _snapshot_pool() -> concurrent.futures.ThreadPoolExecutor:
@@ -679,18 +686,41 @@ def _snapshot_pool() -> concurrent.futures.ThreadPoolExecutor:
     return _snapshot_executor
 
 
+_DEFAULT_SNAPSHOT_POOL: Final = _snapshot_pool
+
+
+def _interactive_snapshot_pool() -> concurrent.futures.ThreadPoolExecutor:
+    """Dedicated high-priority pool for interactive open snapshot builds.
+
+    Isolated from ``_snapshot_pool()`` so in-flight background updates or
+    settle replaces can never queue a user's conversation switch behind them.
+    """
+    global _interactive_snapshot_executor
+    if _interactive_snapshot_executor is None:
+        _interactive_snapshot_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=INTERACTIVE_SNAPSHOT_BUILD_WORKERS,
+            thread_name_prefix="lop-desktop-open-snapshot",
+            initializer=prioritize_worker_thread,
+        )
+    return _interactive_snapshot_executor
+
+
 def shutdown_snapshot_pool(*, wait: bool = False) -> None:
-    """Stop the snapshot pool, dropping builds still queued on it.
+    """Stop the snapshot pools, dropping builds still queued on them.
 
     Called when the desktop session host closes (``lop serve`` stopping), so
     builds nobody will read do not delay the exit; ``wait=True`` also joins the
     workers (tests use it so no pool thread outlives them). A later
-    :func:`_snapshot_pool` call starts a fresh pool.
+    :func:`_snapshot_pool` or :func:`_interactive_snapshot_pool` call starts a
+    fresh pool.
     """
-    global _snapshot_executor
+    global _snapshot_executor, _interactive_snapshot_executor
     executor, _snapshot_executor = _snapshot_executor, None
+    interactive, _interactive_snapshot_executor = _interactive_snapshot_executor, None
     if executor is not None:
         executor.shutdown(wait=wait, cancel_futures=True)
+    if interactive is not None:
+        interactive.shutdown(wait=wait, cancel_futures=True)
 
 
 class OpenFrameTiming:
@@ -4146,22 +4176,34 @@ class DesktopSessionBridge:
             open_timing.attach_s = wait_end - timing_attach_at
 
     def _local_owner_claim_possible(self) -> bool:
-        """Whether a local runtime could hold this session's claim mirror.
+        """Whether a live local runtime could hold this session's claim mirror.
 
         ``LocalOwner.locate`` (``find_runtime_record`` -> ``live_runtime_pid``)
         reads ``<session dir>/.session.pid`` and answers ``(None, None)``
-        without scanning the registry when the mirror is absent, so an absent
-        mirror means a read attach has nothing to find or dial. Anything
-        unexpected (a stat error) answers ``True`` and keeps the existing
-        grace.
+        without scanning the registry when the mirror is absent OR holds a dead
+        PID. Verifying PID liveness via :func:`procstate.pid_liveness` (a fast
+        signal-0 probe on POSIX, safe OpenProcess on Windows) lets stale
+        ``.session.pid`` residue skip the read-attach grace immediately instead
+        of burning ``READ_FIRST_FRAME_GRACE_S`` waiting on a dead owner.
+        Unexpected OS errors or unprovable liveness fail closed to ``True`` and
+        keep the existing grace.
         """
+        from local_operator.procstate import pid_liveness
+
+        marker = self.root / "sessions" / self.session_id / ".session.pid"
         try:
-            os.stat(self.root / "sessions" / self.session_id / ".session.pid")
+            raw = marker.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return False
         except OSError:
             return True
-        return True
+        try:
+            pid = int(raw)
+        except ValueError:
+            return False
+        if pid <= 0:
+            return False
+        return pid_liveness(pid) is not False
 
     def _read_attach_settled(self, remote: AttachedSession, task: asyncio.Task[bool]) -> None:
         """Tell the stream how an attach that outlived its read ended.
@@ -7218,7 +7260,13 @@ class DesktopSessionBridge:
                 queue_wait.append(time.monotonic() - submitted_at)
                 return _wire_state_of(capture)
 
-            work = _snapshot_pool().submit(build)
+            # Interactive opens (``timing is not None``) use the dedicated
+            # interactive pool so background ``frontend.update``/``replace``
+            # wire builds on ``_snapshot_pool()`` can never queue a user click.
+            # Tests that monkeypatch ``_snapshot_pool`` keep routing through it.
+            use_interactive = timing is not None and _snapshot_pool is _DEFAULT_SNAPSHOT_POOL
+            executor = _interactive_snapshot_pool() if use_interactive else _snapshot_pool()
+            work = executor.submit(build)
             future = asyncio.wrap_future(work)
             entry = _WireBuild(capture=capture, work=work, future=future, queue_wait=queue_wait)
             self._wire_inflight = entry
@@ -7315,6 +7363,39 @@ class DesktopSessionBridge:
         # tally is the capability signal, and this conversation plainly has the
         # engine (its index entry exists) while showing nothing.
         return (rows or None), sum(1 for row in rows if store.is_outstanding(row.get("status")))
+
+    def _seed_attention_from_coordinator(self) -> bool:
+        """Seed ``self.attention`` from the coordinator's fresh in-memory cache.
+
+        On a newly acquired local bridge (``self.attention == {}``), if the
+        pool's shared ``AttentionCoordinator`` already holds a confirmed state
+        for ``self.session_id`` within ``ATTENTION_SNAPSHOT_FRESH_S``, copy it
+        into ``self.attention`` with the current ``supported`` bit so the first
+        snapshot answers in 0 ms without waiting on SQLite.
+        """
+        if self.attention or self.remote_row is not None:
+            return False
+        coordinator = self._attention_coordinator
+        if coordinator is None:
+            return False
+        last_states = getattr(coordinator, "_last_states", None)
+        if not isinstance(last_states, Mapping):
+            return False
+        cached = last_states.get(self.session_id)
+        if not isinstance(cached, dict):
+            return False
+        confirmed_at = coordinator.confirmed_at(self.session_id, cached)
+        if confirmed_at <= 0.0 or (time.monotonic() - confirmed_at) > ATTENTION_SNAPSHOT_FRESH_S:
+            return False
+        seeded = copy.deepcopy(cached)
+        remote = self.remote
+        seeded["supported"] = bool(
+            remote is not None
+            and (remote.is_cold or getattr(remote, "supports_completion_ack", False))
+        )
+        self.attention = seeded
+        self._attention_confirmed_at = confirmed_at
+        return True
 
     def _attention_fresh(self) -> bool:
         """Whether ``self.attention`` answers a snapshot without another read.
@@ -7451,6 +7532,7 @@ class DesktopSessionBridge:
 
         async def _wait_attention() -> float:
             nonlocal attention_timed_out
+            self._seed_attention_from_coordinator()
             if self._attention_fresh():
                 # Confirmed already: there is no read to wait for, so the
                 # snapshot answers from the value in hand at once.

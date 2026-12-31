@@ -5506,13 +5506,25 @@ def _resumed_cache_diagnostics_id(transcript: Transcript) -> str | None:
         projection_entries,
     )
 
-    # Newest usage row wins, uncut by compaction: prefix money skeletons keep
-    # ``usage`` (and its diagnostics id), so the projection answers exactly.
-    entries = projection_entries(transcript)
     try:
         forked_at = fork_instant(transcript.directory)
     except Exception:  # noqa: BLE001 — an unreadable marker must not fail construction
         forked_at = None
+
+    # Fast path: newest usage row almost always lives in the resident suffix.
+    # Avoid decoding the compressed prefix residue when the suffix already answers.
+    live_fn = getattr(transcript, "live_entries", None)
+    if getattr(transcript, "has_prefix", False) and callable(live_fn):
+        live = list(cast(Iterable[Any], live_fn()))
+        if forked_at is not None:
+            live = [entry for entry in live if entry.ts > forked_at]
+        found = newest_cache_diagnostics_id(live)
+        if found is not None:
+            return found
+
+    # Newest usage row wins, uncut by compaction: prefix money skeletons keep
+    # ``usage`` (and its diagnostics id), so the projection answers exactly.
+    entries = projection_entries(transcript)
     if forked_at is not None:
         entries = [entry for entry in entries if entry.ts > forked_at]
     return newest_cache_diagnostics_id(entries)
@@ -10154,6 +10166,9 @@ class Session:
             if self._has_ui
             else FrontendStateStore.from_checkpoint(self)
         )
+        release_residue = getattr(self._transcript, "release_prefix_residue_cache", None)
+        if callable(release_residue):
+            release_residue()
         _register_live_session(self)
 
     # Design notes:
@@ -18086,75 +18101,83 @@ class Session:
         # FIFO before this acquire, or across the expansion's await) yields
         # instead of running one more body turn ahead of the person. Harness
         # rows (goal continuations) are not a person and are not marked.
+        _captured_direct_command_id: str | None = None
         if _file_capture is ...:
             _file_capture = (
                 None if harness_injected else self._capture_file_input(text, producer_command_id)
             )
-        with contextlib.nullcontext() if harness_injected else self.person_prompt_waiting():
-            if audio:
-                await self._refuse_audio_admission(audio)
-            # `@path` expansion, and it runs HERE — after the probe, before the
-            # lock, not inside it. An approval can park on a human indefinitely, and
-            # in the TUI the app awaiting this prompt is the same one that would
-            # draw the approval card; awaiting a person while holding `_turn_lock`
-            # also blocks the compaction that shares it, which is a deadlock-shaped
-            # risk rather than a slow turn. Expanding before `acquire()` costs
-            # nothing and removes the shape entirely.
-            #
-            # This one call is what gives EVERY composer surface the feature: CLI,
-            # headless, server, scheduler, mobile, subagents and the TUI's own
-            # submit exits all funnel through `prompt`. The TUI does NOT expand
-            # earlier — that pass was removed, because awaiting an approval card
-            # inside a Textual message handler deadlocks the composer (the pump
-            # awaits the handler to completion, and the card is mounted AND
-            # answered through that same pump; `on_editor_submitted` records the
-            # probe). So this is the first and only expansion of a composer draft,
-            # and the transcript row stays the typed line because the row is built
-            # from it, not because a second pass declined to touch it.
-            #
-            # THREE entry paths predate the feature and bypass `prompt`, so an
-            # `@path` in them stays inert prose: `steer` (queues the message
-            # directly — and `_submit_prompt` routes a draft typed while a turn
-            # runs there, so the TUI's own submit exit is on both lists), a wake
-            # delivery (`_prompt_messages`), and an aside fork (`adopt_aside`,
-            # which adopts the TYPED question — `_aside_worker` expands only the
-            # text it hands the model, and the panel keeps the typed one).
-            #
-            # IDEMPOTENCE is still a hard requirement with a single expansion site,
-            # because this pass runs on text it did not type: a subagent launch
-            # forwards the manager's own prompt into `child.prompt`, and a manager
-            # that quoted an already-expanded block out of its context would have
-            # it doubled here.
-            approval_origin = _APPROVAL_RUN.set(
-                (self, None)
-                if owner_typed and not harness_injected and mesh_origin is None
-                else None
-            )
-            try:
-                expansion = await expand_references(
-                    text,
-                    self._cwd,
-                    request_approval=None if self._yolo else self._request_approval,
-                    allow_sensitive_without_gate=self._yolo,
+            if not harness_injected and producer_command_id:
+                _captured_direct_command_id = producer_command_id
+        try:
+            with contextlib.nullcontext() if harness_injected else self.person_prompt_waiting():
+                if audio:
+                    await self._refuse_audio_admission(audio)
+                # `@path` expansion, and it runs HERE — after the probe, before the
+                # lock, not inside it. An approval can park on a human indefinitely, and
+                # in the TUI the app awaiting this prompt is the same one that would
+                # draw the approval card; awaiting a person while holding `_turn_lock`
+                # also blocks the compaction that shares it, which is a deadlock-shaped
+                # risk rather than a slow turn. Expanding before `acquire()` costs
+                # nothing and removes the shape entirely.
+                #
+                # This one call is what gives EVERY composer surface the feature: CLI,
+                # headless, server, scheduler, mobile, subagents and the TUI's own
+                # submit exits all funnel through `prompt`. The TUI does NOT expand
+                # earlier — that pass was removed, because awaiting an approval card
+                # inside a Textual message handler deadlocks the composer (the pump
+                # awaits the handler to completion, and the card is mounted AND
+                # answered through that same pump; `on_editor_submitted` records the
+                # probe). So this is the first and only expansion of a composer draft,
+                # and the transcript row stays the typed line because the row is built
+                # from it, not because a second pass declined to touch it.
+                #
+                # THREE entry paths predate the feature and bypass `prompt`, so an
+                # `@path` in them stays inert prose: `steer` (queues the message
+                # directly — and `_submit_prompt` routes a draft typed while a turn
+                # runs there, so the TUI's own submit exit is on both lists), a wake
+                # delivery (`_prompt_messages`), and an aside fork (`adopt_aside`,
+                # which adopts the TYPED question — `_aside_worker` expands only the
+                # text it hands the model, and the panel keeps the typed one).
+                #
+                # IDEMPOTENCE is still a hard requirement with a single expansion site,
+                # because this pass runs on text it did not type: a subagent launch
+                # forwards the manager's own prompt into `child.prompt`, and a manager
+                # that quoted an already-expanded block out of its context would have
+                # it doubled here.
+                approval_origin = _APPROVAL_RUN.set(
+                    (self, None)
+                    if owner_typed and not harness_injected and mesh_origin is None
+                    else None
                 )
-            finally:
-                _APPROVAL_RUN.reset(approval_origin)
-            # Notices are discarded deliberately: `prompt` has no channel back to a
-            # UI, and no surface pre-expands a composer draft, so an unresolved
-            # token on a submit exit is sent verbatim and silently — the accepted
-            # cost `on_editor_submitted` records. The aside is the one path that
-            # paints its notices, from its own call in `_aside_worker`.
-            text = expansion.sent
-            await self._turn_lock.acquire()
-            # An operator turn is OPEN from here, before ``_is_streaming``
-            # flips: an idle-path wake landing in that window would otherwise
-            # spawn a turn that queues on the lock directly below the
-            # operator's row (brief case (b)). Cleared in the ``finally``.
-            # Only a genuine operator prompt opens it: a harness-injected
-            # row (goal loop, serving chrome) is not the operator's words,
-            # so it must not park a wake either.
-            self._operator_turn_open = not harness_injected
-            self._turn_phases = {"admission": phase_admission}
+                try:
+                    expansion = await expand_references(
+                        text,
+                        self._cwd,
+                        request_approval=None if self._yolo else self._request_approval,
+                        allow_sensitive_without_gate=self._yolo,
+                    )
+                finally:
+                    _APPROVAL_RUN.reset(approval_origin)
+                # Notices are discarded deliberately: `prompt` has no channel back to a
+                # UI, and no surface pre-expands a composer draft, so an unresolved
+                # token on a submit exit is sent verbatim and silently — the accepted
+                # cost `on_editor_submitted` records. The aside is the one path that
+                # paints its notices, from its own call in `_aside_worker`.
+                text = expansion.sent
+                await self._turn_lock.acquire()
+                # An operator turn is OPEN from here, before ``_is_streaming``
+                # flips: an idle-path wake landing in that window would otherwise
+                # spawn a turn that queues on the lock directly below the
+                # operator's row (brief case (b)). Cleared in the ``finally``.
+                # Only a genuine operator prompt opens it: a harness-injected
+                # row (goal loop, serving chrome) is not the operator's words,
+                # so it must not park a wake either.
+                self._operator_turn_open = not harness_injected
+                self._turn_phases = {"admission": phase_admission}
+        except BaseException:
+            if _captured_direct_command_id and self._file_provenance_state is not None:
+                self._file_provenance_state.admissions.pop(_captured_direct_command_id, None)
+            raise
         voice_note_armed = False
         on_screen_armed = False
         try:
@@ -18436,6 +18459,8 @@ class Session:
             # free, so nothing may stamp a later run onto it (or log it) after
             # this point.
             self._turn_phases = None
+            if _captured_direct_command_id and self._file_provenance_state is not None:
+                self._file_provenance_state.admissions.pop(_captured_direct_command_id, None)
             # D8: anything queued after the pipeline's own flush (or on an
             # early exit before it) lands before the lock goes free.
             # Release in its own ``finally`` (R2-1): see the helper.
@@ -37430,6 +37455,13 @@ class Session:
             )
             self._signal = None
             self._is_streaming = False
+            if self._file_provenance_state is not None:
+                queued_ids = [
+                    msg_id
+                    for item in getattr(self._steering_queue, "_queue", ())
+                    if isinstance(msg_id := getattr(item, "id", None), str)
+                ]
+                self._file_provenance_state.finish_turn(keep_message_ids=queued_ids)
             # WAKE-DEFERRAL end stamp: only a turn that admitted an operator
             # message opens the quiet window. Set here (turn END), not at
             # admission, so a long turn cannot consume the window before it
@@ -40501,6 +40533,7 @@ class Session:
         from itertools import chain
 
         from local_operator.session.file_provenance import (
+            _payload_candidates,
             argument_candidates,
             native_result_candidates,
         )
@@ -40508,7 +40541,16 @@ class Session:
         try:
             owner = self._file_owner()
             if stage == "assistant":
-                owner.capture_message(value)
+                from local_operator.session.transcript import encode_message_payload
+
+                payload = encode_message_payload(value)
+                candidates = list(_payload_candidates(payload))
+                if candidates:
+                    ticket = await asyncio.to_thread(owner.capture, "assistant", candidates)
+                else:
+                    ticket = owner.capture("assistant", ())
+                owner.bind(value.id, ticket)
+                owner.record_call_metadata(value)
             elif stage == "executing":
                 from hashlib import sha256
 
@@ -40529,9 +40571,14 @@ class Session:
                         "references": references,
                     },
                 )
-                input_ticket = owner.capture("tool_call", candidates, cwd=Path(facts["cwd"]))
+                if candidates:
+                    input_ticket = await asyncio.to_thread(
+                        owner.capture, "tool_call", candidates, cwd=Path(facts["cwd"])
+                    )
+                else:
+                    input_ticket = owner.capture("tool_call", ())
                 input_ticket.call_id = value.id
-                owner.native_calls[value.id] = (call_event, input_ticket)
+                owner.record_native_call(value.id, call_event, input_ticket)
                 facts["call_event"] = call_event
                 facts["references"] = references
                 if (
@@ -40553,20 +40600,24 @@ class Session:
             elif stage == "executed":
                 # Capture output arguments immediately after the real executor,
                 # before result copies, post hooks or queued completion events.
-                ticket = owner.capture(
-                    "tool_completion",
+                candidates = list(
                     chain(
                         argument_candidates(facts["tool"], facts["arguments"]),
                         native_result_candidates(facts["tool"], facts["result"].details),
-                    ),
-                    cwd=Path(facts["cwd"]),
+                    )
                 )
+                if candidates:
+                    ticket = await asyncio.to_thread(
+                        owner.capture, "tool_completion", candidates, cwd=Path(facts["cwd"])
+                    )
+                else:
+                    ticket = owner.capture("tool_completion", ())
                 native_call = owner.native_calls.get(value.id)
                 ticket.call_id = value.id
                 ticket.origin_id = owner.call_sources.pop(value.id, None) or (
                     native_call[0].id if native_call else None
                 )
-                owner.calls[value.id] = (facts, ticket)
+                owner.record_call_completion(value.id, facts, ticket)
                 owner.call_references.pop(value.id, None)
             elif stage == "result":
                 captured = owner.calls.pop(facts.tool_call_id, None)
@@ -40625,15 +40676,17 @@ class Session:
         from hashlib import sha256
 
         allowed = {(r["digest"], r["locator"]) for r in native.get("references", [])}
-        ticket = owner.capture(
-            "job_completion",
-            (
-                c
-                for c in argument_candidates(native["tool"], native["arguments"])
-                if (sha256(c.reference.encode()).hexdigest(), c.locator) in allowed
-            ),
-            cwd=Path(native["cwd"]),
-        )
+        candidates = [
+            c
+            for c in argument_candidates(native["tool"], native["arguments"])
+            if (sha256(c.reference.encode()).hexdigest(), c.locator) in allowed
+        ]
+        if candidates:
+            ticket = await asyncio.to_thread(
+                owner.capture, "job_completion", candidates, cwd=Path(native["cwd"])
+            )
+        else:
+            ticket = owner.capture("job_completion", ())
         call_event = native.get("call_event")
         if not isinstance(call_event, CustomMessage):
             return
@@ -62834,16 +62887,15 @@ class Session:
 
     def _restore_selected_model(self) -> None:
         """Restore conversation identity independently of today's defaults."""
-        from local_operator.session.model_selection import selection_from_payloads
+        from local_operator.session.model_selection import (
+            SELECTED_MODEL_CUSTOM_TYPE,
+            selection_from_payloads,
+        )
         from local_operator.session.transcript import (
             projection_entries,
             transcript_prefix_flag,
         )
 
-        # selected_model and the checkpoint are keep-set types, in order.
-        saved = selection_from_payloads(
-            row.payload for row in projection_entries(self._transcript) if row.type == ENTRY_CUSTOM
-        )
         # A child is skipped like a flag, because its model was also chosen
         # deliberately just before construction: ``run_subagent`` resolved the
         # launch rule (a tier or role pin, else the parent's CURRENT model).
@@ -62856,11 +62908,34 @@ class Session:
         # True), so the transcript records the model it actually ran on.
         if self._model_source in ("flag", "child"):
             return
-        if saved is None:
-            from local_operator.session.model_selection import (
-                SELECTED_MODEL_CUSTOM_TYPE,
-            )
 
+        # O(1) fast path: when the newest ``selected_model`` row is already a
+        # valid v2 (authoritative) selection, no earlier row or checkpoint can
+        # alter the result — avoid decoding compressed prefix residue on boot.
+        latest_custom_fn = getattr(self._transcript, "latest_custom_entry", None)
+        live_entries_fn = getattr(self._transcript, "live_entries", None)
+        latest_sel: Any = (
+            latest_custom_fn(SELECTED_MODEL_CUSTOM_TYPE) if callable(latest_custom_fn) else None
+        )
+        latest_ckpt: Any = (
+            latest_custom_fn("frontend_state_checkpoint_v1") if callable(latest_custom_fn) else None
+        )
+        if callable(latest_custom_fn) and latest_sel is None and latest_ckpt is None:
+            saved = None
+        else:
+            fast_saved = (
+                selection_from_payloads([latest_sel.payload]) if latest_sel is not None else None
+            )
+            if fast_saved is not None and fast_saved.authoritative:
+                saved = fast_saved
+            else:
+                # selected_model and the checkpoint are keep-set types, in order.
+                saved = selection_from_payloads(
+                    row.payload
+                    for row in projection_entries(self._transcript)
+                    if row.type == ENTRY_CUSTOM
+                )
+        if saved is None:
             # A CONVERSATION THAT NEVER RAN AND NEVER CHOSE ANYTHING (UX round
             # 1, U2). A transcript holding only presentation metadata — the
             # conversation-name row, wake snapshots, Aida's birth marker — has
@@ -62871,17 +62946,33 @@ class Session:
             # and lost — so either a message row or a `selected_model` row
             # keeps the notice (the latter is the unusable-selection recovery
             # this branch's sibling below also serves).
-            self._model_migration_notice = transcript_prefix_flag(
-                self._transcript, "has_message"
-            ) or any(
-                row.type == ENTRY_MESSAGE
-                or (
-                    row.type == ENTRY_CUSTOM
-                    and str((row.payload or {}).get("custom_type", ""))
-                    == SELECTED_MODEL_CUSTOM_TYPE
+            if callable(latest_custom_fn) and callable(live_entries_fn):
+                live_rows = cast(Iterable[Any], live_entries_fn())
+                self._model_migration_notice = (
+                    transcript_prefix_flag(self._transcript, "has_message")
+                    or latest_sel is not None
+                    or any(
+                        row.type == ENTRY_MESSAGE
+                        or (
+                            row.type == ENTRY_CUSTOM
+                            and str((row.payload or {}).get("custom_type", ""))
+                            == SELECTED_MODEL_CUSTOM_TYPE
+                        )
+                        for row in live_rows
+                    )
                 )
-                for row in projection_entries(self._transcript)
-            )
+            else:
+                self._model_migration_notice = transcript_prefix_flag(
+                    self._transcript, "has_message"
+                ) or any(
+                    row.type == ENTRY_MESSAGE
+                    or (
+                        row.type == ENTRY_CUSTOM
+                        and str((row.payload or {}).get("custom_type", ""))
+                        == SELECTED_MODEL_CUSTOM_TYPE
+                    )
+                    for row in projection_entries(self._transcript)
+                )
             return
         selector, effort = saved.selector, saved.effort
         if saved.boot_selector is not None:

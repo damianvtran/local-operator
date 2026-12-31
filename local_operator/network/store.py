@@ -413,11 +413,13 @@ def _ensure_private_directory_durable(directory: Path) -> None:
         _sync_private_directory(child.parent)
 
 
-def _read_private_json_durable(target: Path, *, max_bytes: int | None = None) -> Any:
-    """Read back and sync the exact current inode and containing entry.
+def _read_private_json_checked(target: Path, *, max_bytes: int | None = None, durable: bool) -> Any:
+    """Read and verify the exact current private regular inode.
 
-    Used for explicit recovery/readback of new security state, not a positive
-    reconstruction from approval history. No absent file/directory is created.
+    Enforces ``O_NOFOLLOW``, ``S_ISREG``, ``st_nlink == 1``, ``0o077`` mode
+    rejection, duplicate-key rejection, byte limit, and post-read inode
+    stability. When ``durable`` is True, also fsyncs the descriptor and its
+    parent directory entry (write-durability readback paths only).
     """
     import stat
 
@@ -441,14 +443,34 @@ def _read_private_json_durable(target: Path, *, max_bytes: int | None = None) ->
         if max_bytes is not None and len(raw) > max_bytes:
             raise ValueError("file_device_state_over_limit")
         result = json.loads(raw, object_pairs_hook=unique_pairs)
-        os.fsync(fd)
-        _sync_private_directory(target.parent)
+        if durable:
+            os.fsync(fd)
+            _sync_private_directory(target.parent)
         current = target.stat(follow_symlinks=False)
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise OSError("file_device_state_unconfirmed")
         return result
     finally:
         os.close(fd)
+
+
+def _read_private_json_verified(target: Path, *, max_bytes: int | None = None) -> Any:
+    """Read and verify the exact current private regular inode without fsync.
+
+    Used for read-only metadata/sentinel verification so hot-path checks keep
+    every symlink/hardlink/mode/duplicate-key/inode invariant without issuing
+    synchronous ``os.fsync()`` flushes.
+    """
+    return _read_private_json_checked(target, max_bytes=max_bytes, durable=False)
+
+
+def _read_private_json_durable(target: Path, *, max_bytes: int | None = None) -> Any:
+    """Read back and sync the exact current inode and containing entry.
+
+    Used for explicit recovery/readback of new security state, not a positive
+    reconstruction from approval history. No absent file/directory is created.
+    """
+    return _read_private_json_checked(target, max_bytes=max_bytes, durable=True)
 
 
 def _write_private_json_durable(target: Path, payload: Any) -> Path:

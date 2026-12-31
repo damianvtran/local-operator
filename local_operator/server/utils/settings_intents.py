@@ -1751,6 +1751,95 @@ class BridgeDriver:
             "settings_results": per_kind or None,
         }
 
+    @staticmethod
+    def _cold_transcript_stat_key(directory: Path) -> tuple[int, int, int, int] | None:
+        """Plain physical transcript ``(ino, size, mtime_ns, ctime_ns)``, or ``None``."""
+        from local_operator.session import compression
+
+        try:
+            path, codec = compression.transcript_source(directory)
+        except OSError:
+            return None
+        if codec is not None:
+            return None
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    @classmethod
+    def _validated_cold_selection_reading(
+        cls,
+        root: Path,
+        session_id: str,
+        directory: Path,
+        bridge: Any,
+        *,
+        allow_disk_metadata: bool,
+    ) -> tuple[bool, Any]:
+        """Return ``(hit, StoredModelSelection | None)`` from stat-validated cold caches.
+
+        Checks the resident cold bridge's in-memory ``_deferred_history.selection``
+        first (zero JSON/transcript I/O beyond one ``stat``), then optionally the
+        on-disk ``cold_metadata`` record. Both carry exact ``SelectionReading``
+        provenance verified against the physical journal's ``(ino, size,
+        mtime_ns, ctime_ns)`` AND ``selection_rules_fingerprint()``, guaranteeing
+        exact field parity with ``read_model_selection()`` while avoiding its
+        700 ms+ backward transcript scan when ``_SELECTION_MEMO`` is cold.
+        """
+        from local_operator.session.model_selection import selection_rules_fingerprint
+
+        stat_key = cls._cold_transcript_stat_key(directory)
+        if stat_key is None:
+            return False, None
+        rules = selection_rules_fingerprint()
+
+        # 1. In-memory resident cold bridge selection reading (no disk read).
+        if bridge is not None and getattr(bridge, "remote_row", None) is None:
+            remote = getattr(bridge, "remote", None)
+            deferred = getattr(remote, "_deferred_history", None)
+            reading = getattr(deferred, "selection", None)
+            if (
+                reading is not None
+                and getattr(reading, "source", None) == stat_key
+                and getattr(reading, "rules", None) == rules
+            ):
+                return True, reading.selection
+
+        if not allow_disk_metadata:
+            return False, None
+
+        # 2. On-disk stat-validated cold_metadata record (~1 ms vs 700 ms+ scan).
+        from local_operator.session.cold_metadata import (
+            read_cold_metadata,
+            safe_metadata_path,
+            witness_for,
+        )
+        from local_operator.session.frontend_state import (
+            FRONTEND_CHECKPOINT_CUSTOM_TYPE,
+        )
+        from local_operator.session.replay_cache import replay_key
+        from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE
+
+        meta_path = safe_metadata_path(root, session_id)
+        if meta_path is None:
+            return False, None
+        key = replay_key(
+            directory,
+            through_id=None,
+            strict_cut=False,
+            checkpoint_types=(FRONTEND_CHECKPOINT_CUSTOM_TYPE,),
+            opportunistic_types=(SESSION_SPEND_CUSTOM_TYPE,),
+        )
+        if key is None:
+            return False, None
+        record = read_cold_metadata(meta_path, witness_for(key))
+        reading = record.selection if record is not None else None
+        if reading is not None and reading.source == stat_key and reading.rules == rules:
+            return True, reading.selection
+        return False, None
+
     async def current(self, session_id: str) -> Current:
         from local_operator.server.utils.desktop_sessions import (
             read_desktop_marker,
@@ -1760,7 +1849,8 @@ class BridgeDriver:
         from local_operator.session.model_selection import read_model_selection
 
         pool = self._pool_of()
-        directory = Path(pool.root) / "sessions" / session_id
+        root = Path(pool.root)
+        directory = root / "sessions" / session_id
         if not directory.is_dir():
             # A MESH PEER'S CONVERSATION has no journal or marker here, and the
             # local fallback below (``configured_model_pair``) is THIS machine's
@@ -1788,12 +1878,8 @@ class BridgeDriver:
                 settings_results=live_reading.get("settings_results"),
             )
 
-        def read() -> Current:
-            marker = read_desktop_marker(directory) or {}
-            selection = read_model_selection(directory, read_only=True)
+        def _current_from_selection(selection: Any, marker: dict[str, Any]) -> Current:
             if selection is not None:
-                # Reuse the journal's own selection; no bridge or transcript
-                # hydration is needed, and this read has a stat-keyed memo.
                 return Current(
                     model=selection.selector,
                     effort=selection.effort,
@@ -1805,7 +1891,7 @@ class BridgeDriver:
             # hydrate model metadata here: unlike the actual cold-open painter,
             # the intent POST only needs identity and must never discover over
             # HTTP. A draft's explicit birth selection outranks machine config.
-            provider, model_id = configured_model_pair(Path(pool.root))
+            provider, model_id = configured_model_pair(root)
             return Current(
                 model=(
                     f"{birth['provider']}/{birth['model_id']}"
@@ -1817,9 +1903,41 @@ class BridgeDriver:
                 cwd=marker.get("cwd"),
             )
 
-        # A stale tail anchor can turn a cold selection into a full journal
-        # walk. Isolate it from both bulk work and live marker reads.
-        current = await run_snapshot(self._executors, read)
+        # Fast path on the interactive lane when a resident cold bridge already
+        # carries a stat-validated ``_deferred_history.selection`` reading:
+        # avoids both snapshot-lane queueing and backward transcript scans
+        # while still flowing through the ``live_reading`` settings_result merge.
+        current: Current | None = None
+        if bridge is not None and getattr(bridge, "remote_row", None) is None:
+            remote = getattr(bridge, "remote", None)
+            if getattr(getattr(remote, "_deferred_history", None), "selection", None) is not None:
+
+                def read_cached_bridge() -> Current | None:
+                    hit, selection = self._validated_cold_selection_reading(
+                        root, session_id, directory, bridge, allow_disk_metadata=False
+                    )
+                    if not hit:
+                        return None
+                    marker = read_desktop_marker(directory) or {}
+                    return _current_from_selection(selection, marker)
+
+                current = await run_interactive(self._executors, read_cached_bridge)
+
+        if current is None:
+
+            def read() -> Current:
+                marker = read_desktop_marker(directory) or {}
+                hit, cached_selection = self._validated_cold_selection_reading(
+                    root, session_id, directory, bridge, allow_disk_metadata=True
+                )
+                selection = (
+                    cached_selection if hit else read_model_selection(directory, read_only=True)
+                )
+                return _current_from_selection(selection, marker)
+
+            # A stale tail anchor can turn a cold selection into a full journal
+            # walk. Isolate it from both bulk work and live marker reads.
+            current = await run_snapshot(self._executors, read)
         if live_reading is not None and (
             live_reading.get("settings_result") is not None
             or live_reading.get("settings_results") is not None

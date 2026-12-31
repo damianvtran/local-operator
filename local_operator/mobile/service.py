@@ -154,14 +154,14 @@ async def amain(port: int = DEFAULT_PORT) -> int:
     daemon.watch_ask_visibility()
     if not dial:
         logger.warning("mobile daemon running in no-dial observer mode")
-    app = build_app(daemon)
+    raw_app = build_app(daemon)
     # Bounded, redacted per-request log beside mobile.log (`tunnels/request_log.py`):
     # the evidence for "phone says Not answering while this Mac looks healthy".
     from local_operator.mobile.install import request_log_path
     from local_operator.tunnels.request_log import RequestLog
 
     request_log = RequestLog(request_log_path())
-    app = request_log.middleware(app, skip=frozenset({"/healthz"}))
+    app = request_log.middleware(raw_app, skip=frozenset({"/healthz"}))
 
     import uvicorn
 
@@ -186,12 +186,30 @@ async def amain(port: int = DEFAULT_PORT) -> int:
         logger.debug("startup GC freeze unavailable", exc_info=True)
 
     scanner = asyncio.ensure_future(daemon.scan_loop())
+    # Warm the shared project registry (matching ``lop serve``) and the model
+    # sheet memo fire-and-forget at mobile daemon boot so the first phone
+    # ``/api/notifications``, ``/api/projects``, and ``/api/models`` requests
+    # never pay a multi-second cold parse on the user's click.
+    from local_operator.paths import config_dir as _config_dir
+
+    try:
+        from local_operator.notifications.items import warm_shared_project_registry
+
+        warm_shared_project_registry(_config_dir())
+    except Exception:  # noqa: BLE001 — warm failure must never prevent serve boot
+        logger.debug("mobile startup project registry warm skipped", exc_info=True)
+    models_warm: asyncio.Future[object] | None = None
+    try:
+        models_memo = getattr(getattr(raw_app, "state", None), "models_memo", None)
+        if models_memo is not None and callable(getattr(models_memo, "warm", None)):
+            models_warm = models_memo.warm()
+    except Exception:  # noqa: BLE001 — warm failure must never prevent serve boot
+        logger.debug("mobile startup models warm skipped", exc_info=True)
     # THE TEAM BRIDGE RECEIVER CATCH-UP, the mobile daemon's share of "every
     # surface": this daemon is its own process (it never boots `lop serve`'s
     # lifespan), and a machine driven only from the phone must still place the
     # receiver. The shared helper — same guards, same lock — scheduled, so the
     # supervisor calls never delay the bind.
-    from local_operator.paths import config_dir as _config_dir
     from local_operator.team_bridge.connector.install import catch_up_at_surface_start
 
     bridge_catch_up = asyncio.ensure_future(
@@ -217,6 +235,8 @@ async def amain(port: int = DEFAULT_PORT) -> int:
         server.should_exit = True
         await serve_task
     scanner.cancel()
+    if models_warm is not None and not models_warm.done():
+        models_warm.cancel()
     # Never awaited past shutdown: a sync still in its thread finishes on its
     # own (it is idempotent and lock-guarded); the task is only released.
     bridge_catch_up.cancel()

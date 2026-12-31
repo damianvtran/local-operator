@@ -856,6 +856,8 @@ class _PrefixSaveSnapshot:
     profile_trust_fold: ProfileTrustFold | None
     input_driver: str | None
     input_driver_known: bool
+    prefix_prunes: dict[str, str | dict[str, Any]]
+    prefix_prunes_known: bool
     _residue_zlib: bytes | None
     _residue_cache: list[TranscriptEntry] | None
 
@@ -867,6 +869,7 @@ class _PrefixSaveSnapshot:
 def _snapshot_prefix_for_save(sink: _PrefixSink) -> _PrefixSaveSnapshot:
     raw_zlib = sink._residue_zlib
     raw_cache = sink._residue_cache
+    has_zlib = isinstance(raw_zlib, (bytes, bytearray))
     return _PrefixSaveSnapshot(
         offsets=array(sink.offsets.typecode, sink.offsets),
         lengths=array(sink.lengths.typecode, sink.lengths),
@@ -890,8 +893,10 @@ def _snapshot_prefix_for_save(sink: _PrefixSink) -> _PrefixSaveSnapshot:
         profile_trust_fold=sink.profile_trust_fold,
         input_driver=sink.input_driver,
         input_driver_known=bool(sink.input_driver_known),
-        _residue_zlib=bytes(raw_zlib) if isinstance(raw_zlib, (bytes, bytearray)) else None,
-        _residue_cache=list(raw_cache) if raw_cache is not None else None,
+        prefix_prunes=dict(sink.prefix_prunes) if sink.prefix_prunes_known else {},
+        prefix_prunes_known=bool(sink.prefix_prunes_known),
+        _residue_zlib=bytes(raw_zlib) if has_zlib else None,
+        _residue_cache=None if has_zlib else (list(raw_cache) if raw_cache is not None else None),
     )
 
 
@@ -1172,6 +1177,15 @@ class _PrefixSink:
         self._pt_legacy_tainted = False
         self.input_driver: str | None = None
         self.input_driver_known = True
+        self.prefix_prunes: dict[str, str | dict[str, Any]] = {}
+        self.prefix_prunes_known = True
+        self._prunes_fallback_cache: dict[str, str | dict[str, Any]] | None = None
+        #: Newest valid ``completion_attention`` row seen in the prefix
+        #: ``(prefix_index, entry, byte_length)``. Kept as a single slot and
+        #: spliced into ``residue`` at :meth:`finalize` so historical attention
+        #: markers (20k+ rows on long sessions) never bloat ``residue`` while
+        #: old-v1 sidecar fallbacks still see the exact newest valid origin.
+        self._latest_valid_attention: tuple[int, TranscriptEntry, int] | None = None
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
         from local_operator.session.attention import ATTENTION_CUSTOM_TYPE
@@ -1243,13 +1257,38 @@ class _PrefixSink:
                 ),
             )
             self._residue_cache = cached
-            self._residue_zlib = None
+            # Retain ``_residue_zlib`` (one non-GC-tracked bytes buffer) so
+            # ``release_residue_cache()`` can drop the decoded Python object
+            # graph after boot without re-compressing.
         return cached
 
     @residue.setter
     def residue(self, value: list[TranscriptEntry]) -> None:
         self._residue_cache = value
         self._residue_zlib = None
+        self.prefix_prunes = collect_prunes(value)
+        self.prefix_prunes_known = True
+        self._prunes_fallback_cache = None
+
+    def release_residue_cache(self) -> None:
+        """Drop decoded residue entries when compressed zlib bytes are already held."""
+        if self._residue_zlib is not None and self._residue_cache is not None:
+            self._residue_cache = None
+
+    def prunes(self) -> dict[str, str | dict[str, Any]]:
+        """Prefix prune map without permanently decoding ``residue``."""
+        if self.prefix_prunes_known:
+            return dict(self.prefix_prunes)
+        if self._prunes_fallback_cache is not None:
+            return dict(self._prunes_fallback_cache)
+        if self._residue_cache is not None:
+            computed = collect_prunes(self._residue_cache)
+        elif self._residue_zlib:
+            computed = _collect_prunes_from_residue_zlib(self._residue_zlib)
+        else:
+            computed = {}
+        self._prunes_fallback_cache = computed
+        return dict(computed)
 
     @classmethod
     def from_loaded(cls, loaded: Any) -> "_PrefixSink":
@@ -1314,6 +1353,15 @@ class _PrefixSink:
         sink.input_driver = (
             getattr(loaded, "input_driver", None) if sink.input_driver_known else None
         )
+        sink.prefix_prunes_known = bool(getattr(loaded, "prefix_prunes_known", False))
+        loaded_prunes = getattr(loaded, "prefix_prunes", None)
+        sink.prefix_prunes = (
+            dict(loaded_prunes)
+            if (sink.prefix_prunes_known and isinstance(loaded_prunes, dict))
+            else {}
+        )
+        sink._prunes_fallback_cache = None
+        sink._latest_valid_attention = None
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
 
@@ -1400,6 +1448,7 @@ class _PrefixSink:
                         elif kind == "owner":
                             self._pt_legacy_tainted = self._pt_untrusted_since_assistant
         residue = self.residue
+        self._residue_zlib = None
         if entry.type == ENTRY_COMPACTION:
             first_kept = payload.get("first_kept_entry_id")
             stub = TranscriptEntry(
@@ -1414,11 +1463,32 @@ class _PrefixSink:
             residue.append(stub)
             self.residue_index.append(idx)
             return
+        if entry.type == ENTRY_PRUNE:
+            target = payload.get("target")
+            if target:
+                key = str(target)
+                value = payload.get("replacement", str(payload.get("notice", "")))
+                self.prefix_prunes[key] = _merge_prune_value(self.prefix_prunes.get(key), value)
+            residue.append(entry)
+            self.residue_index.append(idx)
+            self.residue_bytes += length
+            return
         if (
-            entry.type == ENTRY_PRUNE
-            or (
-                custom_type in _PREFIX_KEEP_CUSTOM_TYPES or custom_type in _COLLAPSIBLE_CUSTOM_TYPES
-            )
+            entry.type == ENTRY_CUSTOM
+            and custom_type == self._attention_custom_type
+            and not any(source(entry.type, payload) for source in self._sources)
+        ):
+            # ``input_driver`` was already folded above. Keep only the single
+            # newest valid ``completion_attention`` marker (inserted at
+            # :meth:`finalize`) instead of retaining tens of thousands of
+            # superseded prefix markers in ``residue``.
+            details = payload.get("details")
+            origin = details.get("origin") if isinstance(details, Mapping) else None
+            if isinstance(origin, str) and origin in self._input_surfaces:
+                self._latest_valid_attention = (idx, entry, length)
+            return
+        if (
+            (custom_type in _PREFIX_KEEP_CUSTOM_TYPES or custom_type in _COLLAPSIBLE_CUSTOM_TYPES)
             and (entry.type == ENTRY_CUSTOM or payload.get("kind") == CUSTOM_KIND_CUSTOM)
             or any(source(entry.type, payload) for source in self._sources)
         ):
@@ -1430,6 +1500,21 @@ class _PrefixSink:
         if skeleton is not None:
             residue.append(skeleton)
             self.residue_index.append(idx)
+
+    def finalize(self) -> None:
+        """Splice the single newest valid ``completion_attention`` row into residue."""
+        latest = self._latest_valid_attention
+        if latest is None:
+            return
+        from bisect import bisect_left
+
+        attn_idx, attn_entry, attn_length = latest
+        residue = self.residue
+        pos = bisect_left(self.residue_index, attn_idx)
+        residue.insert(pos, attn_entry)
+        self.residue_index.insert(pos, attn_idx)
+        self.residue_bytes += attn_length
+        self._latest_valid_attention = None
 
     def drop_superseded_slots(self, dropped_indices: set[int]) -> None:
         """Compact out the handful of superseded collapsible custom rows in-place."""
@@ -1444,6 +1529,8 @@ class _PrefixSink:
         remap: dict[int, int] = {}
         indexed_slots = set(self.residue_index)
         indexed_slots.update(self.user_indices)
+        if self._latest_valid_attention is not None:
+            indexed_slots.add(self._latest_valid_attention[0])
         for old_idx in range(len(self.ids)):
             if old_idx in dropped_indices:
                 continue
@@ -1462,6 +1549,12 @@ class _PrefixSink:
                 continue
             new_residue.append(entry)
             new_residue_index.append(remap[old_idx])
+        if self._latest_valid_attention is not None:
+            attn_idx, attn_entry, attn_length = self._latest_valid_attention
+            if attn_idx in dropped_indices:
+                self._latest_valid_attention = None
+            else:
+                self._latest_valid_attention = (remap[attn_idx], attn_entry, attn_length)
         self.offsets = new_offsets
         self.lengths = new_lengths
         self.ts = new_ts
@@ -6708,6 +6801,7 @@ class Transcript:
             sink.skip_bytes = prefix_dead_bytes
         if not sink.ids:
             return False
+        sink.finalize()
         sink.latest_by_type = prefix_latest_by_type
         sink.latest_custom_entries = prefix_latest_custom
         sink.latest_user = prefix_latest_user
@@ -6843,6 +6937,7 @@ class Transcript:
         if sink is None:
             return
         stat = os.stat(self.path) if self._open_folded else os.fstat(handle.fileno())
+        sink.finalize()
         sink.identity = (stat.st_ino, stat.st_dev)
         sink.user_indices.reverse()
         self._prefix = sink
@@ -7632,9 +7727,19 @@ class Transcript:
                 )
         return rows
 
+    def release_prefix_residue_cache(self) -> None:
+        """Drop decoded prefix residue after boot folds when compressed bytes exist."""
+        if self._prefix is not None:
+            self._prefix.release_residue_cache()
+
     def pending_prunes(self) -> dict[str, str | dict[str, Any]]:
         """Latest append-only result replacement for each original message id."""
-        return collect_prunes(self.history_projection())
+        if self._prefix is None:
+            return collect_prunes(self._entries)
+        merged = self._prefix.prunes()
+        for key, value in collect_prunes(self._entries).items():
+            merged[key] = _merge_prune_value(merged.get(key), value)
+        return merged
 
     def build_llm_history(self, *, through_id: str | None = None) -> list[AgentMessage]:
         """Replay the transcript into LLM-visible messages.
@@ -7661,7 +7766,7 @@ class Transcript:
             self._attachments,
             through_id=through_id,
             extra_injection_ids=self._prefix.injection_ids,
-            extra_prunes=collect_prunes(self._prefix.residue),
+            extra_prunes=self._prefix.prunes(),
         )
 
     # -- lifecycle ----------------------------------------------------------
@@ -8636,6 +8741,38 @@ def _merge_prune_value(
         }
         return merged
     return nxt
+
+
+def _collect_prunes_from_residue_zlib(residue_zlib: bytes) -> dict[str, str | dict[str, Any]]:
+    """Extract prefix prunes from legacy compressed residue without pinning ``_residue_cache``."""
+    import zlib
+
+    if not residue_zlib:
+        return {}
+    raw_bytes = zlib.decompress(residue_zlib)
+    # Fast byte check: compact JSON encodes ``ENTRY_PRUNE`` as ``"prune"``.
+    # When no prune rows exist in the prefix, avoid parsing tens of thousands
+    # of residue rows altogether.
+    if f'"{ENTRY_PRUNE}"'.encode("utf-8") not in raw_bytes:
+        return {}
+    raw_list = json.loads(raw_bytes)
+    if not isinstance(raw_list, list):
+        return {}
+    prunes: dict[str, str | dict[str, Any]] = {}
+    for item in raw_list:
+        if (
+            isinstance(item, list)
+            and len(item) == 4
+            and item[2] == ENTRY_PRUNE
+            and isinstance(item[3], dict)
+        ):
+            target = item[3].get("target")
+            if not target:
+                continue
+            key = str(target)
+            value = item[3].get("replacement", str(item[3].get("notice", "")))
+            prunes[key] = _merge_prune_value(prunes.get(key), value)
+    return prunes
 
 
 def collect_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, str | dict[str, Any]]:

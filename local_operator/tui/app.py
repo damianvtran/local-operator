@@ -23216,9 +23216,16 @@ class OperatorApp(App[None]):
             logger.debug("projects: composition failed", exc_info=True)
             return [], 0
         overlay = self._projects_live_overlay()
+        get_project: Any = getattr(registry, "get_project", None)
         views: list[Any] = []
         for project in projects:
             try:
+                if getattr(project, "_updates_omitted", False) and callable(get_project):
+                    try:
+                        hydrated: Any = get_project(project.id)
+                        project = hydrated
+                    except (KeyError, ValueError):
+                        pass
                 views.append(
                     build_project_view(project, config_dir=root, records=states, live=overlay)
                 )

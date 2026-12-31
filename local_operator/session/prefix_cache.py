@@ -102,6 +102,8 @@ class LoadedPrefix:
     profile_trust_fold: ProfileTrustFold | None = None
     input_driver: str | None = None
     input_driver_known: bool = False
+    prefix_prunes: dict[str, str | dict[str, Any]] | None = None
+    prefix_prunes_known: bool = False
 
 
 def cache_path_for_session_dir(session_dir: Path) -> Path | None:
@@ -266,13 +268,15 @@ def save_prefix_cache(
             if driver is None or (isinstance(driver, str) and driver in INPUT_SURFACES):
                 meta_obj["input_driver_known"] = True
                 meta_obj["input_driver"] = driver
+        if getattr(sink, "prefix_prunes_known", False) is True:
+            prunes_raw = getattr(sink, "prefix_prunes", None)
+            if isinstance(prunes_raw, dict):
+                meta_obj["prefix_prunes_known"] = True
+                meta_obj["prefix_prunes"] = prunes_raw
         meta_z = zlib.compress(json.dumps(meta_obj, separators=(",", ":")).encode("utf-8"), 1)
 
         raw_residue_z = getattr(sink, "_residue_zlib", None)
-        if (
-            isinstance(raw_residue_z, (bytes, bytearray))
-            and getattr(sink, "_residue_cache", None) is None
-        ):
+        if isinstance(raw_residue_z, (bytes, bytearray)):
             residue_z = bytes(raw_residue_z)
         else:
             residue_z = encode_residue_entries(sink.residue)
@@ -553,6 +557,28 @@ def load_prefix_cache(
             elif meta.get("input_driver") is not None:
                 _note_mismatch(cache_path, "unexpected_input_driver")
                 return None
+        prefix_prunes_known = False
+        prefix_prunes: dict[str, str | dict[str, Any]] | None = None
+        if "prefix_prunes_known" in meta or "prefix_prunes" in meta:
+            known_prunes = meta.get("prefix_prunes_known")
+            if not isinstance(known_prunes, bool):
+                _note_mismatch(cache_path, "bad_prefix_prunes_known")
+                return None
+            if known_prunes:
+                if "prefix_prunes" not in meta:
+                    _note_mismatch(cache_path, "missing_prefix_prunes")
+                    return None
+                prunes_raw = meta["prefix_prunes"]
+                if not isinstance(prunes_raw, dict) or not all(
+                    isinstance(k, str) and isinstance(v, (str, dict)) for k, v in prunes_raw.items()
+                ):
+                    _note_mismatch(cache_path, "bad_prefix_prunes")
+                    return None
+                prefix_prunes_known = True
+                prefix_prunes = dict(prunes_raw)
+            elif meta.get("prefix_prunes") is not None:
+                _note_mismatch(cache_path, "unexpected_prefix_prunes")
+                return None
         # Validate zlib framing eagerly on load so a valid-CRC32 sidecar with
         # corrupt ``residue_z`` falls back to cold scan instead of crashing
         # lazily during ``history_projection()``.
@@ -589,6 +615,8 @@ def load_prefix_cache(
             profile_trust_fold=pt_fold,
             input_driver=input_driver,
             input_driver_known=input_driver_known,
+            prefix_prunes=prefix_prunes,
+            prefix_prunes_known=prefix_prunes_known,
         )
     except (KeyError, TypeError, ValueError, UnicodeDecodeError, struct.error, zlib.error):
         _note_mismatch(cache_path, "decode_error")
