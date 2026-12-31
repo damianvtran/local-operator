@@ -37,6 +37,17 @@ REMOTE_HOSTING = "radient"
 #: What the far end runs when the operator names no model.
 REMOTE_DEFAULT_MODEL = "auto"
 
+#: Provider ids whose ``ModelSpec.model_id`` IS a Radient Pass ``/v1/models`` id.
+#: ``radient`` is the browser sign-in, ``radient-key`` its API-key flavour; both
+#: address the same catalogue, so a session on either names a model a Radient
+#: Cloud session can actually run.
+RADIENT_MODEL_PROVIDERS: tuple[str, ...] = ("radient", "radient-key")
+
+#: ``ModelSpec.model_id`` a cloud facade shows when the session summary carries no
+#: usable model. A display stand-in, never a ``/v1/models`` id and never a create
+#: model: sending it would be the same class of defect as ``radient/<leaf>``.
+CLOUD_MODEL_UNKNOWN = "radient-cloud"
+
 
 class RemoteHostingRefused(ValueError):
     """An explicit hosting this surface cannot send a remote run to.
@@ -75,9 +86,76 @@ def remote_hosting_model(
     return REMOTE_HOSTING, (model or "").strip() or REMOTE_DEFAULT_MODEL
 
 
+def _strip_radient_namespace(value: str) -> str:
+    model_id = value.strip()
+    for provider in RADIENT_MODEL_PROVIDERS:
+        prefix = f"{provider}/"
+        while model_id.casefold().startswith(prefix):
+            model_id = model_id[len(prefix) :].strip()
+    return model_id
+
+
+def radient_model_id(value: str | None) -> str | None:
+    """A Radient Pass ``/v1/models`` id with no provider namespace in front.
+
+    A namespace (``radient/deepseek/deepseek-v4-pro``) is how THIS device spells
+    a selector; the catalogue id it names (``deepseek/deepseek-v4-pro``) carries
+    none of ours, and a slash inside it belongs to the id itself
+    (``anthropic/claude-sonnet-5.6`` is one id, not a prefix). Cloud sessions an
+    older build created stored the prefixed spelling verbatim, so the namespace
+    is stripped rather than trusted. Empty and the facade's display placeholder
+    name no model at all and answer ``None``.
+    """
+    model_id = _strip_radient_namespace(value or "")
+    if not model_id or model_id.casefold() == CLOUD_MODEL_UNKNOWN.casefold():
+        return None
+    return model_id
+
+
+def is_radient_namespaced(value: str | None) -> bool:
+    """Whether ``value`` carries our own provider namespace in front.
+
+    Only an older build's cloud create ever wrote that spelling into a stored
+    cloud model; it is not a catalogue id, so the cloud facade degrades it like
+    any other unreadable model instead of mistaking its leaf for a model.
+    """
+    lowered = (value or "").strip().casefold()
+    return any(lowered.startswith(f"{provider}/") for provider in RADIENT_MODEL_PROVIDERS)
+
+
+def cloud_session_model(
+    *,
+    chosen: str | None = None,
+    provider: str | None = None,
+    model_id: str | None = None,
+) -> str | None:
+    """The model a Radient Cloud create declares, or ``None`` for the server default.
+
+    ``chosen`` is the operator's explicit choice on the create command and
+    travels as given (normalised). With no choice, the model of the session the
+    command was typed in is carried over ONLY when that session runs on Radient
+    Pass: for any other provider ``provider/model_id`` is a local selector, not
+    a catalogue id, and a cloud session created with it fails every turn on a
+    provider 500 (``deepseek/deepseek-flash``, measured E2E-P6). ``None`` omits
+    the field, which the server resolves to its cloud default (``auto``, itself
+    a catalogue id).
+    """
+    explicit = radient_model_id(chosen)
+    if explicit:
+        return explicit
+    if (provider or "").strip().casefold() not in RADIENT_MODEL_PROVIDERS:
+        return None
+    return radient_model_id(model_id)
+
+
 __all__ = [
+    "CLOUD_MODEL_UNKNOWN",
+    "RADIENT_MODEL_PROVIDERS",
     "REMOTE_DEFAULT_MODEL",
     "REMOTE_HOSTING",
     "RemoteHostingRefused",
+    "cloud_session_model",
+    "is_radient_namespaced",
+    "radient_model_id",
     "remote_hosting_model",
 ]

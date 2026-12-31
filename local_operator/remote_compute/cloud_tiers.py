@@ -481,6 +481,11 @@ CLOUD_NETWORK_CHOICES: tuple[tuple[str, str], ...] = (
     ("new", "Start a Radient Cloud session"),
     ("cheap", "Start on Radient Cloud (Cheaper)"),
     ("fast", "Start on Radient Cloud (Faster)"),
+    # RFC §7.2: the /network cloud submenu offers the model choice beside the
+    # speed. A peer word of `cheap`/`fast`, not a nested slot: it completes to
+    # `/network cloud model <id> [prompt]`, the id being any Radient Pass
+    # /v1/models model (orthogonal to Cheaper/Faster, RFC §6.2).
+    ("model", "Pick the Radient Pass model for the session"),
 )
 
 

@@ -48,6 +48,7 @@ class _FakeAppHost:
 
     def __init__(self) -> None:
         self.created: list[tuple[str, str]] = []
+        self.models: list[str] = []
         self.notices: list[tuple[str, str]] = []
         self.transitions: list[Any] = []
 
@@ -57,8 +58,9 @@ class _FakeAppHost:
     def _cmd_network_cloud(self, arg: str, notice: Any) -> None:
         OperatorApp._cmd_network_cloud(cast(Any, self), arg, notice)
 
-    def _create_and_open_cloud(self, mode: str, prompt: str, notice: Any):
+    def _create_and_open_cloud(self, mode: str, prompt: str, notice: Any, *, model: str = ""):
         self.created.append((mode, prompt))
+        self.models.append(model)
 
         async def _done() -> None:
             return None
@@ -101,6 +103,205 @@ def test_new_local_and_remote_grammar_unaffected_by_cloud_branch() -> None:
     notice = lambda _t, _l=None: None  # noqa: E731
     OperatorApp._cmd_new(cast(Any, host), "ordinary prompt", notice)  # type: ignore[arg-type]
     assert host.created == [("local", "")]
+
+
+def test_new_cloud_model_choice_is_orthogonal_to_speed() -> None:
+    """RFC §6.2/§7.2: `model <id>` is a peer word of cheap/fast, prompt stays intact."""
+    host = _FakeAppHost()
+    notice: Any = lambda *_args, **_kwargs: None
+    arg = "cloud fast model deepseek/deepseek-v4-pro fix the tests"
+
+    OperatorApp._cmd_new(cast(Any, host), arg, notice)
+
+    assert host.created == [("fast", "fix the tests")]
+    assert host.models == ["deepseek/deepseek-v4-pro"]
+
+
+def test_new_cloud_model_word_without_id_refuses_and_creates_nothing() -> None:
+    host = _FakeAppHost()
+    notices: list[tuple[str, str]] = []
+
+    def notice(body: str, kind: str = "error") -> None:
+        notices.append((body, kind))
+
+    OperatorApp._cmd_new(cast(Any, host), "cloud model", notice)  # type: ignore[arg-type]
+    assert host.created == []
+    assert notices and "model <id>" in notices[0][0]
+
+
+def test_new_cloud_prompt_opening_with_model_is_still_a_prompt() -> None:
+    """`model` is reserved only AFTER the optional speed word, so a prompt keeps its first word."""
+    host = _FakeAppHost()
+    notice: Any = lambda *_args, **_kwargs: None
+    OperatorApp._cmd_new(cast(Any, host), "cloud fast explain the model layer", notice)
+    assert host.created == [("fast", "explain the model layer")]
+    assert host.models == [""]
+
+
+def test_cloud_create_model_only_carries_radient_pass_ids() -> None:
+    from local_operator.remote_compute.hosting import cloud_session_model
+
+    # A local provider's provider/model_id is a local selector, never a /v1/models id.
+    assert cloud_session_model(provider="deepseek", model_id="deepseek-flash") is None
+    assert cloud_session_model(provider="anthropic", model_id="claude-sonnet-5.6") is None
+    assert cloud_session_model() is None
+    # A Radient Pass-backed session names a catalogue id, slashes included.
+    assert (
+        cloud_session_model(provider="radient", model_id="deepseek/deepseek-v4-pro")
+        == "deepseek/deepseek-v4-pro"
+    )
+    assert cloud_session_model(provider="radient-key", model_id="auto") == "auto"
+    # Our own namespace prefix never reaches the create body.
+    assert (
+        cloud_session_model(provider="radient", model_id="radient/deepseek/deepseek-v4-pro")
+        == "deepseek/deepseek-v4-pro"
+    )
+    assert cloud_session_model(chosen="radient/deepseek/deepseek-v4-pro") == (
+        "deepseek/deepseek-v4-pro"
+    )
+    # An explicit choice is independent of the session's model and speed.
+    assert (
+        cloud_session_model(
+            chosen="anthropic/claude-sonnet-5.6", provider="radient", model_id="auto"
+        )
+        == "anthropic/claude-sonnet-5.6"
+    )
+    # The facade's display placeholder is a stand-in, not a model to send.
+    assert cloud_session_model(provider="radient", model_id="radient-cloud") is None
+
+
+def test_cloud_facade_model_keeps_full_radient_pass_id() -> None:
+    from local_operator.remote_compute.hosting import CLOUD_MODEL_UNKNOWN
+    from local_operator.server.utils.cloud_facade import CloudSessionFacade
+
+    facade = CloudSessionFacade(
+        "cloud:cs-1",
+        summary={
+            "session_id": "cs-1",
+            "status": "hibernated",
+            "compute_mode": "cheap",
+            "model": "deepseek/deepseek-v4-pro",
+        },
+    )
+    assert facade.model.provider == "radient"
+    assert facade.model.model_id == "deepseek/deepseek-v4-pro"
+
+    auto = CloudSessionFacade(
+        "cloud:cs-2",
+        summary={
+            "session_id": "cs-2",
+            "status": "hibernated",
+            "compute_mode": "cheap",
+            "model": "auto",
+        },
+    )
+    assert auto.model.model_id == "auto"
+
+    # A namespaced value an older build stored is not a catalogue id -> placeholder.
+    legacy = CloudSessionFacade(
+        "cloud:cs-3",
+        summary={
+            "session_id": "cs-3",
+            "status": "hibernated",
+            "compute_mode": "cheap",
+            "model": "radient/deepseek-flash",
+        },
+    )
+    assert legacy.model.model_id == CLOUD_MODEL_UNKNOWN
+
+    empty = CloudSessionFacade("cloud:cs-4", summary=None)
+    assert empty.model.model_id == CLOUD_MODEL_UNKNOWN
+
+
+class _FakeCloudClient:
+    calls: list[dict[str, Any]] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    async def create_session(self, **kwargs: Any) -> dict[str, Any]:
+        type(self).calls.append(kwargs)
+        return {
+            "session_id": "cs-abc123",
+            "status": "provisioning",
+            "compute_mode": kwargs.get("compute_mode"),
+        }
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FakeCloudCreateHost:
+    def __init__(self, provider: str | None, model_id: str | None) -> None:
+        model = SimpleNamespace(provider=provider, model_id=model_id) if provider else None
+        self._session = SimpleNamespace(model=model)
+        self.adopted: list[Any] = []
+        self.notices: list[tuple[str, str]] = []
+
+    async def _adopt_built_viewer(self, facade: Any) -> None:
+        self.adopted.append(facade)
+
+    def _system_notice(self, text: str, level: str) -> None:
+        self.notices.append((text, level))
+
+
+def _run_cloud_create(
+    monkeypatch: pytest.MonkeyPatch, *, provider: str | None, model_id: str | None, chosen: str = ""
+) -> dict[str, Any]:
+    from local_operator.remote_compute import cloud_client as cc
+    from local_operator.server.utils import cloud_facade as cf
+
+    _FakeCloudClient.calls = []
+    sentinel = SimpleNamespace(marker="cloud-facade")
+    seen: list[dict[str, Any]] = []
+
+    async def fake_open(
+        cloud_id: str, *, client: Any = None, config_dir: Any = None, summary: Any = None
+    ):
+        seen.append({"cloud_id": cloud_id, "summary": summary})
+        return sentinel
+
+    monkeypatch.setattr(cc, "CloudComputeClient", _FakeCloudClient)
+    monkeypatch.setattr(cf, "open_cloud_facade", fake_open)
+    host = _FakeCloudCreateHost(provider, model_id)
+    notice: Any = lambda *_args, **_kwargs: None
+    asyncio.run(
+        OperatorApp._create_and_open_cloud(  # type: ignore[arg-type]
+            cast(Any, host), "cheap", "hello", notice, model=chosen
+        )
+    )
+    assert host.adopted == [sentinel]
+    assert _FakeCloudClient.calls, "create_session was not called"
+    return _FakeCloudClient.calls[0]
+
+
+def test_cloud_create_omits_model_for_a_local_provider_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E2E-P6: `deepseek/deepseek-flash` from the local session is NOT a /v1/models id."""
+    call = _run_cloud_create(monkeypatch, provider="deepseek", model_id="deepseek-flash")
+    assert call["model"] is None
+    assert call["compute_mode"] == "cheap"
+    assert call["prompt"] == "hello"
+
+
+def test_cloud_create_carries_a_radient_pass_session_model_without_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = _run_cloud_create(monkeypatch, provider="radient", model_id="deepseek/deepseek-v4-pro")
+    assert call["model"] == "deepseek/deepseek-v4-pro"
+
+
+def test_cloud_create_explicit_model_choice_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = _run_cloud_create(
+        monkeypatch,
+        provider="deepseek",
+        model_id="deepseek-flash",
+        chosen="radient/deepseek/deepseek-v4-pro",
+    )
+    assert call["model"] == "deepseek/deepseek-v4-pro"
 
 
 def test_network_cloud_works_with_zero_mesh_networks(monkeypatch: pytest.MonkeyPatch) -> None:
