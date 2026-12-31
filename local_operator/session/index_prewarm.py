@@ -65,6 +65,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -1230,6 +1231,10 @@ async def _in_daemon_thread(fn: Callable[[], _T]) -> _T:
             outcome()
 
     def run() -> None:
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         try:
             result = fn()
         except BaseException as exc:  # noqa: BLE001 — relayed to the awaiting task

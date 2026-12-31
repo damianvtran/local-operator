@@ -767,12 +767,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # (18 on a 14-core Mac). Hot interactive routes, buildwatch, and heavy
     # disk/SHA256 reads run on priority-isolated ``ServerExecutors`` lanes so
     # fallback blocking socket calls cannot starve them or exhaust all default
-    # slots.
+    # slots. Promote fallback workers to ``QOS_CLASS_USER_INITIATED`` too so no
+    # GIL-holding thread inside ``lop serve`` can invert priority behind batch
+    # workloads on macOS (strict no-op outside dedicated ``lop serve``).
+    from local_operator.server import serve_qos
+
     running_loop = asyncio.get_running_loop()
     prior_default_executor = getattr(running_loop, "_default_executor", None)
     default_fallback = ThreadPoolExecutor(
         max_workers=8,
         thread_name_prefix="lop-io-default",
+        initializer=serve_qos.prioritize_worker_thread,
     )
     running_loop.set_default_executor(default_fallback)
     app.state.default_executor = default_fallback
@@ -810,6 +815,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # can read it even when startup raised before that point.
     org_hub_thread: threading.Thread | None = None
     boot_warmup_task: asyncio.Task[None] | None = None
+    boot_ssl_prewarm_task: asyncio.Task[None] | None = None
     boot_listed_prewarm_task: asyncio.Task[int] | None = None
     boot_hydration_task: asyncio.Task[Any] | None = None
 
@@ -1388,7 +1394,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         from local_operator.asks.orphans import run_forever as run_orphan_sweep
 
-        orphan_sweep_task = asyncio.create_task(run_orphan_sweep(config_dir))
+        orphan_sweep_task = asyncio.create_task(
+            run_orphan_sweep(config_dir, executors=executors),
+            name="orphan-sweep",
+        )
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("orphan sweep could not start", exc_info=True)
 
@@ -1490,7 +1499,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from local_operator.notifications import remote_attention
 
         remote_attention_task = asyncio.create_task(
-            remote_attention.run_forever(app.state.config_manager.config_dir),
+            remote_attention.run_forever(
+                app.state.config_manager.config_dir,
+                executors=executors,
+            ),
             name="remote-attention-watch",
         )
     except Exception:  # noqa: BLE001 — a forwarder must never fail startup
@@ -1503,11 +1515,30 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # lifespan OWNS it — closed in the ``finally`` below — because only an owned
     # loop may hold long-lived sockets (``team_bridge/http_pool.py``). Bound
     # last before ``yield`` so boot work above keeps its per-request shape.
-    from local_operator.async_http import remember_missing_sniffio
+    from local_operator.async_http import bundled_ssl_context, remember_missing_sniffio
     from local_operator.team_bridge.http_pool import bind_hub_pool, unbind_hub_pool
 
     bind_hub_pool()
     remember_missing_sniffio()
+
+    # Prewarm the shared TLS CA trust store once off-loop on ``background``
+    # (non-blocking, best-effort) so even the first HTTPS request never parses
+    # CA roots from disk on ``MainThread``.
+    async def _prewarm_ssl_context() -> None:
+        if warmup_cancelled.is_set():
+            return
+        try:
+            await run_background(executors, bundled_ssl_context)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — SSL prewarm is strictly best-effort
+            logger.debug("bundled SSL context prewarm unavailable", exc_info=True)
+
+    boot_ssl_prewarm_task = asyncio.create_task(
+        _prewarm_ssl_context(),
+        name="boot-ssl-context-prewarm",
+    )
+    app.state.boot_ssl_prewarm_task = boot_ssl_prewarm_task
     await _let_handoff_warm_advance()
     phases.mark("intents + hub pool")
 
@@ -1625,6 +1656,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
             app.state.boot_warmup_task = None
+        if boot_ssl_prewarm_task is not None:
+            if not boot_ssl_prewarm_task.done():
+                boot_ssl_prewarm_task.cancel()
+            await asyncio.gather(boot_ssl_prewarm_task, return_exceptions=True)
+            app.state.boot_ssl_prewarm_task = None
         boot_peer_warm_task = getattr(app.state, "boot_peer_warm_task", None)
         if boot_peer_warm_task is not None:
             boot_peer_warm_task.cancel()
@@ -1753,6 +1789,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
         app.state.boot_warmup_task = None
+        if boot_ssl_prewarm_task is not None and not boot_ssl_prewarm_task.done():
+            boot_ssl_prewarm_task.cancel()
+            await asyncio.gather(boot_ssl_prewarm_task, return_exceptions=True)
+        app.state.boot_ssl_prewarm_task = None
         if boot_listed_prewarm_task is not None and not boot_listed_prewarm_task.done():
             boot_listed_prewarm_task.cancel()
             await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)

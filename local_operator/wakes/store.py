@@ -163,6 +163,11 @@ def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict) or data.get("schema") != INDEX_SCHEMA:
         logger.warning("wake index: skipping entry %s with unknown schema", path)
         return None
+    if path.name.endswith(".json"):
+        # The filename is the lookup key; normalize ``session_id`` once at
+        # parse time (before caching) so read-only scans (``clone=False``)
+        # never mutate the shared cached dict.
+        data["session_id"] = path.name[: -len(".json")]
     return data
 
 
@@ -177,10 +182,15 @@ def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
     return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
-def read_index(config_dir: Path) -> dict[str, dict[str, Any]]:
+def read_index(config_dir: Path, *, clone: bool = True) -> dict[str, dict[str, Any]]:
     """Every readable entry keyed by session id. A missing directory is an
-    empty index — the common case on a machine that has never set a wake."""
-    return read_index_report(config_dir)[0]
+    empty index — the common case on a machine that has never set a wake.
+
+    Pass ``clone=False`` ONLY when the caller treats every returned entry and
+    nested list/dict as strictly read-only (for example ``DesktopFeed``'s 1 Hz
+    status probe), avoiding per-tick ``clone_json`` allocations on cache hits.
+    """
+    return read_index_report(config_dir, clone=clone)[0]
 
 
 def is_patience_row(row: Any) -> bool:
@@ -246,7 +256,9 @@ def scheduled_rows(rows: Sequence[Any]) -> list[Any]:
     return [row for row in rows or () if not is_internal_wake_row(row)]
 
 
-def read_index_report(config_dir: Path) -> tuple[dict[str, dict[str, Any]], bool]:
+def read_index_report(
+    config_dir: Path, *, clone: bool = True
+) -> tuple[dict[str, dict[str, Any]], bool]:
     """``(entries, read_error)`` — :func:`read_index` plus whether the
     DIRECTORY could not be listed.
 
@@ -263,26 +275,43 @@ def read_index_report(config_dir: Path) -> tuple[dict[str, dict[str, Any]], bool
     corrupt or unknown-schema file as absent, which is the store's documented
     contract (the owning session rewrites it on its next open), and folding
     that into ``read_error`` would make one bad row speak for the whole store.
+
+    When ``clone=False``, entries are returned straight from the stat-validated
+    cache without ``clone_json`` deep copies; callers MUST NOT mutate them.
     """
     directory = wakes_dir(config_dir)
     try:
-        scanned = _dir_cache().scan_entries(
-            directory,
-            _parse_entry_file,
-            suffix=".json",
-            skip_dotfiles=True,
-            raise_on_error=True,
-        )
+        if clone:
+            scanned = _dir_cache().scan_entries(
+                directory,
+                _parse_entry_file,
+                suffix=".json",
+                skip_dotfiles=True,
+                raise_on_error=True,
+            )
+        else:
+            scanned = _dir_cache().scan_entries(
+                directory,
+                _parse_entry_file,
+                suffix=".json",
+                skip_dotfiles=True,
+                copy_fn=None,
+                raise_on_error=True,
+            )
     except OSError:
         logger.warning("wake index: cannot list %s", directory, exc_info=True)
         return {}, True
     index: dict[str, dict[str, Any]] = {}
     for name, entry in scanned:
         session_id = name[: -len(".json")]
-        # The filename is the lookup key; a body whose ``session_id`` disagrees
-        # is a copied or hand-edited file, and the filename wins because that
-        # is what the owning session will overwrite.
-        entry["session_id"] = session_id
+        # ``_parse_entry_file`` already normalized ``session_id`` before
+        # caching. Keep the fallback non-mutating on ``clone=False`` in case a
+        # test monkeypatches ``_parse_entry_file``.
+        if entry.get("session_id") != session_id:
+            if clone:
+                entry["session_id"] = session_id
+            else:
+                entry = {**entry, "session_id": session_id}
         index[session_id] = entry
     return index, False
 

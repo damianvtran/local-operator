@@ -80,7 +80,9 @@ def cloud_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     original = httpx.AsyncClient
     transport = httpx.MockTransport(serve)
-    monkeypatch.setattr(httpx, "AsyncClient", lambda: original(transport=transport))
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs)
+    )
     return calls
 
 

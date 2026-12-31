@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import os
 import stat as _stat
+import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -710,6 +711,10 @@ class SharedProjectRegistry:
                     self._completed_gen = target_gen
 
     def _run(self) -> None:
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         while not self._stop.is_set():
             woken = self._wake.wait(_REFRESH_TICK_S)
             if self._stop.is_set():
@@ -780,6 +785,10 @@ def warm_shared_project_registry(config_dir: Path | str) -> threading.Thread:
     """
 
     def _warm() -> None:
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         try:
             shared_project_registry(config_dir)
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure

@@ -1418,8 +1418,9 @@ class DesktopFeed:
         """
         self._records, self._record_paths, self._record_fingerprints = self._display_records()
         self._registry_fingerprint = _fingerprint(self._registry_dir)
-        self._wake_index = read_index(self.root)
-        self._monitor_index = read_monitor_index(self.root)
+        # Strictly read-only in DesktopFeed: skip per-entry ``clone_json`` copies.
+        self._wake_index = read_index(self.root, clone=False)
+        self._monitor_index = read_monitor_index(self.root, clone=False)
         # The user-session cache is primed by ``_catalogue_probe`` itself, which
         # is why this asks for no names of its own: the marker read is the one
         # per-directory cost ``_snapshot`` already calls affordable once per
@@ -3763,8 +3764,11 @@ class DesktopFeed:
     ]:
         """Run all authoritative status-probe reads in ONE worker hop."""
         records, paths, fingerprints, title_stamps = self._scan_registry_off_loop()
-        wake_index = read_index(self.root)
-        monitor_index = read_monitor_index(self.root)
+        # ``DesktopFeed`` treats ``_wake_index`` and ``_monitor_index`` strictly
+        # read-only (only ``.get()`` lookups and key iteration); ``clone=False``
+        # eliminates 1 Hz ``clone_json`` deep-copy GC pressure on cache hits.
+        wake_index = read_index(self.root, clone=False)
+        monitor_index = read_monitor_index(self.root, clone=False)
         has_candidates = bool(
             records
             or wake_index

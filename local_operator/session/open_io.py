@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import sys
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Hashable, Iterator
@@ -52,6 +53,19 @@ _blocking_pool: ThreadPoolExecutor | None = None
 _lane = threading.local()
 
 
+def _prioritize_open_io_worker() -> None:
+    """Promote ``lop-io-open`` / ``lop-io-block`` workers inside ``lop serve`` (no-op elsewhere).
+
+    Reads ``sys.modules`` instead of importing ``local_operator.server.serve_qos``
+    so non-serve cold opens (CLI/TUI) never pull ``local_operator.server`` and
+    ``ctypes`` into memory when ``_SERVE_QOS_ACTIVE`` cannot be ``True``.
+    """
+    serve_qos = sys.modules.get("local_operator.server.serve_qos")
+    promote = getattr(serve_qos, "prioritize_worker_thread", None)
+    if callable(promote):
+        promote()
+
+
 def _fallback_pool() -> ThreadPoolExecutor:
     global _pool
     pool = _pool
@@ -59,7 +73,9 @@ def _fallback_pool() -> ThreadPoolExecutor:
         with _pool_lock:
             if _pool is None:
                 _pool = ThreadPoolExecutor(
-                    max_workers=_FALLBACK_WORKERS, thread_name_prefix="lop-io-open"
+                    max_workers=_FALLBACK_WORKERS,
+                    thread_name_prefix="lop-io-open",
+                    initializer=_prioritize_open_io_worker,
                 )
             pool = _pool
     return pool
@@ -72,7 +88,9 @@ def _blocking_lane() -> ThreadPoolExecutor:
         with _pool_lock:
             if _blocking_pool is None:
                 _blocking_pool = ThreadPoolExecutor(
-                    max_workers=_BLOCKING_WORKERS, thread_name_prefix="lop-io-block"
+                    max_workers=_BLOCKING_WORKERS,
+                    thread_name_prefix="lop-io-block",
+                    initializer=_prioritize_open_io_worker,
                 )
             pool = _blocking_pool
     return pool

@@ -620,20 +620,37 @@ def surface_settle_log() -> None:
 
 
 async def run_forever(
-    config_dir: Path | str, *, interval_s: float = SWEEP_INTERVAL_S, first_delay_s: float = 5.0
+    config_dir: Path | str,
+    *,
+    interval_s: float = SWEEP_INTERVAL_S,
+    first_delay_s: float = 5.0,
+    executors: Any = None,
 ) -> None:
     """``lop serve``'s sweeper: one pass shortly after startup, then every ``interval_s``.
 
     ``first_delay_s`` keeps the startup pass off the boot's critical path (the
     record, the first sidebar poll) without leaving a just-started daemon's
-    badge wrong for long. Never raises out: a failed pass is logged and the next
-    one runs on schedule.
+    badge wrong for long. When ``executors`` is provided (``lop serve``),
+    :func:`prime_peer_rows` runs on the dedicated ``mesh`` lane so blocking
+    relay reads never occupy ``lop-io-default``, and :func:`sweep` runs on
+    ``background``. Never raises out: a failed pass is logged and the next one
+    runs on schedule.
     """
     surface_settle_log()
+    if executors is not None:
+        from local_operator.server.utils.executors import run_background, run_mesh
+    else:
+        run_background = None
+        run_mesh = None
+
     await asyncio.sleep(first_delay_s)
     while True:
         try:
-            await asyncio.to_thread(sweep_with_peers, config_dir)
+            if run_mesh is not None and run_background is not None:
+                await run_mesh(executors, prime_peer_rows, config_dir)
+                await run_background(executors, sweep, config_dir)
+            else:
+                await asyncio.to_thread(sweep_with_peers, config_dir)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 -- housekeeping never fails the daemon

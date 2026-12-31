@@ -126,7 +126,9 @@ def origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Origin]
     server = _Origin()
     original = httpx.AsyncClient
     monkeypatch.setattr(
-        httpx, "AsyncClient", lambda: original(transport=httpx.MockTransport(server.request))
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(server.request), **kwargs),
     )
     yield server
     set_active_locale(before)

@@ -220,12 +220,18 @@ def test_prioritize_worker_thread_boundary_caching_and_error_safety(
 def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only latency-critical ServerExecutors + PeerGate pools invoke prioritize_worker_thread."""
+    """ALL 8 ServerExecutors pools + PeerGate pools invoke prioritize_worker_thread.
+
+    Because CPython's GIL has no priority inheritance on macOS, every
+    GIL-sharing serve pool must promote to ``QOS_CLASS_USER_INITIATED`` when
+    ``_SERVE_QOS_ACTIVE=True`` and stay a strict no-op when ``False``.
+    """
     import threading
 
     from local_operator.server import peer_check as pc
     from local_operator.server.utils import executors as executors_mod
 
+    # 1. Verify wiring on all 8 ServerExecutors pools + both PeerGate pools.
     promoted_threads: list[str] = []
 
     def spy_prioritize() -> bool:
@@ -266,6 +272,10 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
             "lop-io-health",
             "lop-io-meta",
             "lop-io-snap",
+            "lop-io-bg",
+            "lop-io-buildwatch",
+            "lop-io-search",
+            "lop-io-mesh",
             "peer-uid-check",
             "peer-uid-hint",
         }
@@ -273,6 +283,59 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
         check_pool.shutdown(wait=True, cancel_futures=True)
         hint_pool.shutdown(wait=True, cancel_futures=True)
         executors.shutdown(wait=True, cancel_futures=True)
+
+    # 2. Verify real prioritize_worker_thread promotes on darwin iff _SERVE_QOS_ACTIVE=True.
+    monkeypatch.undo()
+    qos_calls: list[tuple[str, int, int]] = []
+
+    def fake_set_qos(qos: int, rel: int) -> int:
+        qos_calls.append((threading.current_thread().name, qos, rel))
+        return 0
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(serve_qos, "_WORKER_SET_QOS", fake_set_qos)
+    monkeypatch.setattr(serve_qos, "_WORKER_SET_QOS_CHECKED", True)
+
+    for active in (False, True):
+        qos_calls.clear()
+        monkeypatch.setattr(serve_qos, "_SERVE_QOS_ACTIVE", active)
+        ex = executors_mod.ServerExecutors(
+            interactive_workers=1,
+            background_workers=1,
+            snapshot_workers=1,
+            meta_workers=1,
+            search_workers=1,
+            mesh_workers=1,
+        )
+        try:
+            for pool in (
+                ex.interactive,
+                ex.background,
+                ex.snapshot,
+                ex.meta,
+                ex.health,
+                ex.buildwatch,
+                ex.search,
+                ex.mesh,
+            ):
+                pool.submit(lambda: None).result(timeout=5.0)
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
+        if not active:
+            assert qos_calls == []
+        else:
+            prefixes = {name.rsplit("_", 1)[0] for name, _, _ in qos_calls}
+            assert prefixes == {
+                "lop-io-fast",
+                "lop-io-bg",
+                "lop-io-snap",
+                "lop-io-meta",
+                "lop-io-health",
+                "lop-io-buildwatch",
+                "lop-io-search",
+                "lop-io-mesh",
+            }
+            assert all(qos == serve_qos._USER_INITIATED and rel == 0 for _, qos, rel in qos_calls)
 
 
 def test_mac_libproc_pid_tcp_pairs_zero_copy_parsing_ipv4_ipv6_and_mapped() -> None:

@@ -1449,20 +1449,42 @@ class RemoteAttentionWatcher:
 SERVE_POLL_S = 5.0
 
 
-async def run_forever(root: Path, *, interval_s: float = SERVE_POLL_S) -> None:
+async def run_forever(
+    root: Path,
+    *,
+    interval_s: float = SERVE_POLL_S,
+    executors: Any = None,
+) -> None:
     """The always-on host: ``lop serve`` runs this so no TUI has to be open.
 
     A device in no mesh short-circuits in ``read_listing`` (no relay record, no
     call), so every install outside a mesh pays one directory check per poll.
-    Cancelled by the server's lifespan teardown.
+    When ``executors`` is supplied (``lop serve``), blocking relay reads run on
+    the dedicated ``mesh`` lane (``lop-io-mesh``) and local inbox observation
+    runs on ``background`` (``lop-io-bg``), keeping ``lop-io-default`` clear of
+    12 s peer fan-outs. Cancelled by the server's lifespan teardown.
     """
     from local_operator.session.peer_rows import read_listing
+
+    if executors is not None:
+        from local_operator.server.utils.executors import run_background, run_mesh
+    else:
+        run_background = None
+        run_mesh = None
 
     watcher = RemoteAttentionWatcher(root)
     while True:
         try:
-            rows, unanswered = await asyncio.to_thread(read_listing, Path(root))
-            await asyncio.to_thread(watcher.observe, rows, [peer.device_id for peer in unanswered])
+            if run_mesh is not None and run_background is not None:
+                rows, unanswered = await run_mesh(executors, read_listing, Path(root))
+                await run_background(
+                    executors, watcher.observe, rows, [peer.device_id for peer in unanswered]
+                )
+            else:
+                rows, unanswered = await asyncio.to_thread(read_listing, Path(root))
+                await asyncio.to_thread(
+                    watcher.observe, rows, [peer.device_id for peer in unanswered]
+                )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001

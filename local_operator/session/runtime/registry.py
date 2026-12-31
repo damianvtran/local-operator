@@ -51,6 +51,7 @@ import logging
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -1531,6 +1532,10 @@ class RecordPublisher:
 
     def _writer_loop(self) -> None:
         """The one background writer: parked on the condition, never polling."""
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         while True:
             with self._state:
                 while self._written >= self._requested and not self._closed:
