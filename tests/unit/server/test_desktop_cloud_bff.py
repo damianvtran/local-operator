@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from local_operator.remote_compute.cloud_client import (
     CloudComputeClient,
+    CloudSessionPage,
     CloudSessionSummary,
 )
 from local_operator.remote_compute.errors import (
@@ -163,6 +164,9 @@ def bff_client(monkeypatch):
     app.include_router(bff.router)
     app.dependency_overrides[require_desktop] = lambda: None
     monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     monkeypatch.setattr(bff, "_shared_client", None, raising=False)
 
     # Ensure BFF closes/reuses cleanly: patch `_with_client` helper to call factory each time
@@ -197,6 +201,34 @@ def test_bff_capacity_and_list_and_no_store_header(bff_client):
     if "locality" in first:
         assert first["locality"] == "cloud" and first["host_kind"] == "radient_cloud"
         assert first["owner_device"] == "" and first["pinned"] is True
+
+
+def test_bff_list_keeps_opaque_cursor_and_refuses_late_login(bff_client, monkeypatch):
+    tc, fake = bff_client
+    calls = []
+    login = bff.cloud_login()
+    assert login is not None
+
+    async def serve(**params):
+        calls.append(params)
+        return CloudSessionPage(sessions=fake.summaries, next_cursor="opaque+/=")
+
+    monkeypatch.setattr(fake, "list_sessions", serve)
+    url = "/v1/desktop/cloud-sessions"
+    response = tc.get(url, params={"cursor": "before+/=", "limit": 50, "include_archived": True})
+    assert response.status_code == 200
+    assert calls == [{"cursor": "before+/=", "limit": 50, "include_archived": True}]
+    assert response.json()["next_cursor"] == "opaque+/="
+    assert response.json()["sessions"][0]["id"] == "cloud:cs-101"
+    assert tc.get(url, params={"limit": 101}).status_code == 422
+    assert tc.get(url, params={"cursor": "x" * 513}).status_code == 422
+    assert len(calls) == 1
+    identities = iter([login, cf.CloudLogin(1, "other", "other", login.api_url), None])
+    monkeypatch.setattr(bff, "cloud_login", lambda: next(identities))
+    for _ in range(2):
+        refusal = tc.get(url)
+        assert refusal.status_code == 401 and "cs-101" not in refusal.text
+    assert len(calls) == 2  # No implicit credential attempt while signed out.
 
 
 def test_bff_create_steer_wake_stop_patch_delete_and_stream(bff_client):

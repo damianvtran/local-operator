@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal
 
 from anyio import CancelScope, to_thread
@@ -41,6 +42,8 @@ from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.utils.cloud_facade import (
     bare_cloud_session_id,
+    cloud_listing_cache,
+    cloud_login,
     cloud_summary_to_desktop_row,
 )
 from local_operator.tunnels.errors import LoginRequired
@@ -352,12 +355,20 @@ async def list_cloud_sessions(
     include_archived: bool = Query(default=False),
     q: str | None = Query(default=None, max_length=200),
 ) -> JSONResponse:
-    async def _do(client: CloudComputeClient) -> JSONResponse:
+    # The renderer owns this cursor, never the shared sidebar walk. Pin the
+    # request before fetching and drop a late page even on same-row re-login.
+    login = await to_thread.run_sync(cloud_login)
+    if login is None:
+        return _refusal(LoginRequired("radient_identity_changed"), operation="list")
+    try:
         from local_operator.remote_compute.cloud_client import CloudSessionSummary
 
-        page = await client.list_sessions(
-            cursor=cursor, limit=limit, include_archived=include_archived
-        )
+        async with aclosing(login.client()) as client:
+            page = await client.list_sessions(
+                cursor=cursor, limit=limit, include_archived=include_archived
+            )
+        if await to_thread.run_sync(cloud_login) != login:
+            raise LoginRequired("radient_identity_changed")
         summaries = list(page.sessions)
         next_cursor = page.next_cursor
         if q and q.strip():
@@ -380,9 +391,9 @@ async def list_cloud_sessions(
             }
         )
 
-    try:
-        return await _with_client(_do)
     except (RemoteComputeError, LoginRequired) as exc:
+        if isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403):
+            cloud_listing_cache().invalidate(login)
         return _refusal(exc, operation="list")
 
 

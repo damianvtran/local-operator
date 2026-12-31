@@ -256,9 +256,7 @@ def _cloud_cache():
 
 
 def _has_radient_login() -> bool:
-    from local_operator.remote_compute.cloud_client import has_radient_login
-
-    return has_radient_login()
+    return _cloud_cache().has_login()
 
 
 if TYPE_CHECKING:
@@ -4242,7 +4240,7 @@ async def list_sessions(
             if _logged_in:
                 try:
                     _cs, _cdeg = await asyncio.wait_for(
-                        asyncio.to_thread(_cloud_cache().list_sync, limit=100), timeout=3.0
+                        asyncio.to_thread(_cloud_cache().list_sync), timeout=3.0
                     )
                 except Exception:  # noqa: BLE001 — degrade to local rows on timeout/failure
                     _cs, _cdeg = [], True
@@ -4256,7 +4254,7 @@ async def list_sessions(
             for _s in _cs:
                 _cd = cloud_summary_to_desktop_row(_s)
                 if _cd["id"] not in _existing:
-                    sessions = [*list(sessions), _cd]
+                    sessions.append(_cd)
                     _existing.add(_cd["id"])
             if _cdeg and "cloud_listing" not in degraded:
                 degraded = [*degraded, "cloud_listing"]
@@ -4308,7 +4306,7 @@ async def list_sessions(
             for row in sessions
             if isinstance(row, dict)
             and isinstance(row.get("id"), str)
-            and row.get("locality") != "remote"
+            and row.get("locality") not in ("remote", "cloud")
             and not row.get("archived")
             and not row.get("temporary")
         ]

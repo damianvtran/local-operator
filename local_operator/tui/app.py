@@ -12731,12 +12731,16 @@ class OperatorApp(App[None]):
                 )
 
                 _cloud_items, _ = cloud_listing_cache().list_sync()
+                # Cloud pins follow the account, never the device's pin file.
+                pins = [p for p in pins if not p.startswith("cloud:")]
                 _seen_entry_ids = {e.id for e in entries}
                 for _cs in _cloud_items:
                     _crow = cloud_summary_to_session_row(_cs)
                     if _crow.id not in _seen_entry_ids:
                         entries.append(CatalogEntry(_crow))
                         _seen_entry_ids.add(_crow.id)
+                        if _cs.pinned:
+                            pins.append(_crow.id)
             except Exception:
                 logger.debug("cloud sidebar merge skipped", exc_info=True)
             # The peers that said NOTHING are read but NOT painted: the
@@ -19652,7 +19656,7 @@ class OperatorApp(App[None]):
     def _cached_cloud_id_for_resume(candidate: str) -> str | None:
         """Map an already-cached cloud session id (bare or `cloud:`) to `cloud:<id>`.
 
-        Reads ONLY `CloudListingCache` memory (`find_cached`, zero network I/O) so
+        Checks the current local login and cache (`find_cached`, zero network I/O) so
         local `/resume` never blocks on a server round-trip for non-cloud ids.
         """
         text = (candidate or "").strip()
@@ -19721,13 +19725,22 @@ class OperatorApp(App[None]):
     async def _toggle_cloud_pin(self, target: str, sidebar: Any) -> None:
         """Optimistically flip a cloud pin via PATCH, reverting on refusal."""
         from local_operator.paths import config_dir as _cfg_dir
-        from local_operator.remote_compute.cloud_client import CloudComputeClient
         from local_operator.remote_compute.cloud_tiers import cloud_refusal_copy_text
-        from local_operator.server.utils.cloud_facade import cloud_listing_cache
+        from local_operator.server.utils.cloud_facade import (
+            cloud_listing_cache,
+            cloud_login,
+        )
         from local_operator.tui.sidebar_pins import read_pins
+        from local_operator.tunnels.errors import LoginRequired
 
         root = _cfg_dir()
-        orig_pins = await asyncio.to_thread(read_pins, root)
+        login = await asyncio.to_thread(cloud_login)
+        summaries, _ = await asyncio.to_thread(cloud_listing_cache().snapshot)
+        if login is None or not any(f"cloud:{s.session_id}" == target for s in summaries):
+            return  # The painted row no longer belongs to this login.
+        local_pins = await asyncio.to_thread(read_pins, root)
+        orig_pins = [p for p in local_pins if not p.startswith("cloud:")]
+        orig_pins.extend(f"cloud:{s.session_id}" for s in summaries if s.pinned)
         was_pinned = target in orig_pins
         new_pinned = not was_pinned
         if new_pinned and target not in orig_pins:
@@ -19738,22 +19751,15 @@ class OperatorApp(App[None]):
             sidebar.set_pins(optimistic, toggled_id=target)
         except Exception:  # noqa: BLE001
             pass
-        client = CloudComputeClient()
         try:
+            if await asyncio.to_thread(cloud_login) != login:
+                raise LoginRequired("radient_identity_changed")
             bare = target.split(":", 1)[1] if target.startswith("cloud:") else target
-            await client.patch_session(bare, pinned=new_pinned)
-            # Refresh cached cloud summaries so sidebar/sidebar_pins server-backed list agrees.
-            try:
-                import dataclasses as _dc
-
-                cache_obj = cloud_listing_cache()
-                cur_rows = cache_obj.snapshot()[0]
-                cache_obj._summaries = [
-                    _dc.replace(s, pinned=new_pinned) if getattr(s, "session_id", "") == bare else s
-                    for s in cur_rows
-                ]
-            except Exception:  # noqa: BLE001
-                pass
+            async with login.client() as client:
+                await client.patch_session(bare, pinned=new_pinned)
+            if await asyncio.to_thread(cloud_login) != login:
+                raise LoginRequired("radient_identity_changed")
+            cloud_listing_cache().set_pinned(login, bare, new_pinned)
             sidebar.set_pins(optimistic, toggled_id=target)
         except Exception as exc:  # noqa: BLE001 — revert optimistic UI on server refusal
             try:
@@ -19761,8 +19767,6 @@ class OperatorApp(App[None]):
             except Exception:  # noqa: BLE001
                 pass
             self._system_notice(cloud_refusal_copy_text(exc, operation="patch"), "warning")
-        finally:
-            await client.aclose()
 
     async def _open_remote_session(self, session_id: str, row: Any, root: Path) -> None:
         """Build the peer's viewer and adopt it as the current session.
