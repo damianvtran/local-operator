@@ -4361,9 +4361,7 @@ def test_openai_responses_nests_the_same_value() -> None:
         ("xai", "grok-5-beta", "max"),
     ],
 )
-def test_xai_grok_effort_reaches_the_chat_body(
-    provider: str, model_id: str, level: str
-) -> None:
+def test_xai_grok_effort_reaches_the_chat_body(provider: str, model_id: str, level: str) -> None:
     from local_operator.model.registry import ModelInfo
 
     spec = build_model_spec(

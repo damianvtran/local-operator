@@ -323,8 +323,8 @@ def sane_listing_max_tokens(max_tokens: int, context_window: int) -> int:
 #: nothing": the ladder falls back to ``model.effort``'s table and the reasoning
 #: and image capabilities stay invisible on every install that already has a
 #: listing until its TTL rolls — the fix would ship and change nothing for a
-#: day. Only Kimi is bumped: no other transport's reader starts reading a field
-#: its writer could not record.
+#: day. Only Kimi was bumped by that change: no other transport's reader
+#: STARTED reading a field its writer could not record there.
 #:
 #: Version 2 for ``xai`` and ``xai-oauth`` is the xAI transport
 #: (:func:`_fetch_xai`) overlaying the Grok CLI proxy catalogue's per-model
@@ -2098,8 +2098,13 @@ def fetch_models(
             Injected transports own their total-deadline contract. The default
             owned client bounds every socket read, including header/body trickles.
         timeout: Ceiling in seconds for the whole listing. Google's transport
-            paginates and spends it as a single deadline; every other transport
-            issues one request, so for them it is also the per-request ceiling.
+            paginates and spends it as a single deadline. Most other transports
+            issue one request, so for them it is also the per-request ceiling;
+            the xAI transport issues a second GET (the Grok CLI proxy overlay)
+            on the OAuth route, which the default owned client's
+            ``ListingDeadlineTransport`` still bounds by this one ceiling. A
+            caller-supplied ``client`` owns the deadline itself, so its two
+            xAI requests can each spend up to ``timeout``.
     """
     definition = get_provider_definition(provider_id)
     transport = _TRANSPORTS.get(definition.id) if definition is not None else None
