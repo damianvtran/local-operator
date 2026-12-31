@@ -95,6 +95,7 @@ from local_operator.server.utils.static_roots import (
 # matters: `server/registry.py` imports this module anyway, so it is already in
 # `sys.modules` by the time anything here runs.
 from local_operator.session.runtime import registry as session_registry
+from local_operator.session.runtime.types import PREWARM_HANDOFF_FILENAME
 from local_operator.types import OperatorType
 
 # NO logging configuration at import. Logging configuration REPLACES the
@@ -254,9 +255,11 @@ async def _boot_warmup_coordinator(
     stagger_all: bool,
     cancelled: threading.Event,
     owned_library_indexer: list[Any],
+    boot_side_tasks_gate: asyncio.Event | None = None,
     wave1_delay_s: float | None = None,
     wave2_delay_s: float | None = None,
     paint_wait_cap_s: float | None = None,
+    handoff_warm_wait_s: float | None = None,
 ) -> None:
     """Two-wave paint-aware boot warmup coordinator.
 
@@ -277,6 +280,7 @@ async def _boot_warmup_coordinator(
     w1_delay = _BOOT_WAVE1_DELAY_S if wave1_delay_s is None else wave1_delay_s
     w2_delay = _BOOT_WAVE2_DELAY_S if wave2_delay_s is None else wave2_delay_s
     paint_cap = _BOOT_PAINT_WAIT_CAP_S if paint_wait_cap_s is None else paint_wait_cap_s
+    handoff_wait = BOOT_HANDOFF_WARM_WAIT_S if handoff_warm_wait_s is None else handoff_warm_wait_s
 
     def _run_project_registry_warm() -> None:
         if cancelled.is_set():
@@ -388,6 +392,19 @@ async def _boot_warmup_coordinator(
 
     peer_warm_task: asyncio.Task[Any] | None = None
     try:
+        # THE HANDOFF WARM GOES FIRST (0.136.14 live receipt, 05:16 serve move).
+        # This job's first executor work -- ``hydrate_binding_cache`` +
+        # ``warm_first_request_dispatch`` + ``warm_cold_open_imports`` (~0.5 s
+        # CPU) -- and the aida/librarian/connector boot tasks that start on the
+        # same first loop turn used to run BESIDE the serve-move handoff facade
+        # warm, competing for the one GIL and stretching the on-screen
+        # conversation's ~228 ms build to 2 283.7 ms while the click joined it.
+        # Wait (bounded, ``BOOT_HANDOFF_WARM_WAIT_S``) for the pool's handoff
+        # warm to settle -- reaching its first-paint gate or finishing -- then
+        # release the boot side tasks and only then dispatch the warm.
+        await _wait_handoff_warm_settled(app, handoff_wait)
+        if boot_side_tasks_gate is not None:
+            boot_side_tasks_gate.set()
         # FIRST-REQUEST DISPATCH WARM, started NOW on its own background worker
         # and not awaited ahead of any wave. The first desktop open after a
         # daemon start pays fastapi's lazily built route contexts (~78 ms for
@@ -534,10 +551,14 @@ async def _boot_warmup_coordinator(
         if dispatch_warm is not None:
             await dispatch_warm
     except asyncio.CancelledError:
+        if boot_side_tasks_gate is not None:
+            boot_side_tasks_gate.set()
         if peer_warm_task is not None and not peer_warm_task.done():
             peer_warm_task.cancel()
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
+        if boot_side_tasks_gate is not None:
+            boot_side_tasks_gate.set()
         logger.debug("boot warmup coordinator failed", exc_info=True)
         # A failure BEFORE the first-paint gate must not leave an armed daemon
         # without its spare for the life of the process: release it here, as
@@ -578,6 +599,95 @@ async def _wait_handoff_warm(task: asyncio.Task[Any], remaining_s: float) -> boo
         if exc is not None:
             logger.debug("boot handoff warm failed", exc_info=exc)
     return True
+
+
+#: Upper bound on the boot warmups' wait for the serve-move handoff facade warm
+#: to settle (``DesktopSessions.await_handoff_warm_settled``) before they start.
+#: WHY (0.136.14 live receipt, 05:16 serve move): the on-screen conversation's
+#: handoff facade build is ~228 ms on a quiet host, and the boot's other
+#: speculative warmups -- the first-request dispatch warm (~0.5 s CPU), the
+#: lazy-route hydration (~1.3-1.5 s CPU), the aida/librarian/connector boot
+#: tasks -- running beside it stretched that pass to 2 283.7 ms while the click
+#: joined mid-warm (a spike adding ONE GIL-bound thread stretched a 354 ms
+#: prewarm pass to 11 977 ms). They now wait on that settle signal instead; the
+#: bound means a warm that has not settled inside this window is left running
+#: in the background (never cancelled) and the boot warmups proceed best-effort
+#: — it caps their delay, it does not gate readiness.
+BOOT_HANDOFF_WARM_WAIT_S = 1.0
+
+
+async def _wait_handoff_warm_settled(app: FastAPI, budget_s: float) -> bool:
+    """Wait (bounded) for the boot handoff facade warm to settle; never raises.
+
+    True once the handoff warm has reached its first-paint gate (the carried
+    on-screen conversation's facade build is done, the pass is idle) or there
+    was no handoff warm to begin with; False when ``budget_s`` ran out first or
+    the pool offers no settle signal (unannounced/test apps). The warm itself
+    is never cancelled or touched here.
+    """
+    if budget_s <= 0:
+        return False
+    pool: Any = getattr(getattr(app, "state", None), "desktop_sessions", None)
+    settle: Any = getattr(pool, "await_handoff_warm_settled", None)
+    if settle is None:
+        return False
+    try:
+        result: Any = settle(timeout=budget_s)
+        if inspect.isawaitable(result):
+            return bool(await result)
+        return bool(result)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("handoff warm settle wait unavailable at boot", exc_info=True)
+        return False
+
+
+async def _hydrate_lazy_routes_after_handoff_warm(
+    app: FastAPI, executors: ServerExecutors, cancelled: threading.Event
+) -> None:
+    """Hydrate the lazily included route modules once the handoff warm settles.
+
+    #6171's off-loop hydration, ordered behind the serve-move handoff facade
+    warm instead of running beside it (see ``BOOT_HANDOFF_WARM_WAIT_S``): the
+    1.3-1.5 s route-module import graph on ``executors.background`` was enough
+    to stretch the handoff warm that the arriving client's first click waits
+    on. Waits bounded (``BOOT_HANDOFF_WARM_WAIT_S``) for the pool's settle
+    signal, then runs the SAME ``hydrate_lazy_routers`` pass on the background
+    lane -- never the event loop, idempotent against the first-request warm
+    (which drains the same pass), and honouring ``cancelled`` between routers.
+    """
+    try:
+        await _wait_handoff_warm_settled(app, BOOT_HANDOFF_WARM_WAIT_S)
+        if cancelled.is_set():
+            return
+        await asyncio.get_running_loop().run_in_executor(
+            executors.background, hydrate_lazy_routers, app.routes, cancelled
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("lazy route hydration unavailable at startup", exc_info=True)
+
+
+def _prewarm_handoff_pending(config_dir: Path) -> bool:
+    """Whether a serve-move prewarm handoff marker exists for this config dir.
+
+    Cheap, read-only and import-free (the marker's name lives in
+    ``session.runtime.types``): the lifespan uses it at the top to decide
+    whether the lazy-route hydration must be deferred behind the handoff warm
+    or can start at once, exactly as before. Never consumes the marker -- the
+    arm does that (``consume_prewarm_handoff``) once the app is ready to seed.
+    Never raises.
+    """
+    try:
+        path = (
+            session_registry.run_dir(config_dir, serve_registry.SERVE_RUN_DIRNAME)
+            / PREWARM_HANDOFF_FILENAME
+        )
+        return path.is_file()
+    except Exception:  # noqa: BLE001 — a hint must never fail startup
+        return False
 
 
 #: Pre-yield lifespan wall time at or beyond which the boot logs one WARNING
@@ -668,21 +778,30 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.default_executor = default_fallback
     app.state._prior_default_executor = prior_default_executor
     warmup_cancelled = threading.Event()
-    # HYDRATE THE LAZILY INCLUDED ROUTE MODULES OFF THE EVENT LOOP, STARTING NOW.
-    # ``import local_operator.server.app`` no longer imports the 63 route
-    # modules (``utils.lazy_routes``): that graph is ~1.3-1.5 s CPU, and it
-    # must be back before readiness without sitting on the event-loop thread.
-    # Started here — ahead of every other pre-yield step, never awaited — so it
-    # imports CONCURRENTLY with the rest of the boot setup, on the background
-    # lane. Readiness does not wait for it; the first-request warm drains it
-    # again (idempotent) before building route contexts, and a request that
-    # beats both resolves the routers its matcher walks itself. Nothing in the
-    # lifespan resolves a lazy route module synchronously: the three it calls
-    # pre-yield await ``LazyRouteModule.resolved_off_loop`` (a worker thread,
-    # instant once this pass holds the module).
-    running_loop.run_in_executor(
-        executors.background, hydrate_lazy_routers, app.routes, warmup_cancelled
-    )
+    # LAZY-ROUTE HYDRATION, ORDERED BEHIND THE SERVE-MOVE HANDOFF WARM (#6171).
+    # ``import local_operator.server.app`` does not import the 63 route modules
+    # (``utils.lazy_routes``): that graph is ~1.3-1.5 s CPU and must be back
+    # before readiness without sitting on the event-loop thread. On a boot WITH
+    # a serve-move handoff it must NOT run while the handoff facade warm does --
+    # the one build the arriving client's first click waits on, which a single
+    # GIL-bound boot job beside it stretched from ~228 ms to 2 283.7 ms (0.136.14
+    # live receipt, 05:16; the spike showed one added thread stretched a 354 ms
+    # prewarm pass to 11 977 ms). The marker is checked here with a plain
+    # ``is_file()``; a boot without one keeps the exact pre-existing schedule
+    # (hydration starts now, on the background lane), while a handoff boot
+    # defers it until the handoff warm settles -- see the arm below. Readiness
+    # waits for neither; the first-request warm drains the same pass
+    # (idempotent), a request that beats both resolves the routers its matcher
+    # walks itself, and the managed gate fails closed while the table is
+    # incomplete. Nothing in the lifespan resolves a lazy route module
+    # synchronously: the calls it makes pre-yield await
+    # ``LazyRouteModule.resolved_off_loop`` (a worker thread, instant once this
+    # pass holds the module).
+    handoff_warm_expected = _prewarm_handoff_pending(config_dir)
+    if not handoff_warm_expected:
+        running_loop.run_in_executor(
+            executors.background, hydrate_lazy_routers, app.routes, warmup_cancelled
+        )
     # One-element list so Wave 2 inside ``_boot_warmup_coordinator`` can record
     # ownership of a library indexer started by THIS boot, which ``finally:``
     # stops cleanly (preventing SIGBUS on deleted ``tmp_path`` roots).
@@ -692,6 +811,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     org_hub_thread: threading.Thread | None = None
     boot_warmup_task: asyncio.Task[None] | None = None
     boot_listed_prewarm_task: asyncio.Task[int] | None = None
+    boot_hydration_task: asyncio.Task[Any] | None = None
 
     # Honour LOCAL_OPERATOR_HOME and create it at the point of use, matching the
     # CLI session path. The literal ``~/local-operator-home`` here ignored the
@@ -775,6 +895,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
 
+    # LAZY-ROUTE HYDRATION, ORDERED BEHIND THE SERVE-MOVE HANDOFF WARM (#6171).
+    # A handoff warm seeded by the arm above: defer the hydration until it
+    # settles (bounded, off the event loop). A marker that was present but
+    # seeded no warm (rejected/stale handoff) has nothing to defer to: hydrate
+    # now, as a boot without one does.
+    if boot_handoff_carried:
+        boot_hydration_task = asyncio.create_task(
+            _hydrate_lazy_routes_after_handoff_warm(app, executors, warmup_cancelled),
+            name="boot-lazy-route-hydration",
+        )
+    elif handoff_warm_expected:
+        running_loop.run_in_executor(
+            executors.background, hydrate_lazy_routers, app.routes, warmup_cancelled
+        )
+
     phases.mark("setup + handoff arm")
     handoff_warm_budget_until: float | None = None
     handoff_warm_task: asyncio.Task[Any] | None = None
@@ -817,6 +952,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if await _wait_handoff_warm(handoff_warm_task, remaining):
             handoff_warm_settled = True
 
+    # ORDER THE BOOT SIDE TASKS BEHIND THE SERVED-MOVE HANDOFF WARM (0.136.14
+    # live receipt, 05:16). These three tasks start on the first loop turn
+    # after readiness; beside the handoff facade warm they import their module
+    # graphs and do first-run file work on the same GIL the arriving client's
+    # click is waiting on. They are created HERE (their ``app.state`` slots
+    # exist at readiness, as tests and ``desktop_idle_update`` read them) but
+    # each awaits this gate first: ``_boot_warmup_coordinator`` sets it once
+    # the handoff warm has settled (``BOOT_HANDOFF_WARM_WAIT_S``, bounded) /
+    # before its own first executor job, or on its own failure/cancellation.
+    boot_side_tasks_gate = asyncio.Event()
+    if not boot_handoff_carried:
+        # No serve-move handoff warm to yield to: a fresh install (and every
+        # test boot) keeps the exact pre-existing schedule, the side tasks run
+        # on the boot's own awaits as they always did.
+        boot_side_tasks_gate.set()
+
     # AIDA'S BOOT ENSURE — SCHEDULED, NEVER AWAITED HERE. A headless install
     # (no TUI ever opened) must still have her session, pinned and with the
     # cadence armed, so the wake supervisor can start her at 08:30 and the
@@ -834,6 +985,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     async def _aida_boot_ensure() -> None:
         try:
+            await boot_side_tasks_gate.wait()
             from local_operator.aida import activation, ensure_session
 
             # R17/R21: an install with no human surface is NOT auto-activated.
@@ -879,6 +1031,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # still creates her on such an install.
     async def _librarian_boot_ensure() -> None:
         try:
+            await boot_side_tasks_gate.wait()
             from local_operator.aida import activation
             from local_operator.librarian import ensure_session
 
@@ -907,6 +1060,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # caller/test can settle it without inspecting this closure.
     async def _bridge_connector_boot_sync() -> None:
         try:
+            await boot_side_tasks_gate.wait()
             from local_operator.team_bridge.connector.install import (
                 catch_up_at_surface_start,
             )
@@ -1401,6 +1555,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             stagger_all=stagger_all,
             cancelled=warmup_cancelled,
             owned_library_indexer=owned_library_indexer,
+            boot_side_tasks_gate=boot_side_tasks_gate,
         ),
         name="boot-warmup-coordinator",
     )
@@ -1480,6 +1635,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 boot_listed_prewarm_task.cancel()
             await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)
             app.state.boot_listed_prewarm_task = None
+        if boot_hydration_task is not None:
+            if not boot_hydration_task.done():
+                boot_hydration_task.cancel()
+            await asyncio.gather(boot_hydration_task, return_exceptions=True)
+            boot_hydration_task = None
         # Stop the settings-intent workers before the session pool closes under
         # them; an in-flight move is shielded and finishes on its own.
         if settings_intents_resume is not None:
@@ -1597,6 +1757,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_listed_prewarm_task.cancel()
             await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)
         app.state.boot_listed_prewarm_task = None
+        if boot_hydration_task is not None and not boot_hydration_task.done():
+            boot_hydration_task.cancel()
+            await asyncio.gather(boot_hydration_task, return_exceptions=True)
+        boot_hydration_task = None
         # Always close desktop feed and session pool (including its shared
         # AttentionCoordinator) before shutting down server executors.
         desktop_feed_host = getattr(app.state, "desktop_feed", None)

@@ -322,3 +322,136 @@ async def test_unannounced_boot_does_not_start_the_dispatch_warm(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_waits_for_the_in_flight_handoff_warm_before_dispatch(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Boot warmups yield to the serve-move handoff warm (0.136.14 live receipt).
+
+    The dispatch warm (~0.5 s CPU) and the aida/librarian/connector boot tasks
+    used to start on the coordinator's first loop turn beside the handoff
+    facade warm, stretching the on-screen conversation's ~228 ms build to
+    2 283.7 ms while the click joined mid-warm. The coordinator now waits
+    (bounded) for the pool's handoff-warm settle signal before it dispatches
+    the warm and opens the boot-side tasks gate.
+    """
+    started = threading.Event()
+
+    def recording_warm(app: Any, *, cancelled: threading.Event | None = None) -> None:
+        started.set()
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", recording_warm)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_imports", lambda **kwargs: 0)
+    settle = asyncio.Event()
+    waits: list[float | None] = []
+
+    async def await_settled(timeout: float | None = None) -> bool:
+        waits.append(timeout)
+        try:
+            await asyncio.wait_for(settle.wait(), timeout)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    app = FastAPI()
+    app.state.desktop_sessions = SimpleNamespace(await_handoff_warm_settled=await_settled)
+    side_gate = asyncio.Event()
+    side_ran = asyncio.Event()
+
+    async def side_task() -> None:
+        await side_gate.wait()
+        side_ran.set()
+
+    side = asyncio.create_task(side_task())
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._boot_warmup_coordinator(
+                app,
+                tmp_path,
+                executors,
+                stagger_all=True,
+                cancelled=cancelled,
+                owned_library_indexer=[None],
+                boot_side_tasks_gate=side_gate,
+                wave1_delay_s=30.0,
+                wave2_delay_s=30.0,
+                paint_wait_cap_s=0.0,
+                handoff_warm_wait_s=5.0,
+            )
+        )
+        await asyncio.sleep(0.1)
+        assert waits == [5.0], "the coordinator did not wait on the handoff settle signal"
+        assert not started.is_set(), "dispatch warm ran beside the in-flight handoff warm"
+        assert not side_gate.is_set(), "boot side tasks released before the handoff warm settled"
+        assert not side_ran.is_set()
+        settle.set()
+        assert await asyncio.to_thread(started.wait, 5.0), "dispatch warm never ran after settle"
+        await asyncio.wait_for(side_ran.wait(), 1.0)
+        assert not task.done()
+    finally:
+        settle.set()
+        cancelled.set()
+        side.cancel()
+        await asyncio.gather(side, return_exceptions=True)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_handoff_warm_wait_is_bounded(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handoff warm that never settles delays the boot warmups only by the bound."""
+    started = threading.Event()
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_first_request_dispatch",
+        lambda app, **kwargs: started.set(),
+    )
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_imports", lambda **kwargs: 0)
+
+    async def never_settles(timeout: float | None = None) -> bool:
+        await asyncio.sleep(0.05 if timeout is None else min(timeout, 0.05))
+        return False
+
+    app = FastAPI()
+    app.state.desktop_sessions = SimpleNamespace(await_handoff_warm_settled=never_settles)
+    side_gate = asyncio.Event()
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    task: asyncio.Task[None] | None = None
+    try:
+        loop = asyncio.get_running_loop()
+        at = loop.time()
+        task = asyncio.create_task(
+            app_module._boot_warmup_coordinator(
+                app,
+                tmp_path,
+                executors,
+                stagger_all=True,
+                cancelled=cancelled,
+                owned_library_indexer=[None],
+                boot_side_tasks_gate=side_gate,
+                wave1_delay_s=30.0,
+                wave2_delay_s=30.0,
+                paint_wait_cap_s=0.0,
+                handoff_warm_wait_s=0.05,
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 5.0), "dispatch warm starved by the wait"
+        assert loop.time() - at < 2.5, "the handoff wait was not bounded"
+        assert side_gate.is_set(), "boot side tasks stayed gated past the bound"
+        assert not task.done()
+    finally:
+        cancelled.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)

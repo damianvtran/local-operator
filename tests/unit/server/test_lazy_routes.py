@@ -13,6 +13,7 @@ is the exact router-derived view once hydration completes.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import os
 import re
@@ -21,6 +22,7 @@ import sys
 import textwrap
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -928,3 +930,167 @@ def test_the_real_lifespan_hydrates_route_modules_off_the_event_loop(tmp_path: P
         f"lifespan probe failed:\nSTDOUT:\n{proc.stdout[-2000:]}"
         f"\nSTDERR:\n{proc.stderr[-3000:]}"
     )
+
+
+@pytest.mark.asyncio
+async def test_lazy_route_hydration_waits_for_the_handoff_warm_then_runs_off_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#6171's hydration is ordered behind the serve-move handoff warm (0.136.14).
+
+    The ~1.3-1.5 s route-module import graph used to start at the top of the
+    lifespan and run beside the handoff facade warm (enough under the one GIL to
+    stretch a 354 ms prewarm pass to 11 977 ms in the spike). It now waits for
+    the pool's handoff-warm settle signal (bounded) before running on the
+    background lane.
+    """
+    import local_operator.server.app as app_module
+    from local_operator.server.utils.executors import ServerExecutors
+
+    settle = asyncio.Event()
+    waits: list[float | None] = []
+
+    async def await_settled(timeout: float | None = None) -> bool:
+        waits.append(timeout)
+        try:
+            await asyncio.wait_for(settle.wait(), timeout)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    probe_app = FastAPI()
+    probe_app.state.desktop_sessions = SimpleNamespace(await_handoff_warm_settled=await_settled)
+    calls: list[tuple[Any, Any, str]] = []
+
+    def recording_hydrate(routes: Any, cancelled: threading.Event | None = None) -> int:
+        calls.append((routes, cancelled, threading.current_thread().name))
+        return 1
+
+    monkeypatch.setattr(app_module, "hydrate_lazy_routers", recording_hydrate)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task = asyncio.create_task(
+        app_module._hydrate_lazy_routes_after_handoff_warm(probe_app, executors, cancelled)
+    )
+    try:
+        await asyncio.sleep(0.05)
+        assert waits == [app_module.BOOT_HANDOFF_WARM_WAIT_S]
+        assert calls == [], "hydration ran beside an unsettled handoff warm"
+        settle.set()
+        await asyncio.wait_for(task, 5.0)
+        assert len(calls) == 1
+        routes, seen_cancelled, thread = calls[0]
+        assert routes is probe_app.routes
+        assert seen_cancelled is cancelled
+        assert thread.startswith("lop-io-bg"), f"hydration ran on {thread}"
+    finally:
+        settle.set()
+        cancelled.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_lazy_route_hydration_proceeds_once_the_handoff_wait_bound_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handoff warm that never settles must not starve the hydration."""
+    import local_operator.server.app as app_module
+    from local_operator.server.utils.executors import ServerExecutors
+
+    monkeypatch.setattr(app_module, "BOOT_HANDOFF_WARM_WAIT_S", 0.05)
+    timeouts: list[float | None] = []
+
+    async def stuck(timeout: float | None = None) -> bool:
+        timeouts.append(timeout)
+        await asyncio.sleep(0.05 if timeout is None else timeout)
+        return False
+
+    probe_app = FastAPI()
+    probe_app.state.desktop_sessions = SimpleNamespace(await_handoff_warm_settled=stuck)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        app_module,
+        "hydrate_lazy_routers",
+        lambda routes, cancelled=None: calls.append("hydrate") or 1,
+    )
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    loop = asyncio.get_running_loop()
+    at = loop.time()
+    task = asyncio.create_task(
+        app_module._hydrate_lazy_routes_after_handoff_warm(probe_app, executors, cancelled)
+    )
+    try:
+        await asyncio.wait_for(task, 5.0)
+        assert calls == ["hydrate"], "hydration starved behind an unsettled handoff warm"
+        assert timeouts == [0.05]
+        assert loop.time() - at >= 0.04
+    finally:
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_the_lifespan_defers_route_hydration_while_a_handoff_warm_is_carried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real lifespan creates the deferred hydration task on a handoff boot."""
+    import local_operator.server.app as app_module
+    from local_operator.server.routes import desktop_sessions as routes_module
+    from local_operator.session.runtime import registry as runtime_registry
+    from local_operator.session.runtime.types import (
+        PREWARM_HANDOFF_FILENAME,
+        SERVE_RUN_DIRNAME,
+    )
+    from tests.unit.server.app_state import restored_app_state
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    root = tmp_path / ".local-operator"
+    marker = runtime_registry.run_dir(root, SERVE_RUN_DIRNAME) / PREWARM_HANDOFF_FILENAME
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{}", encoding="utf-8")
+
+    settle = asyncio.Event()
+
+    async def await_settled(timeout: float | None = None) -> bool:
+        try:
+            await asyncio.wait_for(settle.wait(), timeout)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    async def fake_close() -> None:
+        return None
+
+    def fake_arm(probe_app: Any) -> tuple[str, ...]:
+        probe_app.state.desktop_sessions = SimpleNamespace(
+            await_handoff_warm_settled=await_settled,
+            close=fake_close,
+        )
+        return ("abcabc000001",)
+
+    calls: list[tuple[Any, str]] = []
+
+    def recording_hydrate(routes: Any, cancelled: threading.Event | None = None) -> int:
+        calls.append((routes, threading.current_thread().name))
+        return 0
+
+    monkeypatch.setattr(routes_module, "arm_boot_handoff_prewarm", fake_arm)
+    monkeypatch.setattr(app_module, "hydrate_lazy_routers", recording_hydrate)
+    with restored_app_state(app_module.app):
+        async with app_module.lifespan(app_module.app):
+            assert calls == [], "route hydration started beside the handoff warm"
+            settle.set()
+            for _ in range(500):
+                if calls:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(calls) == 1, "deferred hydration never ran after the handoff settled"
+            assert calls[0][0] is app_module.app.routes
+            assert calls[0][1].startswith("lop-io-bg"), f"hydration ran on {calls[0][1]}"
+    settle.set()

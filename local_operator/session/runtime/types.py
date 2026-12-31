@@ -586,6 +586,12 @@ RUN_DIRNAME = "run/mobile"
 #: ``kill -9`` leaves exactly one file behind for the next scan to reap.
 SERVE_RUN_DIRNAME = "run/serve"
 
+#: The one-shot serve-move prewarm handoff marker under ``run/serve`` (not a
+#: ``.json`` name — see ``server.utils.desktop_sessions.PREWARM_HANDOFF_FILENAME``
+#: for the full contract). Defined here so the app lifespan can test for the
+#: marker with a plain ``is_file()`` before the session module is imported.
+PREWARM_HANDOFF_FILENAME = "prewarm-handoff"
+
 #: The spawn-contract variable that says a runtime exists because a PERSON ASKED
 #: FOR IT (a warm engage) rather than to run work somebody already handed over.
 #:
