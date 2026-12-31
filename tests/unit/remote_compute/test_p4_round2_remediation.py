@@ -136,7 +136,9 @@ def test_canonical_watch_and_warm_cloud_never_touch_local_host(
     monkeypatch.setattr(ds_routes, "host", _host_spy)
 
     fake = _BffFakeClient()
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     app = FastAPI()
     app.include_router(ds_routes.router)
     app.dependency_overrides[require_desktop] = lambda: None
@@ -173,6 +175,9 @@ def test_canonical_watch_and_warm_cloud_never_touch_local_host(
 
 
 class _BffFakeClient:
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        return {"session_id": session_id}
+
     async def patch_session(self, session_id: str, **kw: Any) -> dict[str, Any]:
         return {
             "session_id": session_id,

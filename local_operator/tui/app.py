@@ -19739,6 +19739,8 @@ class OperatorApp(App[None]):
         if login is None or not any(f"cloud:{s.session_id}" == target for s in summaries):
             return  # The painted row no longer belongs to this login.
         local_pins = await asyncio.to_thread(read_pins, root)
+        if await asyncio.to_thread(cloud_login) != login:
+            return
         orig_pins = [p for p in local_pins if not p.startswith("cloud:")]
         orig_pins.extend(f"cloud:{s.session_id}" for s in summaries if s.pinned)
         was_pinned = target in orig_pins
@@ -19761,7 +19763,9 @@ class OperatorApp(App[None]):
                 raise LoginRequired("radient_identity_changed")
             cloud_listing_cache().set_pinned(login, bare, new_pinned)
             sidebar.set_pins(optimistic, toggled_id=target)
-        except Exception as exc:  # noqa: BLE001 — revert optimistic UI on server refusal
+        except Exception as exc:  # noqa: BLE001 — revert only in the originating login
+            if await asyncio.to_thread(cloud_login) != login:
+                return  # The new account's poll, not this stale completion, owns its pins.
             try:
                 sidebar.set_pins(orig_pins, toggled_id=target)
             except Exception:  # noqa: BLE001

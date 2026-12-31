@@ -34,7 +34,7 @@ import logging
 import math
 import urllib.parse
 import uuid
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import closing
 from typing import Any
 
@@ -574,7 +574,9 @@ class CloudComputeClient:
         credential_id: int | None = None,
         expected_owner: str | None = None,
         base_url: str | None = None,
+        login_guard: Callable[[], None] | None = None,
     ) -> None:
+        self._login_guard = login_guard
         self._owns_client = client is None
         self.client = client if client is not None else httpx.AsyncClient()
         self.selected = credential_id
@@ -596,7 +598,12 @@ class CloudComputeClient:
         if self._owns_client:
             await self.client.aclose()
 
+    def check_login(self) -> None:
+        if self._login_guard is not None:
+            self._login_guard()
+
     async def _headers(self) -> dict[str, str]:
+        self.check_login()
         return await self._auth._headers()
 
     async def _request(
@@ -610,6 +617,9 @@ class CloudComputeClient:
         timeout: float = 30.0,
     ) -> Any:
         headers = await self._headers()
+        # OAuth refresh can suspend across a same-row re-login. Check after
+        # acquiring headers, immediately before dispatch, not just at creation.
+        self.check_login()
         if idempotency_key is not None:
             headers["Idempotency-Key"] = check_idempotency_key(idempotency_key)
         # Outside-handler raise so no httpx error (with Authorization header in
@@ -629,6 +639,7 @@ class CloudComputeClient:
             pass
         except (httpx.InvalidURL, UnicodeError):
             raise InvalidApiOriginError() from None
+        self.check_login()
         if response is None:
             raise Unreachable("Radient could not be reached for this cloud request.")
         if response.status_code >= 400:
@@ -973,6 +984,7 @@ class CloudComputeClient:
     async def _pass_model_choices(self) -> list[dict[str, Any]]:
         """Only display and selection fields cross into the desktop picker."""
         headers = await self._headers()
+        self.check_login()
         try:
             response = await self.client.get(
                 self.api_url + "/v1/models", headers=headers, timeout=4.0, follow_redirects=False
@@ -1234,6 +1246,7 @@ class CloudComputeClient:
     ) -> AsyncGenerator[CloudStreamEvent, None]:
         """Yield SSE frames from `/cloud/sessions/:sid/stream` (no cookie exposure)."""
         headers = await self._headers()
+        self.check_login()
         headers["Accept"] = "text/event-stream"
         headers["Cache-Control"] = "no-cache"
         if cursor:

@@ -30,7 +30,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
@@ -278,11 +278,18 @@ class CloudLogin:
     incarnation: str
     api_url: str
 
+    def require_current(self) -> None:
+        if self != cloud_login():
+            raise LoginRequired("radient_identity_changed")
+
     def client(self) -> CloudComputeClient:
         from local_operator.remote_compute.cloud_client import CloudComputeClient
 
         return CloudComputeClient(
-            credential_id=self.credential_id, expected_owner=self.owner, base_url=self.api_url
+            credential_id=self.credential_id,
+            expected_owner=self.owner,
+            base_url=self.api_url,
+            login_guard=self.require_current,
         )
 
 
@@ -330,6 +337,9 @@ class CloudListingCache:
         self.ttl_s = float(ttl_s)
         self._lock = threading.Lock()
         self._listing: _Listing | None = None
+        # Retain only opaque provenance across logout, never titles, account
+        # names or bearer material. A stale renderer can outlive a login.
+        self._observed: dict[bytes, tuple[bytes, float]] = {}
         self._sync_loop: asyncio.AbstractEventLoop | None = None
         self._sync_loop_thread: threading.Thread | None = None
         self._sync_loop_lock = threading.Lock()
@@ -352,11 +362,15 @@ class CloudListingCache:
 
     def _read(self, expected: _Listing | None = None) -> tuple[list[CloudSessionSummary], bool]:
         with self._lock:
-            if expected is not None and self._listing is not expected:
+            if expected is not None and (
+                self._listing is None or self._listing.scope != expected.scope
+            ):
                 return [], True
+            # A pin may have replaced the walk while a picker was waiting.
+            # Read the replacement, never a detached walk or another login.
             factory = expected.scope if expected and callable(expected.scope) else None
             listing = self._select_locked(factory)
-            if expected is not None and listing is not expected:
+            if expected is not None and (not listing or listing.scope != expected.scope):
                 return [], True
             if listing is None:
                 return [], False
@@ -365,9 +379,12 @@ class CloudListingCache:
     def snapshot(self) -> tuple[list[CloudSessionSummary], bool]:
         return self._read()
 
-    def has_login(self) -> bool:
+    def selected_login(self) -> CloudLogin | None:
         with self._lock:
-            return self._select_locked() is not None
+            listing = self._select_locked()
+            if listing and isinstance(listing.scope, CloudLogin):
+                return listing.scope
+            return None
 
     def set_pinned(self, login: CloudLogin, bare: str, pinned: bool) -> None:
         with self._lock:
@@ -381,11 +398,45 @@ class CloudListingCache:
                 rows[bare] = dataclasses.replace(rows[bare], pinned=pinned)
             self._listing = _Listing(login, rows=rows)
 
+    @staticmethod
+    def _fingerprint(value: str) -> bytes:
+        return hashlib.sha256(value.encode()).digest()
+
+    def _observe_locked(self, login: CloudLogin, ids: Sequence[str]) -> None:
+        observation = (self._fingerprint(repr(login)), time.monotonic())
+        for sid in ids:
+            self._observed[self._fingerprint(sid)] = observation
+
+    def observe(self, login: CloudLogin, ids: Sequence[str]) -> None:
+        with self._lock:
+            self._observe_locked(login, ids)
+
+    def needs_owner_read(self, login: CloudLogin, sid: str) -> bool:
+        """A fresh same-login server read avoids a redundant detail GET.
+
+        This is not authorization: the server still authorizes every action.
+        A different login must discover the session afresh, never inherit a
+        retained tab. Unknown or expired evidence requires owner validation.
+        """
+        with self._lock:
+            observation = self._observed.get(self._fingerprint(sid))
+        if not observation:
+            return True
+        binding, observed_at = observation
+        if binding != self._fingerprint(repr(login)):
+            raise LoginRequired("radient_identity_changed")
+        return time.monotonic() - observed_at >= self.ttl_s
+
     def invalidate(self, login: CloudLogin) -> None:
         # A late refusal or successful edit from A must not clear B's new cache.
         with self._lock:
             if self._listing and self._listing.scope == login:
                 self._listing = None
+            # Keep the crossover veto, but never reuse a refused login's freshness.
+            binding = self._fingerprint(repr(login))
+            for sid, (owner, _) in self._observed.items():
+                if owner == binding:
+                    self._observed[sid] = (binding, -self.ttl_s)
 
     def _begin(
         self, force: bool, factory: Callable[[], CloudComputeClient] | None
@@ -426,6 +477,8 @@ class CloudListingCache:
                 return
             if isinstance(scope, CloudLogin) and self._select_locked() is not listing:
                 return
+            if not failed and isinstance(scope, CloudLogin):
+                self._observe_locked(scope, list(walk.rows))
             listing.degraded = failed or bool(walk.cursor)
             if listing.degraded:
                 # The previous tail is still evidence until a complete walk.
@@ -467,7 +520,9 @@ class CloudListingCache:
             listing = self._begin(force, client_factory)
             if listing is None:
                 return [], False
-            if force and listing.refresh is not None:
+            # Search is a one-shot request, unlike the polling sidebar: returning
+            # a cold miss here would look authoritative. Its route bounds the wait.
+            if (force or query.strip()) and listing.refresh is not None:
                 try:
                     asyncio.get_running_loop()
                 except RuntimeError:  # Only an explicit worker read can wait.
@@ -584,6 +639,7 @@ class CloudListingCache:
                 for r in out
                 if q in (r.title or "").casefold()
                 or q in r.session_id.casefold()
+                or q == cloud_row_id(r.session_id).casefold()
                 or q in (r.repo_label or "").casefold()
             ]
         return out if limit is None else out[: max(0, int(limit))]
@@ -965,9 +1021,58 @@ class CloudSessionFacade:
 
     # -- lifecycle / client ------------------------------------------------
 
-    def _get_client(self) -> CloudComputeClient:
-        if self._owns_client and (self._login is None or self._login != cloud_login()):
+    def _expire(self) -> None:
+        """Drop the old login's material, including the host's shared title holder."""
+        if self._closed:
+            return
+        self._closed = True
+        self._handlers.clear()
+        self._history.clear()
+        self._history_entries.clear()
+        self._queued.clear()
+        self._summary = None
+        self._streaming = False
+        self._last_event_cursor = None
+        if self._name_holder is not None:
+            self._name_holder.set("")
+        if self._login is not None:
+            cloud_listing_cache().invalidate(self._login)
+        if self._pump_task is not None and not self._pump_task.done():
+            loop = self._pump_task.get_loop()
+            if self._pump_task is not asyncio.current_task(loop=loop):
+                loop.call_soon_threadsafe(self._pump_task.cancel)
+        if self._owns_client and self._client is not None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # dispose() still owns the client outside the UI loop.
+            loop.create_task(self._client.aclose())
+            self._client = None
+
+    def _current(self) -> bool:
+        if not self._closed and self._login is not None and self._login != cloud_login():
+            self._expire()
+        return not self._closed
+
+    def _check_login(self) -> None:
+        if not self._current() or (self._owns_client and self._login is None):
             raise LoginRequired("radient_identity_changed")
+
+    async def _checked[T](self, operation: Awaitable[T]) -> T:
+        # A transient failure is not permission to keep the old owner's state.
+        try:
+            return await operation
+        except Exception as exc:
+            if self._owns_client and (
+                isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403)
+            ):
+                self._expire()
+            raise
+        finally:
+            self._check_login()
+
+    def _get_client(self) -> CloudComputeClient:
+        self._check_login()
         if self._client is None:
             assert self._login is not None
             self._client = self._login.client()
@@ -1018,6 +1123,7 @@ class CloudSessionFacade:
 
     @property
     def summary(self) -> CloudSessionSummary | None:
+        self._current()
         return self._summary
 
     @property
@@ -1074,12 +1180,14 @@ class CloudSessionFacade:
 
     @property
     def conversation_name(self) -> str:
+        self._current()
         return (self._summary.title if self._summary and self._summary.title else "") or ""
 
     @property
     def conversation_name_state(self) -> Any:
         from local_operator.session.naming import ConversationName
 
+        self._current()
         holder = self._name_holder
         if holder is None:
             holder = ConversationName(text=self.conversation_name, user_set=False)
@@ -1097,6 +1205,7 @@ class CloudSessionFacade:
     # -- history / hydrate -------------------------------------------------
 
     def history(self) -> list[AgentMessage]:
+        self._current()
         return list(self._history)
 
     async def hydrate(self) -> None:
@@ -1105,7 +1214,7 @@ class CloudSessionFacade:
 
         client = self._get_client()
         try:
-            detail = await client.get_session(self.cloud_session_id)
+            detail = await self._checked(client.get_session(self.cloud_session_id))
             if isinstance(detail, Mapping):
                 sdata = (
                     detail.get("session") if isinstance(detail.get("session"), Mapping) else detail
@@ -1115,9 +1224,7 @@ class CloudSessionFacade:
         except Exception as exc:  # noqa: BLE001 — summary refresh best-effort unless auth failed
             if isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403):
                 raise
-        payload = await client.history(self.cloud_session_id, limit=200)
-        if self._owns_client and self._login != cloud_login():
-            raise LoginRequired("radient_identity_changed")
+        payload = await self._checked(client.history(self.cloud_session_id, limit=200))
         # Only the initial history is replayed by the TUI. After subscription,
         # a resync can discover the reply before the next SSE frame does.
         self._apply_history_entries(
@@ -1221,11 +1328,11 @@ class CloudSessionFacade:
                 self._emit(MessageUpdateEvent(message=message, delta=text.removeprefix(previous)))
 
     async def read(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        payload = await self._get_client().history(self.cloud_session_id, limit=200)
+        payload = await self._checked(self._get_client().history(self.cloud_session_id, limit=200))
         return payload if isinstance(payload, dict) else {}
 
     async def snapshot(self) -> dict[str, Any]:
-        detail = await self._get_client().get_session(self.cloud_session_id)
+        detail = await self._checked(self._get_client().get_session(self.cloud_session_id))
         return dict(detail) if isinstance(detail, Mapping) else {}
 
     async def seed_history(self, messages: list[Message]) -> None:
@@ -1264,10 +1371,8 @@ class CloudSessionFacade:
             return None
         req_id = str(kwargs.get("request_id") or kwargs.get("client_message_id") or uuid.uuid4())
         try:
-            result = await self._get_client().steer(
-                self.cloud_session_id,
-                clean,
-                request_id=req_id,
+            result = await self._checked(
+                self._get_client().steer(self.cloud_session_id, clean, request_id=req_id)
             )
         except LoginRequired as exc:
             raise RemoteComputeError(
@@ -1327,7 +1432,7 @@ class CloudSessionFacade:
 
     async def set_conversation_name_async(self, text: str, *, user_set: bool = True) -> str:
         clean = text.strip()
-        await self._get_client().patch_session(self.cloud_session_id, title=clean)
+        await self._checked(self._get_client().patch_session(self.cloud_session_id, title=clean))
         if self._name_holder is not None:
             self._name_holder.set(clean, user_set=user_set)
         if self._summary is not None:
@@ -1335,6 +1440,7 @@ class CloudSessionFacade:
         return clean
 
     def set_conversation_name(self, text: str, *, user_set: bool = True) -> str:
+        self._check_login()
         clean = text.strip()
         holder = self.conversation_name_state
         holder.set(clean, user_set=user_set)
@@ -1347,7 +1453,9 @@ class CloudSessionFacade:
 
         async def _patch() -> None:
             try:
-                await self._get_client().patch_session(self.cloud_session_id, title=holder.text)
+                await self._checked(
+                    self._get_client().patch_session(self.cloud_session_id, title=holder.text)
+                )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1375,39 +1483,39 @@ class CloudSessionFacade:
         loop.create_task(self._abort_bg(mode="interrupt"))
 
     async def interrupt(self, mode: str = "interrupt") -> dict[str, Any]:
-        return await self._get_client().stop(self.cloud_session_id, mode=mode)
+        return await self._checked(self._get_client().stop(self.cloud_session_id, mode=mode))
 
     async def _abort_bg(self, mode: str) -> None:
         try:
-            await self._get_client().stop(self.cloud_session_id, mode=mode)
+            await self._checked(self._get_client().stop(self.cloud_session_id, mode=mode))
         except Exception:  # noqa: BLE001
             pass
 
     def stop_session(self, mode: str = "hibernate") -> asyncio.Task[Any]:
-        return asyncio.get_running_loop().create_task(
-            self._get_client().stop(self.cloud_session_id, mode=mode)
-        )
+        return asyncio.get_running_loop().create_task(self.interrupt(mode))
 
     async def wake(self) -> dict[str, Any]:
-        res = await self._get_client().wake(self.cloud_session_id)
+        res = await self._checked(self._get_client().wake(self.cloud_session_id))
         self._ensure_pump()
         return res
 
     async def patch_compute_mode(self, compute_mode: str) -> dict[str, Any]:
-        res = await self._get_client().patch_session(
-            self.cloud_session_id, compute_mode=compute_mode
+        res = await self._checked(
+            self._get_client().patch_session(self.cloud_session_id, compute_mode=compute_mode)
         )
         self._ensure_pump()
         return res
 
     async def set_pinned(self, pinned: bool) -> dict[str, Any]:
-        res = await self._get_client().patch_session(self.cloud_session_id, pinned=bool(pinned))
+        res = await self._checked(
+            self._get_client().patch_session(self.cloud_session_id, pinned=bool(pinned))
+        )
         if self._summary is not None:
             self._summary = dataclasses.replace(self._summary, pinned=bool(pinned))
         return res
 
     async def delete(self) -> dict[str, Any]:
-        return await self._get_client().delete_session(self.cloud_session_id)
+        return await self._checked(self._get_client().delete_session(self.cloud_session_id))
 
     # -- no-op child / approval / utility hooks (cloud session owns runtime) ---
 
@@ -1459,6 +1567,7 @@ class CloudSessionFacade:
     # -- events ------------------------------------------------------------
 
     def subscribe(self, handler: Callable[[Any], Any]) -> Callable[[], Any]:
+        self._check_login()
         self._handlers.append(handler)
         self._ensure_pump()
 
@@ -1470,7 +1579,10 @@ class CloudSessionFacade:
 
     def _emit(self, event: Any) -> None:
         async def _drain_handler(a: Any) -> None:
-            await a
+            if self._current():
+                await a
+            elif inspect.iscoroutine(a):
+                a.close()
 
         for h in list(self._handlers):
             try:
@@ -1536,6 +1648,8 @@ class CloudSessionFacade:
             try:
                 if self.is_sleeping:
                     await self._poll_mirror_once()
+                    if self._closed:
+                        return
                     await asyncio.sleep(self._poll_interval_s)
                     continue
                 stream_iter = self._get_client().stream(self.cloud_session_id, cursor=cursor)
@@ -1545,6 +1659,9 @@ class CloudSessionFacade:
                     except asyncio.TimeoutError:
                         # 60s without even a heartbeat: reconnect rather than spin.
                         break
+                    if not self._current():
+                        await stream_iter.aclose()
+                        return
                     if ev is None:
                         break
                     session = ev.data.get("session")
@@ -1601,8 +1718,10 @@ class CloudSessionFacade:
                     continue
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 — stream unavailable/restarting: poll mirror and retry
-                pass
+            except Exception as exc:  # noqa: BLE001 — retry transient errors only
+                if isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403):
+                    self._expire()
+                    return
             try:
                 if gap:
                     await self.hydrate()  # resync summary and history in place of the usual poll
@@ -1619,6 +1738,8 @@ class CloudSessionFacade:
 
     def _handle_stream_event(self, ev: Any) -> None:
         """Translate a mirrored daemon SSE event into TUI `AgentEvent`s (exact kinds)."""
+        if not self._current():
+            return
         data = ev.data if isinstance(ev.data, dict) else {}
         raw_kind = str(data.get("type") or ev.event or "").casefold()
         if raw_kind in ("heartbeat", "ping", "keepalive"):
@@ -1681,7 +1802,9 @@ class CloudSessionFacade:
 
     async def _poll_mirror_once(self, seen: set[str] | None = None) -> None:
         try:
-            payload = await self._get_client().history(self.cloud_session_id, limit=200)
+            payload = await self._checked(
+                self._get_client().history(self.cloud_session_id, limit=200)
+            )
         except Exception:  # noqa: BLE001
             return
         self._apply_history_entries(self._history_page_entries(payload))

@@ -163,17 +163,9 @@ def bff_client(monkeypatch):
     app = FastAPI()
     app.include_router(bff.router)
     app.dependency_overrides[require_desktop] = lambda: None
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
     login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
     monkeypatch.setattr(bff, "cloud_login", lambda: login)
     monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
-    monkeypatch.setattr(bff, "_shared_client", None, raising=False)
-
-    # Ensure BFF closes/reuses cleanly: patch `_with_client` helper to call factory each time
-    async def fake_with_client(fn):
-        return await fn(fake)
-
-    monkeypatch.setattr(bff, "_with_client", fake_with_client, raising=False)
     with TestClient(app) as tc:
         yield tc, fake
 
@@ -596,7 +588,9 @@ def test_settings_target_authenticated_runner_and_preserve_effort(monkeypatch):
         return client
 
     monkeypatch.setattr(CloudComputeClient, "_headers", headers)
-    monkeypatch.setattr(bff, "_client_factory", factory)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: factory())
     app = FastAPI()
     app.include_router(bff.router)
     app.dependency_overrides[require_desktop] = lambda: None
@@ -663,7 +657,9 @@ async def test_cancel_cloud_stream_while_backpressured(monkeypatch):
         async def aclose(self):
             closed.set()
 
-    monkeypatch.setattr(bff, "_client_factory", Stream)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: Stream())
     response = await bff.cloud_session_stream("cloud:one")
     events = response.body_iterator
     assert await anext(events) == ": connected\n\n"
