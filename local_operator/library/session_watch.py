@@ -174,9 +174,6 @@ _MAC_INDEXED_FILENAMES: Final = (
     "origin.json",
     "desktop.json",
 )
-#: Auxiliary session-root files whose creation, deletion, or atomic replace
-#: updates the parent directory's ``(st_mtime_ns, st_ctime_ns, st_ino)``.
-_MAC_AUX_FILENAMES: Final = _MAC_INDEXED_FILENAMES[1:]
 
 
 def mac_supported() -> bool:
@@ -838,7 +835,7 @@ class MacSessionWatch:
 
     def _shallow_aux_stat(self, session_id: str) -> _AuxStamp:
         session_dir = self.root / session_id
-        return tuple(_stat_file_tuple(session_dir / name) for name in _MAC_AUX_FILENAMES)
+        return tuple(_stat_file_tuple(session_dir / name) for name in _MAC_INDEXED_FILENAMES[1:])
 
     def _attach_transcript_fd(self, session_id: str, entry: _HotSession) -> None:
         with self._lock:

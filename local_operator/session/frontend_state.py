@@ -7082,6 +7082,7 @@ def _fold_serialized_usage_rows_in_place(container: dict[str, Any], key: str) ->
 #: verifies referent identity on lookup so GC frees entries automatically and
 #: recycled ``id()`` addresses can never collide.
 _FOLDED_USAGE_CACHE_MAX: Final[int] = 2048
+_FOLDED_USAGE_CACHE_LOCK = threading.RLock()
 _FOLDED_USAGE_CACHE: dict[int, tuple[weakref.ReferenceType[_FrozenUsage], dict[str, Any]]] = {}
 _FOLDED_DESCENDANT_CACHE: dict[
     tuple[int, ...],
@@ -7090,7 +7091,7 @@ _FOLDED_DESCENDANT_CACHE: dict[
 
 
 def _clone_wire_value(value: Any) -> Any:
-    """Fast recursive clone for plain JSON wire containers (dict/list/scalars)."""
+    """Clone plain JSON wire containers."""
     value_type = type(value)
     if value_type is dict:
         return {key: _clone_wire_value(item) for key, item in value.items()}
@@ -7100,39 +7101,47 @@ def _clone_wire_value(value: Any) -> Any:
 
 
 def _get_cached_folded_usage(usage: "_FrozenUsage") -> dict[str, Any] | None:
-    entry = _FOLDED_USAGE_CACHE.get(id(usage))
-    if entry is not None and entry[0]() is usage:
-        return cast("dict[str, Any]", _clone_wire_value(entry[1]))
-    return None
+    with _FOLDED_USAGE_CACHE_LOCK:
+        entry = _FOLDED_USAGE_CACHE.get(id(usage))
+        if entry is None or entry[0]() is not usage:
+            return None
+        wire = entry[1]
+    return cast("dict[str, Any]", _clone_wire_value(wire))
 
 
 def _put_cached_folded_usage(usage: "_FrozenUsage", wire: dict[str, Any]) -> None:
     key = id(usage)
 
-    def _release(_ref: Any, k: int = key) -> None:
-        _FOLDED_USAGE_CACHE.pop(k, None)
+    def _release(dead_ref: Any, k: int = key) -> None:
+        with _FOLDED_USAGE_CACHE_LOCK:
+            entry = _FOLDED_USAGE_CACHE.get(k)
+            if entry is not None and entry[0] is dead_ref:
+                _FOLDED_USAGE_CACHE.pop(k, None)
 
     try:
         ref = weakref.ref(usage, _release)
     except TypeError:  # pragma: no cover
         return
-    if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX and key not in _FOLDED_USAGE_CACHE:
-        _FOLDED_USAGE_CACHE.pop(next(iter(_FOLDED_USAGE_CACHE)), None)
-    _FOLDED_USAGE_CACHE[key] = (ref, wire)
+    with _FOLDED_USAGE_CACHE_LOCK:
+        if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX and key not in _FOLDED_USAGE_CACHE:
+            _FOLDED_USAGE_CACHE.pop(next(iter(_FOLDED_USAGE_CACHE)), None)
+        _FOLDED_USAGE_CACHE[key] = (ref, wire)
 
 
 def _get_cached_folded_descendants(
     descendants: "_FrozenSequence",
 ) -> tuple[tuple[int, ...], list[dict[str, Any]] | None]:
     key = tuple(id(item) for item in descendants)
-    entry = _FOLDED_DESCENDANT_CACHE.get(key)
-    if entry is not None:
+    with _FOLDED_USAGE_CACHE_LOCK:
+        entry = _FOLDED_DESCENDANT_CACHE.get(key)
+        if entry is None:
+            return key, None
         refs, wire = entry
-        if len(refs) == len(descendants) and all(
+        if len(refs) != len(descendants) or not all(
             ref() is item for ref, item in zip(refs, descendants)
         ):
-            return key, cast("list[dict[str, Any]]", _clone_wire_value(wire))
-    return key, None
+            return key, None
+    return key, cast("list[dict[str, Any]]", _clone_wire_value(wire))
 
 
 def _put_cached_folded_descendants(
@@ -7140,19 +7149,23 @@ def _put_cached_folded_descendants(
     descendants: "_FrozenSequence",
     wire: list[dict[str, Any]],
 ) -> None:
-    def _release(_ref: Any, k: tuple[int, ...] = key) -> None:
-        _FOLDED_DESCENDANT_CACHE.pop(k, None)
+    def _release(dead_ref: Any, k: tuple[int, ...] = key) -> None:
+        with _FOLDED_USAGE_CACHE_LOCK:
+            entry = _FOLDED_DESCENDANT_CACHE.get(k)
+            if entry is not None and any(ref is dead_ref for ref in entry[0]):
+                _FOLDED_DESCENDANT_CACHE.pop(k, None)
 
     try:
         refs = tuple(weakref.ref(item, _release) for item in descendants)
     except TypeError:  # pragma: no cover
         return
-    if (
-        len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX
-        and key not in _FOLDED_DESCENDANT_CACHE
-    ):
-        _FOLDED_DESCENDANT_CACHE.pop(next(iter(_FOLDED_DESCENDANT_CACHE)), None)
-    _FOLDED_DESCENDANT_CACHE[key] = (refs, wire)
+    with _FOLDED_USAGE_CACHE_LOCK:
+        if (
+            len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX
+            and key not in _FOLDED_DESCENDANT_CACHE
+        ):
+            _FOLDED_DESCENDANT_CACHE.pop(next(iter(_FOLDED_DESCENDANT_CACHE)), None)
+        _FOLDED_DESCENDANT_CACHE[key] = (refs, wire)
 
 
 def _fold_job_usage_in_place(job: dict[str, Any]) -> None:

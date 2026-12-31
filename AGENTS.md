@@ -1621,19 +1621,20 @@ outage or malformed JSON only warns.
 60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
 7.20 releases/day) the 60-day per-wheel size was 24.79 MiB; `BUDGET` was raised
 to 25.0 MiB on 2026-12-25, 25.6 MiB on 2026-12-26, 25.7 MiB on 2026-12-27,
-25.9 MiB on 2026-12-28, and **26.1 MiB** on 2026-12-29 (see measurements below),
-so a wheel over **26.1 MiB** fails and over **21.5 MiB** warns. `--wheels-only` runs
+25.9 MiB on 2026-12-28, 26.1 MiB on 2026-12-29, and **26.3 MiB** on 2026-12-31
+(see measurements below), so a wheel over **26.3 MiB** fails and over **21.5 MiB**
+warns. `--wheels-only` runs
 on both artifacts `pypi-publish` downloads (in `release-build` and
 `keyagent-macos`); the publisher itself runs no repo code and only shell-checks for
 exactly two wheels. PR CI
-(`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.7`. Since 2026-11-16 both
+(`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.9`. Since 2026-11-16 both
 build the phone bundle before `python -m build`, as `publish.yml` does, so the PR
 wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus helper) is
 now the macOS native bundles (~0.35 MiB allowance, `0.344` measured for the three
 signed native bundles: key agent helper app + LaunchAgent launcher +
 `_siginfo_native.so` signal sensor). A pure wheel under the plain release line can
 still push the macOS wheel over it and first go red in `keyagent-macos` after the
-tag exists, which is why PR CI checks `--budget-mib 25.7` (`26.1 - 0.35` macOS
+tag exists, which is why PR CI checks `--budget-mib 25.9` (`26.3 - 0.35` macOS
 bundle overhead `- 0.05` margin) before a tag exists.
 
 **2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
@@ -1747,6 +1748,29 @@ remaining (`13,864,359,480` B used of `32,212,254,720` B) at `9.87` releases/day
 **34.2 days** (`34.24` days, `54,316,236` B/release at the `26.1` MiB `BUDGET` +
 `25.7` MiB PR pure ceilings) worst-case, `~1.63x` the unchanged 21-day hard fail with
 `~13.2` days of headroom. At this cadence the 60-day warning remains crossed and stays
+a warning signal for the operator's retention decision.
+
+**2026-12-31 measurement.** `BUDGET` was re-derived `26.1 -> 26.3` MiB
+(`int(26.3 * MiB)` = `27,577,548` B) and PR `--budget-mib` `25.7 -> 25.9`
+(`26.3 - 0.35` macOS bundle overhead `- 0.05` margin, `int(25.9 * MiB)` =
+`27,158,118` B); `KEYAGENT_OVERHEAD` (`0.35` MiB, measured `0.344` MiB / `361,034` B
+macOS bundles unchanged), `WARN_AT` (`21.5` MiB), `RUNWAY_WARN_DAYS` (`60` days) and
+`RUNWAY_FAIL_DAYS` (`21` days) are unchanged. Why: PR #6179's slim pure wheel
+(`0.136.16`, `ci.yml` `packaging-smoke-build` job `164022549219`, run `52975725621`)
+measured `26,951,487` B (`25.70` MiB) — legitimate Phase 9 runtime/server CPU
+optimization code across 13 modules (`+10,161` B slimmed over `origin/main`
+`~26,941,326` B, already at `slim_wheel.py`'s lossless floor with only `7,077` B
+headroom below `25.7` MiB on `main`) — over the `25.7` MiB PR line
+(`int(25.7 * MiB)` = `26,948,403` B) by `3,084` B. Expected macOS at the `25.9` MiB
+PR pure ceiling (`27,158,118 + 361,034` = `27,519,152` B, `26.24` MiB) stays
+`58,396` B below `BUDGET` (`27,577,548` B). Live PyPI runway measured 2026-12-31
+(via `fetch_pypi_json`, matching CI job values): `17,321,686,696` B remaining
+(`14,890,568,024` B used of `32,212,254,720` B) at `10.40` releases/day (`312` in
+`30` d): **30.7 days** (`30.69` days, `54,269,975` B/release at
+`2 * 26,951,487 + KEYAGENT_OVERHEAD`) at the measured pure-only estimate and
+**30.4 days** (`30.43` days, `54,735,666` B/release at the `26.3` MiB `BUDGET` +
+`25.9` MiB PR pure ceilings) worst-case, `~1.45x` the unchanged 21-day hard fail with
+`~9.4` days of headroom. At this cadence the 60-day warning remains crossed and stays
 a warning signal for the operator's retention decision.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to

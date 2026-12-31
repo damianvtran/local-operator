@@ -1840,7 +1840,9 @@ class DesktopFeed:
         # 4. THE STATUS CLOCK (``STATUS_PROBE_INTERVAL_S``).
         await self._maybe_probe_status(prefetched=_prefetched("status"))
         # 5. THE INVALIDATION THE STATUS CHANNEL OWES (finding 8).
-        await self._maybe_emit_catalogue()
+        # Flush-only: step 3 already ran the due catalogue probe in the batch,
+        # so do not re-probe if the batched worker hop took >= 1.0 s.
+        await self._maybe_emit_catalogue(allow_probe=False)
         # 6. THE AUTHORING INVALIDATION.
         await self._maybe_emit_authoring(prefetched=_prefetched("authoring"))
         # 6b. THE AVATAR CHANGE SIGNAL (``agent.avatar.changed``).
@@ -2516,7 +2518,9 @@ class DesktopFeed:
 
     # -- catalogue ---------------------------------------------------------
 
-    async def _maybe_emit_catalogue(self, *, prefetched: Any = _UNSET) -> None:
+    async def _maybe_emit_catalogue(
+        self, *, prefetched: Any = _UNSET, allow_probe: bool = True
+    ) -> None:
         """The catalogue invalidation: the row SET moved, or a row's ORDER KEY did.
 
         TWO CAUSES, ONE COUNTER (finding 8). The membership token says the row
@@ -2536,14 +2540,15 @@ class DesktopFeed:
         """
         if prefetched is not _PROBE_FAILED:
             if prefetched is _UNSET:
-                now = time.monotonic()
-                if now - self._catalogue_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
-                    self._catalogue_probed_at = now
-                    token, names = await run_background(self._executors, self._catalogue_probe)
-                    if token != self._catalogue_token:
-                        self._catalogue_token = token
-                        self._catalogue_names = names
-                        self._catalogue_invalidated = True
+                if allow_probe:
+                    now = time.monotonic()
+                    if now - self._catalogue_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
+                        self._catalogue_probed_at = now
+                        token, names = await run_background(self._executors, self._catalogue_probe)
+                        if token != self._catalogue_token:
+                            self._catalogue_token = token
+                            self._catalogue_names = names
+                            self._catalogue_invalidated = True
             else:
                 token, names = prefetched
                 if token != self._catalogue_token:

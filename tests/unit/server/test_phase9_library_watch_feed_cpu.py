@@ -717,3 +717,104 @@ async def test_desktop_feed_poll_loop_relaxes_to_idle_interval_during_heartbeats
 
     assert sleeps[0] == desktop_feed.DOORBELL_INTERVAL_S
     assert sleeps[-1] == desktop_feed.IDLE_DOORBELL_INTERVAL_S
+
+
+def test_indexer_wake_preserves_and_indexes_deferred_title_only_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR #2: wake() must merge _deferred_dirty into batch before clearing it."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    library_indexer.reset_for_tests()
+
+    target_file = tmp_path / "doc.txt"
+    target_file.write_text("hello", encoding="utf-8")
+    session_dir = tmp_path / "sessions" / PARENT_ID
+    _write_transcript(session_dir, target_file, row_id="r1")
+    resume.write_session_title(session_dir, "Initial Title", user_set=True, past_names=[])
+
+    assert library_indexer.rebuild_now(tmp_path) == 1
+    idx = library_indexer.LibraryIndexer(tmp_path, rescan_cooldown_s=60.0)
+    idx._start_observer = lambda: None  # type: ignore[method-assign]
+    idx._rest = lambda _spent: None  # type: ignore[method-assign]
+    idx.start()
+    try:
+        # First dirty mark scans immediately and primes _last_scanned_at[PARENT_ID].
+        idx._mark_dirty(PARENT_ID)
+        deadline = time.monotonic() + 5.0
+        while PARENT_ID not in idx._last_scanned_at and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert PARENT_ID in idx._last_scanned_at
+
+        # Rename title.json ONLY (transcript.jsonl unchanged) within the 60 s cooldown
+        # so PARENT_ID lands in _deferred_dirty.
+        resume.write_session_title(
+            session_dir, "Renamed After Cooldown", user_set=True, past_names=["Initial Title"]
+        )
+        idx._mark_dirty(PARENT_ID)
+        deadline = time.monotonic() + 5.0
+        while PARENT_ID not in idx._deferred_dirty and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert PARENT_ID in idx._deferred_dirty
+
+        # wake() must preserve _deferred_dirty in the batch rather than dropping it.
+        idx.wake()
+        deadline = time.monotonic() + 5.0
+        found_title = ""
+        while time.monotonic() < deadline:
+            row = idx.store.session(PARENT_ID)
+            if row and row.get("title") == "Renamed After Cooldown":
+                found_title = str(row["title"])
+                break
+            time.sleep(0.02)
+        assert found_title == "Renamed After Cooldown"
+    finally:
+        idx.stop()
+        library_indexer.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_desktop_feed_step5_catalogue_flush_does_not_reprobe_after_slow_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR #1: step 5 flushes _catalogue_invalidated without re-running _catalogue_probe."""
+    feed = desktop_feed.DesktopFeed(tmp_path)
+    sub = desktop_feed.FeedSubscription(id="sub-cat", baseline_completion_sequence=0)
+    feed.subscribers[sub.id] = sub
+    try:
+        clock = [100.0]
+        monkeypatch.setattr(desktop_feed.time, "monotonic", lambda: clock[0])
+        cat_calls = 0
+
+        def slow_catalogue_probe() -> tuple[int, tuple[str, ...]]:
+            nonlocal cat_calls
+            cat_calls += 1
+            # Simulate a batched worker hop that lasted >= CATALOGUE_PROBE_INTERVAL_S.
+            clock[0] += desktop_feed.CATALOGUE_PROBE_INTERVAL_S + 0.5
+            return (1, ())
+
+        monkeypatch.setattr(feed, "_catalogue_probe", slow_catalogue_probe)
+        monkeypatch.setattr(feed, "_probe_status_bundle", lambda: ({}, {}, {}, {}, {}, {}, None))
+        monkeypatch.setattr(feed, "_authoring_probe", lambda: 1)
+        monkeypatch.setattr(feed, "_avatar_probe", lambda: {})
+        monkeypatch.setattr(feed, "_code_requests_probe", lambda: {})
+        monkeypatch.setattr(feed, "_asks_probe", lambda: 0)
+        monkeypatch.setattr(feed, "_approval_snapshot", lambda: ((), False, 0.0))
+        monkeypatch.setattr(feed, "_crossing_hint_snapshot", lambda: (None, []))
+        monkeypatch.setattr(desktop_feed.voice_slot, "slot_token", lambda _root: None)
+
+        # Force status probe step 4 to mark _catalogue_invalidated so step 5 flushes it.
+        async def status_marks_catalogue(*_a: Any, **_k: Any) -> None:
+            feed._catalogue_invalidated = True
+
+        monkeypatch.setattr(feed, "_maybe_probe_status", status_marks_catalogue)
+        feed._catalogue_token = 1
+        feed._catalogue_probed_at = 0.0
+        feed._revision_probed_at = 999.0
+
+        await feed._tick()
+        # Step 3 ran _catalogue_probe once in the batched hop; step 5 flushed the
+        # status-induced invalidation WITHOUT re-running _catalogue_probe.
+        assert cat_calls == 1
+        assert feed._catalogue_revision == 1
+    finally:
+        await feed.close()

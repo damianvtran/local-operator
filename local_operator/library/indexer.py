@@ -803,7 +803,11 @@ class LibraryIndexer:
                 batch, wake = self.coalesce(first)
                 if wake:
                     # Explicit wake/recovery bypasses any per-session rescan cooldown.
+                    # Merge deferred sessions BEFORE clearing so title/roster-only
+                    # changes (not detected by transcript-only ``reconcile()``) are
+                    # never lost.
                     self._last_scanned_at.clear()
+                    batch.update(self._deferred_dirty)
                     self._deferred_dirty.clear()
                 else:
                     batch.update(self._pop_due_deferred())

@@ -678,6 +678,36 @@ def test_wip_checkpoint_broken_dotgit_rc128_latches_without_warning_spam(
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+def test_wip_checkpoint_restored_non_git_skip_receipt_spawns_zero_git(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    workspace = tmp_path / "restored-plain"
+    workspace.mkdir()
+    child_dir = tmp_path / "child-restored"
+    child_dir.mkdir()
+
+    # Initial checkpointer writes a non-git skipped receipt (persisting root=cwd).
+    first_cp = WipCheckpointer(workspace, child_dir, "job-restored-nongit", "coder", interval_s=0.0)
+    assert first_cp.snapshot(force=True).get("skipped") == "not a git repository"
+    assert first_cp.path.exists()
+
+    # Restoring a new WipCheckpointer loads ``root = Path(saved["root"])`` (non-None),
+    # yet must keep ``_git_root_verified=False`` and spawn zero git subprocesses on snapshot().
+    restored = WipCheckpointer(workspace, child_dir, "job-restored-nongit", "coder", interval_s=0.0)
+    assert restored.root == workspace
+    assert restored._git_root_verified is False
+
+    with (
+        patch("local_operator.harness.wip_checkpoint.subprocess.run") as run_spy,
+        caplog.at_level(logging.DEBUG, logger="local_operator.harness.wip_checkpoint"),
+    ):
+        for _ in range(5):
+            res = restored.snapshot(force=True)
+            assert res.get("skipped") == "not a git repository"
+        assert run_spy.call_count == 0
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 def test_cleanup_temporary_pass_hoists_single_project_registry_lookup(
     tmp_path: Path, _cleanup_shared_project_registries: None
 ) -> None:
@@ -828,6 +858,8 @@ async def test_runtime_server_watch_gated_welcome_offloop_and_frame_cap_warned_l
         kind="tui",
         conversation_name="Watch Test",
         model_label="claude-sonnet-4-6",
+        transcript=[TranscriptEntry(id="t1", kind="assistant", text="live reply")],
+        pending=PendingRequest(request_id="req-1", kind="ask", title="Approve?", detail="d"),
     )
     srv._send_to = fake_send  # type: ignore[method-assign]
     srv._record = cast(
@@ -862,25 +894,35 @@ async def test_runtime_server_watch_gated_welcome_offloop_and_frame_cap_warned_l
         return {"op": "projection", "data": seed.to_json()}
 
     srv._projection_payload = spy_payload  # type: ignore[method-assign]
+    loop_thread = threading.get_ident()
 
-    # 1. Watch-gated daemon while unwatched -> slim welcome, ZERO _projection_payload calls.
+    # 1. Watch-gated daemon (even at phone_watchers == 0) MUST still receive a
+    #    full non-blank projection welcome (preserving transcript/pending/asks)
+    #    built OFF the event loop via asyncio.to_thread.
     w_gated = types.SimpleNamespace()
     conn_gated = _ClientConn(writer=cast(Any, w_gated), kind="daemon", watch_gated_projections=True)
     await srv._push_to(conn_gated)
     assert len(sent) == 1
+    assert sent[0]["op"] == "projection"
+    assert sent[0]["data"]["session_id"] == "sess-watch"
+    assert sent[0]["data"]["transcript"][0]["text"] == "live reply"
+    assert sent[0]["data"]["pending"]["request_id"] == "req-1"
+    assert len(payload_threads) == 1
+    assert payload_threads[0] != loop_thread
+
+    # 2. Full-TUI/desktop attach (wants_events & wants_frontend) still gets slim
+    #    welcome on the loop with ZERO _projection_payload calls.
+    sent.clear()
+    payload_threads.clear()
+    w_tui = types.SimpleNamespace()
+    conn_tui = _ClientConn(
+        writer=cast(Any, w_tui), kind="attach", wants_events=True, wants_frontend=True
+    )
+    await srv._push_to(conn_tui)
+    assert len(sent) == 1
     assert sent[0]["op"] == "welcome"
     assert sent[0]["data"]["session_id"] == "sess-watch"
     assert payload_threads == []
-
-    # 2. Watched daemon (phone_watchers == 1) -> full projection built OFF the event loop.
-    loop_thread = threading.get_ident()
-    srv.phone_watchers = 1
-    sent.clear()
-    await srv._push_to(conn_gated)
-    assert len(sent) == 1
-    assert sent[0]["op"] == "projection"
-    assert len(payload_threads) == 1
-    assert payload_threads[0] != loop_thread
 
     # 3. _frame_cap_warned stays latched across unwatched pushes (not recipients)
     #    and resets only once cap_projection_frame reports not degraded.

@@ -105,6 +105,7 @@ class WipCheckpointer:
         self._not_a_git_repo = False
         self._not_a_git_repo_logged = False
         self._not_a_git_repo_sig: tuple[str, int] | None = None
+        self._git_root_verified = False
         try:
             saved = json.loads(self.path.read_text())
             if (
@@ -116,6 +117,11 @@ class WipCheckpointer:
                 self.step = str(saved.get("step") or "")
                 self.step_at = float(saved.get("last_step_at") or 0)
                 self.root = Path(saved["root"]) if saved.get("root") else None
+                # Only trust a restored ``root`` as a verified git repo when a
+                # real commit was recorded; a restored non-git skip receipt
+                # populates ``root`` with ``cwd`` (retained for ``clear()``)
+                # and must still take the zero-subprocess non-git fast path.
+                self._git_root_verified = bool(self.result.get("commit"))
         except (OSError, ValueError, TypeError):
             pass
 
@@ -223,9 +229,10 @@ class WipCheckpointer:
             self._not_a_git_repo = False
             self._not_a_git_repo_logged = False
             self._not_a_git_repo_sig = None
+            self._git_root_verified = False
             self.root = None
-        elif self.root is None:
-            ancestor_sig = _git_ancestor_sig(self.cwd)
+        elif not self._git_root_verified:
+            ancestor_sig = _git_ancestor_sig(self.root or self.cwd)
             if ancestor_sig is None:
                 return self._record_not_a_git_repo("not a git repository", None)
         index = ""
@@ -233,6 +240,7 @@ class WipCheckpointer:
             if self._git("rev-parse", "--is-bare-repository") == "true":
                 raise ValueError("bare repository")
             self.root = Path(self._git("rev-parse", "--show-toplevel"))
+            self._git_root_verified = True
             try:
                 head = self._git("rev-parse", "--verify", "HEAD")
             except subprocess.CalledProcessError:
@@ -302,7 +310,7 @@ class WipCheckpointer:
             }
             self._write()
         except subprocess.CalledProcessError as exc:
-            if exc.returncode == 128 and self.root is None:
+            if exc.returncode == 128 and not self._git_root_verified:
                 return self._record_not_a_git_repo(str(exc), ancestor_sig)
             logger.warning("WIP checkpoint skipped: %s", exc)
             self.result = {**self.result, "skipped": str(exc), "at": time.time()}
