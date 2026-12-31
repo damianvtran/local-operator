@@ -4089,7 +4089,9 @@ def _entry_list_adapter(entry_type: Any) -> Any:
     """``TypeAdapter(list[entry_type])``, built once per row model class."""
     from pydantic import TypeAdapter
 
-    return TypeAdapter(list[entry_type])
+    # ``entry_type`` is a runtime class, not a type expression the checker can
+    # subscript: cast the builtin to Any before subscripting it here.
+    return TypeAdapter(cast(Any, list)[entry_type])
 
 
 def _batched_crud_json(adapter: Any, validated: Any) -> Iterator[bytes] | None:

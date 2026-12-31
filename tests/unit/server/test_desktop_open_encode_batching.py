@@ -70,9 +70,7 @@ def _history_answer(rows: int = 80) -> dict[str, Any]:
                 "type": "message",
                 "payload": {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": "ж😀\n\t\x01 small 1e-7 " * (i % 3 + 1)}
-                    ],
+                    "content": [{"type": "text", "text": "ж😀\n\t\x01 small 1e-7 " * (i % 3 + 1)}],
                     "f": 1e-7 if i % 5 == 0 else 0.5,
                 },
                 "ts_source": "entry" if i % 2 else "unstated",

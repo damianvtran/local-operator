@@ -101,6 +101,7 @@ from local_operator.session.transcript_index import (
     _sig_matches,
     companion_first,
     defer_to_interactive_open,
+    defer_to_interactive_open_async,
     probe_index,
     start_refresh,
 )
@@ -833,20 +834,6 @@ async def warm_index_cache(
             _REFRESH_EXECUTORS.reset(exec_token)
 
 
-def _build_cold_replay_background(directory: str | Path, **kwargs: Any) -> Any:
-    """The prewarm's cold replay build: gives way while an interactive open is live.
-
-    ``build_cold_replay`` is shared with the interactive cold-open reader, which
-    defers itself (``AttachedSession.cold`` awaits the async deferral with its
-    own session exemption); the prewarm's worker has no such exemption and is
-    never awaited by an open it would otherwise starve -- except when a reader
-    races the preheat and joins ``load_cold_replay``, which is why the deferral
-    sits on THIS worker wrapper and not inside the shared builder.
-    """
-    defer_to_interactive_open()
-    return build_cold_replay(directory, **kwargs)
-
-
 async def warm_replay_cache(
     root: str | Path, *, limit: int = PREWARM_REPLAYS, executors: Any = None
 ) -> int:
@@ -933,12 +920,21 @@ async def warm_replay_cache(
         # starting a second parse, and a key already materialized is answered from
         # memory (the selection above skips those, so in practice this starts the
         # read). The parse itself is threaded, like the reader's.
+        #
+        # GIVE WAY BEFORE THE SHARED FLIGHT EXISTS. A reader that opens this
+        # conversation while the preheat is in flight joins the future
+        # ``load_cold_replay`` creates, so a deferral inside the build lambda
+        # would make the interactive open sleep out the interactive window its
+        # own ``hold_paint`` just stamped (measured 1013 ms joined vs 9 ms).
+        # Sleeping here, before the future exists, keeps the deferral off every
+        # joined path and only delays the preheat itself.
+        await defer_to_interactive_open_async()
         try:
             replay = await load_cold_replay(
                 key,
                 lambda directory=directory, key=key, record_path=record_path: _run_bg(
                     executors,
-                    _build_cold_replay_background,
+                    build_cold_replay,
                     directory,
                     key=key,
                     want_checkpoint=True,
