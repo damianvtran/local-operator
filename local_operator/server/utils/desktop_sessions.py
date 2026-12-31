@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -157,6 +158,7 @@ from local_operator.session.condensed_reader import (
     read_condensed_page,
     read_history_span,
 )
+from local_operator.session.creation import CWD_RECORD_NAME, read_session_cwd
 
 # The merge taxonomy the subscriber fold shares with the runtime's own queue
 # fold. Imported from the zero-import leaf module rather than re-spelled here:
@@ -2615,9 +2617,9 @@ class PreEncodedFrame(dict[str, Any]):
         "_inline_ui_variants",
     )
 
-    def __init__(self, frame: Mapping[str, Any]) -> None:
+    def __init__(self, frame: Mapping[str, Any], *, _encoded: str | None = None) -> None:
         super().__init__(frame)
-        encoded = _row_clip.wire_json(frame)
+        encoded = _row_clip.wire_json(frame) if _encoded is None else _encoded
         self.sse_chunk: str = "data: " + encoded + "\n\n"
         # ``wire_json`` uses ``json.dumps(..., separators=(",", ":"))`` with
         # default ``ensure_ascii=True``, so ``len(encoded)`` is the exact UTF-8
@@ -2680,6 +2682,104 @@ class PreEncodedFrame(dict[str, Any]):
 
     def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
         return copy.deepcopy(dict(self), memo)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreEncodedPayload:
+    """Off-loop pre-encoded JSON body and inline-UI variants for one bridge frame.
+
+    Built on a worker thread BEFORE ``self.sequence`` is assigned on MainThread,
+    then materialized in O(1) inside :meth:`DesktopSessionBridge.publish` by
+    prepending the small fixed envelope header. Preserves exact byte-for-byte
+    parity with :class:`PreEncodedFrame` (including ``with_provider_login``,
+    ``without_inline_ui``, and ``for_inline_ui``) without running multi-MB
+    ``json.dumps`` on MainThread.
+    """
+
+    base_json: str
+    without_inline_ui: tuple[dict[str, Any], str] | None
+    without_provider_login: tuple[dict[str, Any], str] | None
+    with_provider_login: tuple[dict[str, Any], str] | None
+    inline_ui_variants: dict[tuple[bool, bool], tuple[dict[str, Any], str] | None]
+
+    def materialize(
+        self,
+        session_id: str,
+        epoch: str,
+        seq: int,
+        kind: str,
+        frame_dict: dict[str, Any],
+    ) -> PreEncodedFrame:
+        header = (
+            f'{{"session_id":{_row_clip.wire_json(session_id)},'
+            f'"epoch":{_row_clip.wire_json(epoch)},'
+            f'"seq":{int(seq)},'
+            f'"type":{_row_clip.wire_json(kind)},'
+            f'"payload":'
+        )
+        base = PreEncodedFrame(frame_dict, _encoded=f"{header}{self.base_json}}}")
+        built: dict[int, PreEncodedFrame] = {}
+
+        def _variant(spec: tuple[dict[str, Any], str] | None) -> PreEncodedFrame:
+            if spec is None:
+                return base
+            payload_obj, payload_json = spec
+            key = id(payload_obj)
+            cached = built.get(key)
+            if cached is not None:
+                return cached
+            variant = PreEncodedFrame(
+                {**frame_dict, "payload": payload_obj},
+                _encoded=f"{header}{payload_json}}}",
+            )
+            built[key] = variant
+            return variant
+
+        base._without_inline_ui = _variant(self.without_inline_ui)
+        base._without_provider_login = _variant(self.without_provider_login)
+        base._with_provider_login = _variant(self.with_provider_login)
+        base._inline_ui_variants = {
+            caps: _variant(spec) for caps, spec in self.inline_ui_variants.items()
+        }
+        return base
+
+
+def _preencode_frame_payload(kind: str, payload: dict[str, Any]) -> _PreEncodedPayload:
+    """Encode ``payload`` and every distinct inline-UI variant off the event loop."""
+    base_json = _row_clip.wire_json(payload)
+    probe: dict[str, Any] = {"type": kind, "payload": payload}
+    encoded_cache: dict[int, tuple[dict[str, Any], str]] = {id(payload): (payload, base_json)}
+
+    def _encode_variant(filtered_frame: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+        if filtered_frame is probe:
+            return None
+        filtered_payload = filtered_frame.get("payload")
+        if not isinstance(filtered_payload, dict) or filtered_payload is payload:
+            return None
+        pid = id(filtered_payload)
+        cached = encoded_cache.get(pid)
+        if cached is None:
+            cached = (filtered_payload, _row_clip.wire_json(filtered_payload))
+            encoded_cache[pid] = cached
+        return cached
+
+    without_ui = _encode_variant(without_desktop_inline_ui(probe))
+    pl_false = filter_desktop_provider_login(probe, capable=False)
+    pl_true = filter_desktop_provider_login(probe, capable=True)
+    without_pl = _encode_variant(pl_false)
+    with_pl = _encode_variant(pl_true)
+    variants: dict[tuple[bool, bool], tuple[dict[str, Any], str] | None] = {}
+    for pl_cap, pl_frame in ((False, pl_false), (True, pl_true)):
+        for ig_cap in (False, True):
+            combined = filter_desktop_image_grid(pl_frame, capable=ig_cap)
+            variants[(pl_cap, ig_cap)] = _encode_variant(combined)
+    return _PreEncodedPayload(
+        base_json=base_json,
+        without_inline_ui=without_ui,
+        without_provider_login=without_pl,
+        with_provider_login=with_pl,
+        inline_ui_variants=variants,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3003,6 +3103,7 @@ class DesktopSessionBridge:
         #: subscription alone. No behaviour reads it.
         self._closing = False
         self._order_pending: dict[str, tuple[dict[str, Any], tuple[int, int, float] | None]] = {}
+        self._order_wake_requested = False
         self._order_correction: asyncio.Task[Any] | None = None
         #: THE PEER SOURCE-AVAILABILITY FLIGHT (complete peer-source contract):
         #: ONE coalesced wait per debt wave, started when a complete-negotiated
@@ -4405,6 +4506,7 @@ class DesktopSessionBridge:
         self._cancel_frontend_drain()
         self._wire_inflight = None
         self._order_pending.clear()
+        self._order_wake_requested = False
         self.attention, self.attention_poll_key = {}, None
         self.epoch, self._opened_on_less = uuid.uuid4().hex, False
         self.replay.clear()
@@ -5485,7 +5587,13 @@ class DesktopSessionBridge:
             sub.queued_bytes += size
         return not sub.queue.full() and sub.queued_bytes + incoming_size <= REPLAY_BYTES
 
-    def publish(self, kind: str, payload: dict[str, Any], *, replay: bool = True) -> None:
+    def publish(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        replay: bool = True,
+    ) -> None:
         """Put one frame on every live subscriber, and normally into replay.
 
         ``replay=False`` publishes LIVE ONLY. For example, the ``notification``
@@ -5504,18 +5612,32 @@ class DesktopSessionBridge:
         instead make ``seq`` non-monotonic across the two paths and break the
         receipt cursor every renderer keeps.
         """
+        self._publish_frame(kind, payload, replay=replay)
+
+    def _publish_frame(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        replay: bool = True,
+        preencoded: _PreEncodedPayload | None = None,
+    ) -> None:
+        """Internal publish body supporting off-loop pre-encoded SSE payloads."""
         self.sequence += 1
         if not replay and not self.subscribers:
             # Nothing to observe or retain.
             return
-        frame: dict[str, Any] = PreEncodedFrame(
-            {
-                "session_id": self.session_id,
-                "epoch": self.epoch,
-                "seq": self.sequence,
-                "type": kind,
-                "payload": payload,
-            }
+        frame_dict: dict[str, Any] = {
+            "session_id": self.session_id,
+            "epoch": self.epoch,
+            "seq": self.sequence,
+            "type": kind,
+            "payload": payload,
+        }
+        frame: dict[str, Any] = (
+            preencoded.materialize(self.session_id, self.epoch, self.sequence, kind, frame_dict)
+            if preencoded is not None
+            else PreEncodedFrame(frame_dict)
         )
         # Replay retention is charged to the base form first. Optional provider
         # bytes cannot evict a sibling frame that an old viewer could replay.
@@ -6199,6 +6321,7 @@ class DesktopSessionBridge:
     #: snapshot bounding to ``executors.snapshot`` via a per-bridge FIFO queue
     #: so large rosters never stall MainThread while preserving frame ordering.
     _FRONTEND_OFFLOAD_JOB_THRESHOLD = 32
+    _FRONTEND_OFFLOAD_COLLECTION_THRESHOLD = 16
 
     def _cancel_frontend_drain(self) -> asyncio.Task[None] | None:
         """Clear queued frontend rollovers and cancel any active drain task."""
@@ -6234,6 +6357,15 @@ class DesktopSessionBridge:
             update.job_deltas.get("upserted") if isinstance(update.job_deltas, dict) else None
         )
         raw_usage = update.changes.get("usage_components")
+        raw_live_events = update.changes.get("live_events")
+        raw_asks = update.changes.get("asks")
+        raw_todos = update.changes.get("todos")
+        raw_appends = update.job_trajectory_appends
+        trajectory_append_count = (
+            sum(len(rows) for rows in raw_appends.values() if isinstance(rows, (list, tuple)))
+            if isinstance(raw_appends, dict) and raw_appends
+            else 0
+        )
         is_large_jobs_rollover = (
             "jobs" in update.changes
             and not update.job_deltas
@@ -6250,6 +6382,19 @@ class DesktopSessionBridge:
                 and len(raw_jobs) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
             )
             or (isinstance(raw_usage, (list, tuple)) and len(raw_usage) > 64)
+            or trajectory_append_count > self._FRONTEND_OFFLOAD_COLLECTION_THRESHOLD
+            or (
+                isinstance(raw_live_events, (list, tuple))
+                and len(raw_live_events) > self._FRONTEND_OFFLOAD_COLLECTION_THRESHOLD
+            )
+            or (
+                isinstance(raw_asks, (list, tuple))
+                and len(raw_asks) > self._FRONTEND_OFFLOAD_COLLECTION_THRESHOLD
+            )
+            or (
+                isinstance(raw_todos, (list, tuple))
+                and len(raw_todos) > self._FRONTEND_OFFLOAD_COLLECTION_THRESHOLD
+            )
         )
         off_loop = is_large_jobs_rollover or is_large_delta
         pending: (
@@ -6414,8 +6559,36 @@ class DesktopSessionBridge:
                 bound_delta_rows_in_place(upserted, roster_size=roster_size)
         return payload
 
-    def _emit_frontend_payload(self, payload: dict[str, Any]) -> None:
-        self.publish("frontend.update", payload)
+    def _build_and_encode_frontend_payload(
+        self,
+        update: FrontendUpdate,
+        *,
+        cold_fields: dict[str, Any],
+        watched_jobs: frozenset[str],
+        wire_capture: _WireCapture | None,
+    ) -> tuple[dict[str, Any], _PreEncodedPayload]:
+        """Build and pre-encode one large ``frontend.update`` payload off MainThread."""
+        payload = self._build_frontend_payload(
+            update,
+            cold_fields=cold_fields,
+            watched_jobs=watched_jobs,
+            wire_capture=wire_capture,
+        )
+        return payload, _preencode_frame_payload("frontend.update", payload)
+
+    def _emit_frontend_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        _preencoded: _PreEncodedPayload | None = None,
+    ) -> None:
+        if (
+            _preencoded is not None
+            and getattr(self.publish, "__func__", None) is _DEFAULT_BRIDGE_PUBLISH
+        ):
+            self._publish_frame("frontend.update", payload, preencoded=_preencoded)
+        else:
+            self.publish("frontend.update", payload)
         # If a cold snapshot was served earlier and this rollover flipped the
         # local facade live (e.g. retained late sync or warm/engage), flush any
         # durable rows written during ``[cold_snapshot, bind]`` off-loop.
@@ -6459,10 +6632,11 @@ class DesktopSessionBridge:
                 if item_epoch != self.epoch:
                     continue
                 try:
+                    preencoded: _PreEncodedPayload | None = None
                     if off_loop:
-                        payload = await run_snapshot(
+                        payload, preencoded = await run_snapshot(
                             self._executors,
-                            self._build_frontend_payload,
+                            self._build_and_encode_frontend_payload,
                             update,
                             cold_fields=cold_fields,
                             watched_jobs=watched_jobs,
@@ -6480,7 +6654,14 @@ class DesktopSessionBridge:
                         break
                     if item_epoch != self.epoch:
                         continue
-                    self._emit_frontend_payload(payload)
+                    if (
+                        preencoded is not None
+                        and getattr(self._emit_frontend_payload, "__func__", None)
+                        is _DEFAULT_BRIDGE_EMIT_FRONTEND_PAYLOAD
+                    ):
+                        self._emit_frontend_payload(payload, _preencoded=preencoded)
+                    else:
+                        self._emit_frontend_payload(payload)
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 — one bad update must not stall later frames
@@ -9601,16 +9782,22 @@ class DesktopSessionBridge:
         *,
         source: tuple[int, int, float] | None,
         extra_ids: Sequence[str],
+        wake_on_empty: bool = False,
     ) -> bool:
         """Set fallback ``journal_order_state`` and arm coalesced correction.
 
-        Shared by raw :meth:`_journal_page` and condensed
-        :meth:`_condensed_history` when a page cannot carry final coordinates
-        on the first response. Sets ``journal_order_state`` to ``"building"``
-        when ``source`` proves what was read or ``"unavailable"`` otherwise,
-        queues served entries plus ``extra_ids`` under that witness, enforces
-        the 4096-entry overflow bound, and starts the singleflight
+        Shared by raw :meth:`_journal_page`, condensed :meth:`_condensed_history`,
+        and resident ``order_only=1`` lookups when coordinates cannot land on the
+        first response. Sets ``journal_order_state`` to ``"building"`` when
+        ``source`` proves what was read or ``"unavailable"`` otherwise, queues
+        served entries plus ``extra_ids`` under that witness, enforces the
+        4096-entry overflow bound, and starts the singleflight
         ``_order_correction`` task unless the bridge is already closing.
+
+        When ``wake_on_empty`` is ``True`` (used by ``order_only=1``), a
+        ``journal_order_ready`` event with ``rows=[]`` is still published if the
+        index finishes building with no matching queued rows, so a client
+        waiting on ``building -> ready`` always gets woken up.
 
         Returns ``True`` when ``_order_correction`` owns the background refresh
         (newly started or already in flight), and ``False`` when no correction
@@ -9621,12 +9808,15 @@ class DesktopSessionBridge:
         answer["journal_order_state"] = "building" if source is not None else "unavailable"
         if self._closing:
             return False
+        if wake_on_empty:
+            self._order_wake_requested = True
         for row in answer["entries"]:
             self._order_pending[row["id"]] = (self._order_descriptor(row), source)
         for id_ in dict.fromkeys(extra_ids):
             self._order_pending.setdefault(id_, ({"id": id_}, source))
         if len(self._order_pending) > 4096:
             self._order_pending.clear()
+            self._order_wake_requested = False
             self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
             return False
         if self._order_correction is None or self._order_correction.done():
@@ -9650,6 +9840,7 @@ class DesktopSessionBridge:
                     index = transcript_index.fresh_resident(self.root, self.session_id)
                     rows = []
                     pending, self._order_pending = self._order_pending, {}
+                    wake_empty, self._order_wake_requested = self._order_wake_requested, False
                     if index is None or not index.journal_generation:
                         self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
                         return
@@ -9671,6 +9862,7 @@ class DesktopSessionBridge:
                     # could put A in front of a held U (or split a pair at 127).
                     # Only the signature-verified rows above may gain this
                     # dependency; the helper does no scan/authority promotion.
+                    emitted = False
                     for batch in transcript_index.journal_order_correction_batches(index, rows):
                         self.publish(
                             "event",
@@ -9680,11 +9872,23 @@ class DesktopSessionBridge:
                                 "rows": batch,
                             },
                         )
+                        emitted = True
                     if mismatch:
                         self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
+                        emitted = True
+                    if wake_empty and not emitted:
+                        self.publish(
+                            "event",
+                            {
+                                "type": JOURNAL_ORDER_EVENT,
+                                "journal_generation": index.journal_generation,
+                                "rows": [],
+                            },
+                        )
                 except Exception:  # noqa: BLE001 - source failure is no authority
                     logger.debug("desktop journal-order correction failed", exc_info=True)
                     self._order_pending.clear()
+                    self._order_wake_requested = False
                     if not self._closing:
                         self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
 
@@ -9765,6 +9969,7 @@ class DesktopSessionBridge:
             for id_, value in pending.items():
                 if self._order_pending.get(id_) is value:
                     del self._order_pending[id_]
+            emitted = False
             for selection, rows in answered:
                 for batch in transcript_index.journal_order_correction_batches(selection, rows):
                     self.publish(
@@ -9775,6 +9980,17 @@ class DesktopSessionBridge:
                             "rows": batch,
                         },
                     )
+                    emitted = True
+            wake_empty, self._order_wake_requested = self._order_wake_requested, False
+            if wake_empty and not emitted and answered:
+                self.publish(
+                    "event",
+                    {
+                        "type": JOURNAL_ORDER_EVENT,
+                        "journal_generation": answered[-1][0].journal_generation,
+                        "rows": [],
+                    },
+                )
             answered_before = True
 
     async def _peer_source_read(
@@ -13375,6 +13591,7 @@ class _DesktopPeerRowsRefresher:
 #: Marker size cap for the synchronous locate fast path: a desktop marker is a
 #: tiny JSON document; anything larger takes the ordinary off-loop flight.
 _LOCATE_FAST_MARKER_MAX_BYTES = 64 * 1024
+_LOCATE_CACHE_MAX_ENTRIES = 2048
 
 
 def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
@@ -13384,6 +13601,39 @@ def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
     except OSError:
         return None
     return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _lstat_reg_sig(path: Path) -> tuple[int, int, int, int] | None:
+    """No-follow regular-file stat fingerprint for security-bounded sidecars like ``cwd.json``."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _valid_cwd_record(path: Path) -> str:
+    """Read and validate ``cwd.json`` (S-2 rule: printable, absolute, not ``path``).
+
+    Delegates the file open to :func:`read_session_cwd` (``O_NOFOLLOW``,
+    ``S_ISREG``, owner-uid check, 64 KiB cap) so symlinked or oversized records
+    are refused cleanly without raising.
+    """
+    raw = read_session_cwd(path)
+    if not isinstance(raw, str):
+        return ""
+    stripped = raw.strip()
+    if not stripped or not stripped.isprintable():
+        return ""
+    try:
+        expanded = os.path.expanduser(stripped)
+        if not os.path.isabs(expanded) or Path(expanded) == path:
+            return ""
+    except (OSError, ValueError):
+        return ""
+    return expanded
 
 
 def _facade_source_signature(root: Path, session_id: str) -> tuple[Any, ...]:
@@ -13817,6 +14067,10 @@ def consume_prewarm_handoff(
     return ids
 
 
+_DEFAULT_BRIDGE_PUBLISH = DesktopSessionBridge.publish
+_DEFAULT_BRIDGE_EMIT_FRONTEND_PAYLOAD = DesktopSessionBridge._emit_frontend_payload
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -13905,12 +14159,13 @@ class DesktopSessions:
             str, tuple[asyncio.AbstractEventLoop, asyncio.Task[_LocatedSession]]
         ] = {}
         #: Memoized fast-path locate results: ``session id -> (witness, located)``.
-        #: The witness is the session directory + ``desktop.json`` stat signature,
-        #: so a moved/deleted marker or directory misses and re-runs the lookup.
-        #: Populated only for marker-present local sessions (the common open
-        #: path); a markerless/checkpoint session still takes the off-loop
-        #: flight because its lookup may walk the journal.
-        self._locate_cache: dict[str, tuple[tuple[Any, ...], _LocatedSession]] = {}
+        #: Bounded LRU (``_LOCATE_CACHE_MAX_ENTRIES``) keyed on the session
+        #: directory + ``desktop.json`` or ``cwd.json`` + ``origin.json`` stat
+        #: signature, so a move, delete, or origin backfill misses and re-runs
+        #: the lookup.
+        self._locate_cache: OrderedDict[str, tuple[tuple[Any, ...], _LocatedSession]] = (
+            OrderedDict()
+        )
         #: In-flight or freshly-scheduled open-frame history warms started ahead
         #: of a click (route prefetch and facade-prewarm follow-up). Bounded by
         #: construction (one per open timing, one per warmed facade); tracked so
@@ -16773,6 +17028,12 @@ class DesktopSessions:
             marker_cwd = (stored or {}).get("cwd")
             if isinstance(marker_cwd, str) and marker_cwd:
                 return _LocatedSession(marker_cwd, marker_cwd)
+            # TUI/CLI-originated sessions carry no ``desktop.json`` marker, but
+            # record their durable working directory in ``cwd.json``. Consulting
+            # it here avoids scanning a multi-MB transcript just to locate cwd.
+            recorded_cwd = _valid_cwd_record(path)
+            if recorded_cwd:
+                return _LocatedSession(recorded_cwd, None)
             # The cold facade restores cwd from the durable canonical
             # checkpoint. This fallback is only used by pre-checkpoint
             # transcripts, whose historical launch directory is unknown.
@@ -16867,12 +17128,20 @@ class DesktopSessions:
         # nothing when the caller supplied nothing).
         return _LocatedSession("", None, row)
 
-    def _locate_fast(self, session_id: str) -> _LocatedSession | None:
-        """Answer a marker-present local lookup synchronously, or ``None``.
+    def _cache_located(
+        self, session_id: str, witness: tuple[Any, ...], located: _LocatedSession
+    ) -> None:
+        self._locate_cache[session_id] = (witness, located)
+        self._locate_cache.move_to_end(session_id)
+        while len(self._locate_cache) > _LOCATE_CACHE_MAX_ENTRIES:
+            self._locate_cache.popitem(last=False)
 
-        ``None`` means \"use the off-loop single-flight lookup\" (markerless,
-        oversize marker, refused door, checkpoint fallback, peer, or a write
-        witnessed since the memo was filled).
+    def _locate_fast(self, session_id: str) -> _LocatedSession | None:
+        """Answer a marker- or ``cwd.json``-present local lookup synchronously, or ``None``.
+
+        ``None`` means \"use the off-loop single-flight lookup\" (neither marker
+        nor usable ``cwd.json``, oversize record, refused door, checkpoint
+        fallback, peer, or a write witnessed since the memo was filled).
 
         WHY. On a cold open after a serve move the ``locate`` flight is one
         thread-pool hop (two on the bridge-building path: lookup + cwd
@@ -16880,15 +17149,17 @@ class DesktopSessions:
         the CPU+GIL pressure a fresh serve process has while its boot prewarms
         are running, every one of those hops pays the loop's scheduling delay —
         measured live as ``locate_ms`` 226-506 on a first open while the same
-        lookup alone runs in 0.6 ms. The marker-present path is two small local
-        reads (directory stat + ``desktop.json``) plus the origin predicate, so
-        answering it here removes the hop entirely; markerless sessions (whose
-        lookup may walk the journal for a checkpoint) and the peer fallback keep
-        the off-loop flight unchanged.
+        lookup alone runs in 0.6 ms. Both ``desktop.json`` and TUI/CLI
+        ``cwd.json`` (paired with ``session_activity`` so bare remnants stay
+        refused) are small local reads plus the origin predicate, so answering
+        them here removes the hop and avoids scanning multi-MB journals just to
+        locate cwd; legacy markerless sessions without ``cwd.json`` and the peer
+        fallback keep the off-loop flight unchanged.
 
-        The memo is keyed by the directory + marker stat signature, so a move,
-        an external delete or a hand edit of the marker misses and re-resolves
-        through the flight (which is also what applies the refusal ladder).
+        The memo is keyed by the directory + marker/cwd + origin stat signature,
+        so a move, an external delete, an origin backfill, or a hand edit misses
+        and re-resolves through the flight (which is also what applies the
+        refusal ladder).
         """
         path = self.root / "sessions" / session_id
         dir_sig = _stat_sig(path)
@@ -16896,25 +17167,50 @@ class DesktopSessions:
             return None
         marker = path / DESKTOP_MARKER_NAME
         marker_sig = _stat_sig(marker)
-        if marker_sig is None or marker_sig[3] > _LOCATE_FAST_MARKER_MAX_BYTES:
+        origin_sig = _stat_sig(path / _resume_mod.ORIGIN_NAME)
+        if marker_sig is not None:
+            if marker_sig[3] > _LOCATE_FAST_MARKER_MAX_BYTES:
+                return None
+            # Ask the door BEFORE the memo: the origin predicate is one small
+            # sidecar read, and a refusal must never be served from a cached entry.
+            if not _door_may_open(path):
+                return None
+            # The origin sidecar is part of the witness because origin backfills
+            # preserve the directory mtime by design (``mark_session_origin``).
+            witness: tuple[Any, ...] = ("marker", dir_sig, marker_sig, origin_sig)
+            cached = self._locate_cache.get(session_id)
+            if cached is not None and cached[0] == witness:
+                self._locate_cache.move_to_end(session_id)
+                return cached[1]
+            stored = read_desktop_marker(path)
+            cwd = stored.get("cwd") if isinstance(stored, dict) else None
+            if not isinstance(cwd, str) or not cwd:
+                # Checkpoint fallback: may read the journal, keep it off the loop.
+                return None
+            located = _LocatedSession(cwd, cwd)
+            self._cache_located(session_id, witness, located)
+            return located
+
+        cwd_sig = _lstat_reg_sig(path / CWD_RECORD_NAME)
+        if cwd_sig is None or cwd_sig[3] > _LOCATE_FAST_MARKER_MAX_BYTES:
             return None
-        # Ask the door BEFORE the memo: the origin predicate is one small
-        # sidecar read, and a refusal must never be served from a cached entry.
         if not _door_may_open(path):
             return None
-        # The origin sidecar is part of the witness because origin backfills
-        # preserve the directory mtime by design (``mark_session_origin``).
-        witness = (dir_sig, marker_sig, _stat_sig(path / _resume_mod.ORIGIN_NAME))
+        # Bare remnants may carry ``cwd.json`` with no transcript or mail spool;
+        # require real session activity just as ``_locate`` does (M1 second leg).
+        if session_activity(path) is None:
+            self._locate_cache.pop(session_id, None)
+            return None
+        witness = ("cwd", dir_sig, cwd_sig, origin_sig)
         cached = self._locate_cache.get(session_id)
         if cached is not None and cached[0] == witness:
+            self._locate_cache.move_to_end(session_id)
             return cached[1]
-        stored = read_desktop_marker(path)
-        cwd = stored.get("cwd") if isinstance(stored, dict) else None
-        if not isinstance(cwd, str) or not cwd:
-            # Checkpoint fallback: may read the journal, keep it off the loop.
+        recorded_cwd = _valid_cwd_record(path)
+        if not recorded_cwd:
             return None
-        located = _LocatedSession(cwd, cwd)
-        self._locate_cache[session_id] = (witness, located)
+        located = _LocatedSession(recorded_cwd, None)
+        self._cache_located(session_id, witness, located)
         return located
 
     def _locate_flight(
@@ -18788,12 +19084,13 @@ class DesktopSessions:
                 assert located is not None
                 unconfirmed_task: asyncio.Task[bool] | None = None
                 unconfirmed_probe: Callable[[], Coroutine[Any, Any, bool]] | None = None
-                if located.remote_row is None:
+                if located.remote_row is None and located.marker_cwd:
                     # Started off-loop and settled inside ``acquire`` beside
                     # the facade build, so this probe (it scans the run-dir
                     # records) is overlapped rather than paid serially in
-                    # ``locate_s``. The factory is kept on the bridge too so a
-                    # failed probe is retried by the next acquire.
+                    # ``locate_s``. Skipped when ``marker_cwd`` is absent
+                    # (``cwd.json`` or checkpoint fallback), where
+                    # ``_cwd_is_unconfirmed`` returns ``False`` unconditionally.
                     async def probe_cwd() -> bool:
                         return await run_open_meta(
                             self._executors,
@@ -19093,6 +19390,33 @@ class DesktopSessions:
             remote_row = await run_open_meta(self._executors, self._checkpoint_row, session_id)
             self.assert_admitting()
         return remote_row, epoch, seq, cold, cold_reason
+
+    async def schedule_order_correction_if_resident(
+        self,
+        session_id: str,
+        answer: dict[str, Any],
+        *,
+        source: tuple[int, int, float] | None,
+        extra_ids: Sequence[str],
+    ) -> bool:
+        """Arm ``_schedule_order_correction`` on a resident bridge if one exists.
+
+        Door method for ``_order_only_snapshot`` when ``journal_order_state`` is
+        ``"building"``: keeps ``self.bridges`` encapsulated inside this pool
+        module, never builds a bridge for an unmounted session, and ensures a
+        mounted SSE subscriber still receives ``journal_order_ready`` once the
+        background index refresh lands.
+        """
+        async with self.lock:
+            bridge = self.bridges.get(session_id)
+        if bridge is None or bridge.remote_row is not None or bridge._closing:
+            return False
+        return bridge._schedule_order_correction(
+            answer,
+            source=source,
+            extra_ids=extra_ids,
+            wake_on_empty=True,
+        )
 
     #: Short upper bound on resident watch RPCs so a wedged runtime cannot hold
     #: ``bridge.watch_lock`` or stall ``_resident_heartbeat`` across beats.

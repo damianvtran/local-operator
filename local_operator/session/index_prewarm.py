@@ -67,6 +67,7 @@ import re
 import shutil
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -167,7 +168,32 @@ PREWARM_HARD_LOAD_PER_CPU = 4.0
 #: rather than implied: a same-size IN-PLACE rewrite changes neither number and keeps
 #: the settlement — the write path appends or replaces, never rewrites in place, so
 #: this is a limit of the instrument rather than a case a writer reaches.
-_NO_ANCHOR_NEEDED: dict[str, tuple[int, int]] = {}
+_NO_ANCHOR_NEEDED_MAX = 2048
+_NO_ANCHOR_NEEDED: OrderedDict[str, tuple[int, int]] = OrderedDict()
+
+
+def _record_no_anchor_needed(key: str, sig: tuple[int, int]) -> None:
+    """Record a settled journal in ``_NO_ANCHOR_NEEDED`` with bounded LRU eviction."""
+    _NO_ANCHOR_NEEDED[key] = sig
+    if isinstance(_NO_ANCHOR_NEEDED, OrderedDict):
+        _NO_ANCHOR_NEEDED.move_to_end(key)
+        while len(_NO_ANCHOR_NEEDED) > _NO_ANCHOR_NEEDED_MAX:
+            _NO_ANCHOR_NEEDED.popitem(last=False)
+    else:
+        while len(_NO_ANCHOR_NEEDED) > _NO_ANCHOR_NEEDED_MAX:
+            _NO_ANCHOR_NEEDED.pop(next(iter(_NO_ANCHOR_NEEDED)), None)
+
+
+#: Raw transcript size ceiling above which background ``warm_replay_cache``
+#: skips ``build_cold_replay`` unconditionally: materialized Python message
+#: dicts expand 4-6x in memory (100-600 MB) and ``publish_replay``'s 48 MiB
+#: budget discards them anyway. Direct ``build_cold_replay`` calls stay uncapped.
+_WARM_REPLAY_MAX_RAW_BYTES = 24 * 1024 * 1024
+#: When the on-disk ``cold_replay/<sid>.json`` witness is already valid for the
+#: current journal version, skip background re-parsing for journals larger than
+#: this threshold so boot prewarm does not burn CPU/RSS re-hydrating multi-MB
+#: transcripts just to skip rewriting an already-valid metadata record.
+_WARM_REPLAY_VALID_RECORD_MAX_BYTES = 1 * 1024 * 1024
 
 #: Where the DURABLE half of that settlement lives:
 #: ``<config>/cache/prewarm_settled/<session>.json``, one small record per journal.
@@ -390,6 +416,8 @@ def sessions_needing_replay(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
                     continue
                 if observed is None:
                     continue
+                if observed[1].st_size > _WARM_REPLAY_MAX_RAW_BYTES:
+                    continue
                 journals.append((observed[1].st_mtime, entry.name))
     except OSError:
         return []
@@ -527,6 +555,8 @@ def _anchor_current(directory: Path) -> bool:
         return False
     settled = _NO_ANCHOR_NEEDED.get(str(directory))
     if settled == (stat.st_ino, stat.st_size):
+        if isinstance(_NO_ANCHOR_NEEDED, OrderedDict):
+            _NO_ANCHOR_NEEDED.move_to_end(str(directory))
         # Asked and answered in this process: this journal needs no sidecar (see
         # ``_NO_ANCHOR_NEEDED``). Without this the degraded pass spins on it forever.
         return True
@@ -860,7 +890,26 @@ async def warm_replay_cache(
         key = await _run_bg(executors, _cold_replay_key, directory)
         if key is None:
             continue
-        record_path = await _run_bg(executors, _record_path_to_file, root, session_id, key)
+        if key.size > _WARM_REPLAY_MAX_RAW_BYTES:
+            logger.debug(
+                "replay prewarm: skipping oversized journal %s (%d bytes > %d cap)",
+                session_id,
+                key.size,
+                _WARM_REPLAY_MAX_RAW_BYTES,
+            )
+            await asyncio.sleep(0)
+            continue
+        record_path, record_valid = await _run_bg(
+            executors, _cold_record_plan, root, session_id, key
+        )
+        if record_valid and key.size > _WARM_REPLAY_VALID_RECORD_MAX_BYTES:
+            logger.debug(
+                "replay prewarm: skipping %s (%d bytes; on-disk cold record valid)",
+                session_id,
+                key.size,
+            )
+            await asyncio.sleep(0)
+            continue
         # ``load_cold_replay`` IS the reader's own single-flight: a user who opens
         # this session while its preheat is in flight JOINS this task instead of
         # starting a second parse, and a key already materialized is answered from
@@ -909,29 +958,40 @@ async def warm_replay_cache(
     return started
 
 
+def _cold_record_plan(
+    root: str | Path, session_id: str, key: "ReplayKey"
+) -> tuple[Path | None, bool]:
+    """Return ``(metadata_path_to_write, on_disk_record_is_valid)`` for ``key``.
+
+    WORKER-THREAD ONLY: reads and parses ``cold_replay/<session_id>.json`` when
+    present. Returns ``(None, True)`` when the existing on-disk record already
+    matches ``witness_for(key)``, ``(None, False)`` when ``session_id`` cannot
+    name a safe cache file, and ``(path, False)`` when the record is missing,
+    stale, or unreadable and should be filed.
+    """
+    from local_operator.session.cold_metadata import read_cold_metadata, witness_for
+
+    path = safe_metadata_path(root, session_id)
+    if path is None:
+        return None, False
+    try:
+        if read_cold_metadata(path, witness_for(key)) is not None:
+            return None, True
+    except Exception:  # noqa: BLE001 — an unreadable record is one to replace
+        logger.debug("cold record check failed for %s", session_id, exc_info=True)
+    return path, False
+
+
 def _record_path_to_file(root: str | Path, session_id: str, key: "ReplayKey") -> Path | None:
     """Where this warm should file ``session_id``'s cold record, or ``None`` to skip.
 
     ``None`` when the record on disk is ALREADY VALID for ``key`` (PR #3009
     review MINOR-1): a journal untouched since the last boot would otherwise be
     re-filed with identical bytes at every start (a temp file plus a rename per
-    journal, per boot). Only the WRITE is skipped. The parse still runs, because
-    the record carries no message list and the RAM entry needs one. The check is
-    the open path's own (``read_cold_metadata`` against ``witness_for(key)``), so
-    a record it calls valid is exactly one the next open would HIT. A record for
-    a moved journal fails it and is replaced. WORKER-THREAD ONLY: it reads and
-    parses the record, which can be ~1 MB.
+    journal, per boot). WORKER-THREAD ONLY: it reads and parses the record,
+    which can be ~1 MB.
     """
-    from local_operator.session.cold_metadata import read_cold_metadata, witness_for
-
-    path = safe_metadata_path(root, session_id)
-    if path is None:
-        return None
-    try:
-        if read_cold_metadata(path, witness_for(key)) is not None:
-            return None
-    except Exception:  # noqa: BLE001 — an unreadable record is one to replace
-        logger.debug("cold record check failed for %s", session_id, exc_info=True)
+    path, _valid = _cold_record_plan(root, session_id, key)
     return path
 
 
@@ -958,7 +1018,7 @@ def write_tail_anchor(root: str | Path, session_id: str) -> bool:
             stat = (directory / TRANSCRIPT_FILENAME).stat()
         except OSError:
             return False
-        _NO_ANCHOR_NEEDED[str(directory)] = (stat.st_ino, stat.st_size)
+        _record_no_anchor_needed(str(directory), (stat.st_ino, stat.st_size))
         return False
     if validate_anchor(directory, read_anchor(directory)) is not None:
         try:
@@ -995,7 +1055,7 @@ def write_tail_anchor(root: str | Path, session_id: str) -> bool:
                 stat = (directory / TRANSCRIPT_FILENAME).stat()
             except OSError:
                 return False
-            _NO_ANCHOR_NEEDED[key] = (stat.st_ino, stat.st_size)
+            _record_no_anchor_needed(key, (stat.st_ino, stat.st_size))
             return False
         return write_anchor(directory, preserve_selection_evidence(directory, anchor))
     finally:

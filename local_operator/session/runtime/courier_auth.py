@@ -215,9 +215,10 @@ def daemon_loopback_port(config_dir: Path | str | None = None) -> int | None:
         root = Path(config_dir) if config_dir is not None else _default_config_dir()
         cfg_path = root / "config.yml"
         if cfg_path.is_file():
-            import yaml  # lazy: optional parse, never a bootstrap hard dependency
+            # lazy: optional parse, never a bootstrap hard dependency
+            from local_operator.yaml_io import yaml_safe_load
 
-            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            data = yaml_safe_load(cfg_path.read_text(encoding="utf-8")) or {}
             if isinstance(data, Mapping):
                 found = _from_section(data)
                 if found is None:

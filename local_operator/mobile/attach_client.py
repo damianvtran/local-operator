@@ -372,6 +372,17 @@ class _OversizedFrame(Exception):
     what it sent) and were logged as the same overrun before this existed."""
 
 
+#: Byte threshold above which ``AttachClient._pump`` offloads UTF-8 + JSON
+#: decoding to a worker thread so multi-hundred-KiB/MB frames never stall the
+#: serving event loop, while small frames stay inline with zero thread hop.
+_LARGE_FRAME_JSON_OFFLOAD_BYTES = 32_768
+
+
+def _decode_frame_line(line: bytes) -> Any:
+    """Decode one NDJSON wire frame line off the event loop."""
+    return json.loads(line.decode("utf-8", "replace"))
+
+
 async def _frame_lines(reader: asyncio.StreamReader) -> AsyncIterator[bytes]:
     """Read one frame per loop turn, even when the socket delivered a burst."""
     while True:
@@ -1814,7 +1825,10 @@ class AttachClient:
         if not first:
             raise ConnectionError("owner closed the connection")
         try:
-            frame = json.loads(first.decode("utf-8", "replace"))
+            if len(first) > _LARGE_FRAME_JSON_OFFLOAD_BYTES:
+                frame = await asyncio.to_thread(_decode_frame_line, first)
+            else:
+                frame = json.loads(first.decode("utf-8", "replace"))
         except ValueError as exc:
             raise ConnectionError("owner sent a malformed frame") from exc
         if frame.get("op") not in ("projection", "welcome"):
@@ -1837,7 +1851,13 @@ class AttachClient:
         try:
             async for line in _frame_lines(reader):
                 try:
-                    frame = json.loads(line.decode("utf-8", "replace"))
+                    # Offload multi-tens-of-KiB JSON decodes off MainThread while
+                    # awaiting each line in strict sequential order so a small
+                    # frame behind an in-flight large frame never overtakes it.
+                    if len(line) > _LARGE_FRAME_JSON_OFFLOAD_BYTES:
+                        frame = await asyncio.to_thread(_decode_frame_line, line)
+                    else:
+                        frame = json.loads(line.decode("utf-8", "replace"))
                 except ValueError:
                     continue
                 op = frame.get("op")

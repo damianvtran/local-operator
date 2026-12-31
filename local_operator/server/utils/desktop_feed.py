@@ -139,6 +139,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, cast
 
 import yaml
+from anyio import CancelScope
 
 from local_operator.config import CONFIG_FILE_NAME
 from local_operator.i18n.boot import follow_language
@@ -169,6 +170,7 @@ from local_operator.session.runtime.types import RUN_DIRNAME, SessionRecord
 from local_operator.tui.sidebar_pins import PINS_FILE
 from local_operator.voice import slot as voice_slot
 from local_operator.wakes.store import read_index
+from local_operator.yaml_io import yaml_safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -519,7 +521,7 @@ def _read_config_values(path: Path) -> dict[str, Any] | None:
     and keep the last good snapshot, never look like "every key was deleted".
     """
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml_safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, yaml.YAMLError):
@@ -1105,10 +1107,35 @@ class DesktopFeed:
         self.subscribers.pop(subscription.id, None)
         self.presence.drop(subscription.id)
 
-    async def _unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
-        """Async variant of :meth:`unsubscribe` that keeps ``presence.drop`` off the loop."""
+    async def unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
+        """Async variant of :meth:`unsubscribe` that keeps presence I/O off the loop.
+
+        Starlette runs SSE generator ``finally`` teardown inside an already-cancelled
+        ``anyio.CancelScope`` on client disconnect. Mutating ``subscribers`` and
+        revoking the in-memory claim synchronously first, then shielding the
+        off-loop ``_write`` from both ``anyio`` cancel scopes and raw
+        ``asyncio.CancelledError``, guarantees the delivery lease file is unlinked
+        immediately instead of lingering until TTL expiry.
+        """
         self.subscribers.pop(subscription.id, None)
-        await asyncio.to_thread(self.presence.drop, subscription.id)
+        changed, gen = self.presence.drop_claim_only(subscription.id)
+        if not changed:
+            return
+        write_task = asyncio.ensure_future(
+            run_interactive(self._executors, self.presence._write, expected_gen=gen, prune=False)
+        )
+        with CancelScope(shield=True):
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                write_task.add_done_callback(
+                    lambda done: None if done.cancelled() else done.exception()
+                )
+                raise
+
+    async def _unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
+        """Backward-compatible alias for :meth:`unsubscribe_off_loop`."""
+        await self.unsubscribe_off_loop(subscription)
 
     async def events(self, subscription: FeedSubscription) -> AsyncIterator[dict[str, Any]]:
         """Yield ``open`` then every subsequent frame, with heartbeats.
@@ -1140,7 +1167,7 @@ class DesktopFeed:
                     subscription.queued_bytes -= subscription.queued_sizes.popleft()
                 yield frame
         finally:
-            await self._unsubscribe_off_loop(subscription)
+            await self.unsubscribe_off_loop(subscription)
 
     async def close(self) -> None:
         """Stop the poller and withdraw the lease. Idempotent."""

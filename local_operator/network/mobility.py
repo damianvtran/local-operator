@@ -4919,11 +4919,11 @@ def _session_role_definitions(root: str | Path, session_id: str) -> list[str]:
         # parse each one and return the first that is not valid YAML. When every
         # file parses but a row still failed validation, the count is the only
         # honest statement, so the first marker is reported as the candidate.
-        import yaml
+        from local_operator.yaml_io import yaml_safe_load
 
         for marker in markers:
             try:
-                yaml.safe_load(marker.read_text(encoding="utf-8"))
+                yaml_safe_load(marker.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001 — this is the offending file
                 return marker
         return markers[0]

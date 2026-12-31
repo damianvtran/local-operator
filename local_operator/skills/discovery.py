@@ -51,6 +51,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict
 
 from local_operator.atomic_files import is_link
+from local_operator.yaml_io import yaml_safe_load
 
 
 @cache
@@ -118,7 +119,7 @@ def parse_frontmatter(text: str) -> dict[str, object]:
     if end is None:
         return {}
     try:
-        data = yaml.safe_load("\n".join(lines[1:end]))
+        data = yaml_safe_load("\n".join(lines[1:end]))
     except yaml.YAMLError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -656,7 +657,7 @@ def _frontmatter_yaml_error(text: str) -> str | None:
         # Unterminated: a structural failure, reported by the delimiter branch.
         return None
     try:
-        yaml.safe_load("\n".join(lines[1:end]))
+        yaml_safe_load("\n".join(lines[1:end]))
     except yaml.YAMLError as exc:
         # Collapse to one line: the parser appends a multi-line context/snippet
         # block that is noise inside a one-line diagnostic.

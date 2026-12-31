@@ -38,7 +38,7 @@ import re
 import threading
 import time
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Final, Generic, TypeVar
@@ -581,7 +581,7 @@ class LibraryIndexer:
         #: catalog done between two scans.
         self._batch_active = False
         self._observer: Any = None
-        self._cwd_cache: dict[str, str] = {}
+        self._cwd_cache: OrderedDict[str, str] = OrderedDict()
         self._batch_realpath_cache: dict[str, str] | None = None
         self._batch_deny: Any = None
         self._deny: Any = None
@@ -1069,13 +1069,19 @@ class LibraryIndexer:
         if threading.current_thread() is self._thread:
             self._stop.wait(min(spent_s * REST_RATIO, REST_MAX_S))
 
+    _CWD_CACHE_MAX_ENTRIES: Final[int] = 2048
+
     def _cwd(self, session_id: str, session_dir: Path) -> str:
         """Cached per-session cwd: the registry fallback costs ~20 ms a call."""
         cached = self._cwd_cache.get(session_id)
         if cached is not None:
+            self._cwd_cache.move_to_end(session_id)
             return cached
         cwd = files_service.session_cwd(self.config_dir, session_id, session_dir)
         self._cwd_cache[session_id] = cwd
+        self._cwd_cache.move_to_end(session_id)
+        while len(self._cwd_cache) > self._CWD_CACHE_MAX_ENTRIES:
+            self._cwd_cache.popitem(last=False)
         return cwd
 
     def _forget(self, session_id: str) -> None:

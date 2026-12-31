@@ -44,6 +44,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import TypeForm
 
 from local_operator.harness.types import AgentMessage, FinalResponseCheck, Message
+from local_operator.yaml_io import yaml_safe_load
 
 #: The formats a contract can enforce, in the order error messages name them.
 OutputFormat = Literal["markdown", "json", "yaml", "toml"]
@@ -750,7 +751,7 @@ def _decode_payload(payload: str, format: str) -> Any:
             raise OutputDecodeError(f"not valid JSON: {error}") from error
     if format == "yaml":
         try:
-            value = yaml.safe_load(payload)
+            value = yaml_safe_load(payload)
         except yaml.YAMLError as error:
             raise OutputDecodeError(f"not valid YAML: {_one_line(str(error))}") from error
         if value is None:

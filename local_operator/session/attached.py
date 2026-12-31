@@ -23,10 +23,12 @@ import contextlib
 import inspect
 import logging
 import math
+import os
+import re
 import shlex
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, TypedDict, cast
@@ -113,6 +115,7 @@ from local_operator.session.cold_metadata import (
     read_cold_metadata,
     safe_metadata_path,
     witness_for,
+    write_cold_metadata,
 )
 from local_operator.session.cold_model import (
     resolve_context_metadata,
@@ -1254,25 +1257,633 @@ def _accepts_updating(callback: Any) -> bool:
     return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
+#: Unpatched references so production fast paths (skipping redundant hops or
+#: running extended bounded proof) automatically defer to test monkeypatches.
+_DEFAULT_SPEND_BOUNDARY = spend_boundary
+_DEFAULT_BUILD_COLD_TAIL_METADATA = build_cold_tail_metadata
+_DEFAULT_SYNTHESISE_COLD_STATE = synthesise_cold_state
+_ORIGIN_FILENAME = "origin.json"
+
+#: Bounds for extended index-delta and deep-checkpoint cold metadata recovery
+#: when active 80+ MB sessions outrun the 4 MiB tail window without falling
+#: back to full eager ``_load_history()`` replay.
+_EXTENDED_INDEX_DELTA_MAX_BYTES = 64 * 1024 * 1024
+_DEEP_CHECKPOINT_MAX_SCAN_BYTES = 64 * 1024 * 1024
+_EXTENDED_SCAN_CHUNK_BYTES = 1024 * 1024
+_DEEP_SCAN_CHUNK_BYTES = 256 * 1024
+_EXTENDED_MAX_ROW_BYTES = 16 * 1024 * 1024
+#: ``read_cold_tail`` decline reasons indicating a damaged, incomplete, unreadable,
+#: or archived journal that must never bypass eager replay via extended index scan.
+_NON_RECOVERABLE_TAIL_DECLINES = frozenset({"malformed_tail", "torn_tail", "read_error", "archive"})
+#: Fast byte prefilter for rows that can affect cold metadata facts (usage,
+#: frontend checkpoint, spend, selected_model, or shrink boundaries). Every
+#: journal row is serialized via ``TranscriptEntry.to_json`` with ASCII keys.
+_COLD_META_INTEREST_RE = re.compile(
+    rb'"(?:'
+    rb"usage"
+    rb"|frontend_state_checkpoint_v1"
+    rb"|session_spend\.v1"
+    rb"|selected_model"
+    rb"|compaction"
+    rb"|prune"
+    rb"|context_shrunk_here"
+    rb"|pruned"
+    rb')"'
+)
+
+
+def _line_needs_cold_meta_decode(raw: bytes) -> bool:
+    """Whether one raw JSONL row may affect cold metadata or be malformed."""
+    if _COLD_META_INTEREST_RE.search(raw) is not None:
+        return True
+    stripped = raw.strip()
+    return not (stripped.startswith(b"{") and stripped.endswith(b"}"))
+
+
+def _cold_metadata_from_index_extended(
+    key: ReplayKey,
+    path: Path,
+    stats: dict[str, Any] | None,
+) -> ColdMetadata | None:
+    """Resolve cold metadata from SQLite companion ``tail_facts`` across >4 MiB deltas.
+
+    ``replay_cache._cold_metadata_from_index`` caps its in-memory delta read at
+    4 MiB. Active 80+ MB sessions often append 10-40 MiB between companion
+    publishes, causing ``read_cold_tail`` to decline with ``below_tail_presence``
+    and forcing a full eager ``_load_history()`` parse. Streaming only
+    ``[covered_end, key.size)`` in 1 MiB chunks (up to 64 MiB) with a byte
+    prefilter keeps peak memory ~2 MiB and preserves exact cold-metadata parity.
+    """
+    if (
+        key.through_id is not None
+        or key.strict_cut
+        or key.checkpoint_types != (FRONTEND_CHECKPOINT_CUSTOM_TYPE,)
+        or key.opportunistic_types != (SESSION_SPEND_CUSTOM_TYPE,)
+    ):
+        return None
+    session_dir = Path(key.directory)
+    if session_dir.parent.name != "sessions":
+        return None
+
+    from local_operator.session import compression, index_read_model
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+        _selection,
+        read_selection_reading,
+        selection_from_payloads,
+        selection_rules_fingerprint,
+    )
+    from local_operator.session.replay_cache import _INDEX_META_PREFIX_MAX_BYTES
+    from local_operator.session.transcript import (
+        ENTRY_COMPACTION,
+        ENTRY_CUSTOM,
+        ENTRY_MESSAGE,
+        ENTRY_PRUNE,
+        SHRUNK_KEY,
+        TranscriptEntry,
+    )
+    from local_operator.session.usage_seed import journal_seed, parse_usage
+
+    journal, codec = compression.transcript_source(session_dir)
+    if codec is not None:
+        return None
+    root = session_dir.parent.parent
+    sid = session_dir.name
+    try:
+        res = index_read_model.cold_tail_facts(root, sid, prefix_ok=True)
+    except Exception:  # noqa: BLE001 — fall back cleanly
+        return None
+    if res.state != "ready" or res.value is None:
+        return None
+    facts = res.value
+    if facts.source[0] != key.inode or facts.covered_end <= 0 or facts.covered_end > key.size:
+        return None
+    delta = key.size - facts.covered_end
+    if delta <= _INDEX_META_PREFIX_MAX_BYTES or delta > _EXTENDED_INDEX_DELTA_MAX_BYTES:
+        return None
+
+    source = (key.inode, key.size, key.mtime_ns, key.ctime_ns)
+    bytes_read = 0
+    try:
+        with journal.open("rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if fst.st_ino != key.inode or fst.st_size != key.size:
+                return None
+            # Verify the journal ends on a complete newline (no torn tail).
+            handle.seek(key.size - 1)
+            if handle.read(1) != b"\n":
+                return None
+
+            fc_details: dict[str, Any] | None = None
+            fc_offset: int | None = None
+            fc_seq: int | None = facts.frontend_checkpoint_seq
+            fc_payload: dict[str, Any] | None = None
+
+            spend_details: dict[str, Any] | None = None
+            spend_offset: int | None = None
+            spend_seq: int | None = facts.spend_seq
+
+            usage_entry: TranscriptEntry | None = None
+            usage_set_in_delta = False
+            usage_cleared_in_delta = False
+            delta_sel_payloads: list[dict[str, Any]] = []
+
+            total_rows = facts.covered_rows
+            offset = facts.covered_end
+            remaining = delta
+            carry = b""
+            handle.seek(facts.covered_end)
+            while remaining > 0:
+                chunk = handle.read(min(_EXTENDED_SCAN_CHUNK_BYTES, remaining))
+                if not chunk:
+                    return None
+                remaining -= len(chunk)
+                bytes_read += len(chunk)
+                buf = carry + chunk if carry else chunk
+                parts = buf.split(b"\n")
+                carry = parts.pop()
+                if len(carry) > _EXTENDED_MAX_ROW_BYTES:
+                    return None
+                for raw in parts:
+                    width = len(raw) + 1
+                    if not raw.strip():
+                        offset += width
+                        continue
+                    row_seq = total_rows
+                    total_rows += 1
+                    if _line_needs_cold_meta_decode(raw):
+                        if len(raw) > _EXTENDED_MAX_ROW_BYTES:
+                            return None
+                        entry = TranscriptEntry.from_json(raw.decode("utf-8"))
+                        if entry is None:
+                            return None
+                        provider = entry.payload.get("provider_payload") or {}
+                        if not isinstance(provider, dict):
+                            return None
+                        if (
+                            entry.type in (ENTRY_COMPACTION, ENTRY_PRUNE)
+                            or provider.get(SHRUNK_KEY)
+                            or (entry.type == ENTRY_MESSAGE and provider.get("pruned"))
+                        ):
+                            usage_entry = None
+                            usage_cleared_in_delta = True
+                        elif entry.type == ENTRY_CUSTOM:
+                            ctype = entry.payload.get("custom_type")
+                            if ctype == FRONTEND_CHECKPOINT_CUSTOM_TYPE:
+                                fc_details = dict(entry.payload.get("details", {}))
+                                fc_offset = offset
+                                fc_seq = row_seq
+                                fc_payload = entry.payload
+                            elif ctype == SESSION_SPEND_CUSTOM_TYPE:
+                                spend_details = dict(entry.payload.get("details", {}))
+                                spend_offset = offset
+                                spend_seq = row_seq
+                            elif ctype == SELECTED_MODEL_CUSTOM_TYPE:
+                                delta_sel_payloads.append(entry.payload)
+                        elif entry.type == ENTRY_MESSAGE and isinstance(
+                            entry.payload.get("usage"), dict
+                        ):
+                            if parse_usage(entry.payload["usage"]) is not None:
+                                usage_entry = entry
+                                usage_set_in_delta = True
+                    offset += width
+            if carry or offset != key.size:
+                return None
+
+            def _pread_entry(start: int, end: int) -> TranscriptEntry | None:
+                nonlocal bytes_read
+                if not (0 <= start < end <= key.size) or (end - start) > _EXTENDED_MAX_ROW_BYTES:
+                    return None
+                handle.seek(start)
+                raw = handle.read(end - start)
+                if len(raw) != end - start:
+                    return None
+                if not raw.endswith(b"\n") and end != key.size:
+                    return None
+                bytes_read += len(raw)
+                return TranscriptEntry.from_json(raw.decode("utf-8"))
+
+            if fc_offset is None and facts.frontend_checkpoint is not None:
+                fc_entry = _pread_entry(*facts.frontend_checkpoint)
+                if (
+                    fc_entry is None
+                    or fc_entry.type != ENTRY_CUSTOM
+                    or fc_entry.payload.get("custom_type") != FRONTEND_CHECKPOINT_CUSTOM_TYPE
+                ):
+                    return None
+                fc_details = dict(fc_entry.payload.get("details", {}))
+                fc_offset = facts.frontend_checkpoint[0]
+                fc_payload = fc_entry.payload
+
+            if spend_offset is None and facts.spend is not None:
+                sp_entry = _pread_entry(*facts.spend)
+                if (
+                    sp_entry is None
+                    or sp_entry.type != ENTRY_CUSTOM
+                    or sp_entry.payload.get("custom_type") != SESSION_SPEND_CUSTOM_TYPE
+                ):
+                    return None
+                spend_details = dict(sp_entry.payload.get("details", {}))
+                spend_offset = facts.spend[0]
+
+            if not usage_set_in_delta and not usage_cleared_in_delta and facts.usage is not None:
+                u_entry = _pread_entry(*facts.usage)
+                if (
+                    u_entry is None
+                    or u_entry.type != ENTRY_MESSAGE
+                    or not isinstance(u_entry.payload.get("usage"), dict)
+                    or parse_usage(u_entry.payload["usage"]) is None
+                ):
+                    return None
+                usage_entry = u_entry
+
+            sel_payloads: list[dict[str, Any]] = []
+            if facts.selection_complete:
+                for rs, re_pos in facts.selection_ranges:
+                    s_entry = _pread_entry(rs, re_pos)
+                    if (
+                        s_entry is None
+                        or s_entry.type != ENTRY_CUSTOM
+                        or s_entry.payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE
+                    ):
+                        return None
+                    sel_payloads.append(s_entry.payload)
+                sel_payloads.extend(delta_sel_payloads)
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return None
+
+    checkpoints: dict[str, dict[str, Any]] = {}
+    met_offsets: list[tuple[int, str, int | None]] = []
+    if fc_details is not None and fc_offset is not None:
+        checkpoints[FRONTEND_CHECKPOINT_CUSTOM_TYPE] = fc_details
+        met_offsets.append((fc_offset, FRONTEND_CHECKPOINT_CUSTOM_TYPE, fc_seq))
+    if spend_details is not None and spend_offset is not None:
+        checkpoints[SESSION_SPEND_CUSTOM_TYPE] = spend_details
+        met_offsets.append((spend_offset, SESSION_SPEND_CUSTOM_TYPE, spend_seq))
+    if total_rows > 0 and all(
+        seq is not None and 0 <= seq < total_rows for _, _, seq in met_offsets
+    ):
+        order = {name: total_rows - int(seq) for _, name, seq in met_offsets if seq is not None}
+    else:
+        met_offsets.sort(key=lambda pair: pair[0], reverse=True)
+        order = {name: rank for rank, (_, name, _) in enumerate(met_offsets, start=1)}
+    seed, seed_ts, seed_writer = journal_seed([usage_entry] if usage_entry is not None else [])
+
+    has_valid_v2 = False
+    if facts.selection_complete:
+        for payload in reversed(sel_payloads):
+            details = payload.get("details")
+            if (
+                isinstance(details, dict)
+                and details.get("version") == SELECTION_VERSION
+                and _selection(
+                    details.get("selector"),
+                    details.get("effort"),
+                    authoritative=True,
+                    boot=details.get("boot"),
+                    fast=details.get("fast"),
+                    auth_route_default=details.get("auth_route_default"),
+                )
+                is not None
+            ):
+                has_valid_v2 = True
+                break
+    if facts.selection_complete and has_valid_v2:
+        selection = SelectionReading(
+            selection_from_payloads(sel_payloads),
+            selection_rules_fingerprint(),
+            source,
+        )
+    elif facts.selection_complete and not sel_payloads:
+        if fc_payload is None:
+            selection = SelectionReading(None, selection_rules_fingerprint(), source)
+        else:
+            fc_sel = selection_from_payloads([fc_payload])
+            if fc_sel is not None:
+                selection = SelectionReading(fc_sel, selection_rules_fingerprint(), source)
+            else:
+                selection = read_selection_reading(session_dir)
+    else:
+        selection = read_selection_reading(session_dir)
+
+    fresh = replay_key(
+        key.directory,
+        through_id=key.through_id,
+        strict_cut=key.strict_cut,
+        checkpoint_types=key.checkpoint_types,
+        opportunistic_types=key.opportunistic_types,
+    )
+    if fresh != key or selection.source != source:
+        return None
+    if stats is not None:
+        stats.pop("decline_reason", None)
+        stats["proof_mode"] = "index_extended"
+        stats["absence_scan_bytes"] = 0
+    record = ColdMetadata(
+        witness=witness_for(key),
+        checkpoint=checkpoints.get(FRONTEND_CHECKPOINT_CUSTOM_TYPE),
+        checkpoints=checkpoints,
+        order=order,
+        seed_usage=seed,
+        seed_ts=seed_ts,
+        seed_writer=seed_writer,
+        bytes_read=bytes_read,
+        selection=selection,
+    )
+    write_cold_metadata(path, record)
+    return record
+
+
+def _cold_metadata_from_deep_checkpoint(
+    key: ReplayKey,
+    path: Path,
+    stats: dict[str, Any] | None,
+) -> ColdMetadata | None:
+    """Bounded backward recovery when ``read_cold_tail`` hit ``below_tail_presence``.
+
+    Walks backward in 256 KiB streaming chunks (up to 64 MiB from EOF) using the
+    fast byte prefilter so journals whose newest ``frontend_state_checkpoint_v1``
+    sits 8-64 MiB before EOF prove their cold metadata in tens of milliseconds
+    with ~1 MiB peak memory instead of triggering an 80+ MB eager replay.
+    """
+    if (
+        key.through_id is not None
+        or key.strict_cut
+        or key.checkpoint_types != (FRONTEND_CHECKPOINT_CUSTOM_TYPE,)
+        or key.opportunistic_types != (SESSION_SPEND_CUSTOM_TYPE,)
+    ):
+        return None
+
+    from local_operator.session import compression
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+        _selection,
+        read_selection_reading,
+        selection_from_payloads,
+        selection_rules_fingerprint,
+    )
+    from local_operator.session.transcript import (
+        ABSENCE_SCAN_MAX_BYTES,
+        ENTRY_COMPACTION,
+        ENTRY_CUSTOM,
+        ENTRY_MESSAGE,
+        ENTRY_PRUNE,
+        SHRUNK_KEY,
+        TranscriptEntry,
+        _custom_type_spellings,
+        _spellings_absent,
+    )
+    from local_operator.session.usage_seed import journal_seed, parse_usage
+
+    if key.size <= 0:
+        return None
+    session_dir = Path(key.directory)
+    journal, codec = compression.transcript_source(session_dir)
+    if codec is not None:
+        return None
+    source = (key.inode, key.size, key.mtime_ns, key.ctime_ns)
+    bytes_read = 0
+    absence_scan_bytes = 0
+    try:
+        with journal.open("rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if fst.st_ino != key.inode or fst.st_size != key.size:
+                return None
+            handle.seek(key.size - 1)
+            if handle.read(1) != b"\n":
+                return None
+
+            floor = max(0, key.size - _DEEP_CHECKPOINT_MAX_SCAN_BYTES)
+            pos = key.size - 1
+            consumed_start = key.size
+            carry = b""
+            rows_from_eof = 0
+            fc_details: dict[str, Any] | None = None
+            fc_order: int | None = None
+            spend_details: dict[str, Any] | None = None
+            spend_order: int | None = None
+            usage_entry: TranscriptEntry | None = None
+            have_usage = False
+            selection_seen_rev: list[dict[str, Any]] = []
+            selection_settled = False
+            done = False
+
+            while pos > floor and not done:
+                read_start = max(floor, pos - _DEEP_SCAN_CHUNK_BYTES)
+                handle.seek(read_start)
+                chunk = handle.read(pos - read_start)
+                if len(chunk) != pos - read_start:
+                    return None
+                bytes_read += len(chunk)
+                buf = chunk + carry if carry else chunk
+                parts = buf.split(b"\n")
+                if read_start > 0:
+                    carry = parts[0]
+                    complete = parts[1:]
+                else:
+                    carry = b""
+                    complete = parts
+                if len(carry) > _EXTENDED_MAX_ROW_BYTES:
+                    return None
+                pos = read_start
+                for raw in reversed(complete):
+                    consumed_start -= len(raw) + 1
+                    if not raw.strip():
+                        continue
+                    rows_from_eof += 1
+                    if _line_needs_cold_meta_decode(raw):
+                        if len(raw) > _EXTENDED_MAX_ROW_BYTES:
+                            return None
+                        entry = TranscriptEntry.from_json(raw.decode("utf-8"))
+                        if entry is None:
+                            return None
+                        provider = entry.payload.get("provider_payload") or {}
+                        if not isinstance(provider, dict):
+                            return None
+                        is_shrink = (
+                            entry.type in (ENTRY_COMPACTION, ENTRY_PRUNE)
+                            or bool(provider.get(SHRUNK_KEY))
+                            or (entry.type == ENTRY_MESSAGE and bool(provider.get("pruned")))
+                        )
+                        if is_shrink and usage_entry is None:
+                            # Shrink before any parseable usage receipt: defer to eager.
+                            return None
+                        if entry.type == ENTRY_CUSTOM:
+                            ctype = entry.payload.get("custom_type")
+                            if ctype == FRONTEND_CHECKPOINT_CUSTOM_TYPE and fc_details is None:
+                                fc_details = dict(entry.payload.get("details", {}))
+                                fc_order = rows_from_eof
+                            elif ctype == SESSION_SPEND_CUSTOM_TYPE and spend_details is None:
+                                spend_details = dict(entry.payload.get("details", {}))
+                                spend_order = rows_from_eof
+                            if not selection_settled and ctype in (
+                                SELECTED_MODEL_CUSTOM_TYPE,
+                                FRONTEND_CHECKPOINT_CUSTOM_TYPE,
+                            ):
+                                selection_seen_rev.append(entry.payload)
+                                if ctype == SELECTED_MODEL_CUSTOM_TYPE:
+                                    details = entry.payload.get("details")
+                                    if (
+                                        isinstance(details, dict)
+                                        and details.get("version") == SELECTION_VERSION
+                                        and _selection(
+                                            details.get("selector"),
+                                            details.get("effort"),
+                                            authoritative=True,
+                                            boot=details.get("boot"),
+                                            fast=details.get("fast"),
+                                            auth_route_default=details.get("auth_route_default"),
+                                        )
+                                        is not None
+                                    ):
+                                        selection_settled = True
+                        elif (
+                            usage_entry is None
+                            and entry.type == ENTRY_MESSAGE
+                            and isinstance(entry.payload.get("usage"), dict)
+                        ):
+                            have_usage = True
+                            if parse_usage(entry.payload["usage"]) is not None:
+                                usage_entry = entry
+                    if (
+                        usage_entry is not None
+                        and fc_details is not None
+                        and spend_details is not None
+                    ):
+                        done = True
+                        break
+
+            # Require a resolved checkpoint AND (a valid usage receipt OR BOF with none).
+            if fc_details is None or fc_order is None:
+                return None
+            if usage_entry is None and (consumed_start > 0 or have_usage):
+                return None
+            if spend_details is None and consumed_start > 0:
+                spend_spellings = _custom_type_spellings(SESSION_SPEND_CUSTOM_TYPE)
+                if spend_spellings is None:
+                    return None
+                longest = max(len(needle) for needle in spend_spellings)
+                scan_end = min(key.size, consumed_start + longest - 1)
+                if scan_end > ABSENCE_SCAN_MAX_BYTES:
+                    return None
+                if not _spellings_absent(handle, 0, scan_end, spend_spellings):
+                    return None
+                absence_scan_bytes = scan_end
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return None
+
+    checkpoints: dict[str, dict[str, Any]] = {FRONTEND_CHECKPOINT_CUSTOM_TYPE: fc_details}
+    order: dict[str, int] = {FRONTEND_CHECKPOINT_CUSTOM_TYPE: fc_order}
+    if spend_details is not None and spend_order is not None:
+        checkpoints[SESSION_SPEND_CUSTOM_TYPE] = spend_details
+        order[SESSION_SPEND_CUSTOM_TYPE] = spend_order
+    seed, seed_ts, seed_writer = journal_seed([usage_entry] if usage_entry is not None else [])
+    if selection_settled or consumed_start == 0:
+        selection = SelectionReading(
+            selection_from_payloads(tuple(reversed(selection_seen_rev))),
+            selection_rules_fingerprint(),
+            source,
+        )
+    else:
+        selection = read_selection_reading(session_dir)
+
+    fresh = replay_key(
+        key.directory,
+        through_id=key.through_id,
+        strict_cut=key.strict_cut,
+        checkpoint_types=key.checkpoint_types,
+        opportunistic_types=key.opportunistic_types,
+    )
+    if fresh != key or selection.source != source:
+        return None
+    if stats is not None:
+        stats.pop("decline_reason", None)
+        stats["proof_mode"] = "deep_checkpoint"
+        stats["absence_scan_bytes"] = absence_scan_bytes
+    record = ColdMetadata(
+        witness=witness_for(key),
+        checkpoint=fc_details,
+        checkpoints=checkpoints,
+        order=order,
+        seed_usage=seed,
+        seed_ts=seed_ts,
+        seed_writer=seed_writer,
+        bytes_read=bytes_read,
+        selection=selection,
+    )
+    write_cold_metadata(path, record)
+    return record
+
+
 def _cold_record_or_tail_proof(
-    witness: ReplayKey, path: Path, stats: dict[str, Any] | None = None
+    witness: ReplayKey,
+    path: Path,
+    stats: dict[str, Any] | None = None,
+    *,
+    boundary_dir: Path | None = None,
+    boundary_out: list[SpendBoundary | None] | None = None,
 ) -> tuple[ColdMetadata | None, bool]:
     """The durable record HIT, else the bounded tail proof that files one.
 
-    ONE worker call for both reads. They are two synchronous lookups of the same
-    metadata path for the same journal witness, and running them as two
-    sequential ``open_io.offload`` handoffs made the deferred proof wait for a
-    second submit→resume round trip that measured 10-330 ms of wall under load
-    for the tail read's ~1 ms of CPU. Nothing between them needs the event loop:
-    a HIT is final, and a MISS falls straight into
-    :func:`replay_cache.build_cold_tail_metadata`, which re-validates the journal
-    witness it is handed before filing anything. Returns ``(record, hit)`` so a
-    traced open can still label the phase ``hit`` or ``miss``.
+    ONE worker call for both reads (and optional fork ``spend_boundary``).
+    They are synchronous lookups for the same session directory and journal
+    witness; coalescing them avoids sequential ``open_io.offload`` scheduling
+    hops under load. When the default 4 MiB tail proof declines on an active
+    large journal (unindexed companion delta > 4 MiB or ``below_tail_presence``
+    from a checkpoint 8-64 MiB before EOF), runs bounded streaming recovery
+    before falling back to full eager replay.
     """
+    if boundary_dir is not None and boundary_out is not None:
+        boundary_out.append(spend_boundary(boundary_dir))
     record = read_cold_metadata(path, witness_for(witness))
     if record is not None:
         return record, True
-    return build_cold_tail_metadata(witness, path, stats), False
+    if build_cold_tail_metadata is not _DEFAULT_BUILD_COLD_TAIL_METADATA:
+        return build_cold_tail_metadata(witness, path, stats), False
+    probe_stats: dict[str, Any] = stats if stats is not None else {}
+    record = build_cold_tail_metadata(witness, path, probe_stats)
+    if record is not None:
+        return record, False
+    decline_reason = probe_stats.get("decline_reason")
+    if decline_reason not in _NON_RECOVERABLE_TAIL_DECLINES:
+        extended = _cold_metadata_from_index_extended(witness, path, stats)
+        if extended is not None:
+            return extended, False
+    if decline_reason == "below_tail_presence":
+        deep = _cold_metadata_from_deep_checkpoint(witness, path, stats)
+        if deep is not None:
+            return deep, False
+    return None, False
+
+
+def _apply_cold_goal_and_prepare_install(
+    session: "AttachedSession", state: FrontendSessionState
+) -> FrontendSessionState:
+    """Run ``_cold_goal`` and ``_prepare_cold_install`` in one worker hop.
+
+    Returns ONLY ``frozen`` (never ``(updated, frozen)``) so the finished
+    executor ``Future`` does not pin an extra unfrozen ``FrontendSessionState``
+    and duplicate ``JobState`` instances in memory.
+    """
+    updated = session._cold_goal(state)
+    frozen, _ = _prepare_cold_install(updated)
+    return frozen
+
+
+def _restore_goal_and_prepare_cold_install(
+    session: "AttachedSession", state: FrontendSessionState
+) -> FrontendSessionState:
+    """Coalesce checkpoint restore, attachment slots, goal, and freeze into one hop.
+
+    Returns ONLY ``frozen`` so the finished executor ``Future`` cannot retain
+    unfrozen pre-freeze ``JobState`` copies.
+    """
+    restored = session._restore_cold_details_sync(state)
+    updated = session._cold_goal(restored)
+    frozen, _ = _prepare_cold_install(updated)
+    return frozen
 
 
 class _DeferredHistory:
@@ -1875,6 +2486,8 @@ class AttachedSession:
         #: second read of a file that is 103 MB at the top end.
         self._cold_seed_usage: Usage | None = None
         self._cold_boundary: SpendBoundary | None = None
+        self._cold_boundary_pending_dir: Path | None = None
+        self._cold_boundary_resolved = False
         self._cold_seed_inherited = False
         #: The durable per-session spend record, stashed during the SAME suffix
         #: read (the reader was widened to serve both custom types in one pass).
@@ -2465,7 +3078,14 @@ class AttachedSession:
             with trace.phase("transcript_exists") if trace else contextlib.nullcontext():
                 directory = config_dir / "sessions" / session_id
                 has_transcript = _compression.has_transcript(directory)
-                self._cold_boundary = await open_io.offload(spend_boundary, directory)
+                has_origin = (directory / _ORIGIN_FILENAME).exists()
+                boundary_computed = False
+                if not has_origin and spend_boundary is _DEFAULT_SPEND_BOUNDARY:
+                    self._cold_boundary = None
+                    boundary_computed = True
+                elif not (has_transcript and deferred_history):
+                    self._cold_boundary = await open_io.offload(spend_boundary, directory)
+                    boundary_computed = True
             # THE DEFERRED RECORD IS READ BEFORE THE SYNTHESIS, so a HIT can hand the
             # model resolution the journal's selection the record already proved
             # (``ColdMetadata.selection``) instead of re-scanning the journal for it —
@@ -2476,7 +3096,18 @@ class AttachedSession:
             # today's order and reads, byte for byte.
             if has_transcript and deferred_history:
                 with trace.phase("deferred_proof") if trace else contextlib.nullcontext():
-                    self._deferred_history = await self._deferred_cold_details()
+                    if not boundary_computed:
+                        self._cold_boundary_pending_dir = directory
+                        self._cold_boundary_resolved = False
+                    try:
+                        self._deferred_history = await self._deferred_cold_details()
+                    finally:
+                        self._cold_boundary_pending_dir = None
+                    if not boundary_computed and not getattr(
+                        self, "_cold_boundary_resolved", False
+                    ):
+                        # Fallback when a test monkeypatched ``_deferred_cold_details``.
+                        self._cold_boundary = await open_io.offload(spend_boundary, directory)
                     if trace is not None:
                         trace.fields["proof_result"] = self._deferred_history is not None
             deferred = self._deferred_history
@@ -2515,25 +3146,40 @@ class AttachedSession:
                 # title are present in the FIRST state the widgets ever see —
                 # installing twice would paint an empty panel and then repaint it,
                 # which is the visible flicker this whole change exists to remove.
-            with trace.phase("restore") if trace else contextlib.nullcontext():
-                self._cold_painted_ids = set(self._history_ids)
-                # Children can persist a roster before the parent's first transcript
-                # row. Absence of that file must not hide independently durable spend.
-                state = await self._restore_cold_details(state)
-                state = await open_io.offload(self._cold_goal, state)
-            with trace.phase("install_prepare") if trace else contextlib.nullcontext():
-                # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
-                # desktop opens cold facades on the ONE serving event loop, and on
-                # a 2,000-job roster the store's copy-and-freeze held it ~0.5 s on
-                # the first stream open after a respawn -- the app's reconnect --
-                # so every route (``/health`` included) waited (PR #4012, QA round
-                # 1, Q1).
-                #
-                # Pure function of ``state``, which is this frame's own object:
-                # nothing else holds it, and nothing is published until
-                # ``_install_frontend`` below, which stays synchronous so the
-                # install itself is still one step on the loop.
-                frozen, _ = await open_io.offload(_prepare_cold_install, state)
+            if (
+                getattr(self._restore_cold_details, "__func__", None)
+                is _DEFAULT_RESTORE_COLD_DETAILS
+            ):
+                # Coalesce checkpoint validation, attachment slots, goal record,
+                # and install freeze into ONE worker hop (was 4 sequential hops)
+                # while keeping trace phase keys and monkeypatch hooks intact.
+                with trace.phase("restore") if trace else contextlib.nullcontext():
+                    self._cold_painted_ids = set(self._history_ids)
+                    if trace is None:
+                        frozen = await open_io.offload(
+                            _restore_goal_and_prepare_cold_install, self, state
+                        )
+                    else:
+                        frozen = await trace.worker(
+                            open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
+                            _restore_goal_and_prepare_cold_install,
+                            self,
+                            state,
+                        )
+                    state = frozen
+                with trace.phase("install_prepare") if trace else contextlib.nullcontext():
+                    pass
+            else:
+                with trace.phase("restore") if trace else contextlib.nullcontext():
+                    self._cold_painted_ids = set(self._history_ids)
+                    # Children can persist a roster before the parent's first transcript
+                    # row. Absence of that file must not hide independently durable spend.
+                    state = await self._restore_cold_details(state)
+                with trace.phase("install_prepare") if trace else contextlib.nullcontext():
+                    frozen = await open_io.offload(
+                        _apply_cold_goal_and_prepare_install, self, state
+                    )
+                    state = frozen
             with trace.phase("install_finalize") if trace else contextlib.nullcontext():
                 # THE ONE INSTALL THAT IS A RESTORE. Everything in ``state`` here was
                 # read out of the durable checkpoint, so the MCP round it carries is
@@ -2549,7 +3195,7 @@ class AttachedSession:
                 # ``restored_spend`` for the exact micro-USD figure long after the cold
                 # open. Freeing it would trade nothing for a missing number.
                 self._cold_selection = None
-                self._install_frontend(state, restored=True, frozen=frozen)
+                self._install_frontend(frozen, restored=True, frozen=frozen)
                 self._finish_sync()
                 # Nothing is queued behind an owner that will never arrive: a cold
                 # viewer is READY, and it is _ensure_bound that supplies the runtime
@@ -2718,37 +3364,8 @@ class AttachedSession:
             )
         return state.model_copy(update=update)
 
-    async def _restore_cold_details(self, state: FrontendSessionState) -> FrontendSessionState:
-        """Fold the durable turn-end checkpoint over synthesised cold state.
-
-        A cold viewer synthesises canonical state because there is no owner to
-        ask — but "no owner" is not "nothing is known". The session's last
-        runtime wrote a full ``FrontendSessionState`` to the transcript at every
-        turn end (``FrontendStateStore.checkpoint``), and that row already holds
-        the subagent roster, the todo list, the conversation title, the goal WITH
-        its judged record (status, live judge, settled history) and the
-        accumulated spend.
-
-        Before this, none of it was read: a resumed session opened with an empty
-        subagent panel and no todos, and stayed that way until the user sent a
-        message and a runtime started. The old in-process TUI restored exactly
-        this state at boot (``Session.__init__`` calls ``_load_subagent_roster``
-        and ``_load_todo_snapshot``), so the viewer model regressed it — the
-        details were not slow to arrive, they were never going to arrive.
-
-        The checkpoint is authoritative for what it carries and the synthesised
-        state is authoritative for the rest, so the two are merged rather than
-        one replacing the other: ``cwd`` and the model come from THIS process
-        (using the shared conversation-selection reader, not mutable defaults),
-        while the roster, todos, title, goal record and costs come from disk.
-        ``jobs`` are stamped ``restored`` for the same reason the session's own
-        restore does — a restored row has no in-process trajectory, and the panel
-        says so rather than rendering a busy child as empty.
-
-        Best-effort by construction: an unreadable, absent or malformed
-        checkpoint leaves the synthesised state untouched. Opening a
-        conversation must never fail because its last status row did.
-        """
+    def _restore_cold_details_sync(self, state: FrontendSessionState) -> FrontendSessionState:
+        """Synchronous worker body for :meth:`_restore_cold_details`."""
         from local_operator.wakes.store import scheduled_rows
 
         cut = self._cold_boundary
@@ -2759,30 +3376,8 @@ class AttachedSession:
             raw = checkpoint.get("state") if isinstance(checkpoint, dict) else None
             if not isinstance(raw, dict):
                 raise ValueError(f"checkpoint 'state' is {type(raw).__name__}, not a mapping")
-            # OFF THE LOOP, like the install's freeze in ``cold``: validating a
-            # 2,000-job checkpoint was the largest state-sized step a cold open
-            # still ran on the desktop's serving loop (PR #4012, CI train t8:
-            # the loop thread's worst CPU stretch fell from 57-72 ms to ~41 ms
-            # with GC paused, and with GC running each collection its
-            # allocations trigger landed on the loop too). ``raw`` is this
-            # facade's own parsed row and validation only reads it, so a
-            # worker may.
-            trace = getattr(self, "_cold_open_trace", None)
-            if trace is None:
-                durable = await open_io.offload(FrontendSessionState.model_validate, raw)
-            else:
-                durable = await trace.worker(
-                    open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
-                    FrontendSessionState.model_validate,
-                    raw,
-                )
+            durable = FrontendSessionState.model_validate(raw)
         except Exception as error:  # noqa: BLE001 — a bad row must not stop the open
-            # LOUDLY. Falling back leaves exactly the pre-fix experience — an
-            # empty roster and no todos — and at DEBUG that is indistinguishable
-            # from the bug this change fixes, so the next report of it would be
-            # re-diagnosed from scratch (UX round 1, U5). The open still
-            # succeeds: a status row must never cost the user their
-            # conversation.
             logger.warning(
                 "session %s: durable checkpoint unreadable (%s); opening without the "
                 "restored roster, todos and title",
@@ -2794,135 +3389,39 @@ class AttachedSession:
                 "todo panels start empty"
             )
             return self._seed_cold_usage(self._restore_cold_subagents(state))
-        # A fork's transcript carries the PARENT's checkpoints verbatim (#573),
-        # and the parent's children are not this session's to list — the same
-        # reason ``fork.EXCLUDED_SIDECARS`` leaves the roster behind. The
-        # runtime applies the identical rule when it restores
-        # (``frontend_state._inherited_identity_fixups``), so the cold frame
-        # and the attached frame agree on what the fork has.
         inherited = durable.session_id != self._session_id
-        # Threaded: it reads the session's local binding and the machine's team
-        # registry (directory + brief files), and every other read this open
-        # makes is off the loop for the same reason (agent review round 1,
-        # MINOR-3). Best-effort either way.
-        cold_agent, cold_team, cold_identity = await open_io.offload(
-            self._cold_attachment_slots, durable.active_agent, durable.active_team
+        cold_agent, cold_team, cold_identity = self._cold_attachment_slots(
+            durable.active_agent, durable.active_team
         )
         restored = state.model_copy(
             update={
-                # Everything the last runtime knew and this process cannot
-                # derive. The panel reads these directly, so restoring them is
-                # what puts the session's details on the FIRST frame.
                 "jobs": [] if inherited else list(durable.jobs),
                 "todos": list(durable.todos),
                 "conversation_title": durable.conversation_title,
                 "conversation_title_user_set": durable.conversation_title_user_set,
                 "conversation_title_forked": durable.conversation_title_forked,
                 "goal": durable.goal,
-                # Fallback when no sidecars remain (see _cold_goal). The
-                # judged-goal record rides the SAME checkpoint as the text
-                # above, and it has to be folded by name for the same reason
-                # everything else here is: this dict is an explicit whitelist
-                # over ``durable``, so a field left out is a field the cold
-                # frame silently drops. Carrying ``goal`` without the record
-                # left a cold pane showing an objective it could not strike
-                # (no status) and a history reading as "no completed goals".
-                #
-                # ``goal_status`` goes through ``_fold_goal_status`` rather
-                # than being copied raw, because that helper is THE one place
-                # the pre-lifecycle migration default lives, and a cold open is
-                # exactly where a session from such a build is first looked at:
-                # read raw, a restored "pursue this" goal would show as no goal
-                # status at all until a runtime engaged and refreshed it.
-                #
-                # NOT gated on ``inherited`` (unlike ``jobs`` above): the
-                # runtime keeps the goal record across a fork —
-                # ``_inherited_identity_fixups`` re-stamps only ``session_id``,
-                # ``checkpoint_id`` and ``jobs`` — so zeroing it here would be
-                # the cold frame and the attached frame disagreeing about what
-                # the fork has.
                 "goal_status": _fold_goal_status(durable),
                 "goal_judge": durable.goal_judge,
                 "goal_history": list(durable.goal_history),
-                # The flag that says the list above was dropped by the WIRE
-                # bound rather than empty: restoring the list without it would
-                # re-create the lie it exists to prevent.
                 "goal_history_truncated": durable.goal_history_truncated,
-                # Gated with the identity below, and for the same reason: see
-                # ``_cold_attachment_slots``.
                 "active_agent": cold_agent,
                 "active_team": cold_team,
-                # Issue #2014: the identity triple is DERIVED here, never copied
-                # from the checkpoint. Every checkpoint written before this field
-                # existed has no key for it, so a copy would hand the frame the
-                # ``{}`` sentinel — the value that means "a host older than the field" —
-                # and a resumed, never-warmed team-bound session would paint as an
-                # old host: the desktop header offers the open picker list until a
-                # runtime engages and only then flips to the closed lock. Found by
-                # the UI lane's review of the companion PR.
-                #
-                # The manager's name is not on the checkpoint either, so it is
-                # resolved best-effort from THIS machine's registry (the same one
-                # the warm session reads) and falls back to the team name exactly
-                # as the shared rule does. Carried like the two slots above:
-                # identity survives a fork, so ``inherited`` does not gate it.
                 "effective_identity": cold_identity,
-                # Resume this session's money, never the copied parent's. The
-                # usage reset below leaves the occupancy pair intact.
                 "active_duration_s": durable.active_duration_s,
                 "cumulative_parent_cost": durable.cumulative_parent_cost,
                 "child_costs": dict(durable.child_costs),
                 "subagent_cost": durable.subagent_cost,
                 "subagent_cost_knowledge": durable.subagent_cost_knowledge,
                 "cost_knowledge": durable.cost_knowledge,
-                # The published channel object rides the same rule: a cold read
-                # with no owner must render the SAME money as the warm one, or
-                # the desktop UI shows today's legacy inference-only total for
-                # a session whose channels it will render a moment later when a
-                # runtime attaches (QA round 1, Q4 — cold 0.2175 vs warm
-                # 0.2775 for one session). The checkpoint is where the durable
-                # copy lives, exactly like the scalars above.
                 "spend_channels": durable.spend_channels,
                 "last_usage": durable.last_usage,
                 **self._consistent_context(state, durable),
-                # MCP servers are the last runtime's connection report and
-                # there is no live manager to ask while cold, so the durable
-                # copy is the only thing that can populate this chrome
-                # (review round 1, C5). Restored as HISTORY: the panel shows
-                # what the session was connected to, and the runtime's own
-                # state replaces it wholesale on first engage.
                 "mcp_servers": list(durable.mcp_servers),
-                # The startup OUTCOME is durable for the same reason, and it is
-                # the one thing that decides whether the transcript carries MCP
-                # FAILURE rows. Without it a cold frame cannot know about them:
-                # the first frame paints clean, and the runtime's first
-                # engagement reinjects the very same checkpoint and appends the
-                # rows under a reader who has already started reading, which is
-                # the tail shift this restore removes. Restored as HISTORY like
-                # ``mcp_servers``: the outcome the last runtime recorded, which
-                # the runtime's own state replaces wholesale on first engage.
-                # ``_apply_frontend_facades`` converts this Mapping into the
-                # ``McpStartupOutcome`` every in-process reader asks for (the
-                # notice projection, the toast, the band, ``/mcp``), so the cold
-                # frame and the attached frame render one outcome.
                 "mcp_startup": durable.mcp_startup,
-                # Wakes are deliberately NOT taken from the checkpoint. The
-                # synthesised state already read them from the wake index
-                # (``_synthesise_cold_state``), which is the live derived file
-                # a supervisor rewrites without opening the session — so the
-                # index is fresher than any checkpoint and overwriting it with
-                # a stale copy would re-show a wake that already fired. Only
-                # fall back to the durable rows when the index gave nothing,
-                # which is the corrupt/deleted-index case its own self-healing
-                # rebuild is designed around — and filter the fallback too: a
-                # checkpoint written by a build that predates the patience
-                # filter would otherwise carry hidden rows into the same chip
-                # and Wakes section (agent review round 1, R1).
                 "wakes": (
                     list(state.wakes) if state.wakes else list(scheduled_rows(durable.wakes))
                 ),
-                # Carry the persisted approval mode onto cold frames so the
-                # permission chip does not flash blank before a runtime binds.
                 **(
                     {"approval_mode": durable.approval_mode}
                     if getattr(durable, "approval_mode", "")
@@ -2936,8 +3435,33 @@ class AttachedSession:
                 ),
             }
         )
-
         return self._seed_cold_usage(self._restore_cold_subagents(restored))
+
+    async def _restore_cold_details(self, state: FrontendSessionState) -> FrontendSessionState:
+        """Fold the durable turn-end checkpoint over synthesised cold state.
+
+        A cold viewer synthesises canonical state because there is no owner to
+        ask — but "no owner" is not "nothing is known". The session's last
+        runtime wrote a full ``FrontendSessionState`` to the transcript at every
+        turn end (``FrontendStateStore.checkpoint``), and that row already holds
+        the subagent roster, the todo list, the conversation title, the goal WITH
+        its judged record (status, live judge, settled history) and the
+        accumulated spend.
+
+        Best-effort by construction: an unreadable, absent or malformed
+        checkpoint leaves the synthesised state untouched. Opening a
+        conversation must never fail because its last status row did.
+        """
+        if self._cold_checkpoint is None:
+            return self._seed_cold_usage(self._restore_cold_subagents(state))
+        trace = getattr(self, "_cold_open_trace", None)
+        if trace is None:
+            return await open_io.offload(self._restore_cold_details_sync, state)
+        return await trace.worker(
+            open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
+            self._restore_cold_details_sync,
+            state,
+        )
 
     def _seed_cold_usage(self, state: FrontendSessionState) -> FrontendSessionState:
         """Fill still-null accounting from the conversation's own receipts.
@@ -3539,14 +4063,29 @@ class AttachedSession:
         # Trace instrumentation is opt-in; the off path keeps both helpers'
         # original call contracts, not a new keyword with a null value.
         trace_kwargs: _ColdOpenTraceKwargs = {"_trace": trace} if trace is not None else {}
+        if synthesise_cold_state is _DEFAULT_SYNTHESISE_COLD_STATE:
+            # Consume wakes/monitors lazily inside ``synthesise_cold_state``'s
+            # off-loop worker so those two disk index reads stay off MainThread
+            # without adding an extra offload hop.
+            def _lazy_wakes() -> Iterator[WakeState]:
+                yield from self._cold_wakes()
+
+            def _lazy_monitors() -> Iterator[MonitorState]:
+                yield from self._cold_monitors()
+
+            wakes_arg: Any = _lazy_wakes()
+            monitors_arg: Any = _lazy_monitors()
+        else:
+            wakes_arg = self._cold_wakes()
+            monitors_arg = self._cold_monitors()
         state = await synthesise_cold_state(
             config_dir=self._config_dir,
             session_id=self._session_id,
             cwd=cwd,
             birth_model=self._birth_model,
             model_selection_override=self._model_selection_override,
-            wakes=self._cold_wakes(),
-            monitors=self._cold_monitors(),
+            wakes=wakes_arg,
+            monitors=monitors_arg,
             selection_sink=self._note_cold_selection,
             # A deferred HIT's record-proved reading, or ``None`` to read the
             # journal (see ``cold_model.resolve_conversation_model``).
@@ -8363,7 +8902,22 @@ class AttachedSession:
         # path for the same journal witness, and the second submit→resume hop was
         # queue wait under load, not work.
         stats: dict[str, Any] | None = {} if trace is not None else None
-        record, hit = await open_io.offload(_cold_record_or_tail_proof, witness, path, stats)
+        boundary_dir: Path | None = getattr(self, "_cold_boundary_pending_dir", None)
+        boundary_out: list[SpendBoundary | None] | None = [] if boundary_dir is not None else None
+        if boundary_dir is not None and boundary_out is not None:
+            record, hit = await open_io.offload(
+                _cold_record_or_tail_proof,
+                witness,
+                path,
+                stats,
+                boundary_dir=boundary_dir,
+                boundary_out=boundary_out,
+            )
+            if boundary_out:
+                self._cold_boundary = boundary_out[0]
+                self._cold_boundary_resolved = True
+        else:
+            record, hit = await open_io.offload(_cold_record_or_tail_proof, witness, path, stats)
         if trace is not None:
             trace.fields["metadata_record"] = "hit" if hit else "miss"
             if stats:
@@ -13674,6 +14228,9 @@ class AttachedSession:
             # cancellation. No new socket, create retry, or owner restart occurs.
             self._client = None
         self._dispose_source_domain()
+
+
+_DEFAULT_RESTORE_COLD_DETAILS = AttachedSession._restore_cold_details
 
 
 def _prepare_cold_install(

@@ -29,6 +29,7 @@ from local_operator.web_defaults import (
     DEFAULT_WEB_FETCH_CONFIG,
     DEFAULT_WEB_SEARCH_CONFIG,
 )
+from local_operator.yaml_io import SAFE_LOADER, yaml_safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,7 @@ _PARSED: dict[str, tuple[tuple[int, ...], Any]] = {}
 #: the pure-Python one. Both construct from the same SAFE tag set and raise the
 #: same ``yaml.YAMLError`` subclasses, so the caller's error path is unchanged;
 #: equal output was checked on the operator's real config.yml.
-_SAFE_LOADER: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_SAFE_LOADER: Any = SAFE_LOADER
 
 
 def _stat_key(st: os.stat_result) -> tuple[int, ...]:
@@ -211,7 +212,7 @@ def _parse_config_stream(path: Path, stream: Any) -> Any:
         hit = _PARSED.get(name)
         if hit is not None and hit[0] == key:
             return deepcopy(hit[1])
-    loaded = yaml.load(stream, Loader=_SAFE_LOADER)  # noqa: S506 — a SAFE loader
+    loaded = yaml_safe_load(stream)
     if key is not None:
         try:
             unchanged = _stat_key(os.fstat(stream.fileno())) == key

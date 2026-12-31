@@ -80,6 +80,8 @@ from typing import Any, Callable, Literal
 
 import yaml
 
+from local_operator.yaml_io import yaml_safe_load
+
 logger = logging.getLogger("local_operator.config_watch")
 
 #: ``(st_ino, st_size, st_mtime_ns)`` — what a tick compares. See the module
@@ -483,7 +485,7 @@ class ConfigWatcher:
             logger.debug("config.yml is empty; keeping the last good settings")
             return None
         try:
-            loaded = yaml.safe_load(raw)
+            loaded = yaml_safe_load(raw)
         except yaml.YAMLError as error:
             logger.debug("config.yml did not parse; keeping the last good settings: %s", error)
             return None

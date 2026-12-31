@@ -721,10 +721,9 @@ _manifest_cache: OrderedDict[str, tuple[int, int, int, int, tuple[str, AgentIden
 
 def _safe_load_yaml(text: str) -> Any:
     """Parse YAML using libyaml's ``CSafeLoader`` when available, else ``SafeLoader``."""
-    import yaml
+    from local_operator.yaml_io import yaml_safe_load
 
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-    return yaml.load(text, Loader=loader)
+    return yaml_safe_load(text)
 
 
 def _agents_fingerprint(agents_dir: Path) -> tuple[Any, ...]:

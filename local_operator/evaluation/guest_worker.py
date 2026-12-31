@@ -138,6 +138,7 @@ from local_operator.tools.shell_env import (
     is_credential_shaped,
     provider_credential_names,
 )
+from local_operator.yaml_io import yaml_safe_load
 
 #: Native local-operator tools granted to the target-resident desktop worker.
 #: Deliberately excludes host-only, delegation/background-polling,
@@ -743,7 +744,7 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
         config_yml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     else:
         try:
-            existing = yaml.safe_load(config_yml.read_text(encoding="utf-8"))
+            existing = yaml_safe_load(config_yml.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001 — preserve unreadable custom file untouched
             existing = None
         if isinstance(existing, dict):

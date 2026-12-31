@@ -330,9 +330,9 @@ def _read_local_config_policy(config_dir: Path) -> StandingPolicyV1:
     except OSError:
         return StandingPolicyV1()
     try:
-        import yaml
+        from local_operator.yaml_io import yaml_safe_load
 
-        doc = yaml.safe_load(raw_text)
+        doc = yaml_safe_load(raw_text)
     except Exception:  # noqa: BLE001 -- malformed config fails closed to unknown
         return StandingPolicyV1()
     if not isinstance(doc, Mapping):

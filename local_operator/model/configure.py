@@ -2337,6 +2337,18 @@ def _info_from_discovery(
         note_unavailable(f"{provider} discovery")
         return fallback
 
+    consulted = _leg1_listing_checked.get()
+    if (
+        consulted is not None
+        and not is_oauth
+        and not account_id
+        and status in ("ok", "cached", "stale")
+    ):
+        # Leg 1 already inspected this provider's unscoped listing; leg 3
+        # (_from_aggregator_catalogue) reads the identical public document and
+        # only exists for when leg 1 could not consult it.
+        consulted.add(provider)
+
     if provider == "openai" and is_oauth and status == "static":
         # Offline/missing-account discovery must not reintroduce API limits via
         # available_models' normal static fallback.
@@ -2912,6 +2924,14 @@ _listing_credential: ContextVar[tuple[str, bool, str | None] | None] = ContextVa
     "listing_credential", default=None
 )
 
+# Providers whose unscoped listing leg 1 (_info_from_discovery) already
+# consulted during the active _resolve_model_info_body call, so leg 3
+# (_from_aggregator_catalogue) does not redundantly re-read the same public
+# listing for unpriced router stubs (e.g. radient/auto, openrouter/auto).
+_leg1_listing_checked: ContextVar[set[str] | None] = ContextVar(
+    "leg1_listing_checked", default=None
+)
+
 
 #: How long a resolution built from a FAILED leg may be reused, in seconds.
 #:
@@ -3010,77 +3030,84 @@ def _resolve_model_info_body(provider: str, model_id: str, _base: Path | None) -
                 "max_context_window": None,
             }
         )
-    if oauth or canonical == "deepseek" or _listing_can_correct(info):
-        # EVERY provider, not just the aggregators. The gate used to be
-        # `canonical in LISTING_PROVIDERS`, which left a hole that the model picker
-        # turned into a routine path: the picker offers whatever a provider's live
-        # listing returns, so a user can now select `anthropic/claude-opus-5` — a
-        # real model, absent from the shipped registry — and the session would run
-        # with `context_window = -1`. Compaction thresholds derive from the window,
-        # so that is not a cosmetic gap: compaction silently never fires and the
-        # turn eventually 400s on the provider's real limit.
-        #
-        # Reached when the registry is missing the window or BOTH prices, and ALSO
-        # when its limits are a dated transcription of this very listing — see
-        # `_listing_can_correct`. A row that is complete and first-hand still costs
-        # nothing: no HTTP call, no cache read, no listing scan. DeepSeek is an
-        # exception: /models owns inventory/capabilities even when our documented
-        # fallback is complete. Its cached listing must get first refusal.
-        #
-        # The two cases get different budgets. Missing data is BLOCKING — the
-        # session has no context window until the listing answers — so it keeps the
-        # full ceiling. A complete row being re-asked for a correction is not: it
-        # already has a usable answer, and this path is reachable from a TUI
-        # repaint (`subagent_panel.job_stats` resolves a child's model on the paint
-        # timer), where a slow provider would otherwise freeze the keyboard for ten
-        # seconds per distinct child model. Measured on this branch: 0.007ms warm
-        # memo, 45ms warm disk, 222ms cold disk, 10s worst case. Capping the
-        # non-blocking case costs a stale-but-correct number, which is exactly what
-        # the registry row already is.
-        info = _info_from_discovery(
-            canonical,
-            model_id,
-            info,
-            timeout=None if _needs_enrichment(info) else _REFRESH_TIMEOUT_S,
-            base=_base,
-        )
-    route_context = (info.context_window, info.default_context_window, info.max_context_window)
-    if _needs_enrichment(info) and canonical != "deepseek":
-        # DeepSeek's missing fields use documented native fallbacks, not an
-        # aggregator route's prices or capabilities. Unknown future ids stay
-        # unknown until the provider publishes those details.
-        # STILL incomplete after the provider's own listing had its turn, which for
-        # every DIRECT provider is the normal outcome rather than a failure: none of
-        # them quote money in `/v1/models`, and for an id the registry has not been
-        # taught about most of them carry no limits either. Without this leg the only
-        # way such a model is ever described is a human editing the registry, and the
-        # ten current-generation Claude rows plus every shipping `gpt-5.x` show how
-        # that goes — they sat at 0.0 with no window on a fully working install.
-        # The leg is a ranked chain of two keyless documents (models.dev, then
-        # OpenRouter's public listing on a models.dev miss), so no single
-        # third-party source can unprice every direct provider at once.
-        #
-        # The SAME gate as above, deliberately re-evaluated rather than folded in:
-        # the provider's own answer must get first refusal, and a model either
-        # source fully described must not pay for a second catalogue read.
-        #
-        # Budgeted against ONE deadline for the whole resolution, not its own fresh
-        # ceiling. Two independent budgets compose into their SUM, so adding a
-        # leg silently took an unresolvable model's worst case from 10s to 13s —
-        # and that model is not the exotic case for the subagent panel, it is the
-        # motivating one (a child launched on a `model_spec` override the shipped
-        # registry has never heard of). Spending what leg 1 left keeps this leg
-        # free for the common case, where leg 1 answers in tens of milliseconds,
-        # while guaranteeing the legs can never cost more than the one ceiling
-        # callers already budget for.
-        info = _from_price_catalogue(canonical, model_id, info, timeout=_remaining_budget(started))
-    if _needs_enrichment(info):
-        # Leg 3, for an AGGREGATOR's own ids only (the function refuses direct
-        # providers). Normally leg 1 already priced these from the same listing;
-        # this is the fallback for when leg 1 could not run. Same shared deadline.
-        info = _from_aggregator_catalogue(
-            canonical, model_id, info, timeout=_remaining_budget(started)
-        )
+    consulted_listings: set[str] = set()
+    consulted_token = _leg1_listing_checked.set(consulted_listings)
+    try:
+        if oauth or canonical == "deepseek" or _listing_can_correct(info):
+            # EVERY provider, not just the aggregators. The gate used to be
+            # `canonical in LISTING_PROVIDERS`, which left a hole that the model picker
+            # turned into a routine path: the picker offers whatever a provider's live
+            # listing returns, so a user can now select `anthropic/claude-opus-5` — a
+            # real model, absent from the shipped registry — and the session would run
+            # with `context_window = -1`. Compaction thresholds derive from the window,
+            # so that is not a cosmetic gap: compaction silently never fires and the
+            # turn eventually 400s on the provider's real limit.
+            #
+            # Reached when the registry is missing the window or BOTH prices, and ALSO
+            # when its limits are a dated transcription of this very listing — see
+            # `_listing_can_correct`. A row that is complete and first-hand still costs
+            # nothing: no HTTP call, no cache read, no listing scan. DeepSeek is an
+            # exception: /models owns inventory/capabilities even when our documented
+            # fallback is complete. Its cached listing must get first refusal.
+            #
+            # The two cases get different budgets. Missing data is BLOCKING — the
+            # session has no context window until the listing answers — so it keeps the
+            # full ceiling. A complete row being re-asked for a correction is not: it
+            # already has a usable answer, and this path is reachable from a TUI
+            # repaint (`subagent_panel.job_stats` resolves a child's model on the paint
+            # timer), where a slow provider would otherwise freeze the keyboard for ten
+            # seconds per distinct child model. Measured on this branch: 0.007ms warm
+            # memo, 45ms warm disk, 222ms cold disk, 10s worst case. Capping the
+            # non-blocking case costs a stale-but-correct number, which is exactly what
+            # the registry row already is.
+            info = _info_from_discovery(
+                canonical,
+                model_id,
+                info,
+                timeout=None if _needs_enrichment(info) else _REFRESH_TIMEOUT_S,
+                base=_base,
+            )
+        route_context = (info.context_window, info.default_context_window, info.max_context_window)
+        if _needs_enrichment(info) and canonical != "deepseek":
+            # DeepSeek's missing fields use documented native fallbacks, not an
+            # aggregator route's prices or capabilities. Unknown future ids stay
+            # unknown until the provider publishes those details.
+            # STILL incomplete after the provider's own listing had its turn, which for
+            # every DIRECT provider is the normal outcome rather than a failure: none of
+            # them quote money in `/v1/models`, and for an id the registry has not been
+            # taught about most of them carry no limits either. Without this leg the only
+            # way such a model is ever described is a human editing the registry, and the
+            # ten current-generation Claude rows plus every shipping `gpt-5.x` show how
+            # that goes — they sat at 0.0 with no window on a fully working install.
+            # The leg is a ranked chain of two keyless documents (models.dev, then
+            # OpenRouter's public listing on a models.dev miss), so no single
+            # third-party source can unprice every direct provider at once.
+            #
+            # The SAME gate as above, deliberately re-evaluated rather than folded in:
+            # the provider's own answer must get first refusal, and a model either
+            # source fully described must not pay for a second catalogue read.
+            #
+            # Budgeted against ONE deadline for the whole resolution, not its own fresh
+            # ceiling. Two independent budgets compose into their SUM, so adding a
+            # leg silently took an unresolvable model's worst case from 10s to 13s —
+            # and that model is not the exotic case for the subagent panel, it is the
+            # motivating one (a child launched on a `model_spec` override the shipped
+            # registry has never heard of). Spending what leg 1 left keeps this leg
+            # free for the common case, where leg 1 answers in tens of milliseconds,
+            # while guaranteeing the legs can never cost more than the one ceiling
+            # callers already budget for.
+            info = _from_price_catalogue(
+                canonical, model_id, info, timeout=_remaining_budget(started)
+            )
+        if _needs_enrichment(info) and canonical not in consulted_listings:
+            # Leg 3, for an AGGREGATOR's own ids only (the function refuses direct
+            # providers). Normally leg 1 already priced these from the same listing;
+            # this is the fallback for when leg 1 could not consult it. Same shared deadline.
+            info = _from_aggregator_catalogue(
+                canonical, model_id, info, timeout=_remaining_budget(started)
+            )
+    finally:
+        _leg1_listing_checked.reset(consulted_token)
     if oauth:
         info = info.model_copy(
             update=dict(

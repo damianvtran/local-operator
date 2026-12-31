@@ -71,6 +71,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from local_operator.yaml_io import yaml_safe_load
+
 logger = logging.getLogger(__name__)
 
 #: The resolution outcomes. ``absent`` is the zero-setup state (no login found);
@@ -641,7 +643,7 @@ def _read_tea_token(host: str, home: Path | None) -> tuple[str, CredentialError 
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
                 raw_text = handle.read(256 * 1024)
-            data = yaml.safe_load(raw_text)
+            data = yaml_safe_load(raw_text)
         except (OSError, yaml.YAMLError):
             if parse_error is None:
                 parse_error = CredentialError(
