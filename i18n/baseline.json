@@ -91,7 +91,8 @@
     "local_operator/tui/notifications_attention.py",
     "local_operator/tui/notifications_model.py",
     "local_operator/tui/notifications_render.py",
-    "local_operator/tui/widgets/notifications_view.py"
+    "local_operator/tui/widgets/notifications_view.py",
+    "local_operator/remote_compute/cloud_prepare.py"
   ],
   "files": {
     "local_operator/action_class.py": 2,

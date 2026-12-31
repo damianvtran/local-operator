@@ -544,6 +544,11 @@ def fold_saver_argv(argv: list[str]) -> list[str]:
     index = 0
     while index < len(argv):
         token = argv[index]
+        if token == "--":
+            # Everything after the option terminator is literal data, including
+            # a prompt whose entire content happens to be the saver flag.
+            folded.extend(argv[index:])
+            break
         if token == "--saver":
             following = argv[index + 1] if index + 1 < len(argv) else None
             if following in SAVER_WORDS:

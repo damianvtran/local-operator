@@ -572,6 +572,7 @@ class CloudComputeClient:
         client: httpx.AsyncClient | None = None,
         *,
         credential_id: int | None = None,
+        expected_owner: str | None = None,
         base_url: str | None = None,
     ) -> None:
         self._owns_client = client is None
@@ -580,7 +581,9 @@ class CloudComputeClient:
         self.api_url = _validate_base_url(base_url if base_url is not None else resolve_api_url())
         # Delegate bearer acquisition to RemoteComputeClient so the OAuth store
         # lookup, refresh, and error taxonomy are one implementation.
-        self._auth = RemoteComputeClient(self.client, credential_id=credential_id)
+        self._auth = RemoteComputeClient(
+            self.client, credential_id=credential_id, expected_owner=expected_owner
+        )
         self._auth.api_url = self.api_url
 
     async def __aenter__(self) -> "CloudComputeClient":
@@ -630,6 +633,10 @@ class CloudComputeClient:
             raise Unreachable("Radient could not be reached for this cloud request.")
         if response.status_code >= 400:
             raise _cloud_failed(response)
+        if not response.is_success:
+            # A redirect body cannot authorize a paid mutation, even when its
+            # JSON happens to look like a valid capacity or session response.
+            raise UnreadableEnvelope("cloud_response_status")
         if not response.content.strip():
             return {}
         return _decoded(response)
@@ -639,6 +646,23 @@ class CloudComputeClient:
     async def capacity(self) -> CloudCapacity:
         payload = await self._request("GET", "/capacity")
         return CloudCapacity.from_dict(payload)
+
+    async def offers_text_model(self, model: str) -> bool:
+        """Check the live catalogue for this OAuth account, never a local cache."""
+        reply = await self._auth._request("GET", "/v1/models")
+        if reply.status != 200 or not isinstance(reply.payload, dict):
+            return False
+        rows = reply.payload.get("data")
+        if not isinstance(rows, list):
+            return False
+        matches = [r for r in rows if isinstance(r, dict) and r.get("id") == model]
+        if len(matches) != 1:
+            return False
+        arch = matches[0].get("architecture")
+        return isinstance(arch, dict) and all(
+            isinstance(arch.get(key), list) and "text" in arch[key]
+            for key in ("input_modalities", "output_modalities")
+        )
 
     async def list_sessions(
         self,
@@ -843,15 +867,31 @@ class CloudComputeClient:
         return payload
 
     async def prepare(
-        self, *, compute_mode: str = "fast", client_request_id: str | None = None
+        self,
+        *,
+        compute_mode: str = "fast",
+        client_request_id: str | None = None,
+        model: str | None = None,
+        accepted_price: str | None = None,
     ) -> dict[str, Any]:
+        """Reuse the same body ID on retry: /prepare ignores Idempotency-Key."""
         if not is_valid_compute_mode(compute_mode):
             raise InvalidRequest(
                 "compute_mode must be 'cheap' or 'fast'.", code="invalid_compute_mode", status=400
             )
         body: dict[str, Any] = {"compute_mode": compute_mode}
+        # Keep omission for legacy callers. A paid CLI draft must instead name
+        # the concrete model: the server coalesces drafts by owner, mode and model.
+        if model is not None:
+            if not isinstance(model, str) or not model.strip() or len(model) > 200:
+                raise InvalidRequest("model", code="invalid_request", status=400)
+            body["model"] = model
         if client_request_id:
             body["client_request_id"] = client_request_id
+        if accepted_price is not None:
+            if not client_request_id or not model or not accepted_price:
+                raise InvalidRequest("accepted_prepare", code="invalid_request", status=400)
+            body["accepted_prepare"] = {"version": 1, "price_usd_per_hour": accepted_price}
         payload = await self._request("POST", "/prepare", body=body)
         return payload if isinstance(payload, dict) else {}
 
@@ -862,6 +902,7 @@ class CloudComputeClient:
         *,
         request_id: str | None = None,
         images: list[Any] | None = None,
+        prepared: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(text, str) or not text.strip():
             raise InvalidRequest(
@@ -882,7 +923,13 @@ class CloudComputeClient:
             raise InvalidRequest(
                 "request_id must be a UUID string.", code="invalid_request", status=400
             ) from None
-        body = {"text": text, "request_id": str(rid)}
+        body: dict[str, Any] = {"text": text, "request_id": str(rid)}
+        if prepared is not None:
+            # Never turn a guarded first send into an ordinary (wake-capable)
+            # steer. Older servers refuse unknown fields; do not retry without it.
+            if not request_id or not prepared:
+                raise InvalidRequest("prepared", code="invalid_request", status=400)
+            body["prepared"] = dict(prepared)
         payload = await self._request(
             "POST", f"/sessions{_session_path(session_id)}/steer", body=body, timeout=30.0
         )
