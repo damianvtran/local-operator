@@ -1227,6 +1227,109 @@ class CloudComputeClient:
             raise self._lease_disabled(exc) from None
         return payload if isinstance(payload, dict) else {}
 
+    # -- definitions profile + session seed (design §4.8/§4.9) ---------------
+
+    async def put_definitions_profile(
+        self,
+        *,
+        profile: dict[str, Any],
+        source: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Publish the references-only definitions profile (design §4.8).
+
+        The profile carries MCP server definitions with ``ref:<NAME>`` binding
+        states plus skill/agent names — never a value.
+        """
+        body: dict[str, Any] = {"profile": profile}
+        if source is not None:
+            body["source"] = source
+        payload = await self._request("PUT", "/definitions-profile", body=body, timeout=30.0)
+        return payload if isinstance(payload, dict) else {}
+
+    async def get_definitions_profile(self) -> dict[str, Any]:
+        """Read this account's published definitions profile metadata."""
+        payload = await self._request("GET", "/definitions-profile")
+        return payload if isinstance(payload, dict) else {}
+
+    async def create_session_seed_upload(self, *, sha256: str, size_bytes: int) -> dict[str, Any]:
+        """Ask for a presigned upload slot for one laptop session snapshot.
+
+        Returns ``{snapshot_id, upload_url, expires_at}``. The bytes are PUT to
+        ``upload_url`` with no bearer header; the seed request then names
+        ``snapshot_id``.
+        """
+        if not isinstance(sha256, str) or len(sha256) != 64:
+            raise InvalidRequest("sha256 must be 64 hex chars.", code="invalid_request", status=400)
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+            raise InvalidRequest(
+                "size_bytes must be a positive integer.", code="invalid_request", status=400
+            )
+        body = {"kind": "session", "sha256": sha256, "size_bytes": size_bytes}
+        payload = await self._request("POST", "/session-seeds/upload-url", body=body, timeout=30.0)
+        return payload if isinstance(payload, dict) else {}
+
+    async def seed_session(
+        self,
+        *,
+        snapshot_id: str,
+        sha256: str,
+        size_bytes: int,
+        prior_daemon_session_id: str,
+        title: str | None = None,
+        prompt: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        compute_mode: str = "cheap",
+        wakes: list[dict[str, Any]] | None = None,
+        monitors: list[dict[str, Any]] | None = None,
+        client_request_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a cloud session seeded from a laptop-uploaded session snapshot."""
+        if not is_valid_compute_mode(compute_mode):
+            raise InvalidRequest(
+                "compute_mode must be 'cheap' or 'fast'.", code="invalid_compute_mode", status=400
+            )
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise InvalidRequest("snapshot_id is required.", code="invalid_request", status=400)
+        if not isinstance(sha256, str) or len(sha256) != 64:
+            raise InvalidRequest("sha256 must be 64 hex chars.", code="invalid_request", status=400)
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+            raise InvalidRequest(
+                "size_bytes must be a positive integer.", code="invalid_request", status=400
+            )
+        if not isinstance(prior_daemon_session_id, str) or not prior_daemon_session_id.strip():
+            raise InvalidRequest(
+                "prior_daemon_session_id is required.", code="invalid_request", status=400
+            )
+        body: dict[str, Any] = {
+            "client_request_id": client_request_id or str(uuid.uuid4()),
+            "compute_mode": compute_mode,
+            "snapshot_id": snapshot_id.strip(),
+            "sha256": sha256,
+            "size_bytes": size_bytes,
+            "prior_daemon_session_id": prior_daemon_session_id.strip(),
+        }
+        if title:
+            body["title"] = title
+        if prompt is not None and prompt != "":
+            body["prompt"] = prompt
+        if model:
+            body["model"] = model
+        if effort:
+            body["effort"] = effort
+        if wakes:
+            body["wakes"] = wakes
+        if monitors:
+            body["monitors"] = monitors
+        key = check_idempotency_key(idempotency_key or new_idempotency_key())
+        payload = await self._request(
+            "POST", "/session-seeds", body=body, idempotency_key=key, timeout=30.0
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("session_id"), str):
+            raise RemoteComputeError("Radient returned a cloud seed response without session_id.")
+        return payload
+
     # -- SSE stream ---------------------------------------------------------
 
     async def stream(

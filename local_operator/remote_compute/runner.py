@@ -2025,6 +2025,65 @@ class CloudRunnerSupervisor:
         self.state.restore_state = restore_state
         return restore_state
 
+    # -- Step 4c: definitions profile + seeded session indexes ----------------
+
+    def _apply_definitions_profile(self, bootstrap: Mapping[str, Any]) -> list[str]:
+        """Write ``mcp.json`` (``${NAME}`` references only) from the bootstrap profile.
+
+        Design §4.8: the profile is references-only; values resolve from the
+        lease-backed encrypted store when the daemon connects. A malformed
+        profile is a status-only warning — it must never abort boot. Returns
+        the server names materialised.
+        """
+        session_config = bootstrap.get("session_config")
+        if not isinstance(session_config, Mapping):
+            return []
+        profile = session_config.get("profile")
+        if not isinstance(profile, Mapping):
+            return []
+        try:
+            from local_operator.remote_compute.definitions_profile import (
+                materialise_mcp_json,
+            )
+
+            names = materialise_mcp_json(self.config_dir, profile)
+        except Exception as exc:  # noqa: BLE001 — a bad profile must not fail boot
+            logger.warning("definitions profile refused: %s", type(exc).__name__)
+            return []
+        if names:
+            logger.info("definitions profile wrote mcp.json for %d server(s)", len(names))
+        return names
+
+    def _rebuild_restored_indexes(self, bootstrap: Mapping[str, Any]) -> None:
+        """Rebuild wakes/monitors indexes from the restored transcript (§4.9).
+
+        A restored session arrives with no derived index on the runner's fresh
+        config dir; ``carry.rebuild_indexes`` reads the transcript's own
+        ``wake_schedules``/``monitor_schedules`` entries (the source of truth)
+        and writes the index cold, the same step a mesh move's promote runs.
+        Best effort: the transcript still carries the rows if this fails.
+        """
+        if self.state.restore_state != "restored":
+            return
+        session_config = bootstrap.get("session_config")
+        if not isinstance(session_config, Mapping):
+            return
+        prior = session_config.get("prior_daemon_session_id")
+        if not isinstance(prior, str) or not is_hex_session_id(prior):
+            return
+        try:
+            from local_operator.network import carry
+
+            report = carry.rebuild_indexes(self.config_dir, prior)
+        except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
+            logger.warning("restored session index rebuild failed: %s", type(exc).__name__)
+            return
+        logger.info(
+            "restored session indexes rebuilt: wakes=%s monitors=%s",
+            report.get("wakes"),
+            report.get("monitors"),
+        )
+
     # -- Steps 5–7: daemon, gateway, relay -----------------------------------
 
     def _daemon_uvicorn_config(self, app: Any, port: int) -> Any:
@@ -3714,6 +3773,12 @@ class CloudRunnerSupervisor:
             # Step 4b: clone requested repo after restore, before daemon start / queued prompts.
             await self._prepare_repo_workspace(bootstrap)
             t_phase = _log_phase("step4b_repo", t_phase)
+
+            # Step 4c: definitions profile -> mcp.json (references only) and the
+            # restored session's derived wake/monitor indexes (design §4.8/§4.9).
+            self._apply_definitions_profile(bootstrap)
+            self._rebuild_restored_indexes(bootstrap)
+            t_phase = _log_phase("step4c_profile", t_phase)
 
             # Step 5: in-process loopback mobile/daemon uvicorn + config + model env.
             await self._step5_start_mobile_daemon()

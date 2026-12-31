@@ -1957,6 +1957,67 @@ def build_cli_parser() -> LocalizedArgumentParser:
             "Restore custody material returned while this device was offline"
         ),  # i18n: ignore CLI help summary
     )
+    cloud_definitions_p = cloud_sub.add_parser(
+        "definitions",
+        parents=[parent_parser],
+        help="Publish the references-only definitions profile for Radient Cloud",
+    )  # i18n: ignore CLI help summary
+    cloud_definitions_sub = cloud_definitions_p.add_subparsers(dest="cloud_definitions_command")
+    cloud_definitions_sub.add_parser(
+        "show",
+        parents=[parent_parser],
+        help="Show the published definitions profile and per-server status",
+    )  # i18n: ignore CLI help summary
+    cloud_definitions_sync_p = cloud_definitions_sub.add_parser(
+        "sync",
+        parents=[parent_parser],
+        help="Publish this device's MCP/skill/agent definitions profile",
+    )  # i18n: ignore CLI help summary
+    cloud_definitions_sync_p.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        default=False,
+        help="Print the profile without adopting literals or publishing it",
+    )  # i18n: ignore CLI flag help
+    cloud_definitions_sync_p.add_argument(
+        "--no-adopt",
+        dest="no_adopt",
+        action="store_true",
+        default=False,
+        help="Do not adopt literal mcp.json values into the secret store first",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p = cloud_sub.add_parser(
+        "seed",
+        parents=[parent_parser],
+        allow_abbrev=False,
+        help="Seed a new Radient Cloud session from a laptop session snapshot",
+    )  # i18n: ignore CLI help summary
+    cloud_seed_p.add_argument(
+        "session_id", help="Laptop session id to copy"
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--prompt",
+        default=None,
+        help="First prompt for the seeded cloud session",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--model",
+        default=None,
+        help="Model id for the seeded session",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--effort",
+        default=None,
+        help="Reasoning effort for the seeded session",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--mode",
+        dest="compute_mode",
+        choices=("cheap", "fast"),
+        default="cheap",
+        help="Compute mode for the seeded session",
+    )  # i18n: ignore CLI flag help
 
     sessions_subparsers = sessions_parser.add_subparsers(
         dest="sessions_command",
@@ -9682,6 +9743,16 @@ def cloud_command(args: argparse.Namespace) -> int:
         )
 
         return cloud_credentials_command(args)
+    if action == "definitions":
+        from local_operator.remote_compute.definitions_profile import (
+            cloud_definitions_command,
+        )
+
+        return cloud_definitions_command(args)
+    if action == "seed":
+        from local_operator.remote_compute.session_seed import cloud_seed_command
+
+        return cloud_seed_command(args)
     if action != "resume" or not getattr(args, "session_id", None):
         print(
             "Usage: lop cloud resume <session_id> [prompt]", file=sys.stderr
