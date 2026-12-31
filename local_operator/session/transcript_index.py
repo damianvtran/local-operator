@@ -1589,6 +1589,19 @@ def read_index(config_dir: str | Path, session_id: str) -> TranscriptIndex | Non
     return _read_indexed(config_dir, session_id)[1]
 
 
+def _read_index_background(config_dir: str | Path, session_id: str) -> TranscriptIndex | None:
+    """``read_index`` for a background worker: gives way while an open is live.
+
+    The whole-document read and its typing are GIL-holding work nobody is
+    waiting on, so it waits out the interactive-open window
+    (``defer_to_interactive_open``, sync: this runs on a pool thread) before
+    starting. Interactive readers call :func:`read_index` directly and never
+    defer.
+    """
+    defer_to_interactive_open()
+    return read_index(config_dir, session_id)
+
+
 # ---------------------------------------------------------------------------
 # Incremental publication: immutable snapshot + append-only delta + small head
 # ---------------------------------------------------------------------------
@@ -7691,7 +7704,7 @@ def start_refresh(
                     result = await _run_off_loop(
                         refresh_executors,
                         ("background",),
-                        read_index,
+                        _read_index_background,
                         config_dir,
                         session_id,
                     )

@@ -51,7 +51,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -272,6 +272,8 @@ class CondensedReadPhases:
     (``time.thread_time``, same worker thread): on an uncontended frame it tracks
     ``select_s``, and ``select_s - select_cpu_s`` is time the worker was runnable
     but not scheduled (GIL/CPU starvation from another in-process builder).
+    ``assemble_cpu_s`` is the assemble phase's own thread CPU time, the same
+    split for ``assemble_s`` (a slow assemble vs a starved one).
     ``select_retry`` is how many companion select attempts re-ran after a moved
     publication (0 normally; up to 2 across a deferred redo): a retried
     same-content read now reuses its first selection instead of re-running the
@@ -283,6 +285,7 @@ class CondensedReadPhases:
     assemble_s: float
     stream_s: float
     select_cpu_s: float = 0.0
+    assemble_cpu_s: float = 0.0
     select_retry: int = 0
 
 
@@ -468,6 +471,13 @@ class CondensedPageResult:
     #: the same witness on a slower/faster host, so it must not be cached by
     #: witness; the streaming page cache excludes it.
     wall_budget_hit: bool = False
+    #: Conservative upper bound on this page's serialized SSE wire bytes, known
+    #: from the assembly's own bounding step (``_bound_condensed_page``). The
+    #: page cache accounts retained bytes from this bound (3x wire + fixed
+    #: overhead) instead of walking the object graph on the open path. ``None``
+    #: on the empty early returns, which have no bounded items to account.
+    #: Excluded from equality: it is accounting metadata, not page content.
+    wire_bytes: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -732,6 +742,7 @@ class _BoundedCondensedPage:
     earliest_item_id: str | None
     journal_ordinals: dict[str, int] | None
     inline_ui: dict[str, Any] | None
+    wire_bytes: int = field(default=0, compare=False)
 
 
 def _condensed_page_base_wire_bytes(
@@ -1083,6 +1094,8 @@ def _bound_condensed_page(
         earliest_item_id=items[lo].item_id,
         journal_ordinals=ordinals_out,
         inline_ui=inline_ui_sidecar,
+        wire_bytes=total
+        + (wire_size({"inline_ui": inline_ui_sidecar}) - 1 if inline_ui_sidecar is not None else 0),
     )
 
 
@@ -4107,6 +4120,7 @@ def _assemble_indexed_page(
         needs_index_refresh=needs_refresh,
         source_signature=live_source,
         source_is_plain=True,
+        wire_bytes=bounded.wire_bytes,
     )
 
 
@@ -4410,6 +4424,7 @@ def _bounded_raw_tail_snapshot(
             inline_ui=bounded.inline_ui,
             needs_index_refresh=True,
             wall_budget_hit=wall_budget_hit,
+            wire_bytes=bounded.wire_bytes,
         )
 
     for chunk_start, lines in _iter_complete_lines_backward(
@@ -5283,6 +5298,7 @@ def read_condensed_tail_streaming(
             source_is_plain=source_is_plain,
             archive_generation=archive_generation,
             wall_budget_hit=False,
+            wire_bytes=early_stop_bounded.wire_bytes,
         )
 
     backward_rev.reverse()
@@ -5492,6 +5508,7 @@ def read_condensed_tail_streaming(
         source_is_plain=source_is_plain,
         archive_generation=archive_generation,
         wall_budget_hit=wall_budget_hit,
+        wire_bytes=bounded.wire_bytes,
     )
 
 
@@ -5542,7 +5559,7 @@ def read_condensed_page(
     the state that answered and the read's select / assemble / stream split.
     """
     session_dir = Path(directory)
-    phase_acc = {"select": 0.0, "assemble": 0.0, "select_cpu": 0.0, "retry": 0}
+    phase_acc = {"select": 0.0, "assemble": 0.0, "select_cpu": 0.0, "assemble_cpu": 0.0, "retry": 0}
 
     def _emit_phases(state: str, stream_s: float = 0.0) -> None:
         if phases_out is not None:
@@ -5553,6 +5570,7 @@ def read_condensed_page(
                     assemble_s=phase_acc["assemble"],
                     stream_s=stream_s,
                     select_cpu_s=phase_acc["select_cpu"],
+                    assemble_cpu_s=phase_acc["assemble_cpu"],
                     select_retry=phase_acc["retry"],
                 )
             )
@@ -5590,6 +5608,7 @@ def read_condensed_page(
 
         def _assemble(selection: index_read_model.CondensedWindowSelection) -> CondensedPageResult:
             assemble_started = time.monotonic() if phases_out is not None else 0.0
+            assemble_cpu_started = time.thread_time() if phases_out is not None else 0.0
             try:
                 return _assemble_indexed_page(
                     journal,
@@ -5619,6 +5638,7 @@ def read_condensed_page(
             finally:
                 if phases_out is not None:
                     phase_acc["assemble"] += time.monotonic() - assemble_started
+                    phase_acc["assemble_cpu"] += time.thread_time() - assemble_cpu_started
 
         # Path 1: SQLite companion (exact or append-prefix hybrid).
         selection: index_read_model.CondensedWindowSelection | None = None

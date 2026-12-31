@@ -100,6 +100,7 @@ from local_operator.session.transcript_index import (
     _run_off_loop,
     _sig_matches,
     companion_first,
+    defer_to_interactive_open,
     probe_index,
     start_refresh,
 )
@@ -330,6 +331,7 @@ def sessions_needing_warm(root: str | Path, *, limit: int = PREWARM_JOURNALS) ->
     A journal with no ``transcript.jsonl`` is not a candidate, and neither is a
     directory this process cannot read: both are skipped rather than reported.
     """
+    defer_to_interactive_open()
     from local_operator.session import compression
 
     sessions_dir = Path(root) / "sessions"
@@ -395,6 +397,7 @@ def sessions_needing_replay(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
     SYNCHRONOUS and it stats/keys every journal, so its caller runs it in a thread
     (``asyncio.to_thread``), for the reason :func:`sessions_needing_warm` states.
     """
+    defer_to_interactive_open()
     from local_operator.resume import is_user_session_origin, session_origin
     from local_operator.session import compression
 
@@ -830,6 +833,20 @@ async def warm_index_cache(
             _REFRESH_EXECUTORS.reset(exec_token)
 
 
+def _build_cold_replay_background(directory: str | Path, **kwargs: Any) -> Any:
+    """The prewarm's cold replay build: gives way while an interactive open is live.
+
+    ``build_cold_replay`` is shared with the interactive cold-open reader, which
+    defers itself (``AttachedSession.cold`` awaits the async deferral with its
+    own session exemption); the prewarm's worker has no such exemption and is
+    never awaited by an open it would otherwise starve -- except when a reader
+    races the preheat and joins ``load_cold_replay``, which is why the deferral
+    sits on THIS worker wrapper and not inside the shared builder.
+    """
+    defer_to_interactive_open()
+    return build_cold_replay(directory, **kwargs)
+
+
 async def warm_replay_cache(
     root: str | Path, *, limit: int = PREWARM_REPLAYS, executors: Any = None
 ) -> int:
@@ -921,7 +938,7 @@ async def warm_replay_cache(
                 key,
                 lambda directory=directory, key=key, record_path=record_path: _run_bg(
                     executors,
-                    build_cold_replay,
+                    _build_cold_replay_background,
                     directory,
                     key=key,
                     want_checkpoint=True,
@@ -970,6 +987,7 @@ def _cold_record_plan(
     name a safe cache file, and ``(path, False)`` when the record is missing,
     stale, or unreadable and should be filed.
     """
+    defer_to_interactive_open()
     from local_operator.session.cold_metadata import read_cold_metadata, witness_for
 
     path = safe_metadata_path(root, session_id)
@@ -1041,6 +1059,9 @@ def write_tail_anchor(root: str | Path, session_id: str) -> bool:
             return False
         _ANCHOR_IN_FLIGHT.add(key)
     try:
+        # The whole-file anchor scan is background work nobody's first frame
+        # waits on: give way while an interactive open is live.
+        defer_to_interactive_open()
         anchor, pin = build_anchor_settled(directory)
         if anchor is None:
             if pin is not None and durable:
@@ -1210,6 +1231,7 @@ def _resolve_model(root: str | Path, session_id: str) -> bool:
     from local_operator.model.catalogue import collect_unavailable
     from local_operator.session.cold_model import resolve_conversation_model
 
+    defer_to_interactive_open()
     with collect_unavailable() as unavailable:
         resolve_conversation_model(Path(root), Path(root) / "sessions" / session_id)
     return not unavailable

@@ -1270,3 +1270,79 @@ async def test_start_session_warm_and_index_prewarm_dispatch_onto_background_exe
     finally:
         await prewarm.cancel_prewarm()
         executors.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_background_prewarm_workers_defer_while_the_interactive_window_is_live(
+    tmp_path, monkeypatch
+):
+    """A background prewarm worker gives way while an interactive open is live."""
+    from local_operator.session import transcript_index
+
+    transcript_index._reset_for_tests()
+    await replay_ready_journal(tmp_path, "s-defer", mtime=1_000.0)
+    monkeypatch.setattr(transcript_index, "_INTERACTIVE_WINDOW_S", 0.08)
+    built: list[float] = []
+
+    def fake_build(directory, **kwargs):  # noqa: ANN001, ANN003
+        built.append(time.monotonic())
+        return "replay"
+
+    monkeypatch.setattr(prewarm, "build_cold_replay", fake_build)
+    directory = tmp_path / "sessions" / "s-defer"
+
+    transcript_index._reset_for_tests()
+    transcript_index.note_interactive_open("other-session")
+    stamped = time.monotonic()
+    assert prewarm._build_cold_replay_background(directory, key=None) == "replay"
+    assert built and built[0] - stamped >= 0.05, "the worker built inside the live window"
+
+    transcript_index._reset_for_tests()
+    started = time.monotonic()
+    assert prewarm._build_cold_replay_background(directory, key=None) == "replay"
+    assert time.monotonic() - started < 0.05, "the worker deferred with no open live"
+
+
+def test_prewarm_workers_call_the_sync_deferral_and_interactive_reads_do_not(
+    tmp_path, monkeypatch
+):
+    """Every background prewarm worker defers; interactive index reads never do."""
+    from contextlib import nullcontext
+
+    from local_operator.model import catalogue
+    from local_operator.session import cold_model
+    from local_operator.session import transcript_index as ti
+
+    ti._reset_for_tests()
+    sid = journal(tmp_path, "s-defer-sync", mtime=1_000.0)
+    monkeypatch.setattr(prewarm, "build_cold_replay", lambda directory, **kw: "replay")
+
+    prewarm_deferrals: list[float] = []
+    monkeypatch.setattr(
+        prewarm, "defer_to_interactive_open", lambda **kw: prewarm_deferrals.append(1.0) or 0.0
+    )
+    key = prewarm._cold_replay_key(tmp_path / "sessions" / sid)
+    assert key is not None
+    prewarm.sessions_needing_warm(tmp_path)
+    prewarm.sessions_needing_replay(tmp_path)
+    prewarm.write_tail_anchor(tmp_path, sid)
+    prewarm._cold_record_plan(tmp_path, sid, key)
+    prewarm._build_cold_replay_background(tmp_path / "sessions" / sid, key=key)
+    monkeypatch.setattr(cold_model, "resolve_conversation_model", lambda *a: None)
+    monkeypatch.setattr(catalogue, "collect_unavailable", lambda: nullcontext(None))
+    prewarm._resolve_model(tmp_path, sid)
+    assert len(prewarm_deferrals) == 6, prewarm_deferrals
+
+    # The plain index reads (the interactive/open readers) never defer ...
+    ti_deferrals: list[float] = []
+    monkeypatch.setattr(
+        ti, "defer_to_interactive_open", lambda **kw: ti_deferrals.append(1.0) or 0.0
+    )
+    ti._reset_for_tests()
+    ti.note_interactive_open(sid)
+    assert ti.read_index(tmp_path, sid) is None
+    assert ti.probe_index(tmp_path, sid).state == "stale"
+    assert ti_deferrals == [], "an interactive index read deferred"
+    # ... while the background read path DOES give way before reading.
+    assert ti._read_index_background(tmp_path, sid) is None
+    assert len(ti_deferrals) == 1, "the background index read did not defer"

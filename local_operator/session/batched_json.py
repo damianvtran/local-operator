@@ -90,6 +90,61 @@ def encode(document: Mapping[str, Any], sections: Iterable[str]) -> Iterator[byt
     yield ((lead[:-1] if lead[-1:] == "," else lead) + "}").encode("ascii")
 
 
+def encode_compact(value: Any) -> Iterator[str]:
+    """``json.dumps(value, separators=(",", ":"))`` as GIL-yielding pieces.
+
+    Concatenating the pieces is byte-identical to that single call (pinned by
+    test), which is the spelling ``session.row_clip.wire_json`` emits on the
+    SSE wire. The walk stays in Python and every list is written in batches of
+    about :data:`BATCH_BYTES` through one C ``json.dumps`` call per batch, so a
+    thread waiting for the GIL gets it between batches instead of after the
+    whole document. A dict is a handful of keys in the shapes this serves
+    (a frame, its payload, a history page); values recurse, never re-encode
+    a whole nested subtree in one call.
+    """
+    if isinstance(value, dict):
+        yield "{"
+        first = True
+        for key, item in value.items():
+            if not first:
+                yield ","
+            first = False
+            yield _compact_key(key)
+            yield ":"
+            yield from encode_compact(item)
+        yield "}"
+    elif isinstance(value, (list, tuple)):
+        yield "["
+        yield from _compact_items(value)
+        yield "]"
+    else:
+        yield _dumps(value)
+
+
+def _compact_key(key: Any) -> str:
+    """One object key, quoted exactly as ``json.dumps`` quotes it."""
+    if type(key) is str:
+        return _dumps(key)
+    # ``json.dumps`` turns a non-str key into its string form before quoting;
+    # encoding a one-key object applies the identical rule (and raises the same
+    # TypeError for an unsupported key type).
+    return _dumps({key: None})[1:-6]
+
+
+def _compact_items(items: Iterable[Any]) -> Iterator[str]:
+    """The comma-joined items of a list, one batch at a time (``_batches``' growth)."""
+    iterator = iter(items)
+    count = 1
+    first = True
+    while batch := list(islice(iterator, count)):
+        text = _dumps(batch)[1:-1]
+        if not first:
+            yield ","
+        first = False
+        yield text
+        count = max(1, min(count * 8, count * BATCH_BYTES // max(1, len(text))))
+
+
 def _lines(pieces: Iterable[bytes]) -> Iterator[bytes]:
     """Split on raw newlines, whatever the piece boundaries are."""
     held: list[bytes] = []  # joined once per line: a one-line document stays linear
