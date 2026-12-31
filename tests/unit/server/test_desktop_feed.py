@@ -1843,6 +1843,211 @@ def test_a_count_change_publishes_exactly_one_status_edge(tmp_path):
     asyncio.run(feed.close())
 
 
+@pytest.mark.parametrize("winner_first", [True, False])
+def test_list_and_feed_follow_the_answering_pid_across_handoffs(tmp_path, winner_first):
+    """A retained record must not win by PID filename or hide the next owner."""
+    sid = "ca" * 6
+    _listable_session(tmp_path, sid)
+    pids = sorted((os.getpid(), _FOREIGN_LIVE_PID), key=lambda pid: f"{pid}.json")
+    owner, other = pids if winner_first else reversed(pids)
+    winner = _record_publish(tmp_path, sid, pid=owner, detached=True)
+    quiet = _record(sid, pid=other, busy=True)
+    quiet.heartbeat_at -= HEARTBEAT_TIMEOUT_S + 90
+    alternate = registry.record_path(other, tmp_path)
+    alternate.write_text(json.dumps(quiet.to_json()), encoding="utf-8")
+
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+
+    def check(path, expected):
+        assert load_catalog(tmp_path)[0].row.live_state == expected
+        row = feed._row_for(sid)
+        assert row is not None and row.live_state == expected
+        assert feed._record_paths[sid] == path
+        assert feed._record_fingerprints[sid] == _fingerprint(path)
+
+    try:
+        check(winner, "idle")
+        # Rewrite the selected record. The single-file path must watch its PID.
+        _record_publish(tmp_path, sid, pid=owner, pending="approval")
+        feed._registry_fingerprint = None
+        feed._status_probed_at = time.monotonic()
+        _tick(feed)
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["approval"]
+
+        # Once the winner exits the quiet owner should be visible again, with
+        # no intermediate "recent" emitted by the fast path.
+        winner.unlink()
+        feed._registry_fingerprint = None
+        feed._unattributed_probed_at = 0.0
+        _tick(feed)
+        check(alternate, "wedged")
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["wedged"]
+
+        # Re-probing must choose the same representative as a fresh connect.
+        _record_publish(tmp_path, sid, pid=owner, detached=True)
+        asyncio.run(feed._probe_status())
+        check(winner, "idle")
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["idle"]
+    finally:
+        asyncio.run(feed.close())
+
+
+@pytest.mark.parametrize("winner_first", [True, False])
+@pytest.mark.parametrize("expected", ["approval", "wedged"])
+@pytest.mark.parametrize("bad_beat", ["future", float("nan"), float("inf"), None, "torn"])
+def test_suspect_heartbeat_cannot_mask_an_owner(tmp_path, winner_first, expected, bad_beat):
+    """A bad clock must not suppress either an approval or a genuine stall."""
+    from local_operator.session_lease import LEASE_NAME
+
+    sid = "ae" * 6
+    directory = _listable_session(tmp_path, sid)
+    pids = sorted((os.getpid(), _FOREIGN_LIVE_PID), key=lambda pid: f"{pid}.json")
+    owner, other = pids if winner_first else reversed(pids)
+    now = time.time()
+    winner = _record_publish(tmp_path, sid, pid=owner, pending="approval", started_at=now - 300)
+    if expected == "wedged":
+        data = json.loads(winner.read_bytes())
+        data["heartbeat_at"] = now - HEARTBEAT_TIMEOUT_S - 30
+        winner.write_text(json.dumps(data))
+    lease = dict(
+        generation="current",
+        pid=owner,
+        birth_scheme=procstate.birth_scheme(),
+        birth_token=procstate.birth_token(owner),
+    )
+    (directory / LEASE_NAME).write_text(json.dumps(lease))
+    old = _record(sid, pid=other, started_at=now - 600, busy=True)
+    old.heartbeat_at = now + 3600 if bad_beat == "future" else bad_beat
+    path = registry.record_path(other, tmp_path)
+    publication = json.dumps(old.to_json())
+    path.write_text(publication)
+
+    feed = _feed(tmp_path)
+    try:
+        feed._take_baseline()
+        assert load_catalog(tmp_path)[0].status_code == expected
+        assert feed._record_paths[sid] == winner
+        row = feed._row_for(sid)
+        assert row is not None and status_of(row, None)[0] == expected
+        asyncio.run(feed._probe_status())
+        assert feed._record_paths[sid] == winner
+        assert path.read_text() == publication  # no sweep for an unreadable timestamp
+    finally:
+        asyncio.run(feed.close())
+
+
+def test_future_rewrite_of_a_stale_record_waits_for_a_probe(tmp_path, monkeypatch):
+    """A fresh mtime cannot prove reuse again, nor can a bad beat prove work."""
+    sid = "ac" * 6
+    _listable_session(tmp_path, sid)
+    registry.ensure_run_dir(tmp_path)
+    pid = _FOREIGN_LIVE_PID
+    path = registry.record_path(pid, tmp_path)
+    beat = time.time() - 300
+    old = _record(sid, pid=pid, started_at=beat - 600, busy=True, heartbeat_at=beat)
+    path.write_text(json.dumps(old.to_json()))
+    os.utime(path, (beat + 3, beat + 3))
+    uid = path.stat().st_uid + 1
+    sample = procstate.ProcessSample(
+        False, "other", started_us=int(beat + 96) * 1_000_000, real_uid=uid, effective_uid=uid
+    )
+    monkeypatch.setattr(registry, "process_samples", lambda pids: {pid: sample})
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+    try:
+        assert feed._records[sid][1] == "stale"
+        old.heartbeat_at = time.time() + 100 * 86400
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(old.to_json()))
+        temp.replace(path)
+        feed._registry_fingerprint = None
+        feed._status_probed_at = feed._unattributed_probed_at = time.monotonic()
+        _tick(feed)
+        assert not _statuses(_queued(subscription))
+        assert feed._records[sid][1] == "stale"
+        asyncio.run(feed._probe_status())
+        entry = load_catalog(tmp_path)[0]
+        assert entry.status_code == "wedged" and entry.row.heartbeat_age_s is None
+        assert feed._records[sid][1] == "wedged"
+        row = feed._row_for(sid)
+        assert row is not None and row.heartbeat_age_s is None
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["wedged"]
+
+        winner = _record_publish(tmp_path, sid, pending="approval")
+        asyncio.run(feed._probe_status())
+        assert load_catalog(tmp_path)[0].status_code == "approval"
+        assert feed._record_paths[sid] == winner
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["approval"]
+        assert path.exists()
+    finally:
+        asyncio.run(feed.close())
+
+
+def test_reassigned_pid_cannot_publish_the_next_sessions_status_under_the_old_id(tmp_path):
+    old, new = "cc" * 6, "cd" * 6
+    for sid in (old, new):
+        _listable_session(tmp_path, sid)
+    _record_publish(tmp_path, old, detached=True)
+    # A later filename with a dead PID must not mask the live owner at
+    # connect. Unlike the catalogue, the feed cannot reap that dead file.
+    dead = _record_publish(tmp_path, old, pid=_DEAD_PID)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+    try:
+        assert feed._records[old][1] == "live"
+        _record_publish(tmp_path, new, pending="approval")
+        feed._registry_fingerprint = None
+        _tick(feed)
+        frames = _statuses(_queued(subscription))
+        assert sorted((f["session_id"], f["payload"]["code"]) for f in frames) == [
+            (old, "recent"),
+            (new, "approval"),
+        ]
+        assert feed._records[old][1] == "stale"
+        assert feed._record_paths[old] == dead and dead.exists()
+        assert feed._record_paths[new] == registry.record_path(os.getpid(), tmp_path)
+    finally:
+        asyncio.run(feed.close())
+
+
+def test_list_and_feed_use_discovery_birth_even_after_lease_release(tmp_path, monkeypatch):
+    sid = "cb" * 6
+    _listable_session(tmp_path, sid)
+    path = _record_publish(tmp_path, sid, busy=True)
+    data = json.loads(path.read_bytes())
+    data["heartbeat_at"] -= HEARTBEAT_TIMEOUT_S + 90
+    scheme = procstate.BIRTH_SCHEME_PROC_STARTTIME
+    data["_publisher_birth"] = {"pid": os.getpid(), "birth_scheme": scheme, "birth_token": "100"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: scheme)
+    monkeypatch.setattr(
+        registry,
+        "process_samples",
+        lambda pids: {p: procstate.ProcessSample(False, "200") for p in pids},
+    )
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+    try:
+        assert load_catalog(tmp_path)[0].status_code == "recent"
+        assert feed._records[sid][1] == "stale"
+        # Even a metadata-only touch must not cause a cheaper classification
+        # to emit a false wedged frame in between authoritative polls.
+        path.write_bytes(path.read_bytes() + b" ")
+        feed._registry_fingerprint = None
+        _tick(feed)
+        asyncio.run(feed._probe_status())
+        assert feed._records[sid][1] == "stale"
+        assert not _statuses(_queued(subscription))
+        assert path.exists()
+    finally:
+        asyncio.run(feed.close())
+
+
 def test_the_frame_and_the_list_derive_the_status_from_one_home(tmp_path):
     """PARITY: the frame is a second CALLER of the precedence, never a home.
 
@@ -2623,7 +2828,7 @@ def test_list_and_feed_age_use_the_scan_verdict_without_reprobing(tmp_path, monk
 
     feed = _feed(tmp_path)
     record = _record(sid, busy=True)
-    record.heartbeat_at = time.time() + 3600  # future stamps still clamp to zero
+    record.heartbeat_at = time.time() + 1  # small clock corrections still clamp to zero
     feed._records[sid] = (record, "live")
     probes.clear()
     projected = feed._row_for(sid)

@@ -1547,7 +1547,9 @@ def decorate_rows(
     #: by reference rather than being rebuilt per row.
     degraded: tuple[str, ...] = ()
     try:
-        scanned = registry.scan(directory)
+        # PID filenames can outlive a runtime. Use the same representative as
+        # the feed so a list refresh cannot undo a newer owner's status.
+        scanned = registry.display_records(registry.scan(directory, for_display=True))
     except Exception:  # noqa: BLE001 — markers are an enhancement, never a gate
         logger.warning("session catalogue could not read the live records", exc_info=True)
         scanned = []
@@ -1572,9 +1574,9 @@ def decorate_rows(
     live: dict[str, tuple[Any, str]] = {}
     for record, state in scanned:
         session_id = getattr(record, "session_id", "")
-        # A stale verdict proves the pid is gone. It must be cold, not wedged:
-        # the latter's diagnostic explicitly says the process is still alive.
-        # Leave the stored row to describe this session, as the relay also does.
+        # A stale verdict means the original owner is gone even if another
+        # process now occupies the PID. Leave the stored row to describe the
+        # session so it cannot inherit the previous owner's busy flag.
         if session_id and state != "stale":
             live[session_id] = (record, state)
 
@@ -1741,7 +1743,7 @@ def decorate_rows(
         schedules = scheduled_rows(schedules)
         age: float | None = None
         if record_state is not None:
-            age = registry.heartbeat_age_s(record_state[0])
+            age = registry.heartbeat_age_s(record_state[0], for_display=True)
         updated.append(
             row._replace(
                 live_state=live_state,

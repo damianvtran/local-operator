@@ -336,7 +336,12 @@ def test_a_failed_live_read_is_named_on_every_row(tmp_path: Path, monkeypatch) -
 
     _live_store(tmp_path)
 
-    def explode(_directory: Path) -> Any:
+    # Catalogue degradation catches any exception. Verify that our injected
+    # I/O failure ran, since a signature error produces the same degraded row.
+    attempts: list[tuple[Path, bool]] = []
+
+    def explode(directory: Path, *, for_display: bool) -> Any:
+        attempts.append((directory, for_display))
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(registry, "scan", explode)
@@ -354,6 +359,7 @@ def test_a_failed_live_read_is_named_on_every_row(tmp_path: Path, monkeypatch) -
     finally:
         catalog_logger.removeHandler(handler)
 
+    assert (tmp_path, True) in attempts
     assert _degraded(entries) == {
         "aaaaaaaaaaaa": ("liveness",),
         "bbbbbbbbbbbb": ("liveness",),

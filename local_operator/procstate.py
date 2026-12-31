@@ -580,6 +580,13 @@ class ProcessSample:
     #: identity, so it takes no part in comparing samples.
     started_us: int | None = field(default=None, compare=False)
 
+    #: macOS kernel record only. An account mismatch corroborates a conflicting
+    #: publication time for legacy discovery listings. Neither field establishes
+    #: process identity or grants permission to act on the PID. Read both from
+    #: the same snapshot as the start so a setuid transition can stay ambiguous.
+    real_uid: int | None = field(default=None, compare=False, repr=False)
+    effective_uid: int | None = field(default=None, compare=False, repr=False)
+
     def is_birth(self, scheme: str | None, token: str | None) -> bool | None:
         """Whether THIS sample's process is the one that produced ``token``.
 
@@ -737,6 +744,9 @@ _KINFO_PROC_SIZE = 648
 _KINFO_STARTTIME_OFFSET = 0
 _KINFO_STAT_OFFSET = 36
 _KINFO_PID_OFFSET = 40
+#: ``kp_eproc.e_pcred.p_ruid`` and ``kp_eproc.e_ucred.cr_uid`` (uid_t).
+_KINFO_RUID_OFFSET = 392
+_KINFO_EUID_OFFSET = 420
 #: ``kp_eproc.e_ppid`` (int32), in the second half of the struct.
 _KINFO_PPID_OFFSET = 560
 #: ``SZOMB`` in ``sys/proc.h``: "awaiting collection by parent".
@@ -894,6 +904,8 @@ def _sysctl_samples(pids: Sequence[int]) -> dict[int, ProcessSample] | None:
             # ``tv_usec`` (int32) follows ``tv_sec`` in the same ``timeval``.
             started_us=start_seconds * 1_000_000
             + struct.unpack_from("=i", raw, _KINFO_STARTTIME_OFFSET + 8)[0],
+            real_uid=struct.unpack_from("=I", raw, _KINFO_RUID_OFFSET)[0],
+            effective_uid=struct.unpack_from("=I", raw, _KINFO_EUID_OFFSET)[0],
         )
     return samples
 

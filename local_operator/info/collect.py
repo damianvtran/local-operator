@@ -371,7 +371,7 @@ def collect_sessions(
                 rss_bytes=use.rss_bytes if use else None,
                 footprint_bytes=use.footprint_bytes if use else None,
                 uptime_s=max(0.0, stamp - rec.started_at),
-                heartbeat_age_s=max(0.0, stamp - rec.heartbeat_at),
+                heartbeat_age_s=registry.heartbeat_age_s(rec, now=stamp, for_display=True) or 0.0,
                 # Live state from the record. Defaulted through getattr so a
                 # record written by an OLDER runtime (which has no such fields)
                 # lists cleanly rather than raising mid-table.
