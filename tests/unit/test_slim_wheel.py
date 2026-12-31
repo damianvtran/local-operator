@@ -663,3 +663,36 @@ def test_main_wires_runway_and_warn_only(
     assert SIZE["main"]([str(tmp_path)]) == 0  # no flag: no PyPI read at all
     with pytest.raises(SystemExit):
         SIZE["main"](["--runway", "--runway-warn-only", str(tmp_path)])
+
+
+def test_parallel_slim_wheel_is_byte_identical_to_sequential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parallel ProcessPoolExecutor slimming must preserve member order and bytes."""
+    from scripts import slim_wheel as slim_mod
+
+    members: dict[str, bytes] = {}
+    for i in range(40):
+        members[f"local_operator/mod_{i:02d}.py"] = (
+            f'"""Module docstring {i}."""\n'
+            f"# comment {i}\n"
+            f"def fn_{i}(x: int) -> int:\n"
+            f'    """Function docstring {i}."""\n'
+            f"    return x + {i}\n"
+        ).encode()
+    members["local_operator/locales/en/common.json"] = b'{\n  "hello": "world",\n  "n": 1\n}\n'
+    members["local_operator/tui/styles.tcss"] = b"/* banner */\nScreen {\n  padding: 1;\n}\n"
+
+    par_dir = tmp_path / "par"
+    seq_dir = tmp_path / "seq"
+    par_dir.mkdir()
+    seq_dir.mkdir()
+    par_wheel = _build_wheel(par_dir, members)
+    seq_wheel = _build_wheel(seq_dir, members)
+
+    slim_mod.slim_wheel(par_wheel)
+    monkeypatch.setattr(slim_mod, "_PARALLEL_MIN_ITEMS", 10_000)
+    slim_mod.slim_wheel(seq_wheel)
+
+    assert _read(par_wheel) == _read(seq_wheel)
+    _assert_record_valid(_read(par_wheel))

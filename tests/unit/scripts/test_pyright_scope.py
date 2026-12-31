@@ -423,3 +423,44 @@ def test_self_modification_of_pyright_scope_falls_back_to_full(tmp_path: Path) -
     res = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
     assert res.mode == "full"
     assert "scripts/pyright_scope.py" in res.reason
+
+
+def test_fast_import_extractor_matches_full_ast_on_tricky_syntax() -> None:
+    """Fast pre-extraction must stay exact on compact/multiline/quoted edge cases."""
+    import ast
+
+    source = (
+        '"""Fake docstring:\n'
+        "import fake_docstring_mod\n"
+        "from fake_pkg import fake_item\n"
+        '"""\n'
+        's = \'"""\'; import semi_mod\n'
+        "from .import compact_rel\n"
+        "from local_operator.pkg import(a_mod, b_mod)\n"
+        "from . import(\n"
+        "    nested_rel,\n"
+        ")\n"
+        "if True:\n"
+        "    from ..up_pkg import \\\n"
+        "        continued_mod\n"
+        "# import commented_out\n"
+        "def fn(): import inline_colon_mod\n"
+    )
+    rel = "local_operator/pkg/sub/mod.py"
+    expected = pyright_scope._modules_from_import_nodes(
+        list(ast.walk(ast.parse(source))),
+        rel=rel,
+    )
+    actual = pyright_scope.direct_imported_modules(source, rel=rel)
+    assert actual == expected
+    assert "fake_docstring_mod" not in actual
+    assert "commented_out" not in actual
+    assert {
+        "semi_mod",
+        "local_operator.pkg.sub.compact_rel",
+        "local_operator.pkg.a_mod",
+        "local_operator.pkg.b_mod",
+        "local_operator.pkg.sub.nested_rel",
+        "local_operator.pkg.up_pkg.continued_mod",
+        "inline_colon_mod",
+    } <= actual

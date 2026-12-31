@@ -43,6 +43,7 @@ class TestOneDefinition:
         assert process_mod._build_changed is buildwatch.build_changed
         assert process_mod._build_pair is buildwatch.build_pair
         assert process_mod._build_prefix is buildwatch.build_prefix
+        assert process_mod._build_check_seconds is buildwatch.build_check_seconds
         assert process_mod._build_settle_seconds is buildwatch.build_settle_seconds
         assert process_mod._build_stagger_seconds is buildwatch.build_stagger_seconds
 
@@ -57,13 +58,16 @@ class TestOneDefinition:
 
 
 class TestEnvOverrides:
-    """``LOP_BUILD_SETTLE_S`` / ``LOP_BUILD_STAGGER_S`` are the e2e stage's only
-    way to shorten the watch, and a malformed value must fall back to the
-    constant rather than disarm the guard it names."""
+    """``LOP_BUILD_CHECK_S`` / ``LOP_BUILD_SETTLE_S`` / ``LOP_BUILD_STAGGER_S``
+    are the e2e stage's only way to shorten the watch, and a malformed value
+    must fall back to the constant rather than disarm the guard it names."""
 
     def test_unset_means_the_constant(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("LOP_BUILD_CHECK_S", raising=False)
         monkeypatch.delenv("LOP_BUILD_SETTLE_S", raising=False)
         monkeypatch.delenv("LOP_BUILD_STAGGER_S", raising=False)
+        assert buildwatch.build_check_seconds() == buildwatch.BUILD_CHECK_S == 5.0
+        assert buildwatch.build_check_seconds(1.5) == 1.5
         assert buildwatch.build_settle_seconds() == buildwatch.BUILD_SETTLE_S == 10.0
         assert buildwatch.build_stagger_seconds() == buildwatch.BUILD_STAGGER_S == 20.0
 
@@ -71,8 +75,10 @@ class TestEnvOverrides:
     def test_a_positive_override_is_honoured(
         self, monkeypatch: pytest.MonkeyPatch, value: str
     ) -> None:
+        monkeypatch.setenv("LOP_BUILD_CHECK_S", value)
         monkeypatch.setenv("LOP_BUILD_SETTLE_S", value)
         monkeypatch.setenv("LOP_BUILD_STAGGER_S", value)
+        assert buildwatch.build_check_seconds() == pytest.approx(float(value))
         assert buildwatch.build_settle_seconds() == pytest.approx(float(value))
         assert buildwatch.build_stagger_seconds() == pytest.approx(float(value))
 
@@ -80,8 +86,10 @@ class TestEnvOverrides:
     def test_an_unusable_override_keeps_the_constant(
         self, monkeypatch: pytest.MonkeyPatch, value: str
     ) -> None:
+        monkeypatch.setenv("LOP_BUILD_CHECK_S", value)
         monkeypatch.setenv("LOP_BUILD_SETTLE_S", value)
         monkeypatch.setenv("LOP_BUILD_STAGGER_S", value)
+        assert buildwatch.build_check_seconds() == buildwatch.BUILD_CHECK_S
         assert (
             buildwatch.build_settle_seconds() == buildwatch.BUILD_SETTLE_S
         ), "zero is the torn-tree race; the settle must refuse it"

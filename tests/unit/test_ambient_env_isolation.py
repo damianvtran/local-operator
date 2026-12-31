@@ -170,6 +170,7 @@ _HARMLESS: dict[str, str] = {
         "intent stops retrying at, never a secret or a path, and an inherited value "
         "cannot make a failing test pass"
     ),
+    "LOP_BUILD_CHECK_S": "runtime self-refresh poll cadence; a duration",
     "LOP_BUILD_SETTLE_S": "runtime self-refresh settle; a duration",
     "LOP_BUILD_STAGGER_S": "runtime self-refresh stagger; a duration",
     "LOP_RUNTIME_DEBUG_STACKS": "debug dump switch; on by default, 0 disables it",
@@ -434,9 +435,8 @@ def test_every_environment_variable_read_is_scrubbed_or_explained() -> None:
     )
 
 
-@pytest.mark.parametrize("collect_only", [True, False])
 def test_inherited_trace_destination_is_untouched_by_real_collection(
-    tmp_path: Path, collect_only: bool
+    tmp_path: Path,
 ) -> None:
     """A fresh pytest must scrub before relay captures open_trace's destination.
 
@@ -444,9 +444,10 @@ def test_inherited_trace_destination_is_untouched_by_real_collection(
     network test imports relay during collection, before autouse fixtures run.
     Execute that actual trace-producing memo test in a fresh interpreter, not a
     stub writer or a reload of an already-scrubbed module. The sentinel is our
-    own file, never an operator trace. Collection-only and execution both must
-    leave its bytes identical; the latter failed with 23 appended rows before
-    the precollection scrub, even though the memo test itself passed.
+    own file, never an operator trace. Full execution exercises both collection
+    and the test body in one subprocess and must leave its bytes identical (it
+    failed with 23 appended rows before the precollection scrub, even though the
+    memo test itself passed).
     """
     repo = ROOT
     sentinel = tmp_path / "inherited.jsonl"
@@ -473,8 +474,6 @@ def test_inherited_trace_destination_is_untouched_by_real_collection(
         "--basetemp",
         str(tmp_path / "child-pytest"),
     ]
-    if collect_only:
-        command.append("--collect-only")
     result = subprocess.run(
         # Status-only: the default contract refuses before spawn on Darwin.
         [
@@ -495,7 +494,7 @@ def test_inherited_trace_destination_is_untouched_by_real_collection(
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    assert ("1 test collected" if collect_only else "1 passed") in output, output
+    assert "1 passed" in output, output
     assert sentinel.read_bytes() == original, "collection captured the inherited trace destination"
 
     # Positive control: the writer is live. An explicit isolated opt-in after

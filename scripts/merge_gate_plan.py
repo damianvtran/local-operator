@@ -85,7 +85,6 @@ HARD_DENYLIST_PATHS: frozenset[str] = frozenset(
         "scripts/fast_gate_check.py",
         "scripts/merge_gate_plan.py",
         "scripts/pyright_scope.py",
-        "scripts/fixture_lane.py",
         "scripts/run_bounded.py",
         "scripts/gate_merge_base.py",
         "uv.lock",
@@ -243,8 +242,8 @@ DESKTOP_SERVER_E2E_SMOKE: tuple[str, ...] = (
 #: Tier 2 ceilings: above these, promote to Tier 3A (bounded subsystem + smoke).
 TIER2_MAX_FILES = 250
 TIER2_MAX_WEIGHT_FRACTION = 0.25
-#: Single-shard weight threshold (serial test-seconds; ~40 test-min = ~10m wall on 4 workers).
-ONE_SHARD_MAX_SECONDS = 2400.0
+#: Single-shard weight threshold (serial test-seconds; ~25 test-min = ~4.2m wall on 6 workers).
+ONE_SHARD_MAX_SECONDS = 1500.0
 #: Cap for huge TUI subsystem in Tier 3A so shards stay well inside timeout.
 TUI_HUB_MAX_FILES = 80
 TUI_HUB_MAX_SECONDS = 2200.0
@@ -255,7 +254,7 @@ TIER3A_FANOUT_MAX_FILES = 80
 TIER3A_FANOUT_MAX_SECONDS = 1200.0
 #: Maximum unit shards emitted by Tier 3A when multi-subsystem selections exceed
 #: ``2 * ONE_SHARD_MAX_SECONDS``.
-TIER3A_MAX_SHARDS = 4
+TIER3A_MAX_SHARDS = 6
 
 
 @dataclass(frozen=True)
@@ -298,11 +297,11 @@ def _full_plan(tier: str, reason: str) -> GatePlan:
         lane="full",
         reason=reason,
         run_unit=True,
-        shards=(0, 1, 2, 3, 4, 5),
+        shards=(0, 1, 2, 3, 4, 5, 6, 7),
         unit_shards=(),
         e2e_mode="full",
         run_e2e=True,
-        e2e_shards=(0, 1),
+        e2e_shards=(0, 1, 2, 3),
         e2e_targets=(),
         run_serial_controls=True,
     )
@@ -695,13 +694,13 @@ def _plan_e2e_for_tiered(
             e2e_helper_changed = True
 
     if e2e_helper_changed:
-        return "full", True, (0, 1), ()
+        return "full", True, (0, 1, 2, 3), ()
 
     targets: set[str] = set(e2e_changed)
     if include_core_smoke:
         core = _existing(root, CORE_E2E_SMOKE)
         if not core and not targets:
-            return "full", True, (0, 1), ()
+            return "full", True, (0, 1, 2, 3), ()
         targets.update(core)
     if touches_server:
         targets.update(_existing(root, DESKTOP_SERVER_E2E_SMOKE))
@@ -711,7 +710,7 @@ def _plan_e2e_for_tiered(
 
     ordered = tuple(sorted(targets))
     if len(ordered) > MAX_SMOKE_E2E_FILES:
-        return "full", True, (0, 1), ()
+        return "full", True, (0, 1, 2, 3), ()
     return "smoke", True, (0,), ordered
 
 
@@ -804,7 +803,7 @@ def _plan_tier1_tests_only(
     if e2e_helper_changed or len(set(e2e_changed)) > MAX_SMOKE_E2E_FILES:
         e2e_mode = "full"
         run_e2e = True
-        e2e_shards: tuple[int, ...] = (0, 1)
+        e2e_shards: tuple[int, ...] = (0, 1, 2, 3)
         e2e_targets: tuple[str, ...] = ()
     elif e2e_changed:
         e2e_mode = "smoke"

@@ -143,8 +143,8 @@ def until(label, check):
 
 
 class Device:
-    def __init__(self, root, lop, *, relay_port=None):
-        root.mkdir()
+    def __init__(self, root, lop, *, relay_port=None, existing=False):
+        root.mkdir(exist_ok=existing)
         self.root = root
         self.lop = lop
         self.env = _clean_env(root)
@@ -154,10 +154,11 @@ class Device:
         self.owner = secrets.token_hex(16)
         self.env[OWNER_ENV] = self.owner
         self.config = Path(self.env["LOCAL_OPERATOR_CONFIG_DIR"])
-        settings = "values:\n  hosting: test\n  model_name: mock-model\n"
-        if relay_port is not None:
-            settings += f"  network:\n    listen_address: 127.0.0.1\n    port: {relay_port}\n"
-        (self.config / "config.yml").write_text(settings, encoding="utf-8")
+        if not existing:
+            settings = "values:\n  hosting: test\n  model_name: mock-model\n"
+            if relay_port is not None:
+                settings += f"  network:\n    listen_address: 127.0.0.1\n    port: {relay_port}\n"
+            (self.config / "config.yml").write_text(settings, encoding="utf-8")
         self.relay_port = relay_port
         self.token = secrets.token_urlsafe(32)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -551,25 +552,35 @@ def install(python, device, spec, expected):
     print(version, flush=True)
 
 
-def run(python, lop, root, wheel):
-    negative = Device(root / "negative", lop)
-    install(python, negative, BASELINE, "0.112.9")
-    negative_cases = seed(negative)
+def _ignore_sockets(directory: str, names: list[str]) -> list[str]:
+    base = Path(directory)
+    return [name for name in names if (base / name).is_socket()]
 
-    # Seed independently under the one baseline install. A failed restore must
-    # never change the candidate's input. All baseline processes are stopped
-    # before we swap the installed package, leaving each device's config intact.
+
+def run(python, lop, root, wheel, *, skip_negative_control=False):
     candidate = Device(root / "candidate", lop)
+    install(python, candidate, BASELINE, "0.112.9")
     candidate_cases = seed(candidate)
+
+    # Seed ONCE under the baseline install and clone the resulting directory
+    # to `negative` before swapping packages so a failed restore can never
+    # mutate the candidate's state while eliminating a redundant identical
+    # baseline server boot.
+    negative = None
+    if not skip_negative_control:
+        shutil.copytree(candidate.root, root / "negative", ignore=_ignore_sockets)
+        negative = Device(root / "negative", lop, existing=True)
+
     owner = Device(root / "owner", lop, relay_port=_free_loopback_port())
     viewer = Device(root / "viewer", lop, relay_port=_free_loopback_port())
     with owner.cleanup(), viewer.cleanup(), owner.relay():
         owner_id = enroll(owner, viewer)
         mesh_cases = seed_sessions(owner)
 
-    install(python, negative, BROKEN, "0.113.0")
-    with negative.cleanup(), negative.server("negative") as port:
-        resume(negative, port, negative_cases, expect_broken=True)
+    if negative is not None:
+        install(python, negative, BROKEN, "0.113.0")
+        with negative.cleanup(), negative.server("negative") as port:
+            resume(negative, port, candidate_cases, expect_broken=True)
 
     install(python, candidate, str(wheel), wheel.name.split("-")[1])
     with candidate.cleanup(), candidate.server("candidate") as port:
@@ -586,6 +597,14 @@ def main():
         type=lambda name: Path(name).resolve(),
         help="Reuse a disposable venv; its local-operator install will be replaced",
     )
+    parser.add_argument(
+        "--skip-negative-control",
+        action="store_true",
+        help=(
+            "Skip re-verifying the immutable yanked v0.113.0 wheel (used on routine PRs; "
+            "nightly, dispatch, and edits to this script keep it enabled)"
+        ),
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="lu-") as directory:
         root = Path(directory)
@@ -594,7 +613,13 @@ def main():
             use_uv = os.environ.get("LOP_SMOKE_USE_UV") == "1" and bool(shutil.which("uv"))
             with _without_inherited_python_env():
                 venv.EnvBuilder(with_pip=not use_uv, symlinks=True).create(runtime)
-        run(runtime / "bin/python", runtime / "bin/lop", root, args.wheel)
+        run(
+            runtime / "bin/python",
+            runtime / "bin/lop",
+            root,
+            args.wheel,
+            skip_negative_control=args.skip_negative_control,
+        )
 
 
 if __name__ == "__main__":

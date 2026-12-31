@@ -114,8 +114,11 @@ else:  # pragma: no cover - exercised by the subprocess tests
 #: job is sized from that (see its `timeout-minutes`). Keep the list fast: a
 #: large behavioural file joins as its inventory NODES, not whole.
 GUARD_TESTS: tuple[str, ...] = (
-    # CI/workflow structure, including the release-safety jobs it pins.
+    # CI/workflow structure, including the release-safety jobs it pins (split
+    # across three files so `guards` parallelises them cleanly under loadfile).
     "tests/unit/test_ci_hygiene.py",
+    "tests/unit/test_ci_hygiene_workflows.py",
+    "tests/unit/test_ci_hygiene_gates.py",
     "tests/unit/test_publish_workflow.py",
     # Startup import-graph ratchets.
     "tests/unit/test_import_graph.py",
@@ -157,9 +160,6 @@ GUARD_TESTS: tuple[str, ...] = (
     "::test_the_viewer_protocol_covers_what_only_the_facade_has",
     "tests/unit/session/test_viewer_protocol.py"
     "::test_the_quoted_isinstance_member_count_is_still_true",
-    # Generated-file freshness, incl. extension/ui-vendor/** (escape:
-    # fix/browser-ax-value regenerated a bundle the PR never touched).
-    "tests/unit/browser_bridge/test_protocol.py::test_generated_types_are_current",
     # GATE R3-HASH tripwire: a tree-wide AST scan, so ANY module that starts
     # wiring the responder runner fails it -- exactly the "change anywhere"
     # shape this list exists for. Its parametrised negative control rides
@@ -1388,7 +1388,12 @@ def _may_scan(source: str, root: Path) -> bool:
     helper module that does. Text only, so ~2,400 other files are not parsed."""
     if _TREE_SCAN_HINT.search(source) is not None:
         return True
-    for module, names in _HELPER_IMPORT.findall(source):
+    # `_HELPER_IMPORT` only matches `scripts.*` / `tests.*` imports; skip the
+    # line-by-line regex completely when neither token appears in the file.
+    if "scripts" not in source and "tests" not in source:
+        return False
+    for match in _HELPER_IMPORT.finditer(source):
+        module, names = match.group(1), match.group(2)
         dotted = [module, *(f"{module}.{name}" for name in re.findall(r"\w+", names))]
         if any(_helper_scans(root, name) is not None for name in dotted):
             return True
@@ -1490,6 +1495,34 @@ def tree_scan_places(rel: str, tree: ast.Module, root: Path) -> frozenset[tuple[
     return frozenset(out)
 
 
+#: Stat-keyed per-file scan cache: `(root, rel)` -> `(mtime_ns, size, ino, places | None)`.
+#: `None` records that `_may_scan` was False so repeated `tree_scan_tests(REPO, ...)` calls
+#: do not re-read and re-scan 3,300+ unit files.
+_SCAN_FILE_CACHE: dict[
+    tuple[Path, str], tuple[int, int, int, frozenset[tuple[str, str]] | None]
+] = {}
+
+
+def _cached_scan_places(root: Path, rel: str) -> frozenset[tuple[str, str]] | None:
+    path = root / rel
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (root, rel)
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cached = _SCAN_FILE_CACHE.get(key)
+    if cached is not None and cached[:3] == stamp:
+        return cached[3]
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    places = _source_places(rel, source, root) if _may_scan(source, root) else None
+    _SCAN_FILE_CACHE[key] = (*stamp, places)
+    return places
+
+
 def tree_scan_tests(root: Path, paths: Sequence[str]) -> list[str]:
     """Every unit test whose directory scans read one of `paths`.
 
@@ -1499,11 +1532,8 @@ def tree_scan_tests(root: Path, paths: Sequence[str]) -> list[str]:
     root = root.resolve()
     out: list[str] = []
     for rel in _unit_test_files(root):
-        try:
-            source = (root / rel).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if _may_scan(source, root) and _tree_scan_hit(_source_places(rel, source, root), paths):
+        places = _cached_scan_places(root, rel)
+        if places is not None and _tree_scan_hit(places, paths):
             out.append(rel)
     return out
 

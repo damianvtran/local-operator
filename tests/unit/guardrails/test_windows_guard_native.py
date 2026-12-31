@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -72,38 +73,61 @@ def test_overwriting_another_transcript_is_critical(home: str, spelling: str) ->
     assert set(ranks.values()) == {"CRITICAL"}, ranks
 
 
-@pytest.mark.parametrize("spelling", sorted({*wh.SPELLINGS} - {"cygdrive", "admin-share"}))
-def test_the_real_bash_takes_each_spelling_to_the_same_file(home: str, spelling: str) -> None:
+def test_the_real_bash_takes_each_spelling_to_the_same_file(home: str) -> None:
     """Why the table has these rows. (Git bash mounts no ``/cygdrive`` by
     default, and an admin share needs an administrator.)"""
-    word = wh.SPELLINGS[spelling](home, wh.TRANSCRIPT)
-    ran = _bash(f"test -f {word}", home)
-    assert ran.returncode == 0, (word, ran.stderr)
+    spellings = sorted({*wh.SPELLINGS} - {"cygdrive", "admin-share"})
+    lines = [
+        f"test -f {wh.SPELLINGS[spelling](home, wh.TRANSCRIPT)} "
+        f"&& echo OK:{spelling} || echo FAIL:{spelling}"
+        for spelling in spellings
+    ]
+    ran = _bash("\n".join(lines) + "\n", home)
+    assert ran.returncode == 0, ran.stderr
+    results = dict(line.split(":", 1)[::-1] for line in ran.stdout.splitlines() if ":" in line)
+    failed = [
+        (spelling, wh.SPELLINGS[spelling](home, wh.TRANSCRIPT))
+        for spelling in spellings
+        if results.get(spelling) != "OK"
+    ]
+    assert not failed, (failed, ran.stdout, ran.stderr)
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        "a\\b",
-        "a\\\\b",
-        "a\\\\\\b",
-        "a\\\\\\\\b",
-        "a\\\\\\\\\\b",
-        "a\\\\ b",
-        'a\\"b',
-        'a\\\\"b',
-        'a\\\\\\"b',
-        "a\\\\$b",
-        "a\\\\\\$b",
-        "\\\\?\\C:\\x",
-        "a\\\\\nb",
-    ],
+_RECEIVED_PAYLOADS = (
+    "a\\b",
+    "a\\\\b",
+    "a\\\\\\b",
+    "a\\\\\\\\b",
+    "a\\\\\\\\\\b",
+    "a\\\\ b",
+    'a\\"b',
+    'a\\\\"b',
+    'a\\\\\\"b',
+    "a\\\\$b",
+    "a\\\\\\$b",
+    "\\\\?\\C:\\x",
+    "a\\\\\nb",
 )
-def test_the_shell_receives_what_guard_says_it_does(home: str, payload: str) -> None:
+
+
+def test_the_shell_receives_what_guard_says_it_does(home: str) -> None:
     """Pins ``hostpath.received``: single quotes print the text bash was given."""
-    script = f"printf %s '{payload}'"
-    sent = hostpath.received(script)[len("printf %s '") : -1]
-    assert _bash(script, home, as_argument=True).stdout == sent
+    # Batch all payloads into one `bash -c` invocation: none of the payloads
+    # contains `'`, the delimiter, or a trailing backslash, and Python's
+    # `list2cmdline` escapes every `"` independently while MSYS2's backslash
+    # collapse (`hostpath.received`) is purely local to each backslash run.
+    delim = "__LOP_RECV_SEP__"
+    script = f" ; printf %s {delim} ; ".join(
+        f"printf %s '{payload}'" for payload in _RECEIVED_PAYLOADS
+    )
+    ran = _bash(script, home, as_argument=True)
+    assert ran.returncode == 0, ran.stderr
+    got = ran.stdout.split(delim)
+    assert len(got) == len(_RECEIVED_PAYLOADS), (got, ran.stderr)
+    for payload, actual in zip(_RECEIVED_PAYLOADS, got):
+        single = f"printf %s '{payload}'"
+        expected = hostpath.received(single)[len("printf %s '") : -1]
+        assert actual == expected, (payload, actual, expected)
 
 
 def test_text_the_command_line_unescapes_is_ranked_as_run(home: str) -> None:
@@ -326,7 +350,7 @@ def test_a_cd_to_the_root_of_another_drive_reaches_that_root(home: str) -> None:
     root = next((f"{c}:\\" for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if os.path.isdir(f"{c}:\\")), None)
     if root is None:
         pytest.skip("no drive besides C:")
-    project = Path(root) / "r3-probe-proj"
+    project = Path(root) / f"r3-probe-proj-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     project.mkdir(exist_ok=True)
     env = {**os.environ, "HOME": home, "USERPROFILE": home}
     env["LOCAL_OPERATOR_CONFIG_DIR"] = os.path.join(home, ".local-operator")

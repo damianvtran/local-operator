@@ -78,6 +78,7 @@ import asyncio
 import contextlib
 import inspect
 import textwrap
+from typing import Any
 
 import pytest
 from rich.cells import cell_len
@@ -833,11 +834,15 @@ async def test_a_two_row_set_fits_the_card_at_the_pinned_widths() -> None:
         multi=True,
         recommended=[2, 0],
     )
-    for size in ((100, 30), (80, 30)):
-        app = _AskHost([question])
-        async with app.run_test(size=size) as pilot:
-            card = await app.open_picker()
+    sizes = ((100, 30), (80, 30))
+    app = _AskHost([question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        card = await app.open_picker()
+        for size in sizes:
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
             await pilot.pause()
+            assert (app.size.width, app.size.height) == size
             layout = card._layout()
             budget = card._body_rows(len(card._question_lines(layout.width, reveal=False)))
             lines = card.render_lines_for_test()
@@ -1285,28 +1290,32 @@ async def test_the_approval_cards_consequences_are_unchanged_by_the_wrap() -> No
         "↑↓ move · enter answer · esc deny",
     ]
 
-    for size in ((100, 30), (130, 30), (150, 40)):
-        app = _baseline_app()
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            card, task = await _real_approval_card(app, pilot)
-            # Right-padding is the row's own ground (`_fit_row` paints the
-            # selected row and every description for the card's full width), so
-            # it carries no text and comparing it would pin the card's WIDTH a
-            # second time — which `test_the_card_spends_the_whole_column_the_
-            # dock_gave_it` already owns. The claim here is what the card SAYS
-            # and on which line it says it.
-            layout = card._layout()
-            golden = ["─" * layout.width if line == "─" else line for line in body]
-            assert _fingerprint(card) == golden, (size, _fingerprint(card))
-            # The dock the frame was measured in, pinned with it.
-            assert card._dock_reserved_rows() == 5, (size, card._dock_reserved_rows())
-            # Never a window over a list of three it is drawing in full: the
-            # same defect the position-row test pins, on the surface where the
-            # miscount would be attached to an authorisation. RE-DERIVED (§8):
-            # "drawn in full" is now ``every row in visible_rows`` — a window
-            # claimed over that is the defect.
-            assert not (layout.show_position and len(card.visible_rows) == card.row_count), size
+    sizes = ((100, 30), (130, 30), (150, 40))
+    app = _baseline_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        card, task = await _real_approval_card(app, pilot)
+        try:
+            for size in sizes:
+                await _resize_and_settle(app, pilot, size, card)
+                # Right-padding is the row's own ground (`_fit_row` paints the
+                # selected row and every description for the card's full width), so
+                # it carries no text and comparing it would pin the card's WIDTH a
+                # second time — which `test_the_card_spends_the_whole_column_the_
+                # dock_gave_it` already owns. The claim here is what the card SAYS
+                # and on which line it says it.
+                layout = card._layout()
+                golden = ["─" * layout.width if line == "─" else line for line in body]
+                assert _fingerprint(card) == golden, (size, _fingerprint(card))
+                # The dock the frame was measured in, pinned with it.
+                assert card._dock_reserved_rows() == 5, (size, card._dock_reserved_rows())
+                # Never a window over a list of three it is drawing in full: the
+                # same defect the position-row test pins, on the surface where the
+                # miscount would be attached to an authorisation. RE-DERIVED (§8):
+                # "drawn in full" is now ``every row in visible_rows`` — a window
+                # claimed over that is the defect.
+                assert not (layout.show_position and len(card.visible_rows) == card.row_count), size
+        finally:
             task.cancel()
 
 
@@ -2041,12 +2050,14 @@ async def test_ctrl_e_is_inert_on_the_approval_gate() -> None:
     not what this pins; the guard against the reveal being OFFERED here is
     :func:`test_the_approval_gate_reveal_never_strips_a_consequence`.)
     """
-    for size in ((50, 24), (100, 30), (130, 30)):
-        app = _baseline_app()
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            card, task = await _real_approval_card(app, pilot)
-            try:
+    sizes = ((50, 24), (100, 30), (130, 30))
+    app = _baseline_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        card, task = await _real_approval_card(app, pilot)
+        try:
+            for size in sizes:
+                await _resize_and_settle(app, pilot, size, card)
                 before = [line.rstrip() for line in card.render_lines_for_test()]
                 # The reveal is not live on the gate, and the footer does not
                 # name it.
@@ -2061,8 +2072,8 @@ async def test_ctrl_e_is_inert_on_the_approval_gate() -> None:
                 await pilot.pause()
                 assert not card.state.revealed, (size, card.render_lines_for_test())
                 assert [line.rstrip() for line in card.render_lines_for_test()] == before, size
-            finally:
-                task.cancel()
+        finally:
+            task.cancel()
 
 
 @pytest.mark.asyncio
@@ -2333,6 +2344,19 @@ async def _settle(app, pilot) -> None:  # type: ignore[no-untyped-def]
             return
 
 
+async def _resize_and_settle(  # type: ignore[no-untyped-def]
+    app, pilot, size: tuple[int, int], card: AskPickerScreen | None = None
+) -> None:
+    """Resize an already-booted app to ``size`` and re-measure ``card``."""
+    if (app.size.width, app.size.height) != size:
+        await pilot.resize_terminal(*size)
+        await _settle(app, pilot)
+        if card is not None:
+            card.remeasure()
+            await _settle(app, pilot)
+    assert (app.size.width, app.size.height) == size
+
+
 async def _show(app, pilot, card, *, seed: bool = True) -> None:  # type: ignore[no-untyped-def]
     """Raise ``card`` through the app's OWN mounting path, and let it settle.
 
@@ -2517,21 +2541,24 @@ async def test_the_keys_and_an_option_survive_every_terminal_the_card_fits_in() 
     question — zero options and nothing saying how to leave a card the turn is
     parked on. Chrome the card cannot do without is paid for FIRST now, so a
     short terminal abbreviates the list instead of amputating the footer."""
-    for size in SHORT_SIZES:
-        # What the dock measures with a conversation but NO prompt. At the
-        # shortest of these the composer already exceeds the screen on its own,
-        # so "nothing overflows" is not true of this app there and never was;
-        # what must be true is that raising a question does not make it worse.
-        baseline_app = _baseline_app()
-        async with baseline_app.run_test(size=size) as pilot:
-            await _seed_conversation(baseline_app, pilot)
-            await _settle(baseline_app, pilot)
-            baseline = tuple(baseline_app.screen.virtual_size)
+    # Measure the no-prompt baseline across all SHORT_SIZES in ONE app boot,
+    # then sweep the card in ONE app boot (2 boots instead of 2 * len(SHORT_SIZES)).
+    baselines: dict[tuple[int, int], tuple[int, int]] = {}
+    baseline_app = _baseline_app()
+    async with baseline_app.run_test(size=SHORT_SIZES[0]) as pilot:
+        await _seed_conversation(baseline_app, pilot)
+        await _settle(baseline_app, pilot)
+        for size in SHORT_SIZES:
+            await _resize_and_settle(baseline_app, pilot, size)
+            baselines[size] = tuple(baseline_app.screen.virtual_size)
 
-        app, screen = await _real_app_card(size, [_long_question()])
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            await _show(app, pilot, screen)
+    app, screen = await _real_app_card(SHORT_SIZES[0], [_long_question()])
+    async with app.run_test(size=SHORT_SIZES[0]) as pilot:
+        await pilot.pause()
+        await _show(app, pilot, screen)
+        for size in SHORT_SIZES:
+            await _resize_and_settle(app, pilot, size, screen)
+            baseline = baselines[size]
             lines = screen.render_lines_for_test()
             if not lines:
                 # Below the card's minimum the honest card is no card, and the
@@ -2968,13 +2995,14 @@ async def test_a_long_description_never_costs_the_conversation_its_share() -> No
     """
     from local_operator.tui.widgets.transcript import TranscriptView
 
-    for size in ((150, 40), (190, 50)):
-        app = _baseline_app()
-        card = AskPickerScreen([_long_description_question()])
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            await _show(app, pilot, card)
-
+    sizes = ((150, 40), (190, 50))
+    app = _baseline_app()
+    card = AskPickerScreen([_long_description_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             painted = "\n".join(_painted_rows(app))
             assert "the agent needs your decision" in painted
             # The conversation the question is ABOUT is still on screen.
@@ -3257,23 +3285,27 @@ async def test_the_composer_footer_keeps_its_exit_on_a_narrow_card() -> None:
     """
     from local_operator.tui.widgets.editor import Editor
 
-    for width in (26, 22, 20, 18):
-        app = _baseline_app()
-        async with app.run_test(size=(width, 30)) as pilot:
-            await pilot.pause()
-            asked = asyncio.create_task(app.request_user_choice([_question()]))
+    widths = (26, 22, 20, 18)
+    app = _baseline_app()
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        await pilot.pause()
+        asked = asyncio.create_task(app.request_user_choice([_question()]))
+        try:
             for _ in range(16):
                 await pilot.pause()
             await pilot.click(Editor)
             # Wait for the composer-mode footer to repaint (its exit becomes the
             # last hint standing at these narrow widths) rather than sleeping.
             await _until(pilot, lambda: "esc skip" in _painted_footer(app))
-
-            footer = _painted_footer(app)
-            # The exit survives WHOLE — not truncated, not ellipsised.
-            assert "esc skip" in footer, (width, footer)
-            assert "…" not in footer, (width, footer)
-
+            card = app.screen.query_one(AskPickerScreen)
+            for width in widths:
+                await _resize_and_settle(app, pilot, (width, 30), card)
+                await _until(pilot, lambda: "esc skip" in _painted_footer(app))
+                footer = _painted_footer(app)
+                # The exit survives WHOLE — not truncated, not ellipsised.
+                assert "esc skip" in footer, (width, footer)
+                assert "…" not in footer, (width, footer)
+        finally:
             asked.cancel()
             try:
                 await asked
@@ -3386,24 +3418,28 @@ async def test_the_gesture_sheds_its_word_before_the_exit() -> None:
     """
     from local_operator.tui.widgets.editor import Editor
 
-    for width in (26, 22, 20, 18):
-        app = _baseline_app()
-        async with app.run_test(size=(width, 30)) as pilot:
-            await pilot.pause()
-            asked = asyncio.create_task(app.request_user_choice([_question(multi=True)]))
+    widths = (26, 22, 20, 18)
+    app = _baseline_app()
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        await pilot.pause()
+        asked = asyncio.create_task(app.request_user_choice([_question(multi=True)]))
+        try:
             for _ in range(16):
                 await pilot.pause()
             await pilot.click(Editor)
             # Wait for the composer-mode footer to repaint with the gesture hint
             # rather than sleeping; the exit and the Tab key are what settle in.
             await _until(pilot, lambda: "esc skip" in _painted_footer(app))
-
-            footer = _painted_footer(app)
-            # The exit survives WHOLE, and the Tab key is still named.
-            assert "esc skip" in footer, (width, footer)
-            assert "\u21e5" in footer or "⇥" in footer, (width, footer)
-            assert "…" not in footer, (width, footer)
-
+            card = app.screen.query_one(AskPickerScreen)
+            for width in widths:
+                await _resize_and_settle(app, pilot, (width, 30), card)
+                await _until(pilot, lambda: "esc skip" in _painted_footer(app))
+                footer = _painted_footer(app)
+                # The exit survives WHOLE, and the Tab key is still named.
+                assert "esc skip" in footer, (width, footer)
+                assert "\u21e5" in footer or "⇥" in footer, (width, footer)
+                assert "…" not in footer, (width, footer)
+        finally:
             asked.cancel()
             try:
                 await asked
@@ -3779,10 +3815,12 @@ async def test_the_card_reaches_the_composer_at_every_width() -> None:
     width would have to restate that arithmetic and would then pass while the
     two surfaces disagreed.
     """
-    for size in ((60, 24), (80, 30), (100, 30), (120, 30), (160, 40), (200, 50)):
-        app, card = await _real_app_card(size, [_long_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((60, 24), (80, 30), (100, 30), (120, 30), (160, 40), (200, 50))
+    app, card = await _real_app_card(sizes[0], [_long_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             composer = app.screen.query_one("#input-shell")
             # The card's content box is the composer's: same column, same edges.
             assert card.size.width == composer.size.width, (size, card.size.width)
@@ -4238,10 +4276,16 @@ async def test_ctrl_e_is_live_at_the_sizes_the_user_reported() -> None:
     the failing claim for D5. The defect is recorded as a red test rather than
     as a weakened assertion buried here.
     """
-    for size in ((190, 50), (150, 40)):
-        app, card = await _real_app_card(size, [_repro_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((190, 50), (150, 40))
+    app, card = await _real_app_card(sizes[0], [_repro_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            card.state.revealed = False
+            card._offset = 0
+            card._repaint()
+            await _resize_and_settle(app, pilot, size, card)
+            await _until(pilot, lambda: "^e more" in _painted_footer(app))
 
             # The default view is genuinely incomplete — without this the test
             # would pass on a card that had drawn everything all along, which
@@ -4317,10 +4361,12 @@ async def test_the_reveal_goes_dead_when_the_default_view_stops_capping(
 
     monkeypatch.setattr(ask_picker_module, "DEFAULT_DESC_CAP", 99)
 
-    for size in ((190, 50), (150, 40), (150, 50)):
-        app, card = await _real_app_card(size, [_repro_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((190, 50), (150, 40), (150, 50))
+    app, card = await _real_app_card(sizes[0], [_repro_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
 
             # The uncapped default view: the key is withheld and the footer never
             # names it, because there is nothing left of the selected row to show.
@@ -4448,10 +4494,15 @@ async def test_the_reveal_never_shows_less_than_the_default_view() -> None:
     full = " ".join(_REPRO_DESCRIPTIONS[0].split())
     losses: list[tuple[tuple[int, int], int, int]] = []
 
-    for size in ((190, 50), (160, 40), (150, 40), (140, 34), (100, 34), (130, 36), (130, 30)):
-        app, card = await _real_app_card(size, [_repro_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((190, 50), (160, 40), (150, 40), (140, 34), (100, 34), (130, 36), (130, 30))
+    app, card = await _real_app_card(sizes[0], [_repro_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            card.state.revealed = False
+            card._offset = 0
+            card._repaint()
+            await _resize_and_settle(app, pilot, size, card)
             if card._reveal_hint() != ("^e", "more"):
                 continue
             before = _prefix_reach(_fingerprint(card), full)
@@ -4498,10 +4549,12 @@ async def test_a_long_question_is_bounded_and_marks_its_cut() -> None:
             AskOption(label="B", description="second consequence"),
         ],
     )
-    for size in ((100, 40), (80, 40), (150, 40), (130, 40)):
-        app, card = await _real_app_card(size, [long_question])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((100, 40), (80, 40), (150, 40), (130, 40))
+    app, card = await _real_app_card(sizes[0], [long_question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             width = card._layout().width
             lines = card._question_lines(width, reveal=False)
             # The bound, derived from the card exactly as the widget derives
@@ -4639,10 +4692,12 @@ async def test_the_question_is_complete_where_the_constant_used_to_cut_it() -> N
     equals the full wrap, and nothing is marked.
     """
     question = _adaptive_question()
-    for size in ((100, 46), (100, 40), (80, 40)):
-        app, card = await _real_app_card(size, [question])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((100, 46), (100, 40), (80, 40))
+    app, card = await _real_app_card(sizes[0], [question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             layout = card._layout()
             full = _wrap(_ADAPTIVE_QUESTION_TEXT, layout.width)
             # The precondition: the retired constant WOULD have cut this.
@@ -4695,10 +4750,12 @@ async def test_a_multiline_question_counts_the_rows_it_paints() -> None:
         options=[AskOption(**option) for option in shape["options"]],
         recommended=0,
     )
-    for size in ((100, 30), (100, 40)):
-        app, card = await _real_app_card(size, [question])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((100, 30), (100, 40))
+    app, card = await _real_app_card(sizes[0], [question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             layout = card._layout()
             full = [row for p in paragraphs for row in _wrap(p, layout.width)]
             drawn = list(layout.question)
@@ -4975,10 +5032,15 @@ async def test_a_cut_description_is_reachable_by_the_reveal_where_the_body_can_h
     # Sizes tall enough that the whole revealed row fits the viewport. Asserted
     # per size from the measured budget, not assumed, so the claim tracks the
     # arithmetic.
-    for size in ((100, 36), (100, 40), (100, 44), (150, 40), (130, 40)):
-        app, card = await _real_app_card(size, [_long_description_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((100, 36), (100, 40), (100, 44), (150, 40), (130, 40))
+    app, card = await _real_app_card(sizes[0], [_long_description_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            card.state.revealed = False
+            card._offset = 0
+            card._repaint()
+            await _resize_and_settle(app, pilot, size, card)
             width = card._layout().width
             wrap = len(card._reveal_wrap(card.state.selected, width))
             budget = card._layout().body_line_budget
@@ -5058,10 +5120,15 @@ async def test_a_revealed_row_taller_than_the_viewport_marks_its_cut() -> None:
     full = " ".join(_LONG_DESCRIPTIONS[0].split())
     exercised = 0
 
-    for size in ((100, 32), (100, 36), (110, 30), (110, 34), (110, 36), (120, 30)):
-        app, card = await _real_app_card(size, [_long_description_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((100, 32), (100, 36), (110, 30), (110, 34), (110, 36), (120, 30))
+    app, card = await _real_app_card(sizes[0], [_long_description_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            card.state.revealed = False
+            card._offset = 0
+            card._repaint()
+            await _resize_and_settle(app, pilot, size, card)
             width = card._layout().width
             wrap = len(card._reveal_wrap(card.state.selected, width))
             budget = card._layout().body_line_budget
@@ -6225,61 +6292,64 @@ async def test_the_cap_leaves_the_approval_gate_byte_identical() -> None:
         "↑↓ move · enter answer · esc deny",
     ]
 
-    for size in ((100, 30), (130, 30), (150, 40)):
-        app = _baseline_app()
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            card, task = await _real_approval_card(app, pilot)
-
-            width = card._layout().width
-            golden = ["─" * width if line == "─" else line for line in body]
-            assert _fingerprint(card) == golden, (size, _fingerprint(card))
-            # The gate does not window at this size, so the OMP thumb
-            # (ask-omp-scroll.md §3.2) is never painted here and no column is
-            # stolen from a consequence. RE-DERIVED to VISUAL LINES (design §8):
-            # ``page == row_count`` is gone; "does not window" is now
-            # ``len(line_list) <= body_line_budget`` AND ``not show_position``.
-            # Added so a future change that lengthens a consequence or adds an
-            # option — and thus starts windowing the approval gate — fails HERE
-            # with a readable cause rather than as a mystery one-column shift on
-            # the golden above.
-            layout = card._layout()
-            assert layout.line_start_by_row[-1] <= layout.body_line_budget, (
-                size,
-                "the approval gate's line list overflowed its viewport — it is windowing",
-                layout.line_start_by_row[-1],
-                layout.body_line_budget,
-            )
-            assert not layout.show_position, (size, "the approval gate is windowing")
-            # The question bound (QUESTION_LIST_RESERVE, cb5d8e2b) is a NO-OP on the
-            # gate: its question ("Allow bash? …") is one line, well under the
-            # bound, so the cap neither truncates it nor marks it — which is why
-            # the golden above is byte-identical. Asserted so a future change that
-            # started wrapping the gate's question past the bound (and thus drew a
-            # `…` on an authorisation prompt) fails here with a readable cause.
-            assert len(layout.question) == 1, (
-                size,
-                "the gate question should be one line",
-                layout.question,
-            )
-            assert not layout.question[0].rstrip().endswith("…"), (size, layout.question)
-            # The dock the frame was measured in, pinned with it. Without this
-            # the golden could go on agreeing with a card measured in the wrong
-            # budget — which is the exact way this test passed while wrong.
-            assert card._dock_reserved_rows() == 5, (size, card._dock_reserved_rows())
-            # The gate passes NO recommended index, so the badge treatment
-            # cannot reach it either — asserted rather than assumed, because
-            # `recommended == index` would be true for index 0 if the field
-            # ever defaulted to 0 instead of None.
-            assert card.question.recommended is None, size
-            assert RECOMMENDED_TAG not in "\n".join(_fingerprint(card)), size
-            # Every consequence is drawn, and `^e` is correctly NOT offered:
-            # nothing is cut, so the key would toggle a mode that changes
-            # nothing. Pinned because the reveal being live HERE is what
-            # BLOCKER 1 is about.
-            assert sorted(_prose_by_row(card)) == [0, 1, 2], (size, _prose_by_row(card))
-            assert card._reveal_hint() is None, (size, card._reveal_hint())
-            assert "^e" not in _painted_footer(app), (size, _painted_footer(app))
+    sizes = ((100, 30), (130, 30), (150, 40))
+    app = _baseline_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        card, task = await _real_approval_card(app, pilot)
+        try:
+            for size in sizes:
+                await _resize_and_settle(app, pilot, size, card)
+                width = card._layout().width
+                golden = ["─" * width if line == "─" else line for line in body]
+                assert _fingerprint(card) == golden, (size, _fingerprint(card))
+                # The gate does not window at this size, so the OMP thumb
+                # (ask-omp-scroll.md §3.2) is never painted here and no column is
+                # stolen from a consequence. RE-DERIVED to VISUAL LINES (design §8):
+                # ``page == row_count`` is gone; "does not window" is now
+                # ``len(line_list) <= body_line_budget`` AND ``not show_position``.
+                # Added so a future change that lengthens a consequence or adds an
+                # option — and thus starts windowing the approval gate — fails HERE
+                # with a readable cause rather than as a mystery one-column shift on
+                # the golden above.
+                layout = card._layout()
+                assert layout.line_start_by_row[-1] <= layout.body_line_budget, (
+                    size,
+                    "the approval gate's line list overflowed its viewport — it is windowing",
+                    layout.line_start_by_row[-1],
+                    layout.body_line_budget,
+                )
+                assert not layout.show_position, (size, "the approval gate is windowing")
+                # The question bound (QUESTION_LIST_RESERVE, cb5d8e2b) is a NO-OP on the
+                # gate: its question ("Allow bash? …") is one line, well under the
+                # bound, so the cap neither truncates it nor marks it — which is why
+                # the golden above is byte-identical. Asserted so a future change that
+                # started wrapping the gate's question past the bound (and thus drew a
+                # `…` on an authorisation prompt) fails here with a readable cause.
+                assert len(layout.question) == 1, (
+                    size,
+                    "the gate question should be one line",
+                    layout.question,
+                )
+                assert not layout.question[0].rstrip().endswith("…"), (size, layout.question)
+                # The dock the frame was measured in, pinned with it. Without this
+                # the golden could go on agreeing with a card measured in the wrong
+                # budget — which is the exact way this test passed while wrong.
+                assert card._dock_reserved_rows() == 5, (size, card._dock_reserved_rows())
+                # The gate passes NO recommended index, so the badge treatment
+                # cannot reach it either — asserted rather than assumed, because
+                # `recommended == index` would be true for index 0 if the field
+                # ever defaulted to 0 instead of None.
+                assert card.question.recommended is None, size
+                assert RECOMMENDED_TAG not in "\n".join(_fingerprint(card)), size
+                # Every consequence is drawn, and `^e` is correctly NOT offered:
+                # nothing is cut, so the key would toggle a mode that changes
+                # nothing. Pinned because the reveal being live HERE is what
+                # BLOCKER 1 is about.
+                assert sorted(_prose_by_row(card)) == [0, 1, 2], (size, _prose_by_row(card))
+                assert card._reveal_hint() is None, (size, card._reveal_hint())
+                assert "^e" not in _painted_footer(app), (size, _painted_footer(app))
+        finally:
             task.cancel()
 
 
@@ -6387,10 +6457,12 @@ async def test_the_cap_leaves_the_short_description_card_byte_identical() -> Non
         "↑↓ move · 1-9 jump · enter answer · esc skip",
     ]
 
-    for size in ((190, 50), (150, 40)):
-        app, card = await _real_app_card(size, [question])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((190, 50), (150, 40))
+    app, card = await _real_app_card(sizes[0], [question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             layout = card._layout()
             golden = ["─" * layout.width if line == "─" else line for line in body]
             assert _fingerprint(card) == golden, (size, _fingerprint(card))
@@ -6678,10 +6750,15 @@ async def test_the_reveal_says_so_when_it_is_still_holding_text_back() -> None:
     cut_sizes: list[tuple[int, int]] = []
     complete_sizes: list[tuple[int, int]] = []
 
-    for size in ((190, 50), (150, 50), (100, 50), (90, 50), (80, 50)):
-        app, card = await _real_app_card(size, [_repro_question()])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((190, 50), (150, 50), (100, 50), (90, 50), (80, 50))
+    app, card = await _real_app_card(sizes[0], [_repro_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            card.state.revealed = False
+            card._offset = 0
+            card._repaint()
+            await _resize_and_settle(app, pilot, size, card)
             if card._reveal_hint() != ("^e", "more"):
                 continue
             await pilot.press("ctrl+e")
@@ -6821,10 +6898,12 @@ async def test_the_thumb_appears_only_when_the_list_windows() -> None:
     dropped, so no thumb).
     """
     question = _many_options_question(21)
-    for size in ((100, 16), (100, 24), (100, 28), (100, 50), (120, 60)):
-        app, card = await _real_app_card(size, [question])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((100, 16), (100, 24), (100, 28), (100, 50), (120, 60))
+    app, card = await _real_app_card(sizes[0], [question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             layout = card._layout()
             drawn = _thumb_is_drawn(card)
             # The contract: thumb iff the card is reporting a window, on the
@@ -6944,10 +7023,12 @@ async def test_the_thumb_never_widens_the_card() -> None:
     one cell past ``layout.width`` and the card would widen the dock.
     """
     question = _many_options_question(21)
-    for size in ((80, 24), (100, 24), (100, 28), (120, 24)):
-        app, card = await _real_app_card(size, [question])
-        async with app.run_test(size=size) as pilot:
-            await _show(app, pilot, card)
+    sizes = ((80, 24), (100, 24), (100, 28), (120, 24))
+    app, card = await _real_app_card(sizes[0], [question])
+    async with app.run_test(size=sizes[0]) as pilot:
+        await _show(app, pilot, card)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
             layout = card._layout()
             assert layout.show_position, (size, "expected a windowed frame")
             assert _thumb_is_drawn(card), (size, "expected a thumb")
@@ -7174,28 +7255,31 @@ async def test_the_approval_gate_is_byte_identical_with_the_thumb() -> None:
         "↑↓ move · enter answer · esc deny",
     ]
 
-    for size in ((100, 30), (130, 30), (150, 40)):
-        app = _baseline_app()
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            card, task = await _real_approval_card(app, pilot)
-
-            width = card._layout().width
-            golden = ["─" * width if line == "─" else line for line in body]
-            # Byte-identical to the pre-thumb frame.
-            assert _fingerprint(card) == golden, (size, _fingerprint(card))
-            # And the gate does not window, so no thumb is drawn and no column is
-            # stolen from a consequence. RE-DERIVED to VISUAL LINES (design §8):
-            # the plan says the list fits (``len(line_list) <= body_line_budget``),
-            # and the paint carries no scrollbar glyph.
-            layout = card._layout()
-            assert layout.line_start_by_row[-1] <= layout.body_line_budget, (
-                size,
-                layout.line_start_by_row[-1],
-                layout.body_line_budget,
-            )
-            assert not layout.show_position, (size, layout)
-            assert not _thumb_is_drawn(card), (size, "".join(_thumb_column(card)))
+    sizes = ((100, 30), (130, 30), (150, 40))
+    app = _baseline_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        card, task = await _real_approval_card(app, pilot)
+        try:
+            for size in sizes:
+                await _resize_and_settle(app, pilot, size, card)
+                width = card._layout().width
+                golden = ["─" * width if line == "─" else line for line in body]
+                # Byte-identical to the pre-thumb frame.
+                assert _fingerprint(card) == golden, (size, _fingerprint(card))
+                # And the gate does not window, so no thumb is drawn and no column is
+                # stolen from a consequence. RE-DERIVED to VISUAL LINES (design §8):
+                # the plan says the list fits (``len(line_list) <= body_line_budget``),
+                # and the paint carries no scrollbar glyph.
+                layout = card._layout()
+                assert layout.line_start_by_row[-1] <= layout.body_line_budget, (
+                    size,
+                    layout.line_start_by_row[-1],
+                    layout.body_line_budget,
+                )
+                assert not layout.show_position, (size, layout)
+                assert not _thumb_is_drawn(card), (size, "".join(_thumb_column(card)))
+        finally:
             task.cancel()
 
 
@@ -8000,12 +8084,16 @@ async def test_the_reveal_is_a_noop_on_the_approval_gate() -> None:
     engine really raises the gate in): ``^e`` is not offered, and forcing the
     reveal state on regardless leaves ``_fingerprint`` unchanged.
     """
-    for size in ((100, 30), (130, 30), (150, 40)):
-        app = _baseline_app()
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            card, task = await _real_approval_card(app, pilot)
-            try:
+    sizes = ((100, 30), (130, 30), (150, 40))
+    app = _baseline_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        card, task = await _real_approval_card(app, pilot)
+        try:
+            for size in sizes:
+                card.state.revealed = False
+                card._repaint()
+                await _resize_and_settle(app, pilot, size, card)
                 # The gate does not offer the reveal: nothing to uncover.
                 assert card._reveal_hint() is None, (size, card._reveal_hint())
                 assert not card._reveal_is_useful(), (
@@ -8027,8 +8115,8 @@ async def test_the_reveal_is_a_noop_on_the_approval_gate() -> None:
                     before,
                     after,
                 )
-            finally:
-                task.cancel()
+        finally:
+            task.cancel()
 
 
 async def _boot_approval_card(app, pilot):  # type: ignore[no-untyped-def]
@@ -8077,12 +8165,14 @@ async def test_the_boot_approval_gate_never_scrolls_a_label_off() -> None:
     :func:`test_a_gate_without_the_labels_fit_hook_scrolls_a_label_off`, which
     reintroduces the defect and catches a *Deny*/*Allow all* scrolled off screen.
     """
-    for size in ((100, 30), (130, 30), (150, 40)):
-        app = _baseline_app()
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            card, task = await _boot_approval_card(app, pilot)
-            try:
+    sizes = ((100, 30), (130, 30), (150, 40))
+    app = _baseline_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        card, task = await _boot_approval_card(app, pilot)
+        try:
+            for size in sizes:
+                await _resize_and_settle(app, pilot, size, card)
                 rendered = card.render_lines_for_test()
                 frame = "\n".join(rendered)
                 # Every authorisation label is on screen.
@@ -8101,8 +8191,8 @@ async def test_the_boot_approval_gate_never_scrolls_a_label_off() -> None:
                     rendered,
                 )
                 assert not _thumb_is_drawn(card), (size, "".join(_thumb_column(card)))
-            finally:
-                task.cancel()
+        finally:
+            task.cancel()
 
 
 @pytest.mark.asyncio
@@ -8315,11 +8405,8 @@ async def test_a_command_wider_than_the_card_is_cut_with_the_card_mark() -> None
         assert cell_len(line) <= card._layout().width
 
 
-@pytest.mark.parametrize("size", [(100, 29), (100, 30), (100, 26), (80, 24), (100, 40)])
 @pytest.mark.asyncio
-async def test_a_command_line_never_turns_a_fitting_list_into_a_windowed_one(
-    size: tuple[int, int],
-) -> None:
+async def test_a_command_line_never_turns_a_fitting_list_into_a_windowed_one() -> None:
     """The command is bought below every answer: where the plain card shows its
     whole list, the command card must too (spacers and then the command yield).
 
@@ -8328,20 +8415,27 @@ async def test_a_command_line_never_turns_a_fitting_list_into_a_windowed_one(
     line scrolled the `Other` row off a list that fitted without it
     (`showing 1–2 of 3`).
     """
-    app, plain = await _real_app_card(size, [_question()])
-    async with app.run_test(size=size) as pilot:
+    sizes = ((100, 29), (100, 30), (100, 26), (80, 24), (100, 40))
+    plain_windows_by_size: dict[tuple[int, int], bool] = {}
+    app, plain = await _real_app_card(sizes[0], [_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, plain)
-        plain_windows = plain._layout().show_position
-    app, card = await _real_app_card(size, [_command_question("glab auth login")])
-    async with app.run_test(size=size) as pilot:
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, plain)
+            plain_windows_by_size[size] = plain._layout().show_position
+
+    app, card = await _real_app_card(sizes[0], [_command_question("glab auth login")])
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, card)
-        layout = card._layout()
-        if not plain_windows:
-            assert not layout.show_position, (size, card.render_lines_for_test())
-        if size in {(100, 29), (100, 30)}:
-            # The boundary the defect was measured at: the command is drawn AND
-            # the list still fits.
-            assert layout.command_lines == ("$ glab auth login",), size
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
+            layout = card._layout()
+            if not plain_windows_by_size[size]:
+                assert not layout.show_position, (size, card.render_lines_for_test())
+            if size in {(100, 29), (100, 30)}:
+                # The boundary the defect was measured at: the command is drawn AND
+                # the list still fits.
+                assert layout.command_lines == ("$ glab auth login",), size
 
 
 @pytest.mark.asyncio
@@ -8361,55 +8455,68 @@ async def test_the_command_line_is_drawn_at_muted_not_dim() -> None:
         assert colour.triplet.hex != theme_mod.semantic_color("dim"), colour
 
 
-@pytest.mark.parametrize("size", [(80, 24), (100, 22), (100, 24)])
 @pytest.mark.asyncio
-async def test_a_list_that_windows_anyway_keeps_the_command(size: tuple[int, int]) -> None:
+async def test_a_list_that_windows_anyway_keeps_the_command() -> None:
     """D2/Q1 (round 1): at 80x24 (Terminal.app's default) and 100x22 the command
     was dropped — the frame byte-identical to a question without one — though
     the list windowed regardless. The command now takes one row from the
     scrolled list (the rest stays a scroll or a `1-9` away); this line is the
     only place the TUI shows it."""
-    app, plain = await _real_app_card(size, [_question()])
-    async with app.run_test(size=size) as pilot:
+    sizes = ((80, 24), (100, 22), (100, 24))
+    plain_layouts: dict[tuple[int, int], Any] = {}
+    app, plain = await _real_app_card(sizes[0], [_question()])
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, plain)
-        plain_layout = plain._layout()
-    # The precondition this test is about: the plain list windows here.
-    assert plain_layout.show_position, size
-    app, card = await _real_app_card(size, [_command_question("glab auth login")])
-    async with app.run_test(size=size) as pilot:
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, plain)
+            plain_layout = plain._layout()
+            # The precondition this test is about: the plain list windows here.
+            assert plain_layout.show_position, size
+            plain_layouts[size] = plain_layout
+
+    app, card = await _real_app_card(sizes[0], [_command_question("glab auth login")])
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, card)
-        layout = card._layout()
-        assert layout.command_lines == ("$ glab auth login",), size
-        assert layout.show_position, size
-        # The first option row is never what it costs.
-        assert layout.body_line_budget >= 1, size
-        assert layout.body_line_budget == plain_layout.body_line_budget - 1, size
-        rows = [row.strip() for row in card.render_lines_for_test()]
-        assert "$ glab auth login" in rows, rows
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
+            layout = card._layout()
+            plain_layout = plain_layouts[size]
+            assert layout.command_lines == ("$ glab auth login",), size
+            assert layout.show_position, size
+            # The first option row is never what it costs.
+            assert layout.body_line_budget >= 1, size
+            assert layout.body_line_budget == plain_layout.body_line_budget - 1, size
+            rows = [row.strip() for row in card.render_lines_for_test()]
+            assert "$ glab auth login" in rows, rows
 
 
-@pytest.mark.parametrize("size", [(100, 29), (100, 30)])
 @pytest.mark.asyncio
-async def test_spacers_yield_only_when_that_makes_the_list_fit(size: tuple[int, int]) -> None:
+async def test_spacers_yield_only_when_that_makes_the_list_fit() -> None:
     """n2 (code review round 1): the spacers used to yield whenever the list
     overflowed, even where giving them back (and the command) could not make
     it fit. A list with tall descriptions windows regardless here, so the
     command card keeps the plain card's spacers and its command."""
+    sizes = ((100, 29), (100, 30))
     tall = _question(labels=("A", "B", "C"), descriptions=("x " * 80, "y " * 80, "z " * 80))
-    app, plain = await _real_app_card(size, [tall])
-    async with app.run_test(size=size) as pilot:
+    app, plain = await _real_app_card(sizes[0], [tall])
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, plain)
-        plain_layout = plain._layout()
-    assert plain_layout.show_position, size
-    assert plain_layout.space_above and plain_layout.space_below, size
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, plain)
+            plain_layout = plain._layout()
+            assert plain_layout.show_position, size
+            assert plain_layout.space_above and plain_layout.space_below, size
+
     command = tall.model_copy(update={"command": "glab auth login", "command_target": "agent"})
-    app, card = await _real_app_card(size, [command])
-    async with app.run_test(size=size) as pilot:
+    app, card = await _real_app_card(sizes[0], [command])
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, card)
-        layout = card._layout()
-        assert layout.command_lines == ("$ glab auth login",), size
-        assert layout.space_above and layout.space_below, size
-        assert layout.show_position, size
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
+            layout = card._layout()
+            assert layout.command_lines == ("$ glab auth login",), size
+            assert layout.space_above and layout.space_below, size
+            assert layout.show_position, size
 
 
 @pytest.mark.asyncio
@@ -8445,11 +8552,8 @@ async def test_ctrl_e_wraps_a_long_command_in_full() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
 @pytest.mark.parametrize("kind", ["site_card", "two_option_closed"])
-async def test_a_short_closed_list_does_not_pin_its_question_to_one_row(
-    size: tuple[int, int], kind: str
-) -> None:
+async def test_a_short_closed_list_does_not_pin_its_question_to_one_row(kind: str) -> None:
     """PR #3938 D9: the reserve is capped at the list's own height.
 
     A 2-option list with free text off needs two lines, never
@@ -8481,15 +8585,18 @@ async def test_a_short_closed_list_does_not_pin_its_question_to_one_row(
             ),
             options=[AskOption(label="Yes"), AskOption(label="No")],
         )
-    app, _ = await _real_app_card(size, [question])
+    sizes = ((80, 24), (120, 40))
+    app, _ = await _real_app_card(sizes[0], [question])
     card = AskPickerScreen([question], allow_free_text=False)
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=sizes[0]) as pilot:
         await _show(app, pilot, card)
-        layout = card._layout()
-        full = card._question_lines(layout.width, reveal=True)
-        assert len(full) > 1
-        assert len(layout.question) > 1, (size, kind, layout.question)
-        if size == (120, 40):
-            assert len(layout.question) == len(full), (size, kind, layout.question)
-        # Both options are still drawn: the list keeps its own two lines.
-        assert layout.body_line_budget >= 2, (size, kind, layout.body_line_budget)
+        for size in sizes:
+            await _resize_and_settle(app, pilot, size, card)
+            layout = card._layout()
+            full = card._question_lines(layout.width, reveal=True)
+            assert len(full) > 1
+            assert len(layout.question) > 1, (size, kind, layout.question)
+            if size == (120, 40):
+                assert len(layout.question) == len(full), (size, kind, layout.question)
+            # Both options are still drawn: the list keeps its own two lines.
+            assert layout.body_line_budget >= 2, (size, kind, layout.body_line_budget)

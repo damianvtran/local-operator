@@ -135,9 +135,9 @@ def test_non_pr_events_always_run_full_suite(tmp_path: Path, event: str) -> None
     assert (p.tier, p.lane, p.shards, p.e2e_mode, p.e2e_shards) == (
         "full",
         "full",
-        (0, 1, 2, 3, 4, 5),
+        (0, 1, 2, 3, 4, 5, 6, 7),
         "full",
-        (0, 1),
+        (0, 1, 2, 3),
     )
 
 
@@ -224,6 +224,7 @@ def test_tier2_non_hub_prod_skips_e2e_for_non_tui_and_runs_e2e_smoke_for_tui(
     assert "tests/e2e/test_tui_e2e.py" in tui.e2e_targets
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_tier2_server_only_changes_run_desktop_e2e_smoke_on_one_linux_shard(
     tmp_path: Path,
 ) -> None:
@@ -313,7 +314,7 @@ def test_tier2_unplaced_prod_file_escalates_safely_to_tier3b(tmp_path: Path) -> 
     )
     assert p.tier == "3b"
     assert p.lane == "full"
-    assert p.shards == (0, 1, 2, 3, 4, 5)
+    assert p.shards == (0, 1, 2, 3, 4, 5, 6, 7)
 
 
 def test_tier3a_hub_file_selects_owning_subsystem_plus_smoke_pack(tmp_path: Path) -> None:
@@ -354,9 +355,9 @@ def test_tier3b_hard_denylist_forces_full_suite(tmp_path: Path, path: str) -> No
     p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=[path])
     assert p.tier == "3b"
     assert p.lane == "full"
-    assert p.shards == (0, 1, 2, 3, 4, 5)
+    assert p.shards == (0, 1, 2, 3, 4, 5, 6, 7)
     assert p.e2e_mode == "full"
-    assert p.e2e_shards == (0, 1)
+    assert p.e2e_shards == (0, 1, 2, 3)
 
 
 def test_non_version_pyproject_edit_forces_tier3b(tmp_path: Path) -> None:
@@ -395,8 +396,8 @@ def test_run_full_suite_label_escalates_tier0_and_tier1_to_tier3b(tmp_path: Path
             "full",
             True,
             True,
-            (0, 1, 2, 3, 4, 5),
-            (0, 1),
+            (0, 1, 2, 3, 4, 5, 6, 7),
+            (0, 1, 2, 3),
         )
 
 
@@ -452,10 +453,11 @@ def test_tier2_and_tier3a_include_changed_e2e_tests_and_escalate_helpers(tmp_pat
         )
         assert p_helper.run_e2e is True
         assert p_helper.e2e_mode == "full"
-        assert p_helper.e2e_shards == (0, 1)
+        assert p_helper.e2e_shards == (0, 1, 2, 3)
         assert p_helper.e2e_targets == ()
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_tier1_mirrors_root_script_tests_and_escalates_unmapped_scripts_and_aux(
     tmp_path: Path,
 ) -> None:
@@ -527,6 +529,7 @@ def test_tier3a_pulls_in_subdir_tests_when_conftest_edited_alongside_hub(tmp_pat
     assert "tests/unit/asks/test_queue.py" in all_selected
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_hub_file_never_downgrades_unplaced_files_from_tier3b_to_tier3a(tmp_path: Path) -> None:
     """Adding a HUB_FILE must never weaken a Tier 3B unplaced-file escalation to Tier 3A."""
     repo = _make_repo(tmp_path)
@@ -553,7 +556,7 @@ def test_hub_file_never_downgrades_unplaced_files_from_tier3b_to_tier3a(tmp_path
         )
         assert alone.tier == "3b" and alone.lane == "full", (unplaced, alone)
         assert with_hub.tier == "3b" and with_hub.lane == "full", (unplaced, with_hub)
-        assert with_hub.shards == (0, 1, 2, 3, 4, 5)
+        assert with_hub.shards == (0, 1, 2, 3, 4, 5, 6, 7)
         assert with_hub.e2e_mode == "full"
 
     # Real-repo regression pin for PR #4880 (system.md + session_factory.py).
@@ -571,6 +574,7 @@ def test_hub_file_never_downgrades_unplaced_files_from_tier3b_to_tier3a(tmp_path
     assert "local_operator/prompts_md/system.md" in real_plan.reason
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_tier3a_retains_i18n_aux_mirror_subdir_fixtures_and_global_readers(
     tmp_path: Path,
 ) -> None:
@@ -635,6 +639,7 @@ def test_tier3a_retains_i18n_aux_mirror_subdir_fixtures_and_global_readers(
         assert reader in real_unit_sel or file_part in real_unit_sel
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_tier3a_bounds_high_fanout_modules_and_preserves_monotonicity() -> None:
     """High-fan-out modules stay bounded inside Tier 3A without dropping Tier 2 tests."""
     tui_init = merge_gate_plan.plan(
@@ -707,6 +712,7 @@ def test_tier3a_bounds_high_fanout_modules_and_preserves_monotonicity() -> None:
         assert reader in transcript_sel or file_part in transcript_sel
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_tier3a_reuses_precomputed_importers_for_non_app_tui_and_scales_shards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -727,21 +733,22 @@ def test_tier3a_reuses_precomputed_importers_for_non_app_tui_and_scales_shards(
     )
     assert len(scan_calls) == 1, scan_calls
 
-    # Synthetic heavy Tier 3A shard boundaries: 2 (<=4800s), 3 (4801..7200s), 4 (>7200s, clamped).
+    # Synthetic heavy Tier 3A shard boundaries (ONE_SHARD_MAX_SECONDS=1500, TIER3A_MAX_SHARDS=6):
+    # 2 (<=3000s), 3 (3001..4500s), 4 (4501..6000s), 6 (>7500s, clamped).
     monkeypatch.undo()
     repo = _make_repo(tmp_path)
-    for i in range(4):
+    for i in range(6):
         _write(repo, f"tests/unit/session/test_heavy_{i}.py", "def test_h():\n    assert True\n")
     durations_path = repo / "tests" / "durations.json"
     base_data = json.loads(durations_path.read_text(encoding="utf-8"))
     for per_file_sec, expected_shards in (
-        (1100.0, 2),  # ~4415s <= 4800s
-        (1500.0, 3),  # ~6015s in (4800s, 7200s]
-        (1800.0, 4),  # ~7215s > 7200s
-        (4500.0, 4),  # ~18015s clamped to TIER3A_MAX_SHARDS=4
+        (450.0, 2),  # ~2715s <= 3000s
+        (700.0, 3),  # ~4215s in (3000s, 4500s]
+        (950.0, 4),  # ~5715s in (4500s, 6000s]
+        (2500.0, 6),  # ~15015s clamped to TIER3A_MAX_SHARDS=6
     ):
         data = {"durations": dict(base_data["durations"]), "fallback_seconds": 5.0}
-        for i in range(4):
+        for i in range(6):
             data["durations"][f"tests/unit/session/test_heavy_{i}.py"] = per_file_sec
         durations_path.write_text(json.dumps(data), encoding="utf-8")
         heavy = merge_gate_plan.plan(
@@ -755,6 +762,7 @@ def test_tier3a_reuses_precomputed_importers_for_non_app_tui_and_scales_shards(
         assert len(heavy.unit_shards) == expected_shards
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_tier1_to_tier3a_monotonicity_for_high_fanout_test_modules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -826,6 +834,7 @@ def test_tier1_to_tier3a_monotonicity_for_high_fanout_test_modules(
     ]
 
 
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_select_select_guard_covers_allowlisted_files_and_skips_non_target_paths(
     tmp_path: Path,
 ) -> None:
@@ -867,14 +876,14 @@ def test_select_select_guard_covers_allowlisted_files_and_skips_non_target_paths
     durations_path = repo / "tests" / "durations.json"
     data = json.loads(durations_path.read_text(encoding="utf-8"))
     data["durations"]["tests/unit/other/test_bulk.py"] = 12000.0
-    data["durations"]["tests/unit/asks/test_queue.py"] = 2395.0
+    data["durations"]["tests/unit/asks/test_queue.py"] = 1495.0
     data["durations"][guard_file] = 13.0
     durations_path.write_text(json.dumps(data), encoding="utf-8")
     p_bump = merge_gate_plan.plan(
         repo, event="pull_request", base="HEAD^", changed_paths=["local_operator/asks/queue.py"]
     )
     assert p_bump.tier == "2" and p_bump.shards == (0, 1)
-    assert p_bump.projected_unit_seconds == 2408.0
+    assert p_bump.projected_unit_seconds == 1508.0
 
 
 def test_static_slash_audit_follows_exact_source_changes(tmp_path: Path) -> None:
@@ -973,7 +982,7 @@ def test_cli_writes_outputs_and_plan_json(tmp_path: Path) -> None:
     assert rc == 0
     out_map = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
     assert out_map["tier"] == "full"
-    assert out_map["shards_json"] == "[0, 1, 2, 3, 4, 5]"
+    assert out_map["shards_json"] == "[0, 1, 2, 3, 4, 5, 6, 7]"
     payload = json.loads(plan_file.read_text())
     assert payload["lane"] == "full"
     assert "Merge gate plan: Tier FULL" in summary.read_text()
@@ -1238,6 +1247,7 @@ _TREE_COUNTER = "tests/unit/scripts/test_affected_tests_tree_scan.py"
         (["local_operator/cli.py"], "3a", "tests/unit/network/test_reason_surfaces.py"),
     ],
 )
+@pytest.mark.xdist_group("real_repo_merge_gate")
 def test_the_gate_runs_every_test_that_scans_a_changed_tree(
     changed: list[str], tier: str, scanner: str
 ) -> None:

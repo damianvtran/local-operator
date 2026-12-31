@@ -787,6 +787,47 @@ def _allowance_ids(data: dict[str, Any]) -> set[tuple[str, str, str]]:
     return ids
 
 
+def _git_batch_blobs(specs: list[str]) -> list[bytes] | None:
+    """Read git blobs for ``specs`` in ONE ``git cat-file --batch`` call, or ``None``."""
+    if not specs:
+        return []
+    proc = subprocess.Popen(
+        ["git", "cat-file", "--batch"],
+        cwd=REPO,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        raw_out, _ = proc.communicate(("\n".join(specs) + "\n").encode("utf-8"))
+    except Exception:
+        proc.kill()
+        proc.wait()
+        return None
+    if proc.returncode != 0:
+        return None
+    blobs: list[bytes] = []
+    view = memoryview(raw_out)
+    pos = 0
+    total = len(raw_out)
+    for _ in specs:
+        nl = raw_out.find(b"\n", pos)
+        if nl < 0:
+            return None
+        header = raw_out[pos:nl].decode("ascii", errors="replace").split()
+        pos = nl + 1
+        if len(header) != 3 or header[1] != "blob":
+            return None
+        size = int(header[2])
+        end = pos + size
+        if end >= total or raw_out[end : end + 1] != b"\n":
+            return None
+        blobs.append(bytes(view[pos:end]))
+        pos = end + 1
+    return blobs
+
+
 def _locale_keys_at_ref(ref: str, locale: str) -> set[str] | None:
     """Every key the locale carries in ANY namespace at ``ref``, or ``None``.
 
@@ -807,16 +848,19 @@ def _locale_keys_at_ref(ref: str, locale: str) -> set[str] | None:
     )
     if listing.returncode != 0:
         return None
+    paths = [
+        path
+        for path in listing.stdout.splitlines()
+        if path.endswith(".json") and not path.endswith(catalogues.CONTEXT_SUFFIX)
+    ]
+    blobs = _git_batch_blobs([f"{ref}:{path}" for path in paths])
+    if blobs is None:
+        return None
     keys: set[str] = set()
-    for path in listing.stdout.splitlines():
-        if not path.endswith(".json") or path.endswith(catalogues.CONTEXT_SUFFIX):
-            continue
-        shown = _git("show", f"{ref}:{path}")
-        if shown.returncode != 0:
-            return None
+    for blob in blobs:
         try:
-            messages = json.loads(shown.stdout)
-        except ValueError:
+            messages = json.loads(blob.decode("utf-8"))
+        except (UnicodeError, ValueError):
             return None
         if not isinstance(messages, dict):
             return None
@@ -1008,7 +1052,7 @@ def check_audit_history(base: str | None = None, *, structural_only: bool = Fals
     from scripts.i18n import ledger
 
     try:
-        ledger.load_entries(REPO)
+        entries = ledger.load_entries(REPO)
         if structural_only:
             if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
                 raise ValueError("structural-only audit validation is forbidden in CI")
@@ -1033,7 +1077,7 @@ def check_audit_history(base: str | None = None, *, structural_only: bool = Fals
             actual = _git("rev-parse", "--verify", f"{ref}^{{commit}}")
             if override.returncode != 0 or override.stdout != actual.stdout:
                 raise ValueError("--audit-base must name the actual PR base in CI")
-        ledger.validate_base(REPO, ref)
+        ledger.validate_base(REPO, ref, current_entries=entries)
     except (ValueError, OSError) as exc:
         return [f"audit history: {exc}"]
     return []
@@ -1058,14 +1102,14 @@ def _english_keys_at_ref(ref: str) -> set[str] | None:
     ]
     if not paths:
         return None
+    blobs = _git_batch_blobs([f"{ref}:{path}" for path in paths])
+    if blobs is None:
+        return None
     keys: set[str] = set()
-    for path in paths:
-        shown = _git("show", f"{ref}:{path}")
-        if shown.returncode != 0:
-            return None
+    for blob in blobs:
         try:
-            messages = json.loads(shown.stdout)
-        except ValueError:
+            messages = json.loads(blob.decode("utf-8"))
+        except (UnicodeError, ValueError):
             return None
         if not isinstance(messages, dict):
             return None
@@ -1124,6 +1168,16 @@ def _inactive_locales_at_ref(ref: str) -> set[str] | None:
     languages = manifest.get("languages") if isinstance(manifest, dict) else None
     if not isinstance(languages, list):
         return None
+    listing = _git(
+        "ls-tree",
+        "-d",
+        "--name-only",
+        ref,
+        "local_operator/i18n/catalogues/",
+    )
+    if listing.returncode != 0:
+        return None
+    active_dirs = {line.rsplit("/", 1)[-1] for line in listing.stdout.splitlines() if line.strip()}
     inactive: set[str] = set()
     for entry in languages:
         if not isinstance(entry, dict):
@@ -1133,17 +1187,7 @@ def _inactive_locales_at_ref(ref: str) -> set[str] | None:
             return None
         if code == "en":
             continue
-        listing = _git(
-            "ls-tree",
-            "-r",
-            "--name-only",
-            ref,
-            "--",
-            f"local_operator/i18n/catalogues/{code}",
-        )
-        if listing.returncode != 0:
-            return None
-        if not listing.stdout.strip():
+        if code not in active_dirs:
             inactive.add(code)
     return inactive
 
@@ -1207,6 +1251,10 @@ def check_allowance_growth(base: str | None = None) -> list[str]:
         head_data = json.loads(ALLOWANCE.read_text(encoding="utf-8"))
         if not isinstance(head_data, dict) or not isinstance(base_data, dict):
             return ["allowance growth: allowance root must be a JSON object"]
+        # Short-circuit when HEAD adds no allowance IDs at all: skips reading
+        # every English catalogue and inactive-locale tree at `ref`.
+        if not (_allowance_ids(head_data) - _allowance_ids(base_data)):
+            return []
         base_english = _english_keys_at_ref(ref)
         head_english = _english_keys_in_tree()
         if base_english is None or head_english is None:

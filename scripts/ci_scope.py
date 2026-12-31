@@ -77,7 +77,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -632,13 +634,7 @@ COST_GATES: dict[str, str] = {
 #: skips, i.e. silently disarmed on the most common PR in the repo. The UI repo
 #: needs one permissive pair (`npx-sanity-check` → `audit`), which is where this
 #: allowlist earns its keep.
-PERMISSIVE_DEPS: dict[tuple[str, str], str] = {
-    ("live-sanity", "pip-audit"): (
-        "pip-audit is gated to dependency manifests and lockfiles (pyproject.toml, "
-        "uv.lock, .github/**) plus nightly runs, while live-sanity runs on product "
-        "code diffs; a skipped pip-audit must not disarm live CLI/server sanity"
-    ),
-}
+PERMISSIVE_DEPS: dict[tuple[str, str], str] = {}
 
 #: job id -> the commands a developer runs for that job, in CI order. These are
 #: the LOCAL, safe spellings: `python -m` for a module the interpreter owns
@@ -1900,6 +1896,7 @@ def _segment_regex(segment: str) -> str:
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=256)
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     """A glob pattern as a regex over a repo-relative path.
 
@@ -2438,8 +2435,25 @@ def build_import_graph(root: Path) -> ImportGraph:
     """Parse the covered trees into an `ImportGraph`. Never imports them."""
     files, unreadable = _graph_files(root)
     basenames = _repo_basenames(files)
+    files_set = set(files)
+    # Build an in-memory module index for covered files (exact `.py` before
+    # `/__init__.py`, matching `_resolve_module`) plus a single root directory
+    # listing so stdlib/third-party names skip `stat()` syscalls altogether.
+    module_to_rel: dict[str, str] = {}
+    for rel in files:
+        if not rel.endswith("/__init__.py"):
+            module_to_rel[rel[:-3].replace("/", ".")] = rel
+    for rel in files:
+        if rel.endswith("/__init__.py"):
+            module_to_rel.setdefault(rel[: -len("/__init__.py")].replace("/", "."), rel)
+    try:
+        top_entries = {entry.name for entry in root.iterdir()}
+    except OSError:
+        top_entries = set()
+    graph_trees_set = set(GRAPH_TREES)
+
     # Per-call filesystem lookup caches eliminate hundreds of thousands of
-    # repeated stat() syscalls for common modules/paths across ~4,600 files
+    # repeated stat() syscalls for common modules/paths across ~6,000 files
     # while keeping exact semantics.
     dir_cache: dict[str, bool] = {}
     resolve_cache: dict[str, str | None] = {}
@@ -2448,22 +2462,68 @@ def build_import_graph(root: Path) -> ImportGraph:
     def cached_is_dir(base: str) -> bool:
         hit = dir_cache.get(base)
         if hit is None:
+            if base:
+                top = base.split(".", 1)[0]
+                if top not in top_entries:
+                    dir_cache[base] = False
+                    return False
             base_dir = root.joinpath(*base.split(".")) if base else root
             hit = base_dir.is_dir()
             dir_cache[base] = hit
         return hit
 
     def cached_resolve(name: str) -> str | None:
-        if name not in resolve_cache:
-            resolve_cache[name] = _resolve_module(root, name)
-        return resolve_cache[name]
+        if name in resolve_cache:
+            return resolve_cache[name]
+        if not name:
+            resolve_cache[name] = None
+            return None
+        top = name.split(".", 1)[0]
+        if top in graph_trees_set:
+            hit = module_to_rel.get(name)
+            resolve_cache[name] = hit
+            return hit
+        if top not in top_entries and f"{top}.py" not in top_entries:
+            resolve_cache[name] = None
+            return None
+        hit = _resolve_module(root, name)
+        resolve_cache[name] = hit
+        return hit
 
     def cached_name_target(literal: str) -> tuple[str, ...]:
         hit = name_cache.get(literal)
-        if hit is None:
-            hit = _name_target(root, literal, basenames)
-            name_cache[literal] = hit
-        return hit
+        if hit is not None:
+            return hit
+        resolved: set[str] = set()
+        if DOTTED_NAME_RE.match(literal):
+            target = cached_resolve(literal)
+            if target:
+                resolved.add(target)
+        if PY_PATH_RE.match(literal):
+            parts = [part for part in literal.split("/") if part not in ("", ".")]
+            while parts and parts[0] in ("..", "~"):
+                parts.pop(0)
+            found: str | None = None
+            for start in range(len(parts)):
+                suffix = "/".join(parts[start:])
+                if suffix in files_set:
+                    found = suffix
+                    break
+                top = parts[start]
+                if top in graph_trees_set and suffix.endswith(".py"):
+                    continue
+                if top not in top_entries:
+                    continue
+                if (root / suffix).is_file():
+                    found = suffix
+                    break
+            if found:
+                resolved.add(found)
+            elif parts:
+                resolved.update(basenames.get(parts[-1], ()))
+        result = tuple(sorted(resolved))
+        name_cache[literal] = result
+        return result
 
     imports: dict[str, set[str]] = {}
     prefixes: dict[str, set[str]] = {}
@@ -2906,20 +2966,35 @@ def _select_tests(
     dependents = graph.dependents(reachable_seeds)
     conftest_importers = (dependents & graph._conftests) - in_universe
     conftest_tests: set[str] = set()
-    for conftest in sorted(conftest_namers | conftest_importers):
-        parent = Path(conftest).parent.as_posix()
-        # The repository-root conftest has parent `.`, and applies to the lot.
-        scoped = (
-            set(universe)
-            if parent == "."
-            else {rel for rel in universe if rel.startswith(f"{parent}/")}
+    active_conftests = sorted(conftest_namers | conftest_importers)
+    if active_conftests:
+        # `universe` from `_test_universe` is already sorted; bisecting each
+        # conftest's `parent/` prefix avoids rescanning all 3,300+ test paths
+        # per conftest on every `_select_tests` call.
+        sorted_universe = (
+            universe
+            if isinstance(universe, (list, tuple))
+            and all(universe[i] <= universe[i + 1] for i in range(len(universe) - 1))
+            else sorted(universe)
         )
-        conftest_tests |= scoped
-        notes.append(
-            f"{conftest} {'names' if conftest in conftest_namers else 'imports'} it, "
-            "and pytest runs that conftest for every test "
-            f"under {parent}, so those {len(scoped)} test file(s) are selected"
-        )
+        for conftest in active_conftests:
+            parent = Path(conftest).parent.as_posix()
+            if parent == ".":
+                scoped: set[str] = set(sorted_universe)
+            else:
+                prefix = f"{parent}/"
+                lo = bisect.bisect_left(sorted_universe, prefix)
+                hi = lo
+                n_univ = len(sorted_universe)
+                while hi < n_univ and sorted_universe[hi].startswith(prefix):
+                    hi += 1
+                scoped = set(sorted_universe[lo:hi])
+            conftest_tests |= scoped
+            notes.append(
+                f"{conftest} {'names' if conftest in conftest_namers else 'imports'} it, "
+                "and pytest runs that conftest for every test "
+                f"under {parent}, so those {len(scoped)} test file(s) are selected"
+            )
     reachable = set(dependents) | reachable_seeds | conftest_tests
     selected = tuple(rel for rel in universe if rel in reachable)
     return selected, notes

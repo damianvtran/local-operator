@@ -252,19 +252,30 @@ def test_literal_source_matrix_is_read_without_evaluating_expressions(count: int
 
 
 @pytest.mark.parametrize(
-    "expr",
+    ("expr", "expected"),
     [
-        "${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+        (
+            "${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+            [0, 1, 2, 3, 4, 5],
+        ),
         (
             "${{ fromJSON(needs.precondition.outputs.shards_json || "
-            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
+            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+            [0, 1, 2, 3, 4, 5],
+        ),
+        (
+            "${{ fromJSON(needs.precondition.outputs.shards_json || "
+            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]') }}",
+            [0, 1, 2, 3, 4, 5, 6, 7],
         ),
     ],
 )
-def test_dynamic_shard_fallback_expression_reads_literal_full_matrix(expr: str) -> None:
+def test_dynamic_shard_fallback_expression_reads_literal_full_matrix(
+    expr: str, expected: list[int]
+) -> None:
     for raw_line in (f'        shard: "{expr}"\n', f"        shard: {expr}\n"):
         workflow = "jobs:\n  test:\n    strategy:\n      matrix:\n" + raw_line
-        assert generator._workflow_shards(workflow) == [0, 1, 2, 3, 4, 5]
+        assert generator._workflow_shards(workflow) == expected
 
 
 MERGE_SHA = "a" * 40

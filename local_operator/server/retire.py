@@ -369,7 +369,7 @@ async def retirement_poll(
     last_reason: str | None = None
     while not stop.is_set():
         try:
-            await asyncio.wait_for(stop.wait(), timeout=buildwatch.BUILD_CHECK_S)
+            await asyncio.wait_for(stop.wait(), timeout=buildwatch.build_check_seconds())
             return  # stopped between checks; nothing to announce
         except asyncio.TimeoutError:
             pass

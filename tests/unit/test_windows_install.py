@@ -138,13 +138,21 @@ def _digest(text: str) -> str:
 class Machine:
     """One user's uv tool directory with version 1 of the stand-in installed."""
 
-    def __init__(self, base: Path) -> None:
+    def __init__(
+        self,
+        base: Path,
+        *,
+        wheels: Path | None = None,
+        uv_cache: Path | None = None,
+    ) -> None:
         self.tools, self.bin, self.stable = base / "tools", base / "bin", base / "stable"
         self.root = self.tools / "local-operator"
-        wheels = base / "wheels"
-        wheels.mkdir()
-        for version in ("1", "2"):
-            _wheel(wheels, version)
+        if wheels is None:
+            wheels = base / "wheels"
+            wheels.mkdir()
+            for version in ("1", "2"):
+                _wheel(wheels, version)
+        cache_dir = uv_cache if uv_cache is not None else (base / "cache")
         (base / "sitecustomize.py").write_text(_KILLER)
         self.base = base
         self.env = {
@@ -152,7 +160,7 @@ class Machine:
             "PATH": os.pathsep.join((str(self.bin), os.environ["PATH"])),
             "UV_TOOL_DIR": str(self.tools),
             "UV_TOOL_BIN_DIR": str(self.bin),
-            "UV_CACHE_DIR": str(base / "cache"),
+            "UV_CACHE_DIR": str(cache_dir),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPATH": os.pathsep.join((str(base), str(CHECKOUT))),
         }
@@ -218,9 +226,23 @@ class Machine:
         return {**found, "lop": self.lop.read_bytes()}
 
 
+@pytest.fixture(scope="module")
+def _shared_uv_assets(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Share immutable stand-in wheels and uv cache across tests in this worker."""
+    root = tmp_path_factory.mktemp("windows-install-assets")
+    wheels = root / "wheels"
+    wheels.mkdir()
+    for version in ("1", "2"):
+        _wheel(wheels, version)
+    uv_cache = root / "uv-cache"
+    uv_cache.mkdir()
+    return wheels, uv_cache
+
+
 @pytest.fixture
-def machine(tmp_path: Path) -> Machine:
-    return Machine(tmp_path)
+def machine(tmp_path: Path, _shared_uv_assets: tuple[Path, Path]) -> Machine:
+    wheels, uv_cache = _shared_uv_assets
+    return Machine(tmp_path, wheels=wheels, uv_cache=uv_cache)
 
 
 @native
@@ -290,10 +312,16 @@ def test_a_failed_update_leaves_the_old_version_working(
     ],
 )
 def test_typing_lop_after_a_kill_repairs_it(
-    tmp_path: Path, shell: str, kill: str, second: str, version: str
+    tmp_path: Path,
+    _shared_uv_assets: tuple[Path, Path],
+    shell: str,
+    kill: str,
+    second: str,
+    version: str,
 ) -> None:
     (tmp_path / "machine").mkdir()
-    machine = Machine(tmp_path / "machine")
+    wheels, uv_cache = _shared_uv_assets
+    machine = Machine(tmp_path / "machine", wheels=wheels, uv_cache=uv_cache)
     # Someone standing in a folder: it cannot be renamed, so its entries go one by one.
     folder = machine.root / "Lib" if kill.startswith("old/env/") else machine.base
     bystander = subprocess.Popen(

@@ -546,8 +546,8 @@ _BUMP_DENYLIST_EXACT = frozenset(
         "tests/tree_identity.py",
     }
 )
-_REQUIRED_BATCH_UNIT_SHARDS = frozenset({"0", "1", "2", "3", "4", "5"})
-_REQUIRED_BATCH_E2E_SHARDS = frozenset({"0", "1"})
+_REQUIRED_BATCH_UNIT_SHARDS = frozenset({"0", "1", "2", "3", "4", "5", "6", "7"})
+_REQUIRED_BATCH_E2E_SHARDS = frozenset({"0", "1", "2", "3"})
 
 
 def _is_bump_inert(path: str) -> bool:
@@ -1415,7 +1415,7 @@ def _red_range_main(fetch: Fetch, args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, fetch: Fetch | None = None) -> int:
     args = _parse(argv)
     try:
         token = _local_token() if args.local else os.environ.get("GITHUB_TOKEN", "")
@@ -1427,7 +1427,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print("::error title=Fast-CI precondition::no GitHub token available", file=sys.stderr)
         return EXIT_UNKNOWN
-    fetch = make_fetch(args.api_url, token)
+    if fetch is None:
+        fetch = make_fetch(args.api_url, token)
     if args.release_check:
         return _release_main(fetch, args)
     if args.red_range:
