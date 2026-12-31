@@ -46,6 +46,7 @@ from local_operator.providers.model_tiers import (
     TierTarget,
     reflex_candidates,
 )
+from local_operator.session.runtime.inbox import SPOOL_RECEIPT_LIVE, peek_inbox
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.transcript import Transcript
@@ -258,7 +259,9 @@ async def test_computer_audio_reaches_app_before_background_response(
 
     roots = _Roots(root.parent, root, workspace, root.parent, root)
     client, client_cm, server, serving, listener = await _create_runtime_session(roots, token)
-    runtime = handle = pump = None
+    runtime = handle = pump = inbox = None
+    stop_inbox = asyncio.Event()
+    queued = asyncio.Event()
     host = ComputerHostClient(root)
     try:
         companion.start()
@@ -298,6 +301,8 @@ async def test_computer_audio_reaches_app_before_background_response(
 
             async def wait_at_turn_open(model: ModelSpec) -> None:
                 async with asyncio.timeout(6):
+                    if case == "resumed":
+                        await queued.wait()
                     # In the confirmed case S1 must finish the receipt before
                     # the turn opens. In the pending case only the foreground
                     # has changed, so S2 may start before S1 can preempt it.
@@ -330,6 +335,23 @@ async def test_computer_audio_reaches_app_before_background_response(
             config_dir=root,
             auto_approve=True,
         )
+        if case == "resumed":
+            # The upload route normally allows 15s. Use live speech's actual
+            # 500ms acknowledgment budget and its live owner-inbox fallback.
+            # Both transports must resolve this take to one action.
+            from local_operator.server.routes import desktop_voice
+            from local_operator.session.runtime import process
+
+            admit = desktop_voice._admit
+
+            async def admit_live(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                return await admit(
+                    *args, **kwargs, owner_ack_timeout_s=desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S
+                )
+
+            monkeypatch.setattr(desktop_voice, "_admit", admit_live)
+            handle.live_inbox_drain = True
+            inbox = asyncio.create_task(process._watch_live_inbox(handle, stop_inbox))
         runtime = RuntimeServer(handle, kind="daemon")
         await runtime.start_in_process()
         (directory / ".session.pid").write_text(str(os.getpid()))
@@ -364,13 +386,30 @@ async def test_computer_audio_reaches_app_before_background_response(
         if case == "steer" or resumed:
             # Only warm cases fire the desktop's speech-onset request. The
             # idle case measures the first take immediately after enable.
+            if resumed:
+                # A deployed desktop facade and its runtime are separate
+                # processes. No in-process controller/session can satisfy this
+                # call: it must reach the already attached owner over the wire.
+                monkeypatch.setattr(
+                    "local_operator.session.session.find_live_session", lambda _: None
+                )
+                monkeypatch.setattr(
+                    "local_operator.server.routes.desktop_computer.list_live_controllers",
+                    lambda **_: [],
+                )
+                assert not reflex_requests
+            before = len(companion.wire("/apps"))
             onset = await client.post("/v1/desktop/computer/prewarm", json={})
             assert onset.status_code == 200 and onset.json()["result"]["prewarmed"], onset.text
             cache = session._desktop_context_cache
             assert cache is not None
             async with asyncio.timeout(60):
-                while not ((snap := cache.peek()) and (APP_MAIL, "Mail") in snap.running_apps):
+                while (resumed and len(companion.wire("/apps")) <= before) or not (
+                    (snap := cache.peek()) and (APP_MAIL, "Mail") in snap.running_apps
+                ):
                     await asyncio.sleep(0.02)
+            if resumed:
+                assert not reflex_requests and not companion.focus_changes
         take = str(uuid.uuid4())
         started = time.perf_counter()
         result = await client.post(
@@ -382,7 +421,13 @@ async def test_computer_audio_reaches_app_before_background_response(
         assert result.status_code == 200, result.text
         admission = result.json()["result"]["admission"]
         assert admission["command_id"] == take
-        assert admission["detail"] == ("steering queued" if case == "steer" else "prompt admitted")
+        if case == "resumed":
+            assert admission["detail"] == SPOOL_RECEIPT_LIVE
+            queued.set()
+        else:
+            assert admission["detail"] == (
+                "steering queued" if case == "steer" else "prompt admitted"
+            )
         assert len(transcript_times) == 1
         async with asyncio.timeout(60):
             ledger, acked = await take_ack
@@ -459,6 +504,11 @@ async def test_computer_audio_reaches_app_before_background_response(
                 await asyncio.sleep(0.02)
         assert hud[0]["state"] == "ack" and hud[0]["await_settlement"]
         assert hud[-1]["outcome"] == "complete", hud
+        if case == "resumed":
+            async with asyncio.timeout(10):
+                while peek_inbox(directory):
+                    await asyncio.sleep(0.02)
+            assert len(reflex_requests) == 1
         if resumed:
             assert ledger.reflex_outcome == "skipped_s2"
             assert len(ledger.receipts) == 1
@@ -469,7 +519,11 @@ async def test_computer_audio_reaches_app_before_background_response(
         assert len(companion.focus_changes) == (1 if resumed or case in ("idle", "steer") else 0)
         assert not companion.leases
     finally:
+        queued.set()
         release_background.set()
+        if inbox is not None:
+            stop_inbox.set()
+            await inbox
         if pump is not None:
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):

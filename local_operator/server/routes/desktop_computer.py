@@ -41,6 +41,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -109,7 +110,6 @@ from local_operator.server.utils.desktop_sessions import (
     write_desktop_marker,
 )
 from local_operator.server.utils.executors import run_interactive
-from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.session.retention import (
     COMPUTER_SHAPE,
     DESKTOP_SHAPE_KEY,
@@ -879,12 +879,12 @@ async def prewarm_computer_context(
     include_observation: bool = Query(default=True),
 ) -> CRUDResponse[dict[str, Any]]:
     """Non-blocking speech-onset prewarm of status, running apps, and warm screenshot cache."""
-    # The session engine stays off the boot import graph; a cold resolve costs
-    # seconds (22 s measured on a loaded host) so it runs on a worker thread,
-    # never on the event loop this speech-onset route must not stall.
-    find_live_session = (
-        await import_off_loop("local_operator.session.session", request)
-    ).find_live_session
+    # A separate facade cannot have a local Session if its engine was
+    # never loaded. Importing it here used up the whole speech-onset window
+    # before the hint could reach the actual owner.
+    find_live_session = getattr(
+        sys.modules.get("local_operator.session.session"), "find_live_session", None
+    )
 
     root = _config_root(request)
     canonical_root = session_registry.canonical_root(root)
@@ -918,24 +918,7 @@ async def prewarm_computer_context(
     target_session: Any = None
     resolved_session_id = effective_session_id
 
-    if resolved_session_id is not None:
-        candidate = find_live_session(resolved_session_id)
-        if candidate is not None and _matches_root(candidate):
-            target_session = candidate
-        if target_session is None:
-            for ctrl in list_live_controllers(config_dir=root):
-                if ctrl.session_id != resolved_session_id:
-                    continue
-                parent_fn = getattr(ctrl, "_parent_session", None)
-                parent = parent_fn() if callable(parent_fn) else None
-                if (
-                    parent is not None
-                    and _matches_root(parent)
-                    and callable(getattr(parent, "trigger_context_prewarm", None))
-                ):
-                    target_session = parent
-                    break
-    else:
+    if resolved_session_id is None:
         try:
             record = await run_interactive(
                 request, session_registry.read_record, root, effective_binding
@@ -944,22 +927,25 @@ async def prewarm_computer_context(
             record = None
         if record is not None and record.session_id:
             resolved_session_id = record.session_id
-            candidate = find_live_session(record.session_id)
-            if candidate is not None and _matches_root(candidate):
-                target_session = candidate
 
-        if target_session is None:
-            for ctrl in list_live_controllers(config_dir=root):
-                parent_fn = getattr(ctrl, "_parent_session", None)
-                parent = parent_fn() if callable(parent_fn) else None
-                if (
-                    parent is not None
-                    and _matches_root(parent)
-                    and callable(getattr(parent, "trigger_context_prewarm", None))
-                ):
-                    target_session = parent
-                    resolved_session_id = getattr(parent, "session_id", None) or ctrl.session_id
-                    break
+    if resolved_session_id and callable(find_live_session):
+        candidate = find_live_session(resolved_session_id)
+        if candidate is not None and _matches_root(candidate):
+            target_session = candidate
+    if target_session is None:
+        for ctrl in list_live_controllers(config_dir=root):
+            if resolved_session_id is not None and ctrl.session_id != resolved_session_id:
+                continue
+            parent_fn = getattr(ctrl, "_parent_session", None)
+            parent = parent_fn() if callable(parent_fn) else None
+            if (
+                parent is not None
+                and _matches_root(parent)
+                and callable(getattr(parent, "trigger_context_prewarm", None))
+            ):
+                target_session = parent
+                resolved_session_id = getattr(parent, "session_id", None) or ctrl.session_id
+                break
 
     prewarmed = False
     if target_session is not None:
@@ -973,6 +959,19 @@ async def prewarm_computer_context(
                 prewarmed = (
                     start_fn(force=True, include_observation=effective_include_obs) is not None
                 )
+
+    elif resolved_session_id:
+        # Only use an existing local attachment to the exact bound owner.
+        # A hint must never acquire, dial, spawn, retry or take over a session.
+        try:
+            pool = _pool_for(root, request)
+            bridge = await pool._resident_bridge(resolved_session_id)
+            if bridge is not None and bridge.remote_row is None and bridge.remote is not None:
+                prewarmed = await bridge.remote.prewarm_computer_context(
+                    session_id=resolved_session_id, include_observation=effective_include_obs
+                )
+        except Exception:  # noqa: BLE001 — old owners and closing connections are a cache miss
+            logger.debug("Computer prewarm unavailable on existing desktop attachment")
 
     return CRUDResponse[dict[str, Any]](
         status=200,

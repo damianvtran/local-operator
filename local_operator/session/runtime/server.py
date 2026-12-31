@@ -1505,6 +1505,9 @@ ASK_LANE_CAPABILITY = "ask-lane-v1"
 _UNCHAINED_OPS = frozenset(
     {
         "ping",
+        # A local cache hint has no effects on the turn or desktop. Never
+        # park it behind a prompt, or a prompt behind its owner-loop hop.
+        "desktop_computer_prewarm",
         "abort",
         "approval_answer",
         "ask_answer",
@@ -9243,6 +9246,38 @@ class RuntimeServer:
                 else:
                     conn.watched_jobs.discard(job_id)
                 detail = f"watching {len(conn.watched_jobs)} job(s)"
+            elif op == "desktop_computer_prewarm":
+                # No target choice over the wire. Only the local desktop
+                # attachment can hint its own live Computer session. Even
+                # on success the caller receives no observation or app data.
+                include = frame.get("include_observation")
+                sid = frame.get("session_id")
+                hop = getattr(self._handle, "call_on_session", None)
+                detail = "skipped"
+                if (
+                    _input_surface_for(
+                        declared_origin=conn.origin,
+                        kind=conn.kind,
+                        locality=conn.locality,
+                        surface=conn.surface,
+                    )
+                    == "desktop"
+                    and id(conn.writer) in self._clients
+                    and sid == self._record.session_id
+                    and type(include) is bool
+                    and callable(hop)
+                ):
+
+                    def prewarm(session: Any) -> bool:
+                        trigger = getattr(session, "trigger_context_prewarm", None)
+                        return bool(
+                            getattr(session, "session_id", None) == sid
+                            and callable(trigger)
+                            and trigger(force=True, include_observation=include)
+                        )
+
+                    if await _maybe_await(hop(prewarm)):
+                        detail = "prewarmed"
             elif op == "desktop_watch":
                 if (
                     conn.kind != "attach"

@@ -736,8 +736,10 @@ _COMMAND_SYSTEM_PROMPT = (
     '"note": "<short reason>"}\n'
     'When selecting a named view, set "destination" to the exact name in the command '
     'and "destination_type" to the kind of view if the user specified it. Use ONE '
-    "left click on the matching visible row, or no actions if already open. Never "
-    "type or submit a name into a possibly focused editor. Set done=true if nothing "
+    "left click on the matching visible row, or no actions if already open. If the "
+    "row is hidden and the app uses Meta+K to switch views, propose only that key "
+    "chord. The runtime handles search and selection. Never type or submit the name. "
+    "Set done=true if nothing "
     "else remains. The runtime verifies the active view. For other steps, including "
     "controls, search and text editing, set destination=null.\n"
     "Coordinates are normalized fractions of the screenshot: x 0.0 (left) .. 1.0 (right), "

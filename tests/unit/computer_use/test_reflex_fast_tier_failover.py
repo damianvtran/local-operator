@@ -18,8 +18,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+from local_operator.analytics import recorder
 from local_operator.analytics.store import AnalyticsStore
 from local_operator.computer_use.dual_process import (
     DesktopContextCache,
@@ -36,8 +38,10 @@ from local_operator.harness.types import (
     StreamStartEvent,
     StreamTextDelta,
 )
-from local_operator.model.configure import build_model_spec
+from local_operator.model.configure import SessionStreamFn, build_model_spec
+from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
+from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 
 
@@ -584,6 +588,92 @@ async def test_reflex_forks_large_model_for_unplaceable_candidate_and_uses_it(
     assert seen["reflex_models"][:2] == ["claude-chat", "claude-new"]
     assert captured, "reflex lane recorded no receipt"
     assert captured[0].served_by == "anthropic/claude-new"
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("stop", [False, True])
+async def test_reflex_dispatch_precedes_synchronous_session_open(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, stop: bool
+) -> None:
+    """A task queued before the slow loop may still wait behind its synchronous setup."""
+    calls: list[str] = []
+    opened = asyncio.Event()
+    race = threading.Event()
+    directory = isolated_env / "sessions" / "resumed"
+    directory.mkdir(parents=True)
+    fast = TierTarget("openrouter", "anthropic/claude-haiku-5.5")
+    tiers = replace(_TIERS, fast_fallbacks=(fast,))
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        await opened.wait()  # Waiting for the model answer at launch would deadlock.
+        packet = {"delta": {"content": json.dumps(_REFLEX_ANSWER)}, "finish_reason": "stop"}
+        data = json.dumps({"id": "synthetic", "choices": [{"index": 0, **packet}]})
+        return httpx.Response(
+            200,
+            text=f"data: {data}\n\ndata: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    silent = recorder.AnalyticsRecorder()
+    silent.close()
+    monkeypatch.setattr(recorder, "_recorder", silent)
+    store = AuthStore(db_path=isolated_env / "auth.db")
+    store.upsert_credential("openrouter", {"key": "test-only", "type": "api_key"})
+    http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
+    stream = SessionStreamFn(store, {}, "resumed", http_client=http)
+    session = ComputerSession(
+        transcript=Transcript(directory),
+        model=TierTarget("test", "mock").to_model_spec(),
+        stream_fn=stream,
+        tools=[],
+        system_blocks_provider=lambda *_: [],
+        cwd=str(isolated_env),
+    )
+    monkeypatch.setattr(session, "resolve_model_tiers", lambda: tiers)
+    # The assertion is causal ordering, not a wall-clock bet on CI import speed.
+    monkeypatch.setattr("local_operator.computer_use.session.HEAD_START_CAP_S", 10.0)
+    cache = session._desktop_context_cache
+    assert cache is not None
+    cache.seed(_snap())
+    opening = session._run_turn_pipeline
+    base_opening = Session._run_turn_pipeline
+
+    def load_spec(target: TierTarget) -> Any:
+        # Make cold local metadata ready at the same time as the backend
+        # opener. No sleeps or assumptions about worker scheduling.
+        assert race.wait(timeout=10)
+        if target != fast:
+            raise RuntimeError("unavailable primary")
+        return target.to_model_spec()
+
+    async def ready(*args: Any, **kwargs: Any) -> None:
+        if stop:
+            session.abort("interrupted")
+        race.set()
+        await opening(*args, **kwargs)
+
+    async def cold_open(*args: Any, **kwargs: Any) -> None:
+        # Record the very first statement, before any I/O could let the
+        # foreground task run. This prefix can block the only event loop.
+        calls.append("open")
+        opened.set()
+        await base_opening(*args, **kwargs)
+
+    monkeypatch.setattr(TierTarget, "to_reflex_model_spec", load_spec)
+    monkeypatch.setattr(session, "_run_turn_pipeline", ready)
+    monkeypatch.setattr(Session, "_run_turn_pipeline", cold_open)
+    try:
+        async with asyncio.timeout(15):
+            await session.prompt("Which window is active?", input_mode="dictated")
+            assert calls == (["open"] if stop else [fast.model_id, "open"])
+            assert session._reflex_dispatch is None
+    finally:
+        race.set()
+        await session.dispose()
+        await stream.close()
+        await http.aclose()
+        store.close()
 
 
 @pytest.mark.asyncio()
