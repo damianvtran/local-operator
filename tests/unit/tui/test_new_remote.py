@@ -293,9 +293,8 @@ async def test_the_picker_offers_cloud_then_every_known_peer(
 ) -> None:
     """Typed keystroke for keystroke, then the rows read off the real picker.
 
-    P4 (RFC §7, Design/UX R3) leads with the two Radient Cloud rows (`cloud` and
-    `cloud fast`) ahead of every known mesh peer; peer rows keep their exact
-    positions, labels, and `remote <peer>` fill tokens shifted behind them.
+    The account default and both explicit Cloud speeds precede the mesh peers.
+    A speed label must fill that literal speed, never a bare Cloud alias.
     """
     from local_operator.tui.widgets.editor import Editor
 
@@ -330,10 +329,12 @@ async def test_the_picker_offers_cloud_then_every_known_peer(
         # …and the device sits in the NAME column, which is the column a reader
         # scans down, rather than in the description.
         rows = editor._picker.render_rows(70)
-        assert "Radient Cloud" in rows[0].plain and "Cheaper" in rows[0].plain, rows[0].plain
-        assert "Radient Cloud" in rows[1].plain and "Faster" in rows[1].plain, rows[1].plain
-        assert rows[2].plain.split()[0] == "damian-mbp", rows[2].plain
-        assert "unnamed device" in rows[3].plain, rows[3].plain
+        assert "Radient Cloud" in rows[0].plain
+        assert "Faster" in rows[0].plain and "Cheaper" not in rows[0].plain
+        assert "Radient Cloud" in rows[1].plain and "Faster" in rows[1].plain
+        assert "Radient Cloud" in rows[2].plain and "Cheaper" in rows[2].plain
+        assert rows[3].plain.split()[0] == "damian-mbp", rows[3].plain
+        assert "unnamed device" in rows[4].plain, rows[4].plain
         # The row NAMES — what choosing a row puts in the buffer — are the tokens
         # the shape accepts: the two halves of ONE contract, asserted together so
         # a row that filled something the validator then refused could not pass.
@@ -341,6 +342,7 @@ async def test_the_picker_offers_cloud_then_every_known_peer(
         assert inserted == [
             "cloud",
             "cloud fast",
+            "cloud cheap",
             "remote damian-mbp",
             "remote d_bbbb",
         ], inserted
@@ -360,17 +362,19 @@ async def test_the_picker_offers_cloud_then_every_known_peer(
 
 
 @pytest.mark.asyncio
-async def test_the_picker_says_what_to_do_with_no_peers() -> None:
+async def test_the_picker_says_what_to_do_with_no_peers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Zero mesh peers: no peer/bare-`remote` trap row, only runnable cloud rows.
 
-    P4 (Design/UX R3) always includes the two Radient Cloud rows in `/new ` so
+    P4 (Design/UX R3) always includes the Radient Cloud rows in `/new ` so
     `new_choices` is non-empty even with zero mesh peers — a first-time user gets
     working cloud rows under the cursor instead of a bare `remote` row that lands
     on a red refusal. Explicitly typing `/new remote` still offers NO rows when
     no mesh peers exist, so no peer selection can be confirmed by accident.
     """
+    from local_operator.remote_compute import cloud_speed
     from local_operator.tui.widgets.editor import Editor
 
+    monkeypatch.setattr(cloud_speed, "preview_terminal_speed", lambda: "cheap")
     app = _app_fixture()
     async with app.run_test(size=(100, 40)) as pilot:
         await _boot(pilot, app)
@@ -379,7 +383,8 @@ async def test_the_picker_says_what_to_do_with_no_peers() -> None:
         await pilot.pause()
         assert editor._picker.is_open(), "Radient Cloud rows remain runnable with no mesh peers"
         inserted = [name for name, _item in editor._picker._matches]
-        assert inserted == ["cloud", "cloud fast"], inserted
+        assert inserted == ["cloud", "cloud fast", "cloud cheap"], inserted
+        assert "Cheaper" in editor._picker.render_rows(70)[0].plain
         painted = editor._picker.render_text(70).plain
         assert "Radient Cloud" in painted, painted
         assert "remote " not in painted, painted

@@ -976,7 +976,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
         creates.append(kw)
         return {
             "session_id": "cs-newc1",
-            "compute_mode": kw.get("compute_mode", "cheap"),
+            "compute_mode": kw["compute_mode"],
             "status": "provisioning",
         }
 
@@ -989,7 +989,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
                 "session_id": "cs-newc1",
                 "title": "Untitled conversation",
                 "status": "provisioning",
-                "compute_mode": "cheap",
+                "compute_mode": "fast",
             }
         ),
     )
@@ -1009,7 +1009,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
         assert "cloud" in offered, offered
 
         # First Enter completes to `/new cloud` (never runs mesh-invite notice);
-        # second Enter runs `/new cloud` (default Cheaper cloud create).
+        # second Enter runs `/new cloud` (Faster on first use).
         await pilot.press("enter")
         await pilot.pause()
         assert editor.text.startswith("/new cloud"), editor.text
@@ -1019,7 +1019,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
             await pilot.pause(0.05)
             if creates:
                 break
-        assert creates and creates[0]["compute_mode"] == "cheap", creates
+        assert creates and creates[0]["compute_mode"] == "fast", creates
 
         # Also `/new ` with trailing space offers `Radient Cloud` rows.
         editor2 = app.query_one("Editor")

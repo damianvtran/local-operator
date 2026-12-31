@@ -47,7 +47,7 @@ class _FakeAppHost:
     """
 
     def __init__(self) -> None:
-        self.created: list[tuple[str, str]] = []
+        self.created: list[tuple[str | None, str]] = []
         self.models: list[str] = []
         self.notices: list[tuple[str, str]] = []
         self.transitions: list[Any] = []
@@ -58,7 +58,9 @@ class _FakeAppHost:
     def _cmd_network_cloud(self, arg: str, notice: Any) -> None:
         OperatorApp._cmd_network_cloud(cast(Any, self), arg, notice)
 
-    def _create_and_open_cloud(self, mode: str, prompt: str, notice: Any, *, model: str = ""):
+    def _create_and_open_cloud(
+        self, mode: str | None, prompt: str, notice: Any, *, model: str = ""
+    ):
         self.created.append((mode, prompt))
         self.models.append(model)
 
@@ -80,15 +82,15 @@ class _FakeAppHost:
 @pytest.mark.parametrize(
     ("arg", "expected_mode", "expected_prompt"),
     [
-        ("", "cheap", ""),
-        ("write a test", "cheap", "write a test"),
+        ("", None, ""),
+        ("write a test", None, "write a test"),
         ("fast write it", "fast", "write it"),
         ("Faster write it", "fast", "write it"),
         ("cheaper tidy logs", "cheap", "tidy logs"),
     ],
 )
-def test_new_cloud_routes_cheap_default_and_faster_selector(
-    arg: str, expected_mode: str, expected_prompt: str
+def test_new_cloud_distinguishes_omitted_speed_from_user_selection(
+    arg: str, expected_mode: str | None, expected_prompt: str
 ) -> None:
     host = _FakeAppHost()
     notice = lambda _t, _l=None: None  # noqa: E731 — tiny test notice sink
@@ -241,8 +243,8 @@ class _FakeCloudCreateHost:
     async def _adopt_built_viewer(self, facade: Any) -> None:
         self.adopted.append(facade)
 
-    def _system_notice(self, text: str, level: str) -> None:
-        self.notices.append((text, level))
+    def _system_notice(self, body: str, kind: str = "info") -> None:
+        self.notices.append((body, kind))
 
 
 def _run_cloud_create(
@@ -261,6 +263,8 @@ def _run_cloud_create(
         seen.append({"cloud_id": cloud_id, "summary": summary})
         return sentinel
 
+    login = cf.CloudLogin(1, "fixture", "first", "https://api.radienthq.com")
+    monkeypatch.setattr(cf, "cloud_login", lambda: login)
     monkeypatch.setattr(cc, "CloudComputeClient", _FakeCloudClient)
     monkeypatch.setattr(cf, "open_cloud_facade", fake_open)
     host = _FakeCloudCreateHost(provider, model_id)
@@ -302,6 +306,45 @@ def test_cloud_create_explicit_model_choice_wins(
         chosen="radient/deepseek/deepseek-v4-pro",
     )
     assert call["model"] == "deepseek/deepseek-v4-pro"
+
+
+def test_new_and_network_cloud_share_the_last_deliberate_speed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from local_operator.remote_compute import cloud_client as cc
+    from local_operator.server.utils import cloud_facade as cf
+
+    class Host(_FakeCloudCreateHost):
+        _cloud_speed_preview: str | None = None
+        _cmd_new_cloud = OperatorApp._cmd_new_cloud
+        _run_session_transition = _FakeAppHost._run_session_transition
+        _create_and_open_cloud = OperatorApp._create_and_open_cloud
+
+    login = cf.CloudLogin(1, "fixture", "first", "https://api.radienthq.com")
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(cf, "cloud_login", lambda: login)
+    monkeypatch.setattr(cc, "CloudComputeClient", _FakeCloudClient)
+    monkeypatch.setattr(_FakeCloudClient, "calls", [])
+    opened = AsyncMock()
+    monkeypatch.setattr(cf, "open_cloud_facade", opened)
+    host = Host(None, None)
+    notice = host._system_notice
+    OperatorApp._cmd_new(cast(Any, host), "cloud cheap", notice)
+    # Another window changed the preference after this picker painted Faster.
+    # Retrying with a fresh preview is safe; silently changing the tier is not.
+    host._cloud_speed_preview = "fast"
+    OperatorApp._cmd_new(cast(Any, host), "cloud", notice)
+    assert len(_FakeCloudClient.calls) == 1 and host.notices.pop()[1] == "warning"
+    OperatorApp._cmd_network_cloud(cast(Any, host), "cloud new model vendor/chat", notice)
+    OperatorApp._cmd_network_cloud(cast(Any, host), "cloud fast", notice)
+    OperatorApp._cmd_new(cast(Any, host), "cloud", notice)
+    modes = ["cheap", "cheap", "fast", "fast"]
+    assert [call["compute_mode"] for call in _FakeCloudClient.calls] == modes
+    assert _FakeCloudClient.calls[1]["model"] == "vendor/chat"
+    assert [call.kwargs["summary"]["compute_mode"] for call in opened.await_args_list] == modes
+    assert "Cheaper" in host.notices[1][0] and "Faster" in host.notices[3][0]
 
 
 def test_network_cloud_works_with_zero_mesh_networks(monkeypatch: pytest.MonkeyPatch) -> None:

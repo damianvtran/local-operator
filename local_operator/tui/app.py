@@ -21310,9 +21310,8 @@ class OperatorApp(App[None]):
     def _cmd_new_cloud(self, tail: str, notice: NoticeFn) -> None:
         """`/new cloud [cheap|fast] [model <id>] [prompt]` — start a Radient Cloud conversation.
 
-        Default compute speed is `cheap` (`Cheaper`) on desktop/CLI per RFC §7.2
-        and §7.4; `fast` (`Faster`) selects on-demand. `model <id>` is the model
-        choice RFC §6.2/§7.2 keeps orthogonal to the speed: a Radient Pass
+        Only an explicit speed changes the account's next launch. `model <id>`
+        is the choice RFC §6.2/§7.2 keeps orthogonal to speed: a Radient Pass
         /v1/models id, reserved only in that slot so a prompt opening with
         "model" stays a prompt. Omitted, the session's own model is carried over
         when it IS a Radient Pass one and the server default applies otherwise —
@@ -21321,15 +21320,13 @@ class OperatorApp(App[None]):
         turn on a provider 500 (E2E-P6). Account-scoped client uses local Radient
         OAuth (never mesh, never local daemon required).
         """
+        from local_operator.remote_compute.cloud_speed import speed_argument
+
         clean = tail.strip()
-        mode = "cheap"
         model = ""
-        first_word = clean.split(maxsplit=1)[0].casefold() if clean else ""
-        if first_word in ("cheap", "cheaper"):
-            mode = "cheap"
-            clean = clean[len(first_word) :].lstrip()
-        elif first_word in ("fast", "faster"):
-            mode = "fast"
+        first_word = clean.split(maxsplit=1)[0] if clean else ""
+        mode = speed_argument(first_word)
+        if mode is not None:
             clean = clean[len(first_word) :].lstrip()
         pieces = clean.split(maxsplit=1)
         if pieces and pieces[0].casefold() == "model":
@@ -21417,14 +21414,10 @@ class OperatorApp(App[None]):
         if first == "new":
             self._cmd_new_cloud(tail[len("new") :].strip(), notice)
             return
-        if first in ("cheap", "cheaper", "fast", "faster"):
-            self._cmd_new_cloud(tail, notice)
-            return
-        # `/network cloud <prompt>` defaults to Cheaper with tail as prompt.
         self._cmd_new_cloud(tail, notice)
 
     async def _create_and_open_cloud(
-        self, mode: str, prompt: str, notice: NoticeFn, *, model: str = ""
+        self, mode: str | None, prompt: str, notice: NoticeFn, *, model: str = ""
     ) -> None:
         """Create cloud session via `CloudComputeClient` then adopt its cloud facade.
 
@@ -21436,17 +21429,16 @@ class OperatorApp(App[None]):
         selector, not a catalogue id, and every turn on such a session answered
         provider HTTP 500 (E2E-P6).
         """
-        import uuid as _uuid
-
         from local_operator.i18n.keys import tui_session_sidebar as _ss_keys
         from local_operator.i18n.text import tr as _tr_i18n
         from local_operator.paths import config_dir
-        from local_operator.remote_compute.cloud_client import CloudComputeClient
+        from local_operator.remote_compute.cloud_speed import create_terminal_session
         from local_operator.remote_compute.cloud_tiers import (
             CLOUD_COPY_EN,
             CLOUD_TUI_NOTICES,
             cloud_refusal_action_hint,
             cloud_refusal_copy_text,
+            tier_label,
             truncate_words,
         )
         from local_operator.remote_compute.hosting import cloud_session_model
@@ -21462,14 +21454,11 @@ class OperatorApp(App[None]):
             provider=getattr(m, "provider", None) if m is not None else None,
             model_id=getattr(m, "model_id", None) if m is not None else None,
         )
-        client = CloudComputeClient()
+        preview = getattr(self, "_cloud_speed_preview", None)
+        self._cloud_speed_preview = None
         try:
-            res = await client.create_session(
-                model=create_model,
-                compute_mode=mode,
-                prompt=prompt or None,
-                client_request_id=str(_uuid.uuid4()),
-                idempotency_key=str(_uuid.uuid4()),
+            res, chosen = await create_terminal_session(
+                mode=mode, model=create_model, prompt=prompt or None, preview=preview
             )
             payload = res if isinstance(res, dict) else {}
             _raw_s = payload.get("session")
@@ -21485,7 +21474,7 @@ class OperatorApp(App[None]):
                     truncate_words(prompt, 80) if prompt else _t_ss_local(_ss_keys.row_untitled())
                 ),
                 "status": payload.get("status") or "provisioning",
-                "compute_mode": payload.get("compute_mode") or mode,
+                "compute_mode": payload.get("compute_mode") or chosen,
             }
             facade = await open_cloud_facade(
                 f"cloud:{new_id}",
@@ -21494,7 +21483,7 @@ class OperatorApp(App[None]):
                 summary=summary,
             )
             await self._adopt_built_viewer(facade)
-            self._system_notice(CLOUD_TUI_NOTICES["starting"], "info")
+            self._system_notice(f"{CLOUD_TUI_NOTICES['starting']} · {tier_label(chosen)}", "info")
         except LoginRequired as exc:
             self._system_notice(cloud_refusal_copy_text(exc), "warning")
         except RemoteComputeError as exc:
@@ -21510,8 +21499,6 @@ class OperatorApp(App[None]):
             )
 
             self._system_notice(cloud_refusal_copy_text(exc, operation="create"), "warning")
-        finally:
-            await client.aclose()
 
     def _cmd_new_remote(self, tail: str, notice: NoticeFn) -> None:
         """``/new remote <peer> [prompt]`` — create the session on ANOTHER device.
@@ -57362,6 +57349,7 @@ class OperatorApp(App[None]):
             # exists. The buffer is the authority on which list is open, here as
             # much as in the editor's own resync.
             return
+        self._cloud_speed_preview: str | None = None
         if message.command == "approvals":
             picker.set_choices(self._approval_choices())
             picker.set_notice("")
@@ -57519,24 +57507,28 @@ class OperatorApp(App[None]):
             # peer comes to exist — the sentence this surface is the only place to
             # say — reaches the screen either way, and now nothing is under the
             # cursor to run.
+            from local_operator.remote_compute.cloud_speed import preview_terminal_speed
             from local_operator.remote_compute.cloud_tiers import (
                 CLOUD_BRAND,
                 CLOUD_LOCALITY,
                 CLOUD_NETWORK_CHOICES,
+                tier_label,
             )
 
+            # An alias completes to its primary name. Show the effective tier
+            # beside the bare row, and keep both explicit speeds literal so
+            # Enter never discards a deliberate choice.
+            self._cloud_speed_preview = preview_terminal_speed()
+            default_label = tier_label(self._cloud_speed_preview)
+            descriptions = dict(CLOUD_NETWORK_CHOICES)
             cloud_choices = [
                 ArgumentChoice(  # i18n: ignore completion value assembly
-                    name=CLOUD_LOCALITY,
+                    name=CLOUD_LOCALITY if word == "new" else f"{CLOUD_LOCALITY} {word}",
                     display=CLOUD_BRAND,
-                    description=CLOUD_NETWORK_CHOICES[1][1],
-                    aliases=(f"{CLOUD_LOCALITY} cheap",),
-                ),
-                ArgumentChoice(  # i18n: ignore completion value assembly
-                    name=f"{CLOUD_LOCALITY} fast",
-                    display=CLOUD_BRAND,
-                    description=CLOUD_NETWORK_CHOICES[2][1],
-                ),
+                    description=descriptions[word],
+                    detail=default_label if word == "new" else "",
+                )
+                for word in ("new", "fast", "cheap")
             ]
             new_choices = [*cloud_choices, *peer_choices]
             picker.set_choices(new_choices)
@@ -57944,9 +57936,11 @@ class OperatorApp(App[None]):
         `match_choices` scores the whole argument (`"cloud "`, `"cloud c"`), with
         `display=word` so the painted name column reads `new`/`cheap`/`fast`.
         """
+        from local_operator.remote_compute.cloud_speed import preview_terminal_speed
         from local_operator.remote_compute.cloud_tiers import (
             CLOUD_LOCALITY,
             CLOUD_NETWORK_CHOICES,
+            tier_label,
         )
         from local_operator.tui.widgets.command_picker import slash_argument
 
@@ -57966,9 +57960,14 @@ class OperatorApp(App[None]):
         arg_str: str = argument
         first, space, _rest = arg_str.partition(" ")
         if first.casefold() == CLOUD_LOCALITY and space:
+            self._cloud_speed_preview = preview_terminal_speed()
+            default_label = tier_label(self._cloud_speed_preview)
             return [
                 ArgumentChoice(  # i18n: ignore completion value assembly
-                    name=f"{CLOUD_LOCALITY} {word}", description=desc, display=word
+                    name=f"{CLOUD_LOCALITY} {word}",
+                    description=desc,
+                    display=word,
+                    detail=default_label if word in ("new", "model") else "",
                 )
                 for word, desc in CLOUD_NETWORK_CHOICES
             ]
