@@ -3218,12 +3218,17 @@ class DesktopSessionBridge:
         #: same-session open arriving during the build joins the build instead of
         #: queueing behind the bridge lock every other operation needs.
         self._facade_task: asyncio.Task[AttachedSession] | None = None
-        #: (build task, sub-phase seconds) for the most recent facade build,
-        #: written by ``_ensure_facade`` keyed by the task running it so an
-        #: acquirer that awaited that task (cold OR joined prewarm) can copy
-        #: ``birth_await_s`` / ``cold_s`` onto its ``OpenFrameTiming`` without
-        #: identity ambiguity: a different build task never matches by identity.
-        self._facade_build_marks: tuple[asyncio.Task[Any] | None, dict[str, float]] | None = None
+        #: (id of the build task, sub-phase seconds) for the most recent facade
+        #: build, written by ``_ensure_facade`` and cleared on detach. It
+        #: stores the task's ``id()`` (an int), NOT the task: a completed
+        #: asyncio.Task keeps its result (the AttachedSession) alive in
+        #: ``_result``, so holding the task here would pin every detached
+        #: facade on a pooled bridge until the next build/eviction. The waiter
+        #: holds ``facade_task`` alive across the compare, so a live task's id
+        #: cannot belong to another object. Single slot by design: a rare
+        #: concurrent rebuild can overwrite it between build and resume, which
+        #: fails safe to ``-1.0`` attribution and never mis-attributes.
+        self._facade_build_marks: tuple[int, dict[str, float]] | None = None
         #: Teardowns currently running OUTSIDE ``self.lock`` (see
         #: :meth:`_start_detach_locked`). Tracked so :meth:`close` can await any
         #: teardown still in flight, including one for an earlier facade generation.
@@ -3865,12 +3870,12 @@ class DesktopSessionBridge:
                     if open_timing is not None:
                         open_timing.facade_s = time.monotonic() - timing_facade_at
                         # The build's own split (birth_await/cold) recorded by
-                        # `_ensure_facade` on the bridge, keyed by build task:
-                        # always on and cheap, so the switch row names WHERE a
-                        # slow cold open spent its facade_ms without tracing.
+                        # `_ensure_facade` on the bridge under the build task's
+                        # id: always on and cheap, so the switch row names WHERE
+                        # a slow cold open spent its facade_ms without tracing.
                         open_timing.facade_built = True
                         recorded = self._facade_build_marks
-                        if recorded is not None and recorded[0] is facade_task:
+                        if recorded is not None and recorded[0] == id(facade_task):
                             open_timing.birth_await_s = recorded[1].get("birth_await_s")
                             open_timing.cold_s = recorded[1].get("cold_s")
                 elif warm_hit:
@@ -4752,12 +4757,12 @@ class DesktopSessionBridge:
                 # ``session_id`` here instead would birth the first turn on the
                 # configured default — the one outcome the draft's model pick
                 # exists to avoid.
-                # Always measured (two monotonic reads per cold build): the
-                # bridge publishes this split on `_facade_build_marks`, keyed by
-                # the task running this build, so the open's always-on
-                # OpenFrameTiming can carry birth_await_ms/cold_ms on the switch
-                # row without LOP_OPEN_TRACE. `phase_times` (trace) gets the same
-                # numbers.
+                # Always measured (four monotonic reads per cold build: birth
+                # start/end and cold start/end): the bridge publishes this split
+                # on `_facade_build_marks` under the id of the task running this
+                # build, so the open's always-on OpenFrameTiming can carry
+                # birth_await_ms/cold_ms on the switch row without
+                # LOP_OPEN_TRACE. `phase_times` (trace) gets the same numbers.
                 birth_at = time.monotonic()
                 if self.draft is not None:
                     birth = self.draft.model
@@ -4803,8 +4808,9 @@ class DesktopSessionBridge:
                 cold_s = time.monotonic() - cold_at
                 if phase_times is not None:
                     phase_times["cold_ms"] = cold_s * 1000
+                build_task = asyncio.current_task()
                 self._facade_build_marks = (
-                    asyncio.current_task(),
+                    id(build_task) if build_task is not None else 0,
                     {"birth_await_s": birth_await_s, "cold_s": cold_s},
                 )
             self.remote = remote
@@ -5201,6 +5207,10 @@ class DesktopSessionBridge:
         # mark and its facade is the captured ``self.remote`` below.
         facade_task = self._facade_task
         self._facade_task = None
+        # The build-mark record dies with the facade generation it describes
+        # (it holds only an int + floats; cleared so a detached bridge carries
+        # nothing from the old build).
+        self._facade_build_marks = None
         current = asyncio.current_task()
         if facade_task is not None and not facade_task.done() and facade_task is not current:
             facade_task.cancel()

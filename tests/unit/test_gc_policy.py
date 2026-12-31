@@ -331,24 +331,40 @@ def test_heap_histogram_logs_tracked_count_and_top_types(
     assert "Synthetic=2" in message
 
 
-def test_slow_gc_warnings_land_in_a_durable_log_file(
+def test_slow_gc_warnings_land_in_a_durable_log_file_off_the_callback(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import logging
-
-    from local_operator import paths
+    import logging.handlers
+    import os
+    import time
 
     assert gc_policy.tune_serve_gc(slow_pause_ms=250.0) is True
-    assert gc_policy._file_handler is not None
+    # The producer side is a queue handler: the file write/flush/rollover runs
+    # on the listener thread, never in the GC stop callback.
+    assert isinstance(gc_policy._file_handler, logging.handlers.QueueHandler)
+    assert gc_policy._file_listener is not None and gc_policy._file_sink is not None
+    log_file = gc_policy.gc_log_path()
+    assert log_file.name == f"gc-pauses-{os.getpid()}.log"
+    # delay=True: tuned but no slow pause recorded yet -> no file created.
+    assert not log_file.exists()
     ticks = iter([1_000_000_000, 1_320_000_000])
     monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
     with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
         gc_policy._slow_gc_callback("start", {"generation": 1})
         gc_policy._slow_gc_callback("stop", {"generation": 1, "collected": 0, "uncollectable": 0})
-    log_file = paths.log_dir() / gc_policy.GC_LOG_FILENAME
-    text = log_file.read_text(encoding="utf-8")
+    deadline = time.monotonic() + 5.0
+    text = ""
+    while time.monotonic() < deadline:
+        if log_file.exists():
+            text = log_file.read_text(encoding="utf-8")
+            if "slow GC pause" in text:
+                break
+        time.sleep(0.01)
     assert "slow GC pause" in text
     assert "generation=1" in text
     assert "counts=" in text
     gc_policy.reset_for_tests()
     assert gc_policy._file_handler is None
+    assert gc_policy._file_listener is None
+    assert gc_policy._file_sink is None

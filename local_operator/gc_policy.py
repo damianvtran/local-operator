@@ -47,10 +47,13 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import queue
 import threading
 import time
 from collections import Counter
-from logging.handlers import RotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
+from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger("local_operator.gc_policy")
 
@@ -83,10 +86,14 @@ SLOW_GC_PAUSE_MS: float = 250.0
 SLOW_GC_HISTOGRAM_MS: float = 1_000.0
 
 #: Durable destination for slow-GC diagnostics under
-#: :func:`local_operator.paths.log_dir`. Serve/mobile/relay log to a stderr
-#: pipe or launchd stdout whose reader can be lost, so a pause warning reached
-#: no file; this bounded rotating file keeps the lines measurable.
-GC_LOG_FILENAME: str = "gc-pauses.log"
+#: :func:`local_operator.paths.log_dir`, ONE FILE PER PID
+#: (``gc-pauses-<pid>.log``: :func:`gc_log_path`). Serve/mobile/relay/runtime
+#: processes log to a stderr pipe or launchd stdout whose reader can be lost,
+#: so a pause warning reached no file at all. One file per writer means serve,
+#: the relay and every workstream worker can each own a bounded
+#: ``RotatingFileHandler`` without the multi-writer rotation hazard
+#: ``paths.runtime_log_path`` documents.
+GC_LOG_PREFIX: str = "gc-pauses"
 _GC_LOG_MAX_BYTES: int = 1_048_576
 _GC_LOG_BACKUPS: int = 1
 
@@ -110,9 +117,20 @@ _gc_starts: list[int] = []
 #: The in-flight heap-histogram daemon thread, if any (single-flight: a second
 #: >= 1 s pause while a snapshot is still walking only logs its pause line).
 _histogram_thread: threading.Thread | None = None
-#: The durable rotating file handler attached to this module's logger by
-#: :func:`tune_serve_gc` (see :data:`GC_LOG_FILENAME`).
+#: The producer-side queue handler attached to this module's logger by
+#: :func:`tune_serve_gc` (the callback only enqueues; see :func:`_attach_file_handler`).
 _file_handler: logging.Handler | None = None
+#: The daemon-thread listener that owns the rotating file sink, and the sink itself.
+_file_listener: QueueListener | None = None
+_file_sink: logging.Handler | None = None
+
+
+def gc_log_path(pid: int | None = None) -> Path:
+    """This process's slow-GC log file under :func:`local_operator.paths.log_dir`."""
+    from local_operator.paths import log_dir
+
+    owner = os.getpid() if pid is None else pid
+    return log_dir() / f"{GC_LOG_PREFIX}-{owner}.log"
 
 
 def _slow_gc_callback(phase: str, info: dict[str, int]) -> None:
@@ -200,34 +218,45 @@ def _log_heap_histogram(elapsed_ms: float, generation: object, tid: int) -> None
 
 
 def _attach_file_handler() -> None:
-    """Attach the durable rotating log file to this module's logger (once).
+    """Attach the off-callback durable log sink to this module's logger (once).
 
-    Serve/mobile/relay processes log to a stderr pipe (``ServeLogHandler``) or
-    launchd stdout whose reader can be lost, so a ``slow GC pause`` warning
-    reached no file at all. A bounded ``RotatingFileHandler`` under
-    :func:`local_operator.paths.log_dir` keeps the lines on disk, attached to
-    ``local_operator.gc_policy`` only (independent of whatever handlers the
-    host installs on root). Never raises: an unwritable log dir degrades to
-    stderr-only exactly as before.
+    Serve/mobile/relay/runtime processes log to a stderr pipe
+    (``ServeLogHandler``) or launchd stdout whose reader can be lost, so a
+    ``slow GC pause`` warning reached no file at all. The producer side is a
+    ``QueueHandler``: the GC stop callback (GIL held, right after the stall)
+    only formats the message and puts the record on a queue. A
+    ``QueueListener`` daemon thread owns the bounded ``RotatingFileHandler``
+    (file open, write, flush and rollover all stay off the callback) on this
+    process's OWN file (:func:`gc_log_path`, so concurrent processes never
+    rotate each other's file) and ``delay=True`` means no file exists until the
+    first warning is recorded. Attached to ``local_operator.gc_policy`` only
+    (independent of whatever handlers the host installs on root). Never raises:
+    an unwritable log dir degrades to stderr-only exactly as before.
     """
-    global _file_handler
+    global _file_handler, _file_listener, _file_sink
     if _file_handler is not None:
         return
     try:
-        from local_operator.paths import log_dir
-
-        directory = log_dir()
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        handler = RotatingFileHandler(
-            directory / GC_LOG_FILENAME,
+        log_path = gc_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sink = RotatingFileHandler(
+            log_path,
             maxBytes=_GC_LOG_MAX_BYTES,
             backupCount=_GC_LOG_BACKUPS,
             encoding="utf-8",
+            delay=True,
         )
-        handler.setLevel(logging.WARNING)
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-        logger.addHandler(handler)
-        _file_handler = handler
+        sink.setLevel(logging.WARNING)
+        sink.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        records: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        producer = QueueHandler(records)
+        producer.setLevel(logging.WARNING)
+        listener = QueueListener(records, sink, respect_handler_level=True)
+        listener.start()
+        logger.addHandler(producer)
+        _file_sink = sink
+        _file_listener = listener
+        _file_handler = producer
     except Exception:  # noqa: BLE001 — a diagnostic sink must never fail startup
         logger.debug("gc_policy log file unavailable", exc_info=True)
 
@@ -333,7 +362,7 @@ def freeze_startup_heap(
 def reset_for_tests() -> None:
     """Forget per-process guards, remove the GC callback, and restore thresholds."""
     global _frozen_pid, _tuned_pid, _original_thresholds, _slow_pause_ms, _histogram_ms
-    global _histogram_thread, _file_handler
+    global _histogram_thread, _file_handler, _file_listener, _file_sink
     _frozen_pid = None
     _tuned_pid = None
     _slow_pause_ms = SLOW_GC_PAUSE_MS
@@ -342,11 +371,20 @@ def reset_for_tests() -> None:
     _gc_starts.clear()
     if _file_handler is not None:
         logger.removeHandler(_file_handler)
+        _file_handler = None
+    if _file_listener is not None:
         try:
-            _file_handler.close()
+            # Drains queued records up to the sentinel and joins the thread.
+            _file_listener.stop()
         except Exception:  # noqa: BLE001 — teardown must never raise
             pass
-        _file_handler = None
+        _file_listener = None
+    if _file_sink is not None:
+        try:
+            _file_sink.close()
+        except Exception:  # noqa: BLE001 — teardown must never raise
+            pass
+        _file_sink = None
     gc.callbacks[:] = [cb for cb in gc.callbacks if cb is not _slow_gc_callback]
     if _original_thresholds is not None:
         gc.set_threshold(*_original_thresholds)
