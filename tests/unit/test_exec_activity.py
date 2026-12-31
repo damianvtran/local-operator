@@ -200,6 +200,22 @@ async def test_branch_and_call_limits_cannot_wrap_or_reuse_ordinals():
         assert [r["type"] for r in _drain(receiver)] == ["gap", "close"]
 
 
+async def test_no_unix_family_leaves_descriptor_and_run_untouched(monkeypatch):
+    assert "LOP_PUBLIC_ACTIVITY_FD" not in os.environ
+    session = Session()
+
+    async def run():
+        assert not session.handlers
+        return 7
+
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        monkeypatch.delattr(socket, "AF_UNIX")
+        assert await observe_exec(sender.fileno(), session, run()) == 7
+        sender.sendall(b"intact")
+        assert receiver.recv(6) == b"intact"
+
+
 async def test_bad_descriptors_are_silent_and_do_not_own_another_channel():
     for raw in ("", "bad", "-1", "0", "1", "2", "9" * 5000, str(2**45)):
         assert claim_fd(raw, None) is None

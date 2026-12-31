@@ -30,6 +30,10 @@ def claim_fd(raw: str, supervisor_fd: int | None) -> int | None:
 
 
 def _sender(fd: int) -> socket.socket | None:
+    # Wrapping the descriptor already takes ownership. Refuse before touching
+    # it on builds without Unix sockets, even outside the CLI startup path.
+    if not hasattr(socket, "AF_UNIX"):
+        return None
     try:
         # Infer the *actual* family/type. Never close somebody else's file,
         # control stream or network socket when the descriptor is wrong.
