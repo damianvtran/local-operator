@@ -1142,13 +1142,36 @@ class CloudComputeClient:
         try:
             payload = await self._request("PUT", "/credential-leases", body=body, timeout=30.0)
         except RemoteComputeError as exc:
+            if (
+                getattr(exc, "status", None) == 409
+                and getattr(exc, "code", None) == "custody_handback_required"
+            ):
+                # Server-side custody fence (BLOCKER 1): only this documented
+                # code rewrites the remedy; other 409s (busy/concurrent update)
+                # stay ordinary retryable conflicts.
+                raise RemoteComputeError(
+                    f"{key} is in Radient Cloud refresh custody; run "
+                    f"`lop cloud credentials handback {key}` to adopt the rotated "
+                    "material, then publish again.",
+                    code="custody_handback_required",
+                    status=409,
+                ) from None
             raise self._lease_disabled(exc) from None
         return payload if isinstance(payload, dict) else {}
 
-    async def list_credential_leases(self) -> dict[str, Any]:
-        """List this account's lease metadata and status."""
+    async def list_credential_leases(
+        self, *, include_returned_custody: bool = False
+    ) -> dict[str, Any]:
+        """List this account's lease metadata and status.
+
+        ``include_returned_custody`` is the expired-while-offline read (design
+        §4.6.4): it asks the server for returned custody leases WITH their material
+        inside its 7-day retention window, so the laptop can adopt the rotated
+        token before purging the custody entry.
+        """
+        params = {"include": "returned_custody"} if include_returned_custody else None
         try:
-            payload = await self._request("GET", "/credential-leases")
+            payload = await self._request("GET", "/credential-leases", params=params)
         except RemoteComputeError as exc:
             raise self._lease_disabled(exc) from None
         return payload if isinstance(payload, dict) else {}
@@ -1168,6 +1191,38 @@ class CloudComputeClient:
         """Account kill switch: revoke every lease of this account."""
         try:
             payload = await self._request("POST", "/credential-leases/revoke-all", body={})
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def credential_lease_bearer(self, lease_id: str) -> dict[str, Any]:
+        """Owner device while its custody lease is active: a fresh access token.
+
+        Single-refresher path (design §4.6.2): the lease service refreshes the
+        credential under its row lock and returns the access token; the caller
+        keeps it in process memory only and never logs it.
+        """
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise InvalidRequest("A lease id is required.", code="invalid_request", status=400)
+        path = f"/credential-leases/{urllib.parse.quote(lease_id.strip(), safe='')}/bearer"
+        try:
+            payload = await self._request("POST", path, body={}, timeout=30.0)
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def handback_credential_lease(self, lease_id: str) -> dict[str, Any]:
+        """Return the current rotated material to the owner device and end custody.
+
+        This is the ONE owner route that carries material (design §4.4): the
+        caller must atomically rewrite its local row before resuming local
+        refresh, and must never print or log the returned values.
+        """
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise InvalidRequest("A lease id is required.", code="invalid_request", status=400)
+        path = f"/credential-leases/{urllib.parse.quote(lease_id.strip(), safe='')}/handback"
+        try:
+            payload = await self._request("POST", path, body={}, timeout=30.0)
         except RemoteComputeError as exc:
             raise self._lease_disabled(exc) from None
         return payload if isinstance(payload, dict) else {}

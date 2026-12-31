@@ -479,6 +479,9 @@ REFUSAL_CODES: frozenset[str] = frozenset(
         # this code is the flag-off / feature-not-enabled answer, distinct
         # from a 404 for an unknown or cross-account lease id.
         "credential_lease_unavailable",
+        # 409 fence on PUT while a refresh_custody lease is active: the owner
+        # must handback before publishing material again.
+        "custody_handback_required",
     }
 )
 
@@ -543,6 +546,7 @@ ERROR_BY_CODE: dict[str, type[RemoteComputeError] | _LoginRequiredSentinel] = {
     # feature is not enabled on this deployment — a configuration answer, so
     # the same class as `not_configured`.
     "credential_lease_unavailable": Conflict,
+    "custody_handback_required": Conflict,
     "org_mfa_enrollment_required": LOGIN_REQUIRED,
     "org_mfa_reauth_required": LOGIN_REQUIRED,
     "billing_inactive": BillingInactive,

@@ -141,6 +141,40 @@ def _allow_sdk_log(record: LogRecord) -> bool:
     return not (_SEARCH_OAUTH.get() and record.exc_info)
 
 
+def _build_search_auth(
+    url: str,
+    cfg: Any,
+    store: Any,
+    *,
+    base: Path | None,
+    interactive: bool,
+    endpoints: Any,
+    custody_active: bool | None = None,
+) -> tuple[Any, bool]:
+    """The httpx2 auth for a search-provider exchange: ``(auth, is_custody)``.
+
+    Under Radient Cloud refresh custody the local OAuth provider must not be
+    built (its in-flow refresh would spend the token locally): return
+    CustodyBearerAuth instead, which resolves from the lease service's /bearer.
+    """
+    from local_operator.remote_compute.credential_lease_custody import (
+        custody_active_for_key,
+    )
+
+    if custody_active is None:
+        custody_active = custody_active_for_key(f"mcp:{url}", base)
+    if custody_active:
+        if interactive:
+            raise RuntimeError("search_oauth_custody_active")
+        from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
+
+        return CustodyBearerAuth(key=f"mcp:{url}", url=url, config_dir=base), True
+    from local_operator.mcp.auth import build_oauth_provider
+
+    provider = build_oauth_provider(url, cfg, store, interactive=interactive, endpoints=endpoints)
+    return provider, False
+
+
 async def _exchange(
     provider: str, base: Path | None, arguments: dict[str, Any] | None, *, desktop: bool = False
 ) -> Any:
@@ -159,11 +193,7 @@ async def _exchange(
         streamable_http_client,
     )
 
-    from local_operator.mcp.auth import (
-        build_oauth_provider,
-        ensure_mcp_oauth_fresh,
-        server_has_stored_grant,
-    )
+    from local_operator.mcp.auth import ensure_mcp_oauth_fresh, server_has_stored_grant
     from local_operator.mcp.config import MCPAuthConfig, MCPHttpServerConfig
 
     interactive = arguments is None
@@ -177,16 +207,39 @@ async def _exchange(
     cfg = MCPHttpServerConfig(
         url=url, auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": endpoint.scope})
     )
-    endpoints = await ensure_mcp_oauth_fresh(
-        url, cfg, store, resource_metadata_url=endpoint.resource_metadata_url
+    from local_operator.remote_compute.credential_lease_custody import (
+        custody_active_for_key,
     )
-    if endpoints is None:
-        # Never send a refresh token to a guessed same-origin /token endpoint.
-        raise RuntimeError("search_oauth_discovery_failed")
-    auth = build_oauth_provider(url, cfg, store, interactive=interactive, endpoints=endpoints)
-    # Desktop already has a validated one-time link via AUTHORIZATION_OBSERVER;
-    # the terminal fallback must not copy it into a daemon log.
-    auth._loopback_flow.notify_authorization = not desktop
+
+    custody_active = custody_active_for_key(f"mcp:{url}", base)
+    if custody_active:
+        # Single refresher (design §4.6.2, MAJOR 4): while Radient Cloud holds
+        # refresh custody, this path must not build the local OAuth provider whose
+        # in-flow refresh spends the refresh token. Search calls use the lease
+        # service's /bearer; an explicit login is refused until handback.
+        if interactive:
+            raise RuntimeError("search_oauth_custody_active")
+        endpoints = None
+    else:
+        endpoints = await ensure_mcp_oauth_fresh(
+            url, cfg, store, resource_metadata_url=endpoint.resource_metadata_url
+        )
+        if endpoints is None:
+            # Never send a refresh token to a guessed same-origin /token endpoint.
+            raise RuntimeError("search_oauth_discovery_failed")
+    auth, custody_bearer = _build_search_auth(
+        url,
+        cfg,
+        store,
+        base=base,
+        interactive=interactive,
+        endpoints=endpoints,
+        custody_active=custody_active,
+    )
+    if not custody_bearer:
+        # Desktop already has a validated one-time link via AUTHORIZATION_OBSERVER;
+        # the terminal fallback must not copy it into a daemon log.
+        auth._loopback_flow.notify_authorization = not desktop
     async with AsyncExitStack() as stack:
         # Logger.addFilter deduplicates the stable callable. A per-task flag
         # follows SDK child tasks without racing to remove a shared filter.
@@ -194,7 +247,7 @@ async def _exchange(
         stack.callback(_SEARCH_OAUTH.reset, _SEARCH_OAUTH.set(True))
         # The SDK's callback normally closes the listener, but cancellation
         # during the browser launch can precede entry into that callback.
-        if interactive:
+        if interactive and not custody_bearer:
             stack.push_async_callback(auth._loopback_flow._stop_server)
         http = await stack.enter_async_context(create_mcp_http_client(auth=auth))
         # The official endpoints answer directly. Do not follow a redirect

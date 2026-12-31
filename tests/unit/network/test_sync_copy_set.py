@@ -310,6 +310,13 @@ _PATH_SHAPED = re.compile(r"^(?!\.\.?(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.\.?(?:/|$))
 #: the way the import list was. Every module with at least one candidate appears here, so
 #: "a module I did not think about" is itself a failing state.
 _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
+    "local_operator/remote_compute/credential_lease_custody.py": (
+        1,
+        "``CUSTODY_REGISTRY_NAME`` ('cloud_credential_custody.json') names the metadata-only "
+        "custody registry FILE at the config root (<config_dir>/), the single-refresher state "
+        "for Radient Cloud credential leases. It is never an entry of a session directory and "
+        "never travels with session sync/move (the copy set is sessions-only).",
+    ),
     "local_operator/session/search_store_index.py": (
         1,
         "``_SIDECAR_NAME`` ('store-index-v1.sqlite3') names the derived per-store FTS5 "

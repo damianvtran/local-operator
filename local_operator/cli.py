@@ -1928,6 +1928,35 @@ def build_cli_parser() -> LocalizedArgumentParser:
         parents=[parent_parser],
         help="Revoke every credential lease of this account",  # i18n: ignore CLI help summary
     )
+    cloud_credentials_handback_p = cloud_credentials_sub.add_parser(
+        "handback",
+        parents=[parent_parser],
+        help=(
+            "Return a refresh-custody lease's rotated material to this device"
+        ),  # i18n: ignore CLI help summary
+    )
+    cloud_credentials_handback_p.add_argument(
+        "credential",
+        help="Credential key in custody (or a lease id)",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_bearer_p = cloud_credentials_sub.add_parser(
+        "bearer",
+        parents=[parent_parser],
+        help=(
+            "Resolve a custody bearer from the lease service (single refresher)"
+        ),  # i18n: ignore CLI help summary
+    )
+    cloud_credentials_bearer_p.add_argument(
+        "credential",
+        help="Credential key in custody",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_sub.add_parser(
+        "reconcile",
+        parents=[parent_parser],
+        help=(
+            "Restore custody material returned while this device was offline"
+        ),  # i18n: ignore CLI help summary
+    )
 
     sessions_subparsers = sessions_parser.add_subparsers(
         dest="sessions_command",

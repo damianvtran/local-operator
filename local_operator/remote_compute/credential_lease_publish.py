@@ -506,8 +506,15 @@ async def sync_credential_leases(
     else:
         return rows
     source = _device_source(root)
+    from local_operator.remote_compute.credential_lease_custody import (
+        clear_custody_bearer_cache,
+        custody_entry_for_key,
+        record_custody_lease,
+    )
+
     for candidate in selected:
         resolved = candidate.for_publish(custody=candidate.key in custody_set)
+        previous = custody_entry_for_key(candidate.key, root)
         if resolved is None:
             rows.append(
                 {
@@ -519,6 +526,22 @@ async def sync_credential_leases(
             )
             continue
         kind, material = resolved
+        if previous is not None and previous.state == "active":
+            # BLOCKER 1 / S-1: while a custody lease is active the local row is
+            # stale by construction (the lease service is the single refresher and
+            # has been rotating the token). Any material-bearing PUT — including a
+            # renew with --custody — would overwrite the server's rotated refresh
+            # token with the spent pre-rotation one. The owner must hand back
+            # first: handback adopts the rotated material, then re-publish.
+            raise InvalidRequest(
+                f"{candidate.key} is in Radient Cloud refresh custody "
+                f"(lease {previous.lease_id}); the local credential is stale while "
+                "custody is active. Run "
+                f"`lop cloud credentials handback {candidate.key}` to adopt the "
+                "rotated material, then publish again.",
+                code="custody_handback_required",
+                status=409,
+            )
         response = await client.put_credential_lease(
             key=candidate.key,
             kind=kind,
@@ -530,6 +553,20 @@ async def sync_credential_leases(
         row = _lease_row(candidate, response if isinstance(response, Mapping) else {})
         row["kind"] = kind
         rows.append(row)
+        if kind == KIND_REFRESH_CUSTODY and row.get("lease_id"):
+            if previous is not None and previous.lease_id != str(row["lease_id"]):
+                clear_custody_bearer_cache()
+            record_custody_lease(
+                candidate.key,
+                str(row["lease_id"]),
+                kind=KIND_REFRESH_CUSTODY,
+                label=candidate.label,
+                expires_at=(
+                    row.get("expires_at") if isinstance(row.get("expires_at"), str) else None
+                ),
+                material_version=row.get("material_version"),
+                root=root,
+            )
     return rows
 
 
@@ -547,16 +584,17 @@ def format_lease_row(row: Mapping[str, Any]) -> str:
 
 
 def cloud_credentials_command(args: Any) -> int:
-    """``lop cloud credentials list|sync|revoke|revoke-all`` (owner-side publisher)."""
+    """``lop cloud credentials list|sync|revoke|revoke-all|handback|bearer|reconcile``."""
     import asyncio
     import sys
 
     from local_operator.remote_compute.cloud_client import has_radient_login
 
     sub = getattr(args, "cloud_credentials_command", None)
-    if sub not in ("list", "sync", "revoke", "revoke-all"):
+    if sub not in ("list", "sync", "revoke", "revoke-all", "handback", "bearer", "reconcile"):
         print(
-            "Usage: lop cloud credentials list|sync|revoke|revoke-all", file=sys.stderr
+            "Usage: lop cloud credentials list|sync|revoke|revoke-all|handback|bearer|reconcile",
+            file=sys.stderr,
         )  # i18n: ignore CLI usage line
         return 2
     keys: list[str] = []
@@ -599,6 +637,16 @@ def cloud_credentials_command(args: Any) -> int:
         return 1
 
     async def _go() -> tuple[int, list[str], list[str]]:
+        from local_operator.remote_compute.credential_lease_custody import (
+            clear_custody_bearer_cache,
+            custody_entry_for_key,
+            forget_custody_lease,
+            handback_custody_lease,
+            list_custody_entries,
+            reconcile_custody_leases,
+            resolve_custody_bearer,
+        )
+
         client = CloudComputeClient()
         try:
             if sub == "list":
@@ -610,6 +658,24 @@ def cloud_credentials_command(args: Any) -> int:
                         lines.append(format_lease_row({**row, "action": row.get("status", "")}))
                 return 0, lines, []
             if sub == "sync":
+                # First online sync restores any custody lease that ended while
+                # this device was offline (design §4.6.4) before publishing.
+                notes: list[str] = []
+                for result in await reconcile_custody_leases(client):
+                    if result.get("action") == "restored":
+                        notes.append(
+                            f"Restored {result.get('key', '')} from returned custody "
+                            f"(lease {result.get('lease_id', '')})."
+                        )
+                    elif result.get("action") == "purged":
+                        notes.append(
+                            f"Purged custody for {result.get('key', '')}: no returned material "
+                            "was available; re-authorize it if needed."
+                        )
+                    elif result.get("action") == "restore_failed":
+                        notes.append(
+                            f"Could not restore {result.get('key', '')}: {result.get('error', '')}"
+                        )
                 rows = await sync_credential_leases(
                     client,
                     keys=keys or None,
@@ -618,19 +684,57 @@ def cloud_credentials_command(args: Any) -> int:
                     ttl_seconds=getattr(args, "ttl_seconds", None),
                 )
                 lines = [format_lease_row(row) for row in rows]
-                notes = [
+                notes.extend(
                     f"Skipping {row.get('key', '')}: pass --custody {row.get('key', '')} "
                     "to publish its refresh material."
                     for row in rows
                     if row.get("action") == "skipped_requires_custody"
-                ]
+                )
                 return 0, lines, notes
             if sub == "revoke":
                 lease_id = str(getattr(args, "lease_id", "") or "")
                 payload = await client.revoke_credential_lease(lease_id)
+                if forget_custody_lease(lease_id=lease_id):
+                    clear_custody_bearer_cache()
                 return 0, [format_lease_row({**payload, "action": "revoked"})], []
-            payload = await client.revoke_all_credential_leases()
-            return 0, [format_lease_row({**payload, "action": "revoked_all"})], []
+            if sub == "revoke-all":
+                payload = await client.revoke_all_credential_leases()
+                for entry in list_custody_entries():
+                    forget_custody_lease(key=entry.key)
+                clear_custody_bearer_cache()
+                return 0, [format_lease_row({**payload, "action": "revoked_all"})], []
+            if sub == "handback":
+                target = str(getattr(args, "credential", "") or "").strip()
+                if not target:
+                    print("Usage: lop cloud credentials handback <key>", file=sys.stderr)
+                    return 2, [], []
+                if custody_entry_for_key(target) is not None:
+                    row = await handback_custody_lease(key=target, client=client)
+                else:
+                    row = await handback_custody_lease(lease_id=target, client=client)
+                return 0, [format_lease_row(row)], []
+            if sub == "bearer":
+                target = str(getattr(args, "credential", "") or "").strip()
+                if not target:
+                    print("Usage: lop cloud credentials bearer <key>", file=sys.stderr)
+                    return 2, [], []
+                bearer = await resolve_custody_bearer(target, client=client)
+                # Metadata only: the access token stays in memory and is never printed.
+                material_version = (
+                    bearer.material_version if bearer.material_version is not None else ""
+                )
+                return (
+                    0,
+                    [
+                        f"key={target} action=bearer lease_id={bearer.lease_id} "
+                        f"expires_at={bearer.expires_at or ''} "
+                        f"material_version={material_version}",
+                    ],
+                    [],
+                )
+            rows = await reconcile_custody_leases(client)
+            lines = [format_lease_row(row) for row in rows]
+            return 0, lines, []
         finally:
             await client.aclose()
 
