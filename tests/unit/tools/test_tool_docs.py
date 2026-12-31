@@ -1117,7 +1117,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # Desktop background proposals: 187 -> 270, measured on the canonical
     # default surface. The placement example and approval guidance are
     # on demand, keeping the existing value field and no new per-call keys.
-    "setting": 270,
+    # Visibility proposals: 270 -> 273, measured with the same default surface.
+    "setting": 273,
     # NEW (V2-4 agent tags, 2026-10-20): the ``tags`` doc — the names-only
     # assignment rule, the caps, the remote refusal and the receipt contract.
     # Deliberate cost of that reference being one read away; the same tool's

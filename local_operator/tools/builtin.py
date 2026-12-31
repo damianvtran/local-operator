@@ -27532,16 +27532,6 @@ def build_read_variable_tool() -> AgentTool:
 SETTING_OPS = ("get", "set", "propose")
 
 
-class _BackgroundProposal(BaseModel):
-    # This validates the existing value slot only for proposals. Keep the schema
-    # out of every model request and put the full example in tool://setting.
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    attachment: str = Field(pattern=r"^[0-9a-f]{32}$")
-    target: Literal["sidebar", "newChat", "chat", "both"]
-    opacity: int = Field(ge=0, le=100)
-
-
 def _conversation_image(directory: Path, digest: str) -> AttachmentContent | None:
     """Return a verified pointer to an image already shown in this conversation.
 
@@ -27631,26 +27621,30 @@ def _conversation_image(directory: Path, digest: str) -> AttachmentContent | Non
 async def _propose_background(
     tool_call_id: str, value: Any, context: ToolContext | None
 ) -> ToolResult:
+    from local_operator.background_proposal import BackgroundProposal, parse_background_proposal
+
     try:
-        proposal = _BackgroundProposal.model_validate(value)
+        proposal = parse_background_proposal(value)
     except ValidationError as exc:
         return _validation_error(tool_call_id, "setting", exc)
     if not context or not context.session_dir:
         return _error(tool_call_id, "setting", "A desktop background needs a saved conversation.")
-    image = await asyncio.to_thread(
-        _conversation_image, Path(context.session_dir), proposal.attachment
-    )
-    if image is None:
-        return _error(
-            tool_call_id, "setting", "Use an available image attachment from this conversation."
+    image = None
+    if isinstance(proposal, BackgroundProposal):
+        image = await asyncio.to_thread(
+            _conversation_image, Path(context.session_dir), proposal.attachment
         )
-    background = proposal.model_dump()
+        if image is None:
+            return _error(
+                tool_call_id, "setting", "Use an available image attachment from this conversation."
+            )
+    background = proposal.model_dump(exclude_unset=True)
     return ToolResult(
         tool_call_id=tool_call_id,
         tool_name="setting",
         content=[
             TextContent(text=json.dumps({"status": "pending", "background": background})),
-            image,
+            *([image] if image is not None else []),
         ],
         details={"key": "desktop.background", "background": background},
     )
@@ -27660,14 +27654,14 @@ class SettingParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     op: Literal["get", "set", "propose"] = Field(
-        description="Get/set a registry row or propose a desktop background (read tool://setting)."
+        description="Get/set a registry row or propose a desktop change."
     )
     key: str = Field(
         description="Registry key (lop config list) or desktop.background for proposals."
     )
     value: Any = Field(
         default=None,
-        description="Registry value to set, or proposal object (attachment, target, opacity).",
+        description="Registry value or proposal object (see tool://setting).",
     )
 
 
@@ -27791,8 +27785,8 @@ def build_setting_tool() -> AgentTool:
         name="setting",
         label="Setting",
         description=(
-            "Read or change a /settings registry row by key, or propose a desktop "
-            "background for user confirmation. See `read tool://setting`."
+            "Get/set a /settings row or propose a desktop background image or visibility "
+            "change for user confirmation. See `read tool://setting`."
         ),
         parameters=SettingParams.model_json_schema(),
         approval_tier="write",

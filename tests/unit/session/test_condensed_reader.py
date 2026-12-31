@@ -4611,22 +4611,29 @@ def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) 
     assert "receipt_sender" not in page.collapsed_segments[0]
 
 
-def test_background_review_survives_cold_and_indexed_condensed_history(tmp_path: Path) -> None:
+@pytest.mark.parametrize("visibility", [False, True])
+def test_background_review_survives_cold_and_indexed_condensed_history(
+    tmp_path: Path, visibility: bool
+) -> None:
     """The desktop must receive the reviewable result and owner, not a thumbnail alone."""
     sid = "1a9efacade01"
     digest = "a" * 32
-    proposal = {"attachment": digest, "target": "both", "opacity": 28}
+    proposal = (
+        {"mode": "visibility", "target": "both", "delta": -10}
+        if visibility
+        else {"attachment": digest, "target": "both", "opacity": 28}
+    )
     details = {"key": "desktop.background", "background": proposal}
     args = {"op": "propose", "key": details["key"], "value": proposal}
     call = {"id": "proposal", "name": "setting", "arguments": args}
+    content = [{"text": json.dumps({"status": "pending", "background": proposal})}]
+    if not visibility:
+        content.append({"kind": "image", "content_type": "image/png", "attachment": digest})
     result = {
         "role": "tool",
         "tool_name": "setting",
         "tool_call_id": "proposal",
-        "content": [
-            {"text": json.dumps({"status": "pending", "background": proposal})},
-            {"kind": "image", "content_type": "image/png", "attachment": digest},
-        ],
+        "content": content,
         "provider_payload": {"details": details},
     }
     # The surrounding tools still belong to separate collapsed groups.

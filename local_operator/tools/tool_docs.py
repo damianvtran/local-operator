@@ -126,14 +126,15 @@ class ToolDocNotes:
 TOOL_NOTES: dict[str, ToolDocNotes] = {
     "setting": ToolDocNotes(
         notes=(
-            "For desktop backgrounds, offer to use an image in this conversation "
-            "or generate a candidate (guide://image-generation). Get agreement on "
-            "the image first. Then call setting with op='propose', key='desktop.background' "
-            'and value={"attachment":"<32 lowercase hex digest>","target":"both",'
-            '"opacity":20}. Use the digest from the attachment or generated result. '
-            "target is sidebar, newChat, chat (active chats), or both chat screens. "
-            "opacity is an integer percentage (0–100). Pending means the user must "
-            "still apply it in a compatible desktop app. Never report it as applied."
+            "op='propose', key='desktop.background'. Targets: sidebar, newChat, chat "
+            "(active chats), both (chat screens). Whole percentages.\n"
+            'Visibility only: value={"mode":"visibility","target":"chat","delta":-10}. '
+            "Exactly one: delta (−100…100 points, clamped per target), opacity "
+            "(0–100; 0 hides), or reset:true (theme defaults). No attachment.\n"
+            "New image: agree on a picture from this chat or generate one "
+            '(guide://image-generation). Use value={"attachment":"<32 lowercase hex digest>",'
+            '"target":"both","opacity":20}. Pending requires desktop confirmation; '
+            "never report it as applied."
         ),
     ),
     "places": ToolDocNotes(

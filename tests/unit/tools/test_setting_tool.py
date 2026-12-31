@@ -295,6 +295,65 @@ def test_background_proposal_rejects_invalid_fields(config_home: Path, bad: dict
     assert not (config_home / "config.yml").exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "change"),
+    [
+        ("sidebar", {"opacity": 0}),
+        ("chat", {"opacity": 100}),
+        ("both", {"delta": -100}),
+        ("newChat", {"delta": 100}),
+        ("both", {"reset": True}),
+    ],
+)
+async def test_visibility_is_pending_without_media(
+    config_home: Path, target: str, change: dict[str, Any]
+) -> None:
+    from local_operator.harness.types import ToolContext
+
+    value = {"mode": "visibility", "target": target, **change}
+    args = {"op": "propose", "key": "desktop.background", "value": value}
+    tool = builtin.build_setting_tool()
+    assert tool.execute is not None
+    context = ToolContext(session_dir=str(config_home), session_id="feedface0001")
+    result = await tool.execute("t-vis", args, None, None, context)
+    assert not result.is_error
+    assert len(result.content) == 1
+    assert _payload(result) == {"status": "pending", "background": value}
+    assert result.details == {"key": args["key"], "background": value}
+    assert not (config_home / "config.yml").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"reset": False},
+        {"reset": 1},
+        {"delta": True},
+        {"delta": -101},
+        {"delta": 101},
+        {"delta": 2.5},
+        {"opacity": "0"},
+        {"opacity": -1},
+        {"opacity": 101},
+        {"opacity": 30, "delta": 2},
+        {"reset": True, "opacity": None},
+        {"delta": 2, "attachment": "a" * 32},
+        {"reset": True, "target": "all"},
+        {"reset": True, "mode": "other"},
+        {"reset": True, "extra": 1},
+    ],
+)
+def test_visibility_rejects_ambiguous_or_invalid_adjustments(
+    config_home: Path, change: dict[str, Any]
+) -> None:
+    value = {"mode": "visibility", "target": "both", **change}
+    result = _run({"op": "propose", "key": "desktop.background", "value": value})
+    assert result.is_error and "invalid arguments" in result.content[0].text.lower()
+    assert not (config_home / "config.yml").exists()
+
+
 def test_proposals_and_registry_writes_are_disjoint(config_home: Path) -> None:
     assert _run({"op": "propose", "key": "language", "value": "en"}).is_error
     assert _run({**_proposal("a" * 32), "op": "set"}).is_error
