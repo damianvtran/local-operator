@@ -1111,6 +1111,16 @@ class System1VisualAdapter:
                 ("No configured vision model is available for System 1."),
             )
         trace: dict[str, Any] = {"vendor": spec.provider, "model": spec.model_id}
+        # A short command step shares its 512 output tokens with hidden reasoning.
+        # Omitting effort can enable thinking by default, leaving no usable plan.
+        # Let the client translate its advertised off level to the wire dialect.
+        # Keep explicit effort and the cached grounding/vetting spec untouched.
+        if (
+            system_prompt == _COMMAND_SYSTEM_PROMPT
+            and spec.reasoning_effort is None
+            and "none" in spec.reasoning_efforts
+        ):
+            spec = spec.model_copy(update={"reasoning_effort": "none"})
         images = (
             [ImageContent(data=base64.b64encode(image_bytes).decode("ascii"), mime_type=mime_type)]
             if image_bytes

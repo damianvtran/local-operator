@@ -510,6 +510,62 @@ async def test_vision_model_spec_resolves_the_configured_fast_tier_locally(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("effort,has_off", [(None, True), ("low", True), (None, False)])
+async def test_command_thinking_budget_on_the_provider_wire(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, effort: str | None, has_off: bool
+) -> None:
+    """An omitted effort can spend the whole step budget before emitting any JSON."""
+    import httpx
+
+    from local_operator.providers.clients import OpenAICompatClient
+    from local_operator.providers.model_tiers import TierTarget
+
+    spec = TierTarget("deepseek", "deepseek-flash", reasoning_effort=effort).to_model_spec()
+    if not has_off:
+        spec = spec.model_copy(update={"reasoning_efforts": ("low", "high")})
+    adapter = System1VisualAdapter(config_dir=tmp_path)
+    monkeypatch.setattr(adapter, "_vision_model_spec", lambda: spec)
+    bodies: list[dict[str, Any]] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        # Reproduce a provider spending the step on reasoning when the route
+        # can opt out but the planner leaves the switch at its server default.
+        if has_off and effort is None and body.get("thinking") != {"type": "disabled"}:
+            delta, finish = {"reasoning_content": "incomplete plan"}, "length"
+        else:
+            delta, finish = {"content": json.dumps({"done": True, "actions": []})}, "stop"
+        event = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http:
+        client = OpenAICompatClient("https://api.deepseek.com/v1", http_client=http)
+        monkeypatch.setattr(
+            adapter, "_get_stream_fn", lambda: lambda req, _: client.stream(req, "fixture")
+        )
+        step = await adapter.plan_command_step(
+            "Inspect the active tab",
+            image_bytes=_png_bytes(),
+            element_directory="e1 AXRadioButton Active tab",
+            history=[{"outcome": "ok", "changed": True}],
+            max_steps=3,
+        )
+    await adapter.aclose()
+    assert step.done and step.error is None
+    assert len(bodies) == 1 and bodies[0]["max_tokens"] == 512
+    assert spec.reasoning_effort == effort
+    if effort is not None:
+        assert bodies[0]["thinking"] == {"type": "enabled"}
+        assert bodies[0]["reasoning_effort"] == effort
+    elif has_off:
+        assert bodies[0]["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in bodies[0]
+    else:
+        assert "thinking" not in bodies[0] and "reasoning_effort" not in bodies[0]
+
+
+@pytest.mark.asyncio
 async def test_real_vision_call_builds_one_request_and_maps_the_parsed_box(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
