@@ -60,6 +60,7 @@ EXPECTED_BY_CODE: dict[str, type[RemoteComputeError] | object] = {
     "admission_unavailable": CapacityUnavailable,
     "not_configured": Conflict,
     "credential_lease_unavailable": Conflict,
+    "custody_handback_required": Conflict,
     "org_mfa_enrollment_required": LOGIN_REQUIRED,
     "org_mfa_reauth_required": LOGIN_REQUIRED,
     "billing_inactive": BillingInactive,

@@ -1142,9 +1142,13 @@ class CloudComputeClient:
         try:
             payload = await self._request("PUT", "/credential-leases", body=body, timeout=30.0)
         except RemoteComputeError as exc:
-            if getattr(exc, "status", None) == 409:
-                # Server-side custody fence (BLOCKER 1): a material-bearing PUT
-                # while a refresh_custody lease is active must hand back first.
+            if (
+                getattr(exc, "status", None) == 409
+                and getattr(exc, "code", None) == "custody_handback_required"
+            ):
+                # Server-side custody fence (BLOCKER 1): only this documented
+                # code rewrites the remedy; other 409s (busy/concurrent update)
+                # stay ordinary retryable conflicts.
                 raise RemoteComputeError(
                     f"{key} is in Radient Cloud refresh custody; run "
                     f"`lop cloud credentials handback {key}` to adopt the rotated "

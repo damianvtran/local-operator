@@ -1543,6 +1543,26 @@ class MeshCredentialBroker:
                 )
             from local_operator.remote_compute.credential_lease_custody import parse_iso_epoch
 
+            if github_app.is_github_mcp_url(url):
+                # Same GitHub-hosted-MCP limited-token confirmation the local
+                # path runs: a custody bearer is not exempt from it.
+                try:
+                    await asyncio.to_thread(
+                        github_app.check_limited_token_remembered,
+                        custody_bearer.access_token,
+                        root=self.root,
+                        minter=self._github_minter,
+                        check=self._github_source.confirm,
+                    )
+                except github_app.GithubTokenError as exc:
+                    return BrokerError(
+                        code=github_app.token_refusal_code(exc.kind),
+                        key=key,
+                        owner_device=self.self_device,
+                        owner_device_name=self.self_device_name,
+                        retry_after_ms=30_000 if exc.kind == "unverified" else 0,
+                        message=github_app.mcp_login_refusal_message(exc.kind, url),
+                    )
             custody_expiry = parse_iso_epoch(custody_bearer.expires_at)
             return self._mint_checked(
                 by=by,

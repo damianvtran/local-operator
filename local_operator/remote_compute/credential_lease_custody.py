@@ -42,7 +42,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime
-import fcntl
 import json
 import logging
 import os
@@ -63,6 +62,9 @@ CUSTODY_REGISTRY_VERSION = 1
 
 #: Refresh lead applied to a cached custody bearer (same 5 min the server uses).
 BEARER_EXPIRY_LEEWAY_S = 300.0
+
+#: Upper bound on waiting for the registry lock before failing with a retryable error.
+REGISTRY_LOCK_TIMEOUT_S = 5.0
 
 #: State names a handback response may use for "custody ended".
 _RETURNED_STATES = frozenset(
@@ -96,6 +98,17 @@ class CustodyHandbackError(CustodyError):
 
     def __init__(self, message: str, *, code: str = "custody_handback_failed") -> None:
         super().__init__(message, code=code, status=502)
+
+
+class CustodyRegistryBusy(CustodyError):
+    """Another process held the custody registry lock past the wait bound."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "another process is updating the credential custody registry; retry shortly",
+            code="custody_registry_busy",
+            status=503,
+        )
 
 
 class CustodyRegistryUnavailable(CustodyError):
@@ -241,6 +254,68 @@ def load_custody_registry(root: Path | None = None) -> dict[str, Any]:
     return doc
 
 
+def _platform_is_windows() -> bool:
+    """Split out so the Windows lock branch is testable on a POSIX host."""
+    return os.name == "nt"
+
+
+def _acquire_file_lock(fd: int) -> None:
+    """Take an exclusive lock on ``fd``, bounded by REGISTRY_LOCK_TIMEOUT_S.
+
+    fcntl is imported lazily: remote compute supports Windows, where fcntl does
+    not exist. There the cross-process lock uses msvcrt's one-byte lock on a
+    nonzero offset (the same shape the Windows file-locking API expects); when
+    neither module is importable the caller still proceeds — registry writes
+    stay atomic via temp + os.replace, so the worst case is a lost sibling
+    update, never a torn file.
+    """
+    deadline = time.monotonic() + REGISTRY_LOCK_TIMEOUT_S
+    if _platform_is_windows():
+        try:
+            import msvcrt
+        except ImportError:
+            return
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise CustodyRegistryBusy() from None
+                time.sleep(0.05)
+    try:
+        import fcntl
+    except ImportError:
+        return
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise CustodyRegistryBusy() from None
+            time.sleep(0.05)
+
+
+def _release_file_lock(fd: int) -> None:
+    if _platform_is_windows():
+        try:
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — best effort, the fd closes next
+            pass
+        return
+    try:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except ImportError:
+        return
+
+
 @contextlib.contextmanager
 def _registry_lock(root: Path | None = None):
     """Cross-process lock for registry read-modify-write (S-9)."""
@@ -249,11 +324,11 @@ def _registry_lock(root: Path | None = None):
     lock_path = path.with_name(path.name + ".lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _acquire_file_lock(fd)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _release_file_lock(fd)
     finally:
         os.close(fd)
 
@@ -893,6 +968,10 @@ async def reconcile_custody_leases(
         state = _response_state(row) if row is not None else ""
         expires_epoch = _parse_iso_epoch(row.get("expires_at")) if row is not None else None
         revoked_at = bool(row.get("revoked_at")) if row is not None else False
+        if revoked_at:
+            # A cross-device explicit revoke leaves refresh_state="active" with a
+            # non-null revoked_at: custody has ENDED, classify it as revoked.
+            state = "revoked"
         # Only an explicitly active refresh_state with no revoked_at and an
         # unexpired lease is active; unknown shapes are NOT classified active
         # (MAJOR 3).

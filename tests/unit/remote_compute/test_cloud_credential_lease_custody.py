@@ -915,3 +915,113 @@ def test_no_material_in_logs_during_bearer_and_handback(tmp_path: Path, caplog):
     for value in ("value-b1", "value-a2", "value-r2"):
         assert value not in text
     assert CUSTODY_REGISTRY_NAME in custody_registry_path(tmp_path).name
+
+
+def test_module_works_without_fcntl(tmp_path: Path, monkeypatch):
+    """Windows has no fcntl: the module must import and the custody gate work."""
+    import builtins
+    import importlib
+    import sys
+
+    real_import = builtins.__import__
+
+    def no_fcntl_import(name, *args, **kwargs):
+        if name == "fcntl":
+            raise ImportError("No module named 'fcntl'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_fcntl_import)
+    monkeypatch.delitem(sys.modules, "fcntl", raising=False)
+    import local_operator.remote_compute.credential_lease_custody as custody_mod
+
+    try:
+        refreshed = importlib.reload(custody_mod)
+        assert refreshed.custody_active_for_key("mcp:https://win.example/mcp", tmp_path) is False
+    finally:
+        monkeypatch.undo()
+        importlib.reload(custody_mod)
+
+
+def test_registry_lock_uses_msvcrt_on_windows(tmp_path: Path, monkeypatch):
+    import sys
+
+    from local_operator.remote_compute import credential_lease_custody as custody_mod
+
+    calls: list[int] = []
+    fake_msvcrt = SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda fd, mode, count: calls.append(mode),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(custody_mod, "_platform_is_windows", lambda: True)
+    record_custody_lease("github", "cl_w", root=tmp_path)
+    entry = custody_entry_for_key("github", tmp_path)
+    assert entry is not None and entry.lease_id == "cl_w"
+    assert calls == [1, 2]
+
+
+def test_put_409_only_rewrites_the_custody_code():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={"error": {"code": "custody_handback_required", "message": "custody"}},
+        )
+
+    with pytest.raises(RemoteComputeError) as excinfo:
+        asyncio.run(
+            _client(handler).put_credential_lease(
+                key="mcp:https://a.example/mcp", kind=KIND_REFRESH_CUSTODY, material={}
+            )
+        )
+    assert getattr(excinfo.value, "code", "") == "custody_handback_required"
+
+    def busy_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"error": {"code": "run_busy", "message": "busy"}})
+
+    with pytest.raises(RemoteComputeError) as busy_exc:
+        asyncio.run(
+            _client(busy_handler).put_credential_lease(
+                key="mcp:https://a.example/mcp", kind=KIND_REFRESH_CUSTODY, material={}
+            )
+        )
+    assert getattr(busy_exc.value, "code", "") != "custody_handback_required"
+    assert "handback" not in str(busy_exc.value)
+
+
+def test_search_auth_helper_non_interactive_returns_custody_bearer(tmp_path: Path, monkeypatch):
+    from local_operator.remote_compute import credential_lease_custody as custody
+    from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
+    from local_operator.web_search import oauth as search_oauth
+
+    monkeypatch.setattr(custody, "custody_active_for_key", lambda key, root=None: True)
+    auth, is_custody = search_oauth._build_search_auth(
+        "https://mcp.exa.ai/mcp", None, None, base=tmp_path, interactive=False, endpoints=None
+    )
+    assert isinstance(auth, CustodyBearerAuth)
+    assert is_custody is True
+    assert auth.key == "mcp:https://mcp.exa.ai/mcp"
+    with pytest.raises(RuntimeError, match="search_oauth_custody_active"):
+        search_oauth._build_search_auth(
+            "https://mcp.exa.ai/mcp", None, None, base=tmp_path, interactive=True, endpoints=None
+        )
+
+
+def test_reconcile_treats_revoked_at_as_ended_even_if_refresh_state_active(tmp_path: Path):
+    record_custody_lease("github", "cl_rev", root=tmp_path)
+    fake = FakeLeaseClient(
+        leases={
+            "leases": [
+                {
+                    "lease_id": "cl_rev",
+                    "key": "github",
+                    "refresh_state": "active",
+                    "revoked_at": "2026-12-31T00:00:00Z",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                }
+            ]
+        }
+    )
+    rows = asyncio.run(reconcile_custody_leases(config_dir=tmp_path, client=fake))
+    assert rows[0]["action"] == "purged"
+    assert custody_entry_for_key("github", tmp_path) is None
