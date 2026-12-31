@@ -188,6 +188,8 @@ class ExecArgs:
     #: via ``--no-verify``, or ``None`` for default ``"auto"`` on workspace runs
     #: and ``"off"`` on no-workspace runs).
     completion_verification: str | None = None
+    #: Claimed at startup for this process only. Never serialized to a worker.
+    activity_fd: int | None = None
 
 
 def slugify(command: str, max_length: int = 40) -> str:
@@ -1278,7 +1280,12 @@ def run_exec(command: str | None, args: ExecArgs) -> int:
         session = factory()
         if asyncio.iscoroutine(session):
             session = await session
-        return await run_session(session, command, args, team)
+        run = run_session(session, command, args, team)
+        if args.activity_fd is not None:
+            from local_operator.exec_activity import observe_exec
+
+            return await observe_exec(args.activity_fd, session, run)
+        return await run
 
     try:
         return asyncio.run(runner())

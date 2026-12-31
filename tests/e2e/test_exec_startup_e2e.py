@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -88,20 +89,29 @@ def exec_server(tmp_path, monkeypatch):
             }
             # Request real tools: the dispatcher and delegated child are not mocked.
             tool = None
-            if "DELEGATE_FIXTURE" in wire and "task" not in called:
+            nested = "NESTED_FIXTURE" in wire
+            delegate = nested or "DELEGATE_FIXTURE" in wire
+            label = "fixture-manager" if nested else "fixture-child"
+            if delegate and "task" not in called:
                 tool = (
                     "task",
                     {
                         "i": "Delegating fixture work",
-                        "label": "fixture-child",
-                        "prompt": "CHILD_TASK: verify the project brief",
-                        "agent": "coder",
+                        "label": label,
+                        "prompt": (
+                            "DELEGATE_FIXTURE" if nested else "CHILD_TASK: verify the project brief"
+                        ),
+                        "agent": "team:release" if nested else "coder",
                     },
                 )
-            elif "DELEGATE_FIXTURE" in wire and "wait" not in called:
+            elif delegate and "wait" not in called:
                 tool = (
                     "wait",
-                    {"i": "Awaiting fixture child", "job_id": "fixture-child", "wait_ms": 10000},
+                    {
+                        "i": "Awaiting fixture child",
+                        "job_id": label,
+                        "wait_ms": 120000 if nested else 10000,
+                    },
                 )
             elif "SCOUT_FIXTURE" in wire and "bash" not in called:
                 # The round-1 R1 repro on PR #2987: a top-level scout's shell
@@ -191,14 +201,15 @@ def exec_server(tmp_path, monkeypatch):
     # operator's screen from a test.
     env.update(NO_NOTIFY_ENV)
 
-    def run(*args, stdin=None):
+    def run(*args, stdin=None, pass_fds=(), timeout=60):
         result = subprocess.run(
             [sys.executable, "-m", "local_operator.cli", *args],
             env=env,
             input=stdin,
+            pass_fds=pass_fds,
             text=True,
             capture_output=True,
-            timeout=60,
+            timeout=timeout,
             cwd=tmp_path,
         )
         print("COMMAND", "lop", *args, "EXIT", result.returncode)
@@ -679,6 +690,62 @@ def test_exec_agent_profile_stdin_and_numeric_goal(exec_server):
     invalid = run("exec", "No model turn", "--effort", "not-a-level", stdin="")
     assert invalid.returncode != 0
     assert len(requests) == 4
+
+
+@pytest.mark.skipif(os.name != "posix", reason="inherited Unix datagram socket")
+def test_public_activity_observes_actual_nested_exec(exec_server):
+    run, requests, root = exec_server
+    _resume_preflight_environment(run, root)
+    TeamRegistry(root).create_team(
+        TeamEditFields(
+            name="outer", manager="manager", members=[TeamMember(role="release", kind="team")]
+        )
+    )
+    receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with receiver, sender:
+        run.env["LOP_PUBLIC_ACTIVITY_FD"] = str(sender.fileno())
+        result = run(
+            "exec",
+            "NESTED_FIXTURE",
+            "--team",
+            "outer",
+            "--yolo",
+            "--name",
+            "Activity",
+            stdin="",
+            pass_fds=(sender.fileno(),),
+            # Three real session starts on a loaded host, as in the output-mode fixture.
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Fixture completed" in result.stdout
+        assert any(
+            "CHILD_TASK" in json.dumps(request) and "DELEGATE_FIXTURE" not in json.dumps(request)
+            for request in requests
+        )
+        receiver.setblocking(False)
+        rows = []
+        while True:
+            try:
+                rows.append(json.loads(receiver.recv(2049)))
+            except BlockingIOError:
+                break
+    assert [r["seq"] for r in rows] == list(range(1, len(rows) + 1))
+    assert [(r["branch"], r["parent"]) for r in rows if r["type"] == "open"] == [
+        (1, 0),
+        (2, 1),
+        (3, 2),
+    ]
+    assert [r["branch"] for r in rows if r["type"] == "close"] == [3, 2, 1]
+    assert rows[-1]["type"] == "close"
+    assert all(r.get("status", "ok") == "ok" for r in rows)
+    assert [
+        (r["branch"], r["call"])
+        for r in rows
+        if r.get("tool") == "task" and r["type"] == "tool_start"
+    ] == [(1, 1), (2, 1)]
+    assert {r["branch"] for r in rows if r["type"] == "withheld"} == {1, 2, 3}
+    assert {r["type"] for r in rows} == {"open", "withheld", "tool_start", "tool_end", "close"}
 
 
 def test_exec_delegates_actual_team_child(exec_server):
