@@ -476,6 +476,9 @@ def test_body_fts_sql_uses_bounded_rowid_subqueries_without_group_by_or_rank_mat
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _session(tmp_path, A, "Body SQL check", "verifiable token frangipani")
+    # Warm and drain the background body FTS index before spying so `_BodySource.db` is open.
+    search_store(tmp_path, "frangipani", limit=5)
+    _drain()
     seen_sql: list[str] = []
     orig = si._BodySource.query
 
