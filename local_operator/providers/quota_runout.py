@@ -628,10 +628,14 @@ def estimate_quota_runout(
         and resets_at_ms > now_ms
         and dur is not None
     ):
-        inst_floor = resets_at_ms - dur - max(30 * MIN_MS, 0.10 * dur)
-        if inst_floor <= now_ms - min_obs_span:
-            lb_time = max(lb_time, inst_floor)
-    lb_time = min(lb_time, now_ms - min_obs_span)
+        # A fixed epoch bounds the instance even when an older observation
+        # had no reset metadata. Clock skew is measured in minutes, not a
+        # fraction of a week. Never borrow old samples to meet warm-up.
+        # A nominal start at the poll itself can still be a rolling clock
+        # with too few known epochs to measure drift.
+        nominal_start = resets_at_ms - dur
+        if nominal_start < now_ms - p["clock_tol"]:
+            lb_time = max(lb_time, nominal_start - p["clock_tol"])
     pts = [(t, y) for t, y in dedup if lb_time <= t <= now_ms]
     if len(pts) < 2:
         return None

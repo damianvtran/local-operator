@@ -2142,6 +2142,52 @@ def test_attach_real_sqlite_sliding_and_drifting_resets_match_fixed(tmp_path: Pa
     assert surf_k1 > 60 and surf_k13 > 60, (surf_fixed, surf_k1, surf_k13)
 
 
+@pytest.mark.parametrize("prior_known", [True, False])
+def test_fixed_reset_excludes_prior_window_even_without_epoch(prior_known: bool) -> None:
+    reset = T0 + 160.25 * HOUR_MS
+    opened = reset - 7 * DAY_MS
+    rows = [(T0 - 24.25 * HOUR_MS, 0.0, opened if prior_known else 0.0)]
+    rows.extend(
+        (T0 - age * HOUR_MS, used, reset)
+        for age, used in ((7.75, 0.0), (4, 0.03), (2, 0.10), (0, 0.17))
+    )
+    samples, anchor = qr.segment_quota_samples(rows, T0)
+    assert anchor
+    est = estimate_quota_runout(
+        samples,
+        now_ms=T0,
+        used_ratio=0.17,
+        window_duration_ms=7 * DAY_MS,
+        resets_at_ms=reset,
+        anchor_instance_to_reset=anchor,
+    )
+    assert est is not None and est.surface and est.eta_seconds is not None
+    assert est.eta_seconds / 3600 == pytest.approx(0.83 * 7.75 / 0.17)
+
+
+def test_fixed_reset_does_not_borrow_samples_during_warmup() -> None:
+    reset = T0 + 166 * HOUR_MS
+    rows = [
+        (T0 - 24 * HOUR_MS, 0.0, 0),
+        (T0 - 2 * HOUR_MS, 0.0, reset),
+        (T0 - HOUR_MS, 0.04, reset),
+        (T0, 0.08, reset),
+    ]
+    samples, anchor = qr.segment_quota_samples(rows, T0)
+    assert anchor
+    assert (
+        estimate_quota_runout(
+            samples,
+            now_ms=T0,
+            used_ratio=0.08,
+            window_duration_ms=7 * DAY_MS,
+            resets_at_ms=reset,
+            anchor_instance_to_reset=anchor,
+        )
+        is None
+    )
+
+
 def test_segment_quota_samples_splits_reset_epoch_jump_not_sliding_gap() -> None:
     # Sliding r(t) = t + 5h with a 2h offline gap: stays ONE segment and is marked sliding.
     rows: list[tuple[float, float, float]] = []

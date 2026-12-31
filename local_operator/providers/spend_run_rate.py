@@ -263,7 +263,6 @@ def estimate_spend_run_rate(
     birth_censor: bool = True,
     min_span_h: float = 24.0,
     initial_cum: float | None = None,
-    hourly_buckets: bool = False,
     obs_windows: Iterable[Any] | None = None,
     last_obs_ms: Any = None,
     stale_after_h: float | None = None,
@@ -478,8 +477,21 @@ def estimate_spend_run_rate(
         # Keep its exact mass in the baseline, but use completed buckets for
         # the short trend. Counter polls instead observe actual elapsed time.
         live_end = t_ref
-        if hourly_buckets and merged[-1][1] == t_ref and t_ref - merged[-1][0] < HOUR_MS:
-            live_end = merged.pop()[0]
+        # Identify hourly grids from the segments themselves, so raw scans and
+        # rollups with identical support cannot disagree about the open hour.
+        last_start, last_end, _ = merged[-1]
+        if (
+            obs_windows is None
+            and last_end == t_ref
+            and last_end - last_start < HOUR_MS
+            and len(merged) >= 5
+            and all(
+                a == last_start - i * HOUR_MS and b - a == HOUR_MS
+                for i, (a, b, _) in enumerate(reversed(merged[-5:-1]), 1)
+            )
+        ):
+            live_end = last_start
+            merged.pop()
         daily = _live_daily_rate(merged, live_end, daily)
     if not math.isfinite(daily) or daily < 0.0:
         return None
@@ -1312,9 +1324,7 @@ def radient_series_run_rate(
         if seg_end <= ts:
             continue
         segs.append((float(ts), seg_end, cost_by_ts.get(ts, 0.0)))
-    est = estimate_spend_run_rate(
-        segs, t_f, birth_censor=False, min_span_h=24.0, hourly_buckets=True
-    )
+    est = estimate_spend_run_rate(segs, t_f, birth_censor=False, min_span_h=24.0)
     if est is None:
         return None
     return SpendRunRate(

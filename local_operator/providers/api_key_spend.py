@@ -1058,7 +1058,6 @@ def read_metered_ledger_spend(
                 t_ref_f,
                 birth_censor=False,
                 min_span_h=RUN_RATE_MIN_SPAN_H,
-                hourly_buckets=True,
             )
             run_rate = (
                 SpendRunRate(
