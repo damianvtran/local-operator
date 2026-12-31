@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -32,6 +33,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from local_operator.async_http import bundled_ssl_context
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_COPY_EN,
     cloud_refusal_mapping,
@@ -69,6 +71,28 @@ def _client_factory() -> CloudComputeClient:
     from local_operator.remote_compute.cloud_client import CloudComputeClient
 
     return CloudComputeClient()
+
+
+_DEFAULT_CLIENT_FACTORY = _client_factory
+
+
+async def _acquire_client() -> CloudComputeClient:
+    """Construct a cloud client without ever parsing TLS CA roots on ``MainThread``.
+
+    Preserves monkeypatching of :func:`_client_factory` in unit tests. For the
+    default factory, once :func:`bundled_ssl_context` is warm (and no
+    ``SSL_CERT_FILE`` / ``SSL_CERT_DIR`` override forces a per-client CA load),
+    ``CloudComputeClient()`` performs zero disk I/O and runs inline; otherwise
+    offload construction off the event loop.
+    """
+    if _client_factory is _DEFAULT_CLIENT_FACTORY:
+        if (
+            os.environ.get("SSL_CERT_FILE")
+            or os.environ.get("SSL_CERT_DIR")
+            or bundled_ssl_context.cache_info().currsize == 0
+        ):
+            return await to_thread.run_sync(_client_factory)
+    return _client_factory()
 
 
 def _ok(payload: Any, *, status_code: int = 200) -> JSONResponse:
@@ -237,7 +261,7 @@ def _camel_body_aliases(data: Any) -> Any:
 
 
 async def _with_client(fn):
-    client = _client_factory()
+    client = await _acquire_client()
     try:
         return await fn(client)
     finally:
@@ -511,7 +535,7 @@ async def cloud_session_stream(session_id: str) -> Any:
     async def _gen():
         import asyncio
 
-        client = _client_factory()
+        client = await _acquire_client()
         queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
         _DONE = object()
 

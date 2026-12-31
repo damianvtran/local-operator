@@ -70,11 +70,13 @@ def prioritize_serve_loop() -> bool:
 
 
 def prioritize_worker_thread() -> bool:
-    """Promote a latency-critical ``lop serve`` worker thread to user-initiated QoS.
+    """Promote a GIL-sharing ``lop serve`` worker or daemon thread to user-initiated QoS.
 
     Eliminates macOS XNU GIL priority inversion between ``MainThread`` (PRI 37,
-    ``QOS_CLASS_USER_INITIATED``) and latency-critical pool workers (otherwise
-    PRI 29-31, preempted behind batch workloads while holding CPython's GIL).
+    ``QOS_CLASS_USER_INITIATED``) and background/daemon threads inside
+    ``lop serve`` (otherwise PRI 29-31, preempted behind competing ``PRI 31``
+    batch workloads while holding CPython's GIL — CPython's ``take_gil`` uses
+    ``pthread_cond_wait``, which has no priority inheritance on macOS).
 
     Strict boundary: no-op unless ``sys.platform == "darwin"`` and
     :func:`prioritize_serve_loop` already succeeded in this process

@@ -40,6 +40,7 @@ from typing import Any
 
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.providers.auth_store import AuthStore
 from local_operator.remote_compute.client import (
     RemoteComputeClient,
@@ -576,7 +577,9 @@ class CloudComputeClient:
         base_url: str | None = None,
     ) -> None:
         self._owns_client = client is None
-        self.client = client if client is not None else httpx.AsyncClient()
+        # Reuse the process-wide parsed TLS trust store (``bundled_ssl_context``)
+        # so short-lived clients do not re-parse CA roots from disk on MainThread.
+        self.client = client if client is not None else httpx.AsyncClient(**tls_options())
         self.selected = credential_id
         self.api_url = _validate_base_url(base_url if base_url is not None else resolve_api_url())
         # Delegate bearer acquisition to RemoteComputeClient so the OAuth store

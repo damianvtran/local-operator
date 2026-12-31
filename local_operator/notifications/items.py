@@ -710,6 +710,9 @@ class SharedProjectRegistry:
                     self._completed_gen = target_gen
 
     def _run(self) -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         while not self._stop.is_set():
             woken = self._wake.wait(_REFRESH_TICK_S)
             if self._stop.is_set():

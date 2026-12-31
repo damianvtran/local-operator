@@ -5,8 +5,9 @@ This module contains the FastAPI route handlers for credential-related endpoints
 """
 
 import logging
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
@@ -18,9 +19,72 @@ from local_operator.server.models.schemas import (
     CredentialUpdate,
     CRUDResponse,
 )
+from local_operator.server.utils.executors import run_interactive
 
 router = APIRouter(tags=["Credentials"])
 logger = logging.getLogger("local_operator.server.routes.credentials")
+
+
+def _collect_credential_keys(config_dir: Path) -> list[str]:
+    """Read provider + agent credential key names synchronously (runs off-loop)."""
+    # Provider-class store rows first, keyed by env-key name.
+    from local_operator.providers.registry import stored_provider_env_keys
+
+    keys = set(stored_provider_env_keys(config_dir))
+    # Namespace-scoped plain agent secrets too — `lop secret set
+    # OPENAI_API_KEY` is a value this endpoint's PATCH would list.
+    from local_operator.secrets.access import open_store
+    from local_operator.secrets.errors import SecretStoreError
+    from local_operator.secrets.keys import store_path
+    from local_operator.secrets.store import (
+        PROVIDER_SECRET_PREFIX,
+        is_delegation_secret_name,
+    )
+
+    if store_path(config_dir).exists():
+        try:
+            # The provider-class rows are STRIPPED here exactly as the
+            # docstring promises. Adding the raw name made every provider
+            # credential appear twice — once as ``LOP_PROVIDER_<KEY>`` from
+            # this loop and once as ``<KEY>`` from ``stored_provider_env_keys``
+            # above — so a client keyed on this list (the Settings UI) showed
+            # a phantom, un-configurable second row for every provider key
+            # (QA Q-2). Agent-class rows are unprefixed and pass through
+            # untouched, which is what keeps them listed.
+            keys.update(
+                (
+                    record.name[len(PROVIDER_SECRET_PREFIX) :]
+                    if record.name.startswith(PROVIDER_SECRET_PREFIX)
+                    else record.name
+                )
+                for record in open_store(config_dir).list()
+                # The Vault delegation seed is `lop vault`'s, not a credential
+                # Settings can configure; listing it would be a phantom row.
+                if not is_delegation_secret_name(record.name)
+            )
+        except (SecretStoreError, OSError):
+            logger.warning("credential store unavailable", exc_info=True)
+
+    return sorted(keys)
+
+
+def _store_credential_key(config_dir: Path, key: str, value: str) -> None:
+    """Persist a provider credential row and drop model metadata cache (runs off-loop)."""
+    # Set the credential as a provider-class store row, under the manager's
+    # own config root so a server with a custom root writes where it reads.
+    from local_operator.providers.registry import store_provider_key
+
+    store_provider_key(key, value, base=config_dir)
+
+    # A key is exactly the reason model metadata resolves poorly: without one
+    # a provider's listing 401s and every model it describes falls back to the
+    # 128k unknown default. That answer is memoized per TTL bucket, so in a
+    # server — which runs for days — fixing the credential would otherwise
+    # change nothing until the bucket rolled. Imported lazily to keep the
+    # model/harness stack off this route's import path.
+    from local_operator.model.configure import invalidate_model_info_cache
+
+    invalidate_model_info_cache()
 
 
 @router.get(
@@ -49,6 +113,7 @@ logger = logging.getLogger("local_operator.server.routes.credentials")
 )
 async def list_credentials(
     config_manager: ConfigManager = Depends(get_config_manager),
+    request: Request = None,  # type: ignore[assignment]
 ):
     """
     Retrieve a list of credential keys (without their values).
@@ -62,45 +127,11 @@ async def list_credentials(
     for any other client.
     """
     try:
-        # Provider-class store rows first, keyed by env-key name.
-        from local_operator.providers.registry import stored_provider_env_keys
-
-        keys = set(stored_provider_env_keys(config_manager.config_dir))
-        # Namespace-scoped plain agent secrets too — `lop secret set
-        # OPENAI_API_KEY` is a value this endpoint's PATCH would list.
-        from local_operator.secrets.access import open_store
-        from local_operator.secrets.errors import SecretStoreError
-        from local_operator.secrets.keys import store_path
-        from local_operator.secrets.store import (
-            PROVIDER_SECRET_PREFIX,
-            is_delegation_secret_name,
-        )
-
-        if store_path(config_manager.config_dir).exists():
-            try:
-                # The provider-class rows are STRIPPED here exactly as the
-                # docstring promises. Adding the raw name made every provider
-                # credential appear twice — once as ``LOP_PROVIDER_<KEY>`` from
-                # this loop and once as ``<KEY>`` from ``stored_provider_env_keys``
-                # above — so a client keyed on this list (the Settings UI) showed
-                # a phantom, un-configurable second row for every provider key
-                # (QA Q-2). Agent-class rows are unprefixed and pass through
-                # untouched, which is what keeps them listed.
-                keys.update(
-                    (
-                        record.name[len(PROVIDER_SECRET_PREFIX) :]
-                        if record.name.startswith(PROVIDER_SECRET_PREFIX)
-                        else record.name
-                    )
-                    for record in open_store(config_manager.config_dir).list()
-                    # The Vault delegation seed is `lop vault`'s, not a credential
-                    # Settings can configure; listing it would be a phantom row.
-                    if not is_delegation_secret_name(record.name)
-                )
-            except (SecretStoreError, OSError):
-                logger.warning("credential store unavailable", exc_info=True)
-
-        result = CredentialListResult(keys=sorted(keys))
+        # Secret-store access loads the master key and reads the encrypted
+        # SQLite store; run off MainThread on ``executors.interactive`` (or
+        # ``asyncio.to_thread`` when invoked directly without a FastAPI Request).
+        keys = await run_interactive(request, _collect_credential_keys, config_manager.config_dir)
+        result = CredentialListResult(keys=keys)
 
         return CRUDResponse(
             status=200,
@@ -157,6 +188,7 @@ async def list_credentials(
 async def update_credential(
     credential_data: CredentialUpdate,
     config_manager: ConfigManager = Depends(get_config_manager),
+    request: Request = None,  # type: ignore[assignment]
 ) -> JSONResponse:
     """
     Update an existing credential or create a new one.
@@ -171,23 +203,13 @@ async def update_credential(
         if not credential_data.key:
             raise HTTPException(status_code=400, detail=_we.credential_key_empty().envelope())
 
-        # Set the credential as a provider-class store row, under the manager's
-        # own config root so a server with a custom root writes where it reads.
-        from local_operator.providers.registry import store_provider_key
-
-        store_provider_key(
-            credential_data.key, credential_data.value, base=config_manager.config_dir
+        await run_interactive(
+            request,
+            _store_credential_key,
+            config_manager.config_dir,
+            credential_data.key,
+            credential_data.value,
         )
-
-        # A key is exactly the reason model metadata resolves poorly: without one
-        # a provider's listing 401s and every model it describes falls back to the
-        # 128k unknown default. That answer is memoized per TTL bucket, so in a
-        # server — which runs for days — fixing the credential would otherwise
-        # change nothing until the bucket rolled. Imported lazily to keep the
-        # model/harness stack off this route's import path.
-        from local_operator.model.configure import invalidate_model_info_cache
-
-        invalidate_model_info_cache()
 
         response = CRUDResponse(
             status=200,

@@ -1729,6 +1729,9 @@ def ensure_resolving() -> concurrent.futures.Future[PeerGate]:
             fut: concurrent.futures.Future[PeerGate] = concurrent.futures.Future()
 
             def _run() -> None:
+                from local_operator.server.serve_qos import prioritize_worker_thread
+
+                prioritize_worker_thread()
                 try:
                     fut.set_result(resolve_gate())
                 except BaseException as exc:  # noqa: BLE001 -- never lock out on a bug here

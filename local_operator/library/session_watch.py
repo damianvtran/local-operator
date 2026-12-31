@@ -447,6 +447,9 @@ class SessionDirWatch:
     # -- reader -------------------------------------------------------------
 
     def _run(self) -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         poller = select.poll()
         fd = self._fd
         if fd is None or self._kill_r is None:
@@ -1167,6 +1170,9 @@ class MacSessionWatch:
                 self._on_session(sid)
 
     def _run(self) -> None:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         kill_r_fd = self._kill_r
         kill_token = self._kill_token
         root_fd = self._root_fd

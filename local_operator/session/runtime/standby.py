@@ -791,6 +791,15 @@ def _idle_for(slot: str) -> float:
 
 def _supervisor_main() -> None:
     """The supervisor loop: wake, reconcile, sleep until the next deadline or tick."""
+    # Match MainThread's user-initiated QoS inside dedicated ``lop serve`` so
+    # GIL-holding supervisor ticks cannot invert priority on macOS; strict
+    # no-op outside ``lop serve`` (lazy import preserves stdlib-only top level).
+    try:
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
+    except Exception:  # noqa: BLE001 — QoS is strictly best-effort
+        pass
     while True:
         _NUDGE.wait(_supervisor_wait())
         _NUDGE.clear()

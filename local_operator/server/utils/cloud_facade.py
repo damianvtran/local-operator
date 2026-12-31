@@ -436,6 +436,9 @@ class CloudListingCache:
         ready-queue turn before closing avoids pending-task warnings and
         releases waiters immediately on teardown.
         """
+        from local_operator.server.serve_qos import prioritize_worker_thread
+
+        prioritize_worker_thread()
         asyncio.set_event_loop(loop)
         try:
             loop.run_forever()

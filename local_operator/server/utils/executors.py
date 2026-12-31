@@ -96,10 +96,15 @@ class ServerExecutors:
         search_count = max(1, int(search_workers))
         mesh_count = max(1, int(mesh_workers))
 
-        # Promote ONLY latency-critical pools to ``QOS_CLASS_USER_INITIATED``
-        # (matching ``MainThread`` PRI 37 in ``lop serve``) so XNU never
-        # preempts a worker holding CPython's GIL behind lower-priority batch
-        # processes. Non-latency pools stay at default QoS (never UTILITY).
+        # Promote ALL 8 GIL-sharing serve pools to ``QOS_CLASS_USER_INITIATED``
+        # (matching ``MainThread`` PRI 37 in ``lop serve``). CPython's
+        # ``take_gil`` uses ``pthread_cond_wait`` without priority inheritance
+        # on macOS, so ANY lower-QoS thread (PRI 29-31) that acquires the GIL
+        # — including background pollers, GC callbacks, buildwatch, search, or
+        # mesh workers — can be preempted behind competing PRI 31 batch
+        # processes and stall ``MainThread`` for minutes under high host load.
+        # ``prioritize_worker_thread`` is a strict no-op outside dedicated
+        # ``lop serve`` (guarded by ``_SERVE_QOS_ACTIVE``).
         self.interactive = ThreadPoolExecutor(
             max_workers=interactive_count,
             thread_name_prefix="lop-io-fast",
@@ -108,6 +113,7 @@ class ServerExecutors:
         self.background = ThreadPoolExecutor(
             max_workers=background_count,
             thread_name_prefix="lop-io-bg",
+            initializer=prioritize_worker_thread,
         )
         self.snapshot = ThreadPoolExecutor(
             max_workers=snapshot_count,
@@ -130,11 +136,21 @@ class ServerExecutors:
         # ``server/retire.py``. Never shares ``self.health`` so a stalled disk
         # probe cannot block ``/health``, and isolated from ``lop-io-default``
         # so fallback blocking socket reads cannot trigger 5 s buildwatch timeouts.
-        self.buildwatch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-buildwatch")
-        self.search = ThreadPoolExecutor(
-            max_workers=search_count, thread_name_prefix="lop-io-search"
+        self.buildwatch = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="lop-io-buildwatch",
+            initializer=prioritize_worker_thread,
         )
-        self.mesh = ThreadPoolExecutor(max_workers=mesh_count, thread_name_prefix="lop-io-mesh")
+        self.search = ThreadPoolExecutor(
+            max_workers=search_count,
+            thread_name_prefix="lop-io-search",
+            initializer=prioritize_worker_thread,
+        )
+        self.mesh = ThreadPoolExecutor(
+            max_workers=mesh_count,
+            thread_name_prefix="lop-io-mesh",
+            initializer=prioritize_worker_thread,
+        )
         self._lock = threading.Lock()
         self._closed = False
 
