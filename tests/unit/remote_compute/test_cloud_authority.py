@@ -60,7 +60,7 @@ def envelope(key: ed25519.Ed25519PrivateKey, domain: bytes, value: dict[str, Any
 
 def test_independent_go_roster() -> None:
     raw = canonical(GO["envelope"])
-    args = dict(
+    args: dict[str, Any] = dict(
         issuer=base64.urlsafe_b64decode(GO["issuer_public_key"] + "="),
         scope=GO["roster"]["scope"],
         nonce=GO["roster"]["nonce"],
