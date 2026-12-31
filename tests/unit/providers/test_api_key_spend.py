@@ -1319,6 +1319,17 @@ async def test_metered_oauth_uses_only_served_vertex_account(ledger_env, monkeyp
         cache.close()
 
 
+def test_ledger_steady_rate_across_partial_hour_phases(ledger_env: Path) -> None:
+    rows = _steady_billed_rows("openai", T_REF, hours=48, hourly_usd=2.0)
+    _write_calls(ledger_env, rows)
+    for minute in range(60):
+        now = T_REF + minute * 60_000
+        ledger = read_metered_ledger_spend(("openai",), now, db_path=ledger_env)
+        assert ledger is not None and ledger.run_rate is not None
+        assert ledger.run_rate.as_of_ms == now
+        assert ledger.run_rate.daily_usd == pytest.approx(48.0, rel=0.05), minute
+
+
 def _seed_two_keys_plus_null(ledger_env: Path, now_ms: int) -> None:
     _write_calls(
         ledger_env,

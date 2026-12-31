@@ -263,6 +263,7 @@ def estimate_spend_run_rate(
     birth_censor: bool = True,
     min_span_h: float = 24.0,
     initial_cum: float | None = None,
+    hourly_buckets: bool = False,
     obs_windows: Iterable[Any] | None = None,
     last_obs_ms: Any = None,
     stale_after_h: float | None = None,
@@ -473,7 +474,13 @@ def estimate_spend_run_rate(
         obs_windows is None
         or (obs_m and obs_m[-1][0] <= t_ref - 4 * HOUR_MS and obs_m[-1][1] == t_ref)
     ):
-        daily = _live_daily_rate(merged, t_ref, daily)
+        # An open billing bucket may still be waiting for its first charge.
+        # Keep its exact mass in the baseline, but use completed buckets for
+        # the short trend. Counter polls instead observe actual elapsed time.
+        live_end = t_ref
+        if hourly_buckets and merged[-1][1] == t_ref and t_ref - merged[-1][0] < HOUR_MS:
+            live_end = merged.pop()[0]
+        daily = _live_daily_rate(merged, live_end, daily)
     if not math.isfinite(daily) or daily < 0.0:
         return None
     return {
@@ -1305,7 +1312,9 @@ def radient_series_run_rate(
         if seg_end <= ts:
             continue
         segs.append((float(ts), seg_end, cost_by_ts.get(ts, 0.0)))
-    est = estimate_spend_run_rate(segs, t_f, birth_censor=False, min_span_h=24.0)
+    est = estimate_spend_run_rate(
+        segs, t_f, birth_censor=False, min_span_h=24.0, hourly_buckets=True
+    )
     if est is None:
         return None
     return SpendRunRate(

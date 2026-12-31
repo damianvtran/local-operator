@@ -751,6 +751,16 @@ def test_radient_partial_hours_no_double_proration(elapsed_min: int) -> None:
     assert abs(rr.daily_usd - 120.0) / 120.0 <= 0.005, (elapsed_min, rr.daily_usd)
 
 
+@pytest.mark.parametrize("charge", [0.0, 5.0])
+def test_radient_open_hour_batch_timing_does_not_set_pace(charge: float) -> None:
+    buckets, _, start = _rad_buckets(0)
+    buckets[-1]["total_cost"] = charge
+    for minute in range(1, 60):
+        rate = radient_series_run_rate(buckets, start + minute * 60_000, scope="key")
+        assert rate is not None
+        assert rate.daily_usd == pytest.approx(120, rel=0.02), minute
+
+
 def test_radient_spend_summary_strict_30d_and_no_35d_fallback() -> None:
     t_ref = T_R
 

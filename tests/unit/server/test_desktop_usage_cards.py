@@ -268,7 +268,10 @@ async def test_openrouter_two_oauth_accounts_render_distinct_cards_over_real_rou
         store.close()
 
 
-async def test_desktop_usage_route_carries_inline_runout_only_on_risk_windows(desktop) -> None:
+@pytest.mark.parametrize("weekly_reset_hours", [2, 120])
+async def test_desktop_usage_route_carries_inline_runout_only_on_risk_windows(
+    desktop, weekly_reset_hours: int
+) -> None:
     """Real /v1/desktop/usage route over real SQLite samples, cache and controller.
 
     Seeds real quota observations through ``attach_quota_runout`` (writing to the
@@ -284,12 +287,14 @@ async def test_desktop_usage_route_carries_inline_runout_only_on_risk_windows(de
     ref = ProviderController._credential_ref(rows[0])
     now = int(time.time() * 1000)
     reset_5h = now + 3 * HOUR_MS
-    reset_7d = now + 5 * HOUR_MS * 24
+    # At 20pp/hour the remaining 60% lasts three hours. Both sides of that
+    # deadline must agree through the cache and the desktop serializer.
+    reset_7d = now + weekly_reset_hours * HOUR_MS
     out = None
     for k in range(1, 25):
         t = now - (24 - k) * 5 * 60_000
         u5 = k * (0.85 / 24.0)
-        u7 = k * (0.40 / 24.0)  # ~40% weekly over 2h -> run-out far after reset, never risk
+        u7 = k * (0.40 / 24.0)
         rep = UsageReport(
             provider="anthropic",
             fetched_at=t,
@@ -317,7 +322,10 @@ async def test_desktop_usage_route_carries_inline_runout_only_on_risk_windows(de
         out = attach_quota_runout([rep], now_ms=t, record_samples=True)[0]
     assert out is not None
     assert out.limits[0].quota_runout is not None and out.limits[0].quota_runout.surface
-    assert out.limits[1].quota_runout is None or not out.limits[1].quota_runout.surface
+    weekly = out.limits[1].quota_runout
+    assert weekly is not None and weekly.eta_seconds == pytest.approx(3 * 3600)
+    assert weekly.surface is (weekly_reset_hours > 3)
+    assert weekly.will_exhaust_before_reset is (weekly_reset_hours > 3)
 
     cache.set(
         controller._usage_cache_key("anthropic"),
@@ -342,5 +350,12 @@ async def test_desktop_usage_route_carries_inline_runout_only_on_risk_windows(de
     )
     assert "credential_ref" not in ro5 and "oauth" not in str(ro5)
     ro7 = limits["anthropic:7d"].get("quota_runout")
-    assert ro7 is None or ro7["surface"] is False
+    if weekly_reset_hours > 3:
+        assert (
+            ro7 is not None and ro7["surface"] is True and ro7["will_exhaust_before_reset"] is True
+        )
+        assert ro7["eta_seconds"] == pytest.approx(3 * 3600, abs=10)
+        assert "credential_ref" not in ro7 and "oauth" not in str(ro7)
+    else:
+        assert ro7 is None or ro7["surface"] is False
     assert limits["anthropic:7d"]["amount"]["used_fraction"] == pytest.approx(0.40)
