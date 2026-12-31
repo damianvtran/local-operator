@@ -435,6 +435,38 @@ async def test_command_named_row_fails_closed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("y", [467.9, 468.1])
+@pytest.mark.parametrize("use_ax", [False, True])
+async def test_duplicate_rows_cannot_be_disambiguated_by_predicted_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, y: float, use_ax: bool
+) -> None:
+    # The second match is 48px (four label heights) from the middle of the
+    # proposed row. Subpixel jitter must not turn ambiguity into permission.
+    reply = {
+        "done": True,
+        "destination": "release",
+        "actions": [{"kind": "click", "x": 95.2 / 1024, "y": y / 589}],
+    }
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(
+            monkeypatch,
+            host,
+            labels=("#releases", "#release", "#release-news", "#release"),
+            use_ax=use_ax,
+            post_title="release (DM) - Workspace",
+        )
+        res = await tool.execute(
+            "duplicate",
+            {"op": "command", "command": "Open #release", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error and _err_details(res)["stop_reason"] == "unverified_target"
+        assert not _wire_paths(host, "/batch")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "command", ["Go to the general channel", "Open #general channel", "Open #general"]
 )
@@ -624,6 +656,127 @@ async def test_null_selection_keeps_the_view_type_before_a_continuation(
         )
         assert not res.is_error and hits == ["# general"]
         assert res.details and res.details["steps"][0]["verified_by"] == "window_title"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,action,steps,declared",
+    [
+        ("Go to the release channel", {"kind": "type", "text": "#release"}, 1, True),
+        ("Go to the release channel", {"kind": "type", "text": "#release"}, 1, False),
+        ("Go to the release channel", {"kind": "type", "text": "release"}, 1, True),
+        ("Go to the release channel", {"kind": "type", "text": "release"}, 2, True),
+        ("Open #release", {"kind": "type", "text": "#release"}, 2, False),
+        ("Open #release, then type hello", {"kind": "type", "text": "hello"}, 1, True),
+        ("Switch to #draft", {"kind": "type", "text": "#draft"}, 1, True),
+        ("Open the draft in #release", {"kind": "type", "text": "#release"}, 1, True),
+        ("Open #release", {"kind": "key", "keys": ["meta", "v"]}, 1, True),
+        ("Open #release", {"kind": "hover", "x": 0.5, "y": 0.5}, 1, True),
+        (
+            "Go to the release channel, then type release",
+            {"kind": "type", "text": "release"},
+            1,
+            True,
+        ),
+        (
+            "Open #release",
+            {"kind": "paste_text", "text": "#release", "keys": ["meta", "v"]},
+            1,
+            True,
+        ),
+        (
+            "Open #release",
+            {"kind": "ax_action", "ref": "e21", "ax_op": "set_value", "value": "release"},
+            1,
+            False,
+        ),
+    ],
+)
+async def test_selection_rejects_unbound_edits_before_the_first_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    action: dict[str, Any],
+    steps: int,
+    declared: bool,
+) -> None:
+    first = {"done": steps == 1, "actions": [action]}
+    if declared:
+        first["destination"] = None
+    replies = [first, {"done": True, "destination": None, "actions": [_SUBMIT]}]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        res = await tool.execute(
+            "draft", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert res.is_error and _err_details(res)["stop_reason"] == "unverified_target"
+        assert not _wire_paths(host, "/batch") and not _wire_paths(host, "/act")
+        assert len(calls) == 1 and len(_wire_paths(host, "/observe")) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,text",
+    [
+        ("Type #release in the draft", "#release"),
+        ("Please type #release in the draft", "#release"),
+        ('Draft "Go to the release channel"', "Go to the release channel"),
+        ("Type hello", "hello"),
+    ],
+)
+async def test_explicit_draft_edit_still_reaches_the_composer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, text: str
+) -> None:
+    reply = {"done": True, "destination": None, "actions": [{"kind": "type", "text": text}]}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        res = await tool.execute(
+            "draft", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert not res.is_error, res.text
+        assert res.details and res.details["stop_reason"] == "done"
+        assert _wire_paths(host, "/batch")[0]["envelope"]["params"]["actions"][0]["text"] == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["AXSearchField", "AXTextArea"])
+async def test_named_query_requires_a_real_search_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    reply = {"done": True, "destination": None, "actions": [{"kind": "type", "text": "#release"}]}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True)
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
+                body["result"]["tree"]["nodes"][0].update(role=role, name="Search")
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        result = await tool.execute(
+            "query",
+            {"op": "command", "command": "Search for #release", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+        batches = _wire_paths(host, "/batch")
+        if role == "AXSearchField":
+            assert (
+                not result.is_error
+                and batches[0]["envelope"]["params"]["actions"][0]["text"] == "#release"
+            )
+        else:
+            assert result.is_error and not batches
 
 
 @pytest.mark.asyncio
@@ -831,6 +984,12 @@ async def test_verified_selection_then_control_submission(
             {"use_ax": True},
         ),
         ("Click the channel header", {}, {"labels": ("header", "the")}),
+        ("Open #general", {}, {"use_ax": True, "row_role": "AXTextArea"}),
+        (
+            "Open #general",
+            {"destination": None, "actions": [_ROW_MISS, {"kind": "type", "text": "#general"}]},
+            {"labels": ("Open", "#general")},
+        ),
         ("Search #general", {}, {"labels": ("Search", "# general")}),
         ("Search #general channel", {}, {"labels": ("Search", "# general")}),
         ("Search for #general", {}, {"labels": ("Search", "# general")}),
@@ -1252,7 +1411,8 @@ async def test_command_sparse_window_navigation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scenario", ["marker", "before_wait", "after_wait", "view", "workspace", "root", "mixed"]
+    "scenario",
+    ["marker", "before_wait", "after_wait", "view", "workspace", "root", "mixed", "edit_drift"],
 )
 async def test_split_picker_never_replays_query_into_composer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -1264,6 +1424,7 @@ async def test_split_picker_never_replays_query_into_composer(
         "before_wait": [query, wait],
         "after_wait": [wait, query],
         "mixed": [query, {"kind": "key", "keys": ["meta", "s"]}],
+        "edit_drift": [{"kind": "type", "text": "hello"}],
     }.get(scenario, [query])
     replies = [
         {
@@ -1298,7 +1459,7 @@ async def test_split_picker_never_replays_query_into_composer(
                 obs = body["result"]
                 if verified and scenario == "view":
                     obs["window_title"] = "project (DM) - Workspace"
-                if verified and scenario == "workspace":
+                if verified and scenario in {"workspace", "edit_drift"}:
                     obs["window_title"] = "project (Channel) - Other"
                 if env["params"]["mode"] == "ax":
                     tree = _sparse_window_tree()
@@ -1312,6 +1473,8 @@ async def test_split_picker_never_replays_query_into_composer(
 
         monkeypatch.setattr(host, "_dispatch", serve)
         command = "Open #project" if scenario == "marker" else "Go to the project channel"
+        if scenario == "edit_drift":
+            command += ', then type "hello"'
         result = await tool.execute(
             "tail", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
         )

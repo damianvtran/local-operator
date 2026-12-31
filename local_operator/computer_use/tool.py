@@ -68,6 +68,7 @@ from local_operator.computer_use.navigation import (
     command_destination,
     destination_ax_target,
     destination_click,
+    edit_payload,
     picker_field,
     picker_may_open,
     picker_ocr_row,
@@ -6068,26 +6069,35 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         picker_actions: list[str] = []
         next_input = ""
         try:
-            if verified_selection and selection_tail(plan, verified_selection[0]):
-                # Revalidate the original view, never the name/workspace of
-                # the current editor. Even a split Return must not be sent.
-                check, anchor = verified_selection
-                if not check.matches(step_title) or any(
+            # A split picker tail belongs to the preceding selection. A new
+            # edit is different, but still needs the same view and workspace,
+            # even across intermediate steps. Reuse this round's observations.
+            tail = bool(
+                verified_selection
+                and steps[-1].get("verified_by")
+                and selection_tail(plan, verified_selection[0])
+            )
+            if verified_selection and (
+                tail or any(edit_payload(a) is not None for a in plan.actions)
+            ):
+                selected, anchor = verified_selection
+                if not selected.matches(step_title) or any(
                     not _fresh_destination_observation([anchor], s)
-                    or (s.window_title and not check.matches(s.window_title))
+                    or (s.window_title and not selected.matches(s.window_title))
                     for s in evidence
                 ):
                     raise TargetingError("The verified destination changed between steps.")
+            if verified_selection and tail:
+                check, anchor = verified_selection
                 evidence.insert(0, anchor)
             else:
-                verified_selection = None
                 check = command_destination(
                     command_text,
                     step_title,
                     plan,
                     ax_tree,
                     frame.geometry,
-                    previously_verified=any(step.get("verified_by") for step in steps),
+                    previously_verified=verified_selection is not None,
                     previously_completed=any(
                         step.get("completed") and any(k != "wait" for k in step["actions"])
                         for step in steps
