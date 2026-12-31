@@ -1179,8 +1179,6 @@ def _newest_journals(root: str | Path, *, limit: int) -> list[str]:
                     continue
                 if observed is None:
                     continue
-                if observed[1].st_size > _WARM_REPLAY_MAX_RAW_BYTES:
-                    continue
                 journals.append((observed[1].st_mtime, entry.name))
     except OSError:
         return []

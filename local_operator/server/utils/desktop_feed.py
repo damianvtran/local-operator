@@ -169,6 +169,7 @@ from local_operator.session.runtime.types import RUN_DIRNAME, SessionRecord
 from local_operator.tui.sidebar_pins import PINS_FILE
 from local_operator.voice import slot as voice_slot
 from local_operator.wakes.store import read_index
+from local_operator.yaml_io import yaml_safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -519,10 +520,7 @@ def _read_config_values(path: Path) -> dict[str, Any] | None:
     and keep the last good snapshot, never look like "every key was deleted".
     """
     try:
-        data = yaml.load(
-            path.read_text(encoding="utf-8"),
-            Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
-        )
+        data = yaml_safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, yaml.YAMLError):

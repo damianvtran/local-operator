@@ -1272,6 +1272,9 @@ _DEEP_CHECKPOINT_MAX_SCAN_BYTES = 64 * 1024 * 1024
 _EXTENDED_SCAN_CHUNK_BYTES = 1024 * 1024
 _DEEP_SCAN_CHUNK_BYTES = 256 * 1024
 _EXTENDED_MAX_ROW_BYTES = 16 * 1024 * 1024
+#: ``read_cold_tail`` decline reasons indicating a damaged, incomplete, unreadable,
+#: or archived journal that must never bypass eager replay via extended index scan.
+_NON_RECOVERABLE_TAIL_DECLINES = frozenset({"malformed_tail", "torn_tail", "read_error", "archive"})
 #: Fast byte prefilter for rows that can affect cold metadata facts (usage,
 #: frontend checkpoint, spend, selected_model, or shrink boundaries). Every
 #: journal row is serialized via ``TranscriptEntry.to_json`` with ASCII keys.
@@ -1331,6 +1334,7 @@ def _cold_metadata_from_index_extended(
         selection_from_payloads,
         selection_rules_fingerprint,
     )
+    from local_operator.session.replay_cache import _INDEX_META_PREFIX_MAX_BYTES
     from local_operator.session.transcript import (
         ENTRY_COMPACTION,
         ENTRY_CUSTOM,
@@ -1356,7 +1360,7 @@ def _cold_metadata_from_index_extended(
     if facts.source[0] != key.inode or facts.covered_end <= 0 or facts.covered_end > key.size:
         return None
     delta = key.size - facts.covered_end
-    if delta <= 0 or delta > _EXTENDED_INDEX_DELTA_MAX_BYTES:
+    if delta <= _INDEX_META_PREFIX_MAX_BYTES or delta > _EXTENDED_INDEX_DELTA_MAX_BYTES:
         return None
 
     source = (key.inode, key.size, key.mtime_ns, key.ctime_ns)
@@ -1364,7 +1368,7 @@ def _cold_metadata_from_index_extended(
     try:
         with journal.open("rb") as handle:
             fst = os.fstat(handle.fileno())
-            if fst.st_ino != key.inode or fst.st_size < key.size:
+            if fst.st_ino != key.inode or fst.st_size != key.size:
                 return None
             # Verify the journal ends on a complete newline (no torn tail).
             handle.seek(key.size - 1)
@@ -1633,7 +1637,7 @@ def _cold_metadata_from_deep_checkpoint(
     )
     from local_operator.session.usage_seed import journal_seed, parse_usage
 
-    if key.size <= 0 or key.size > ABSENCE_SCAN_MAX_BYTES:
+    if key.size <= 0:
         return None
     session_dir = Path(key.directory)
     journal, codec = compression.transcript_source(session_dir)
@@ -1641,6 +1645,7 @@ def _cold_metadata_from_deep_checkpoint(
         return None
     source = (key.inode, key.size, key.mtime_ns, key.ctime_ns)
     bytes_read = 0
+    absence_scan_bytes = 0
     try:
         with journal.open("rb") as handle:
             fst = os.fstat(handle.fileno())
@@ -1761,8 +1766,11 @@ def _cold_metadata_from_deep_checkpoint(
                     return None
                 longest = max(len(needle) for needle in spend_spellings)
                 scan_end = min(key.size, consumed_start + longest - 1)
+                if scan_end > ABSENCE_SCAN_MAX_BYTES:
+                    return None
                 if not _spellings_absent(handle, 0, scan_end, spend_spellings):
                     return None
+                absence_scan_bytes = scan_end
     except (OSError, UnicodeError, TypeError, ValueError):
         return None
 
@@ -1793,7 +1801,7 @@ def _cold_metadata_from_deep_checkpoint(
     if stats is not None:
         stats.pop("decline_reason", None)
         stats["proof_mode"] = "deep_checkpoint"
-        stats["absence_scan_bytes"] = 0
+        stats["absence_scan_bytes"] = absence_scan_bytes
     record = ColdMetadata(
         witness=witness_for(key),
         checkpoint=fc_details,
@@ -1838,10 +1846,12 @@ def _cold_record_or_tail_proof(
     record = build_cold_tail_metadata(witness, path, probe_stats)
     if record is not None:
         return record, False
-    extended = _cold_metadata_from_index_extended(witness, path, stats)
-    if extended is not None:
-        return extended, False
-    if probe_stats.get("decline_reason") == "below_tail_presence":
+    decline_reason = probe_stats.get("decline_reason")
+    if decline_reason not in _NON_RECOVERABLE_TAIL_DECLINES:
+        extended = _cold_metadata_from_index_extended(witness, path, stats)
+        if extended is not None:
+            return extended, False
+    if decline_reason == "below_tail_presence":
         deep = _cold_metadata_from_deep_checkpoint(witness, path, stats)
         if deep is not None:
             return deep, False

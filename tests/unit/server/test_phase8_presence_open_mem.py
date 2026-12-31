@@ -811,10 +811,33 @@ async def test_frontend_broadened_offload_and_preencoded_sse_byte_equivalence(
             {
                 "id": "ev-ui",
                 "type": "message_end",
-                "inline_ui": [
-                    {"kind": "provider_login", "provider": "openai", "offset": 0},
-                    {"kind": "image_grid", "images": [], "offset": 0},
-                ],
+                "inline_ui": {
+                    "version": 1,
+                    "messages": {
+                        "m-1": {
+                            "version": 1,
+                            "widgets": [
+                                {
+                                    "offset": 0,
+                                    "payload": {
+                                        "type": "provider-login",
+                                        "target": {"kind": "model_provider", "id": "openai"},
+                                    },
+                                },
+                                {
+                                    "offset": 10,
+                                    "span": 4,
+                                    "payload": {
+                                        "type": "image_grid",
+                                        "title": "Gallery",
+                                        "columns": 2,
+                                        "images": [{"src": "/tmp/a.png"}],
+                                    },
+                                },
+                            ],
+                        }
+                    },
+                },
             }
         )
         update = FrontendUpdate(epoch="e1", sequence=1, changes={"live_events": events})
@@ -846,11 +869,13 @@ async def test_frontend_broadened_offload_and_preencoded_sse_byte_equivalence(
     assert main_dict_encodes == [], "MainThread must not wire_json-encode offloaded payload dicts"
 
     # Verify exact byte-for-byte parity on every subscriber variant!
-    for sub in (sub_full, sub_no_ui, sub_no_pl):
+    sub_frames: dict[str, PreEncodedFrame] = {}
+    for name, sub in (("full", sub_full), ("no_ui", sub_no_ui), ("no_pl", sub_no_pl)):
         queued = sub.queue.get_nowait()
         assert queued is not None
         frame, size = queued
         assert isinstance(frame, PreEncodedFrame)
+        sub_frames[name] = frame
         expected = PreEncodedFrame(dict(frame))
         assert frame.sse_chunk == expected.sse_chunk
         assert frame.byte_len == expected.byte_len == size
@@ -867,6 +892,17 @@ async def test_frontend_broadened_offload_and_preencoded_sse_byte_equivalence(
                     frame.for_inline_ui(provider_login=pl_cap, image_grid=ig_cap).sse_chunk
                     == expected.for_inline_ui(provider_login=pl_cap, image_grid=ig_cap).sse_chunk
                 )
+    if case == "live_events":
+        # Verify the valid envelope produced all 4 genuinely distinct inline_ui variants.
+        full_frame = sub_frames["full"]
+        variant_chunks = {
+            full_frame.for_inline_ui(provider_login=pl_cap, image_grid=ig_cap).sse_chunk
+            for pl_cap in (False, True)
+            for ig_cap in (False, True)
+        }
+        assert len(variant_chunks) == 4
+        assert sub_frames["no_ui"].sse_chunk != full_frame.sse_chunk
+        assert sub_frames["no_pl"].sse_chunk != full_frame.sse_chunk
 
 
 @pytest.mark.asyncio
@@ -957,6 +993,18 @@ async def test_warm_replay_cache_skips_oversized_and_large_valid_record_journals
     assert index_prewarm.sessions_needing_replay(tmp_path) == []
     assert await index_prewarm.warm_replay_cache(tmp_path) == 0
     assert builds == []
+
+    # Oversized journals MUST still be included in _newest_journals() and
+    # warm_model_metadata() (model metadata does not replay messages into RAM).
+    assert "oversized001" in index_prewarm._newest_journals(tmp_path, limit=4)
+    resolved_models: list[str] = []
+    monkeypatch.setattr(
+        index_prewarm,
+        "_resolve_model",
+        lambda _root, sid: (resolved_models.append(sid) or True),
+    )
+    assert await index_prewarm.warm_model_metadata(tmp_path) == 1
+    assert resolved_models == ["oversized001"]
 
     # 2. Journal within raw cap, larger than valid-record cap: first boot files
     # cold_replay/<sid>.json; second boot (empty RAM cache) skips re-parsing!
@@ -1133,3 +1181,62 @@ async def test_order_only_building_on_resident_bridge_emits_journal_order_ready(
         await pool.close()
         transcript_index._reset_for_tests()
         index_read_model.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_tail_after_companion_declines_without_index_extended(
+    tmp_path: Path,
+) -> None:
+    """Corrupt line after a published companion must decline to eager, not index_extended."""
+    from local_operator.session.attached import _cold_record_or_tail_proof
+
+    (tmp_path / "config.yml").write_text(
+        "version: 0.0.0\nvalues:\n  hosting: test\n  model_name: mock\n",
+        encoding="utf-8",
+    )
+    sid = "badtail00001"
+    index_read_model.reset_for_tests()
+    transcript_index._reset_for_tests()
+    replay_cache.replay_cache().clear()
+
+    sdir = await _seed_rich_journal(tmp_path, sid, title="Corrupt Tail Test")
+    idx = transcript_index.refresh_index(tmp_path, sid)
+    assert idx is not None
+    assert index_read_model.publish(tmp_path, sid, idx) is not None
+
+    # Append a 17-byte corrupt line (no cold_meta keywords, starts with '{', ends with '}').
+    with (sdir / "transcript.jsonl").open("ab") as handle:
+        handle.write(b'{"corrupt": bad}\n')
+
+    meta_path = cold_metadata.cold_metadata_path(tmp_path, sid)
+    if meta_path.exists():
+        meta_path.unlink()
+
+    witness = replay_cache.replay_key(
+        sdir,
+        through_id=None,
+        strict_cut=False,
+        checkpoint_types=(FRONTEND_CHECKPOINT_CUSTOM_TYPE,),
+        opportunistic_types=(SESSION_SPEND_CUSTOM_TYPE,),
+    )
+    assert witness is not None
+    stats: dict[str, Any] = {}
+    record, hit = _cold_record_or_tail_proof(witness, meta_path, stats)
+    assert record is None and hit is False
+    assert stats.get("decline_reason") == "malformed_tail"
+    assert stats.get("proof_mode") == "declined"
+    assert not meta_path.exists()
+
+    # Full cold open with deferred_history=True falls back cleanly to eager replay.
+    facade = await AttachedSession.cold(
+        sid,
+        config_dir=tmp_path,
+        cwd=str(tmp_path),
+        takeover_factory=_never_take_over,
+        deferred_history=True,
+    )
+    try:
+        assert facade._deferred_history is None
+        assert facade.frontend_state.conversation_title == "Corrupt Tail Test"
+    finally:
+        await facade.dispose()

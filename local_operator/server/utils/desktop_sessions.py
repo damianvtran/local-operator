@@ -5593,7 +5593,6 @@ class DesktopSessionBridge:
         payload: dict[str, Any],
         *,
         replay: bool = True,
-        _preencoded: _PreEncodedPayload | None = None,
     ) -> None:
         """Put one frame on every live subscriber, and normally into replay.
 
@@ -5613,6 +5612,17 @@ class DesktopSessionBridge:
         instead make ``seq`` non-monotonic across the two paths and break the
         receipt cursor every renderer keeps.
         """
+        self._publish_frame(kind, payload, replay=replay)
+
+    def _publish_frame(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        replay: bool = True,
+        preencoded: _PreEncodedPayload | None = None,
+    ) -> None:
+        """Internal publish body supporting off-loop pre-encoded SSE payloads."""
         self.sequence += 1
         if not replay and not self.subscribers:
             # Nothing to observe or retain.
@@ -5625,8 +5635,8 @@ class DesktopSessionBridge:
             "payload": payload,
         }
         frame: dict[str, Any] = (
-            _preencoded.materialize(self.session_id, self.epoch, self.sequence, kind, frame_dict)
-            if _preencoded is not None
+            preencoded.materialize(self.session_id, self.epoch, self.sequence, kind, frame_dict)
+            if preencoded is not None
             else PreEncodedFrame(frame_dict)
         )
         # Replay retention is charged to the base form first. Optional provider
@@ -6576,7 +6586,7 @@ class DesktopSessionBridge:
             _preencoded is not None
             and getattr(self.publish, "__func__", None) is _DEFAULT_BRIDGE_PUBLISH
         ):
-            self.publish("frontend.update", payload, _preencoded=_preencoded)
+            self._publish_frame("frontend.update", payload, preencoded=_preencoded)
         else:
             self.publish("frontend.update", payload)
         # If a cold snapshot was served earlier and this rollover flipped the

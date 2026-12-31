@@ -343,13 +343,19 @@ def _maybe_sweep_cache_dir(cache_dir: Path | None) -> None:
         purge_stranded_temp_files(directory)
     # Only record clean when no temp files were observed: a young temp file
     # ages past ``_STRANDED_TEMP_MIN_AGE_S`` without changing dir mtime.
+    # When ``not has_legacy``, record the pre-scandir ``sig`` so a concurrent
+    # ``.tmp`` created during ``scandir`` cannot be stamped clean.
     if not has_tmp:
-        try:
-            st_after = os.stat(dir_str)
-        except OSError:
-            return
+        if has_legacy:
+            try:
+                st_after = os.stat(dir_str)
+            except OSError:
+                return
+            clean_sig = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns)
+        else:
+            clean_sig = sig
         with _CLEAN_SWEEP_LOCK:
-            _CLEAN_SWEEP_DIRS[dir_str] = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns)
+            _CLEAN_SWEEP_DIRS[dir_str] = clean_sig
             _CLEAN_SWEEP_DIRS.move_to_end(dir_str)
             while len(_CLEAN_SWEEP_DIRS) > _CLEAN_SWEEP_MAX:
                 _CLEAN_SWEEP_DIRS.popitem(last=False)
