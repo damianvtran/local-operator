@@ -68,6 +68,8 @@ _STAGE_FIELDS = {
     "history_select_ms",
     "history_assemble_ms",
     "history_stream_ms",
+    "history_select_cpu_ms",
+    "history_select_retry",
 }
 _PREHEADER_SUBSTAGES = {
     "locate_ms",
@@ -87,6 +89,8 @@ _HISTORY_SUBSTAGES = {
     "history_select_ms",
     "history_assemble_ms",
     "history_stream_ms",
+    "history_select_cpu_ms",
+    "history_select_retry",
 }
 
 
@@ -212,6 +216,8 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.history_read_s = 0.002
     timing.history_size_s = 0.001
     timing.history_select_s = 0.0012
+    timing.history_select_cpu_s = 0.0009
+    timing.history_select_retry = 1
     timing.history_assemble_s = 0.0006
     timing.history_stream_s = 0.0
     timing.condensed_state = "indexed"
@@ -232,7 +238,7 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     )
     assert (
         "history_select_ms=1.2 history_assemble_ms=0.6 history_stream_ms=0.0 "
-        "condensed_state=indexed"
+        "history_select_cpu_ms=0.9 history_select_retry=1 condensed_state=indexed"
     ) in message
     # Existing fields stay at the original front of the line: byte-compatible.
     fields = [key for key, _value in _NUMERIC_FIELD.findall(message)]
@@ -264,6 +270,8 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "history_select_ms",
         "history_assemble_ms",
         "history_stream_ms",
+        "history_select_cpu_ms",
+        "history_select_retry",
     ]
 
 

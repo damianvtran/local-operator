@@ -158,9 +158,9 @@ def test_lifespan_boot_prewarms_the_carried_hot_session_first(
         portal.call(_await_task, task)
         pool = getattr(app.state, "desktop_sessions", None)
         assert isinstance(pool, module.DesktopSessions)
-        # Wait for BOTH schedules (handoff + store head) to drain: the store
-        # head lands either before or during the handoff build, and must not
-        # re-queue the carried session behind the listed rows.
+        # The carried first id warms ahead of the gate; the store head is parked
+        # at the first-paint gate until the desktop's first open paints.
+        portal.call(lambda: pool.hold_interactive_open()())
         assert portal.call(_wait_settled, pool, expected), "handoff and store head both drained"
         assert list(pool._warm_facades)[0] == hot
         assert pool._warm_priorities.get(hot) == 0, "warmed as a handoff focus candidate"

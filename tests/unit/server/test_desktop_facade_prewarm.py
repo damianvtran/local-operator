@@ -273,6 +273,7 @@ async def test_the_background_queue_warms_a_listed_session_for_a_prewarm_hit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     session_id = await pool.create(str(tmp_path))
     remote = _remote()
 
@@ -425,6 +426,7 @@ async def test_a_fifth_session_replaces_the_oldest_warm_entry(
 ) -> None:
     """MAJOR-1: the queue must still warm when the bounded LRU is full."""
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     session_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
 
     async def cold(*args: Any, **kwargs: Any) -> Any:
@@ -672,6 +674,7 @@ async def test_the_queue_warms_the_head_candidates_and_stops_at_the_lru_bound(
 ) -> None:
     """A batch ordered most-likely-first keeps its HEAD, not its tail, in the LRU."""
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 2)]
 
     async def cold(*args: Any, **kwargs: Any) -> Any:
@@ -754,6 +757,7 @@ async def test_a_cold_clicked_session_outranks_the_list_head_and_survives_poll_c
 ) -> None:
     """Cold-click follow-up: a clicked session is warmed first and is not evicted by a list."""
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     clicked = await pool.create(str(tmp_path))
     heads = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
 
@@ -891,6 +895,7 @@ async def test_focus_protection_is_capped_so_list_candidates_are_never_starved(
 ) -> None:
     """MAJOR: viewing many sessions must not lock the whole warm LRU to focus."""
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     viewed = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT)]
     listed = await pool.create(str(tmp_path))
 
@@ -934,6 +939,7 @@ async def test_an_expired_focus_entry_is_demoted_and_evictable_by_a_list_candida
 ) -> None:
     """MAJOR delay half: a focus entry past its TTL demotes to list priority."""
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
 
     async def cold(*args: Any, **kwargs: Any) -> Any:
@@ -1039,6 +1045,8 @@ async def test_boot_arms_prewarm_from_the_store_without_a_list_request(
         assert armed == 2
         pool = app.state.desktop_sessions
         assert isinstance(pool, module.DesktopSessions)
+        # The boot prewarm waits for the first interactive paint; paint it.
+        _first_open_paints(pool)
         for _ in range(300):
             if (
                 len(pool._warm_facades) == 2
@@ -1209,6 +1217,9 @@ async def test_an_open_during_boot_prewarm_joins_the_single_flight_build(
     pool = app.state.desktop_sessions
     assert isinstance(pool, module.DesktopSessions)
     try:
+        # The boot listed prewarm is parked at the first-paint gate until the
+        # desktop's first open paints.
+        _first_open_paints(pool)
         await asyncio.wait_for(entered.wait(), timeout=2.0)
         timing = module.OpenFrameTiming(0.0)
 
@@ -1265,6 +1276,9 @@ async def test_an_open_does_not_wait_behind_the_bounded_prewarm_list(
     pool = app.state.desktop_sessions
     assert isinstance(pool, module.DesktopSessions)
     try:
+        # The boot listed prewarm is parked at the first-paint gate until the
+        # desktop's first open paints.
+        _first_open_paints(pool)
         await asyncio.wait_for(entered.wait(), timeout=2.0)
         timing = module.OpenFrameTiming(0.0)
         async with pool.session(looked_at, control_only=True, timing=timing) as opened:
@@ -1825,6 +1839,8 @@ async def test_arm_boot_handoff_prewarm_seeds_synchronously_and_keeps_the_carrie
         assert pool._prewarm_task is not None, "pass started synchronously"
         assert pool._prewarm_candidates == [hot]
         await routes.arm_boot_listed_facade_prewarm(app, carried=carried)
+        # The first desktop open painted: the gated sidebar head is unblocked.
+        _first_open_paints(pool)
         for _ in range(300):
             if (
                 pool._prewarm_task is None
@@ -1923,6 +1939,8 @@ async def test_a_store_head_overlapping_the_handoff_does_not_requeue_it(
         await asyncio.wait_for(arm, timeout=2.0)
         pool = app.state.desktop_sessions
         assert isinstance(pool, module.DesktopSessions)
+        # The first desktop open painted: the gated sidebar head is unblocked.
+        _first_open_paints(pool)
         for _ in range(500):
             if (
                 pool._prewarm_task is None
@@ -2039,6 +2057,7 @@ async def test_a_warm_batch_larger_than_the_cap_warms_what_fits_and_never_re_war
     evicted at the cap is not re-warmed straight away by another list pass.
     """
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     old_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT)]
     new_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 4)]
 
@@ -2088,6 +2107,7 @@ async def test_the_viewed_session_is_warmed_first_and_never_evicted_by_list_warm
 ) -> None:
     """Acceptance (b): the open conversation is sticky and warms ahead of the list."""
     pool = module.DesktopSessions(tmp_path)
+    _first_open_paints(pool)
     viewed = await pool.create(str(tmp_path))
     heads = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 4)]
 
@@ -2576,5 +2596,99 @@ async def test_a_list_prewarm_does_not_start_a_cold_build_while_a_click_is_in_fl
             release()
         await _drain_prewarm(pool)
         assert builds == [sid], "the deferred build ran once the click settled"
+    finally:
+        await pool.close()
+
+
+async def test_every_boot_prewarm_reason_waits_for_the_first_paint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first-paint gate covers every boot prewarm reason, not only handoff.
+
+    A list-reason cold build holds the GIL for a journal parse; started during
+    boot it starves the first click's history worker (the live 0.136.9/10 slow
+    switch). It is parked at the gate until an interactive open paints.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(2)]
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        pool.schedule_facade_prewarm(ids, delay_s=0.0)
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert builds == [], "a list prewarm must not cold-build before the first paint"
+        assert pool._prewarm_candidates == ids, "the queue is parked at the first-paint gate"
+
+        release = pool.hold_interactive_open()
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        assert builds == [], "no prewarm build starts while the first open is in flight"
+        release()
+        await _drain_prewarm(pool)
+        assert builds == ids, "the parked boot prewarm ran after the first paint"
+    finally:
+        await pool.close()
+
+
+async def test_a_prewarm_cold_build_never_races_an_open_past_the_admission_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speculative prewarm waits out a slow in-flight open, not the 2 s bound."""
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "INTERACTIVE_ADMISSION_WAIT_S", 0.05)
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(2)]
+    try:
+        _first_open_paints(pool)
+        release = pool.hold_interactive_open()
+        pool.schedule_facade_prewarm([ids[0]], delay_s=0.0)
+        for _ in range(30):
+            await asyncio.sleep(0.01)  # 0.3 s > the patched admission bound
+        assert builds == [], "a prewarm build must wait for interactive idle outright"
+        release()
+        await _drain_prewarm(pool)
+        assert builds == [ids[0]]
+    finally:
+        await pool.close()
+
+
+async def test_the_door_gate_for_a_prewarm_acquire_is_patient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``session(prewarm=True)`` waits for a slow open past the bounded admission."""
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "INTERACTIVE_ADMISSION_WAIT_S", 0.05)
+    pool = module.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    try:
+        release = pool.hold_interactive_open()
+        task = asyncio.create_task(pool.prewarm_facade(sid))
+        for _ in range(30):
+            await asyncio.sleep(0.01)  # 0.3 s > the patched admission bound
+        assert not task.done() and builds == [], "the prewarm acquire waited the open out"
+        release()
+        assert await asyncio.wait_for(task, 2.0) is True
+        assert builds == [sid]
     finally:
         await pool.close()

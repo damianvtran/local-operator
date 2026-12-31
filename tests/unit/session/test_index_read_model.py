@@ -1747,3 +1747,148 @@ def test_retain_previous_is_one_and_orphan_sweep_rotates_past_limit(tmp_path):
 
     assert all(not f.exists() for f in orphan_files), "rotating cursor must reach trailing orphans"
     assert all((rm_root / sid / "tok.sqlite").exists() for sid in live_sids)
+
+
+# ---------------------------------------------------------------------------
+# Retry telemetry and same-content reselect avoidance
+# ---------------------------------------------------------------------------
+
+
+def test_a_clean_read_reports_zero_retries(publication):
+    root, _index = publication
+    calls: list[str] = []
+    retries: list[int] = []
+
+    def select(db: sqlite3.Connection, pub: rm.Publication, meta: dict[str, Any]) -> str:
+        calls.append(pub.token_id)
+        return "selected"
+
+    result = rm._read(root, SID, select, retries_out=retries)
+    assert result.state == "ready" and result.value == "selected"
+    assert len(calls) == 1 and retries == [0]
+
+
+def test_a_retry_on_the_same_content_address_reuses_the_selection(publication, monkeypatch):
+    """A moved head that re-derives the same token must not re-run the select."""
+    root, _index = publication
+    calls: list[str] = []
+    real_current = rm._current
+    checks = 0
+
+    def current(pub: rm.Publication) -> bool:
+        nonlocal checks
+        checks += 1
+        # The pre-select check passes; the post-select check sees the head
+        # document "move" with the same derivation; every later check passes.
+        if checks == 2:
+            return False
+        return real_current(pub)
+
+    def select(db: sqlite3.Connection, pub: rm.Publication, meta: dict[str, Any]) -> dict[str, Any]:
+        calls.append(pub.token_id)
+        rows = db.execute(
+            "SELECT position, payload FROM condensed_runs ORDER BY position"
+        ).fetchall()
+        return {"token": pub.token_id, "positions": [int(pos) for pos, _blob in rows]}
+
+    monkeypatch.setattr(rm, "_current", current)
+    retries: list[int] = []
+    result = rm._read(root, SID, select, retries_out=retries)
+    assert result.state == "ready"
+    assert retries == [1], "the retry loop fired once"
+    assert len(calls) == 1, "the same content address reused the first selection"
+    assert result.value["token"] == calls[0]
+
+
+def test_a_retry_after_a_real_publication_move_re_selects(publication, monkeypatch):
+    """A different derivation token re-runs the select against the new companion."""
+    root, _index = publication
+    calls: list[str] = []
+    moved = False
+
+    def select(db: sqlite3.Connection, pub: rm.Publication, meta: dict[str, Any]) -> str:
+        nonlocal moved
+        calls.append(pub.token_id)
+        if not moved:
+            moved = True
+            # The publication advances mid-select: an append, a refresh and a
+            # new companion head.
+            path = root / "sessions" / SID / "transcript.jsonl"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "id": "u9",
+                            "ts": 9.0,
+                            "type": "message",
+                            "payload": {
+                                "kind": "message",
+                                "role": "user",
+                                "content": [{"text": "late"}],
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            fresh = ti.refresh_index(root, SID)
+            assert fresh is not None
+            assert rm.publish(root, SID, fresh) is not None
+        return pub.token_id
+
+    retries: list[int] = []
+    result = rm._read(root, SID, select, retries_out=retries)
+    assert result.state == "ready"
+    assert retries == [1]
+    assert len(calls) == 2, "a moved publication re-selected from its new companion"
+    assert calls[0] != calls[1]
+    assert result.value == calls[1]
+
+
+def test_a_witnessed_selection_is_not_reused_across_a_replaced_companion(publication, monkeypatch):
+    """Same token but a new companion file: the witness must be re-read, not reused."""
+    root, _index = publication
+    calls: list[str] = []
+    real_current = rm._current
+    real_file_identity = rm._file_identity
+    checks = 0
+    identity_calls = 0
+
+    def current(pub: rm.Publication) -> bool:
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            return False
+        return real_current(pub)
+
+    def file_identity(path: Path) -> tuple[int, int, int, int]:
+        nonlocal identity_calls
+        identity_calls += 1
+        identity = real_file_identity(path)
+        # Call 1-2 bracket the select; call 3 is the retry's reuse probe, which
+        # sees a replaced companion file; later calls see the original again.
+        if identity_calls == 3:
+            return (identity[0], identity[1] + 1, identity[2], identity[3])
+        return identity
+
+    def select(db: sqlite3.Connection, pub: rm.Publication, meta: dict[str, Any]) -> str:
+        calls.append(pub.token_id)
+        return "selected"
+
+    monkeypatch.setattr(rm, "_current", current)
+    monkeypatch.setattr(rm, "_file_identity", file_identity)
+    retries: list[int] = []
+    result = rm._read(root, SID, select, witness_file=True, retries_out=retries)
+    assert result.state == "ready"
+    assert retries == [1]
+    assert len(calls) == 2, "a replaced companion file is re-selected, never reused"
+
+
+def test_condensed_window_reports_its_retry_count(publication):
+    root, index = publication
+    retries: list[int] = []
+    result = rm.condensed_window(
+        root, SID, limit_turns=4, source=rm.source_of(index), retries_out=retries
+    )
+    assert result.state == "ready"
+    assert isinstance(result.value, rm.CondensedWindowSelection)
+    assert retries == [0]

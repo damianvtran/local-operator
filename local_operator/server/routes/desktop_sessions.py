@@ -10133,6 +10133,10 @@ def _slow_open_fields(
         "history_select_ms": ms(timing.history_select_s),
         "history_assemble_ms": ms(timing.history_assemble_s),
         "history_stream_ms": ms(timing.history_stream_s),
+        "history_select_cpu_ms": ms(timing.history_select_cpu_s),
+        "history_select_retry": (
+            -1 if timing.history_select_retry is None else timing.history_select_retry
+        ),
         "condensed_state": timing.condensed_state or "none",
     }
 
@@ -10157,7 +10161,8 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         "subscribe_ms=%.1f fork_ms=%.1f header_ms=%.1f offload_queue_ms=%.1f "
         "history_worker_ms=%.1f history_resume_ms=%.1f history_read_ms=%.1f "
         "history_size_ms=%.1f history_select_ms=%.1f history_assemble_ms=%.1f "
-        "history_stream_ms=%.1f condensed_state=%s",
+        "history_stream_ms=%.1f history_select_cpu_ms=%.1f history_select_retry=%d "
+        "condensed_state=%s",
         stages["session"],
         stages["chars"],
         stages["open_ms"],
@@ -10184,6 +10189,8 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         stages["history_select_ms"],
         stages["history_assemble_ms"],
         stages["history_stream_ms"],
+        stages["history_select_cpu_ms"],
+        stages["history_select_retry"],
         stages["condensed_state"],
     )
     return stages
