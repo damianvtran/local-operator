@@ -149,6 +149,7 @@ def _build_search_auth(
     base: Path | None,
     interactive: bool,
     endpoints: Any,
+    custody_active: bool | None = None,
 ) -> tuple[Any, bool]:
     """The httpx2 auth for a search-provider exchange: ``(auth, is_custody)``.
 
@@ -158,7 +159,9 @@ def _build_search_auth(
     """
     from local_operator.remote_compute.credential_lease_custody import custody_active_for_key
 
-    if custody_active_for_key(f"mcp:{url}", base):
+    if custody_active is None:
+        custody_active = custody_active_for_key(f"mcp:{url}", base)
+    if custody_active:
         if interactive:
             raise RuntimeError("search_oauth_custody_active")
         from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
@@ -223,7 +226,13 @@ async def _exchange(
             # Never send a refresh token to a guessed same-origin /token endpoint.
             raise RuntimeError("search_oauth_discovery_failed")
     auth, custody_bearer = _build_search_auth(
-        url, cfg, store, base=base, interactive=interactive, endpoints=endpoints
+        url,
+        cfg,
+        store,
+        base=base,
+        interactive=interactive,
+        endpoints=endpoints,
+        custody_active=custody_active,
     )
     if not custody_bearer:
         # Desktop already has a validated one-time link via AUTHORIZATION_OBSERVER;

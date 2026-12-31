@@ -52,7 +52,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from local_operator.procstate import O_BINARY
 from local_operator.remote_compute.errors import InvalidRequest, RemoteComputeError
+from local_operator.wakes.lock import _try_lock, _unlock
 
 logger = logging.getLogger(__name__)
 
@@ -254,66 +256,27 @@ def load_custody_registry(root: Path | None = None) -> dict[str, Any]:
     return doc
 
 
-def _platform_is_windows() -> bool:
-    """Split out so the Windows lock branch is testable on a POSIX host."""
-    return os.name == "nt"
-
-
 def _acquire_file_lock(fd: int) -> None:
     """Take an exclusive lock on ``fd``, bounded by REGISTRY_LOCK_TIMEOUT_S.
 
-    fcntl is imported lazily: remote compute supports Windows, where fcntl does
-    not exist. There the cross-process lock uses msvcrt's one-byte lock on a
-    nonzero offset (the same shape the Windows file-locking API expects); when
-    neither module is importable the caller still proceeds — registry writes
-    stay atomic via temp + os.replace, so the worst case is a lost sibling
-    update, never a torn file.
+    Uses the repo's ONE portable primitive (:func:`local_operator.wakes.lock._try_lock`),
+    which covers POSIX (``fcntl.flock``) and Windows (``msvcrt.locking`` over a
+    one-byte range, with the bootstrap NUL byte a zero-length lock file needs) —
+    never a local copy of the platform branch. The fd is opened with O_BINARY so
+    Windows does not translate bytes (connector/lock.py's pattern).
     """
     deadline = time.monotonic() + REGISTRY_LOCK_TIMEOUT_S
-    if _platform_is_windows():
-        try:
-            import msvcrt
-        except ImportError:
-            return
-        while True:
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise CustodyRegistryBusy() from None
-                time.sleep(0.05)
-    try:
-        import fcntl
-    except ImportError:
-        return
     while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if _try_lock(fd):
             return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise CustodyRegistryBusy() from None
-            time.sleep(0.05)
+        if time.monotonic() >= deadline:
+            raise CustodyRegistryBusy()
+        time.sleep(0.05)
 
 
 def _release_file_lock(fd: int) -> None:
-    if _platform_is_windows():
-        try:
-            import msvcrt
-
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001 — best effort, the fd closes next
-            pass
-        return
-    try:
-        import fcntl
-
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except ImportError:
-        return
+    with contextlib.suppress(OSError):
+        _unlock(fd)
 
 
 @contextlib.contextmanager
@@ -322,7 +285,7 @@ def _registry_lock(root: Path | None = None):
     path = custody_registry_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(lock_path, O_BINARY | os.O_CREAT | os.O_RDWR, 0o600)
     try:
         _acquire_file_lock(fd)
         try:

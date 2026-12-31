@@ -27,6 +27,7 @@ from local_operator.remote_compute.credential_lease_custody import (
     CUSTODY_REGISTRY_NAME,
     CustodyHandbackError,
     CustodyNotActive,
+    CustodyRegistryBusy,
     CustodyRegistryUnavailable,
     apply_handback_material,
     clear_custody_bearer_cache,
@@ -917,10 +918,10 @@ def test_no_material_in_logs_during_bearer_and_handback(tmp_path: Path, caplog):
     assert CUSTODY_REGISTRY_NAME in custody_registry_path(tmp_path).name
 
 
-def test_module_works_without_fcntl(tmp_path: Path, monkeypatch):
-    """Windows has no fcntl: the module must import and the custody gate work."""
+def test_module_imports_and_gate_works_without_fcntl(tmp_path: Path, monkeypatch):
+    """Windows has no fcntl: a fresh import of the module and the custody gate still work."""
     import builtins
-    import importlib
+    import importlib.util
     import sys
 
     real_import = builtins.__import__
@@ -934,31 +935,76 @@ def test_module_works_without_fcntl(tmp_path: Path, monkeypatch):
     monkeypatch.delitem(sys.modules, "fcntl", raising=False)
     import local_operator.remote_compute.credential_lease_custody as custody_mod
 
+    # Load a FRESH module instance (not importlib.reload, which would replace the
+    # live module's class objects under the rest of this test file).
+    spec = importlib.util.spec_from_file_location(
+        "_custody_fcntl_free_probe", custody_mod.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    # dataclasses resolve the defining module through sys.modules during exec.
+    sys.modules[probe.__name__] = probe
     try:
-        refreshed = importlib.reload(custody_mod)
-        assert refreshed.custody_active_for_key("mcp:https://win.example/mcp", tmp_path) is False
+        spec.loader.exec_module(probe)
     finally:
-        monkeypatch.undo()
-        importlib.reload(custody_mod)
+        sys.modules.pop(probe.__name__, None)
+    assert probe.custody_active_for_key("mcp:https://win.example/mcp", tmp_path) is False
 
 
-def test_registry_lock_uses_msvcrt_on_windows(tmp_path: Path, monkeypatch):
+def test_registry_lock_windows_bootstraps_nonzero_lock_file(tmp_path: Path, monkeypatch):
+    """Windows branch: a zero-length lock file cannot be locked; a NUL byte is written."""
+    import errno
+    import os as real_os
     import sys
 
+    from local_operator.wakes import lock as wake_lock
+
+    state: dict[str, Any] = {"locked": 0, "unlocked": 0, "sizes": []}
+
+    def locking(fd: int, mode: int, count: int) -> None:
+        size = real_os.fstat(fd).st_size
+        state["sizes"].append((mode, size))
+        if size == 0:
+            # Real msvcrt.locking refuses a zero-length file: never stub this.
+            raise OSError(errno.EACCES, "zero-length lock file cannot be locked")
+        if mode == 1:  # LK_NBLCK
+            state["locked"] += 1
+        elif mode == 2:  # LK_UNLCK
+            state["unlocked"] += 1
+
+    fake_msvcrt = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.delitem(sys.modules, "fcntl", raising=False)
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # fcntl-free: any import fails
+    nt_shim = SimpleNamespace(
+        name="nt",
+        fstat=real_os.fstat,
+        write=real_os.write,
+        lseek=real_os.lseek,
+        SEEK_SET=real_os.SEEK_SET,
+    )
+    monkeypatch.setattr(wake_lock, "os", nt_shim)
+
+    record_custody_lease("github", "cl_win", root=tmp_path)
+    entry = custody_entry_for_key("github", tmp_path)
+    assert entry is not None and entry.lease_id == "cl_win"
+    assert state["locked"] == 1 and state["unlocked"] == 1
+    # The bootstrap byte was written BEFORE the first locking attempt.
+    assert state["sizes"][0] == (1, 1)
+    lock_file = custody_registry_path(tmp_path).with_name(
+        CUSTODY_REGISTRY_NAME + ".lock"
+    )
+    assert lock_file.stat().st_size == 1
+
+
+def test_acquire_file_lock_bounded_wait_times_out(monkeypatch):
+    """A held lock past REGISTRY_LOCK_TIMEOUT_S raises the retryable busy error."""
     from local_operator.remote_compute import credential_lease_custody as custody_mod
 
-    calls: list[int] = []
-    fake_msvcrt = SimpleNamespace(
-        LK_NBLCK=1,
-        LK_UNLCK=2,
-        locking=lambda fd, mode, count: calls.append(mode),
-    )
-    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
-    monkeypatch.setattr(custody_mod, "_platform_is_windows", lambda: True)
-    record_custody_lease("github", "cl_w", root=tmp_path)
-    entry = custody_entry_for_key("github", tmp_path)
-    assert entry is not None and entry.lease_id == "cl_w"
-    assert calls == [1, 2]
+    monkeypatch.setattr(custody_mod, "_try_lock", lambda fd: False)
+    monkeypatch.setattr(custody_mod, "REGISTRY_LOCK_TIMEOUT_S", 0.05)
+    with pytest.raises(CustodyRegistryBusy):
+        custody_mod._acquire_file_lock(-1)  # fd never touched by the stub
 
 
 def test_put_409_only_rewrites_the_custody_code():
@@ -996,14 +1042,26 @@ def test_search_auth_helper_non_interactive_returns_custody_bearer(tmp_path: Pat
 
     monkeypatch.setattr(custody, "custody_active_for_key", lambda key, root=None: True)
     auth, is_custody = search_oauth._build_search_auth(
-        "https://mcp.exa.ai/mcp", None, None, base=tmp_path, interactive=False, endpoints=None
+        "https://mcp.exa.ai/mcp",
+        None,
+        None,
+        base=tmp_path,
+        interactive=False,
+        endpoints=None,
+        custody_active=True,
     )
     assert isinstance(auth, CustodyBearerAuth)
     assert is_custody is True
     assert auth.key == "mcp:https://mcp.exa.ai/mcp"
     with pytest.raises(RuntimeError, match="search_oauth_custody_active"):
         search_oauth._build_search_auth(
-            "https://mcp.exa.ai/mcp", None, None, base=tmp_path, interactive=True, endpoints=None
+            "https://mcp.exa.ai/mcp",
+            None,
+            None,
+            base=tmp_path,
+            interactive=True,
+            endpoints=None,
+            custody_active=True,
         )
 
 
