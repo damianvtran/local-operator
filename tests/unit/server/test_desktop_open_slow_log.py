@@ -65,6 +65,9 @@ _STAGE_FIELDS = {
     "history_resume_ms",
     "history_read_ms",
     "history_size_ms",
+    "history_select_ms",
+    "history_assemble_ms",
+    "history_stream_ms",
 }
 _PREHEADER_SUBSTAGES = {
     "locate_ms",
@@ -81,6 +84,9 @@ _HISTORY_SUBSTAGES = {
     "history_resume_ms",
     "history_read_ms",
     "history_size_ms",
+    "history_select_ms",
+    "history_assemble_ms",
+    "history_stream_ms",
 }
 
 
@@ -205,6 +211,10 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.history_resume_s = 0.0005
     timing.history_read_s = 0.002
     timing.history_size_s = 0.001
+    timing.history_select_s = 0.0012
+    timing.history_assemble_s = 0.0006
+    timing.history_stream_s = 0.0
+    timing.condensed_state = "indexed"
     with caplog.at_level(logging.WARNING, logger=routes.logger.name):
         routes._log_slow_open("sess-1", timing, now=100.1)  # 100 ms: under threshold
         assert _open_slow_lines(caplog) == []
@@ -220,6 +230,10 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "history_worker_ms=3.0 history_resume_ms=0.5 history_read_ms=2.0 history_size_ms=1.0"
         in message
     )
+    assert (
+        "history_select_ms=1.2 history_assemble_ms=0.6 history_stream_ms=0.0 "
+        "condensed_state=indexed"
+    ) in message
     # Existing fields stay at the original front of the line: byte-compatible.
     fields = [key for key, _value in _NUMERIC_FIELD.findall(message)]
     assert fields[:9] == [
@@ -247,6 +261,9 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "history_resume_ms",
         "history_read_ms",
         "history_size_ms",
+        "history_select_ms",
+        "history_assemble_ms",
+        "history_stream_ms",
     ]
 
 
@@ -564,8 +581,9 @@ async def test_a_slow_open_stages_land_in_the_durable_interaction_row(
     snapshot = next(chunk for chunk in chunks if b'"snapshot"' in chunk)
     [row] = rows
     assert row["op"] == "switch" and row["status"] == 200
-    assert set(row) == {"op", "ms", "status", "at", "session"} | _STAGE_FIELDS
+    assert set(row) == {"op", "ms", "status", "at", "session", "condensed_state"} | _STAGE_FIELDS
     assert row["session"] == sid
+    assert row["condensed_state"] == "none"
     assert row["chars"] == len(snapshot.decode())
     assert fields["chars"] == row["chars"]
     assert row["open_ms"] > routes.OPEN_SLOW_THRESHOLD_S * 1000.0

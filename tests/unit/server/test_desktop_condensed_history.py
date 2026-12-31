@@ -2344,6 +2344,15 @@ async def test_streaming_history_cached_by_witness_and_emits_read_size_split(
     assert timing.history_read_s is not None and timing.history_size_s is not None
     assert timing.history_read_s >= 0 and timing.history_size_s >= 0
     assert timing.history_read_s + timing.history_size_s <= timing.history_worker_s + 1e-6
+    # The slow-open diagnostics name the state that answered and the read's
+    # phase split (streaming page: the time is in the stream phase).
+    assert timing.condensed_state == "streaming"
+    assert timing.history_select_s is not None and timing.history_assemble_s is not None
+    assert timing.history_stream_s is not None and timing.history_stream_s >= 0
+    assert (
+        timing.history_select_s + timing.history_assemble_s + timing.history_stream_s
+        <= timing.history_read_s + 1e-3
+    )
 
     second_timing = module.OpenFrameTiming(time.monotonic())
     second = await bridge.history(**read_kwargs, open_timing=second_timing)
@@ -2441,6 +2450,9 @@ async def test_concurrent_identical_condensed_opens_share_one_worker_read(
             assert timing.history_worker_s is not None and timing.history_worker_s >= 0
             assert timing.history_read_s is not None and timing.history_size_s is not None
             assert timing.offload_queue_s is not None and timing.offload_queue_s >= 0
+            assert timing.condensed_state == "indexed"
+            assert timing.history_select_s is not None and timing.history_assemble_s is not None
+            assert timing.history_stream_s is not None and timing.history_stream_s >= 0
         assert open_io._flights.get(asyncio.get_running_loop()) in (None, {})
         # A quiet re-open after the flight is a cache hit: no worker, no timings.
         third_timing = module.OpenFrameTiming(time.monotonic())
@@ -2448,6 +2460,8 @@ async def test_concurrent_identical_condensed_opens_share_one_worker_read(
         assert third["entries"] == left["entries"]
         assert third_timing.history_worker_s is None
         assert third_timing.offload_queue_s is None
+        assert third_timing.condensed_state == "indexed"
+        assert third_timing.history_select_s is None
         assert calls == ["read"]
     finally:
         release.set()

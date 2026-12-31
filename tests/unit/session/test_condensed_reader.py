@@ -37,11 +37,13 @@ def _reset_caches():
     index_read_model.reset_for_tests()
     page_cache.reset_page_cache()
     replay_cache.replay_cache().clear()
+    condensed_reader._reset_hide_cross_reproject_cache()
     yield
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     page_cache.reset_page_cache()
     replay_cache.replay_cache().clear()
+    condensed_reader._reset_hide_cross_reproject_cache()
 
 
 def _entry_line(entry_id: str, ts: float, etype: str, payload: dict[str, Any]) -> bytes:
@@ -8104,3 +8106,312 @@ def test_path3_early_wire_stop_thinking_only_assistant_before_steer_matches_gene
     monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
     generic = condensed_reader.read_condensed_page(sdir, **kwargs)
     assert fast == generic
+
+
+def _cross_settled_turn(t: int, *, groups: int, base_ts: float) -> list[bytes]:
+    """A settled turn with one cross-session peer/send episode injected."""
+    base = _defer_settled_turn(t, groups=groups, base_ts=base_ts)
+    ts = base_ts + t * 1000.0
+    cross = [
+        _entry_line(
+            f"px-{t}",
+            ts + 0.2,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "peer ping", "sender": {"conversation_name": "PeerX"}},
+            },
+        ),
+        _entry_line(
+            f"xac-{t}",
+            ts + 0.3,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": f"xc-{t}", "name": "send", "arguments": {"to": "peer", "text": "hi"}}
+                ],
+            },
+        ),
+        _entry_line(
+            f"xtr-{t}",
+            ts + 0.4,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": f"xc-{t}",
+                "tool_name": "send",
+                "content": [{"type": "text", "text": "sent"}],
+                "is_error": False,
+            },
+        ),
+    ]
+    return base[:-2] + cross + base[-2:]
+
+
+def test_hide_cross_reprojection_memo_reuses_and_invalidates_on_new_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Memoized hide-cross run projections stay byte-identical and follow the publication."""
+    sid = "sess-hide-cross-memo"
+    lines: list[bytes] = []
+    lines.extend(_build_turn_lines(0, num_tools=6, with_cross_session=True, settled=True))
+    lines.extend(_build_turn_lines(1, num_tools=4, with_cross_session=True, settled=True))
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+
+    calls: list[int] = []
+    real_rows = condensed_reader._raw_run_rows_from_entries
+
+    def spy_rows(*args: Any, **kw: Any) -> Any:
+        calls.append(1)
+        return real_rows(*args, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_raw_run_rows_from_entries", spy_rows)
+    kwargs: dict[str, Any] = dict(limit_turns=12, session_id=sid, hide_cross_session=True)
+    cold = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert cold.condensed_state == "indexed"
+    assert calls, "first read must run the hide-cross re-projection"
+    calls.clear()
+    warm = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert calls == [], "memo hit must not re-derive the run rows"
+    assert _page_json(warm) == _page_json(cold)
+
+    # Control: with the memo cleared the exact same page is recomputed.
+    condensed_reader._reset_hide_cross_reproject_cache()
+    fresh = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert calls and _page_json(fresh) == _page_json(cold)
+
+    # A new publication (appended turn + republished companion) changes the key.
+    calls.clear()
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+        fh.write(b"".join(_build_turn_lines(2, num_tools=4, with_cross_session=True, settled=True)))
+    _build_index_and_companion(tmp_path, sid)
+    changed = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert calls, "a changed publication must re-project"
+    assert _page_json(changed) != _page_json(cold)
+    condensed_reader._reset_hide_cross_reproject_cache()
+    reference = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert _page_json(changed) == _page_json(reference)
+
+
+def test_settled_tail_trim_matches_untrimmed_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trimming a giant settled tail run serves the byte-identical page."""
+    sid = "sess-settled-trim-parity"
+    lines = _defer_settled_turn(0, groups=150, base_ts=1_700_000_000.0)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    trimmed_any: list[bool] = []
+    real_cost = condensed_reader._settled_run_tail_cost
+
+    def spy_cost(*args: Any, **kw: Any) -> Any:
+        cost, trimmed = real_cost(*args, **kw)
+        trimmed_any.append(trimmed is not None)
+        return cost, trimmed
+
+    monkeypatch.setattr(condensed_reader, "_settled_run_tail_cost", spy_cost)
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        session_id=sid,
+        max_wire_bytes=8_000,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    got = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert got.condensed_state == "indexed" and got.has_more
+    assert any(trimmed_any), "the settled-tail trim never triggered"
+    with monkeypatch.context() as m:
+        m.setattr(condensed_reader, "_settled_run_tail_cost", lambda *a, **k: (0, None))
+        want = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert _page_json(got) == _page_json(want)
+
+
+@pytest.mark.parametrize("hide", [False, True])
+def test_settled_tail_trim_with_hide_cross_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hide: bool
+) -> None:
+    """Hide-cross reprojection + settled-tail trim stays byte-identical to untrimmed."""
+    sid = f"sess-settled-trim-hide-{int(hide)}"
+    lines = _cross_settled_turn(0, groups=120, base_ts=1_700_000_000.0)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        session_id=sid,
+        max_wire_bytes=8_000,
+        journal_order=True,
+        hide_cross_session=hide,
+    )
+    got = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert got.condensed_state == "indexed" and got.has_more
+    with monkeypatch.context() as m:
+        condensed_reader._reset_hide_cross_reproject_cache()
+        m.setattr(condensed_reader, "_settled_run_tail_cost", lambda *a, **k: (0, None))
+        want = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert _page_json(got) == _page_json(want)
+    # Full-page control: hide-cross changes the page (re-projection ran), and
+    # the trimmed page above equals the untrimmed one for both modes.
+    full_kwargs = {**kwargs, "max_wire_bytes": 4 * 1024 * 1024}
+    full = condensed_reader.read_condensed_page(sdir, **full_kwargs)
+    other = condensed_reader.read_condensed_page(
+        sdir, **{**full_kwargs, "hide_cross_session": not hide}
+    )
+    assert _page_json(full) != _page_json(other)
+
+
+def test_hide_cross_bounded_raw_tail_matches_generic_and_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hide-cross raw-tail fast path stays byte-identical and hides cross rows."""
+    sid = "sess-hide-cross-raw-tail"
+    lines = _live_tail_lines(60, "x" * 6000)
+    lines.extend(
+        [
+            _entry_line(
+                "px-tail",
+                1_700_000_500.0,
+                "message",
+                {
+                    "kind": "custom",
+                    "custom_type": "peer_message",
+                    "details": {"body": "peer tail", "sender": {"conversation_name": "PeerT"}},
+                },
+            ),
+            _entry_line(
+                "xac-tail",
+                1_700_000_501.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [
+                        {"id": "xc-tail", "name": "send", "arguments": {"to": "p", "text": "x"}}
+                    ],
+                },
+            ),
+            _entry_line(
+                "xtr-tail",
+                1_700_000_502.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": "xc-tail",
+                    "tool_name": "send",
+                    "content": [{"type": "text", "text": "sent"}],
+                    "is_error": False,
+                },
+            ),
+        ]
+    )
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        hide_cross_session=True,
+        journal_order=True,
+        supplements=True,
+        snapshot_budget=True,
+    )
+    calls: list[bool] = []
+    real_fast = condensed_reader._bounded_raw_tail_snapshot
+
+    def spy_fast(*args: Any, **k: Any) -> Any:
+        out = real_fast(*args, **k)
+        calls.append(out is not None)
+        return out
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", spy_fast)
+    fast = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert calls and any(calls), "hide-cross must keep the bounded raw-tail fast path"
+    assert fast.condensed_state == "streaming" and fast.has_more
+    ids = [row["id"] for row in fast.entries]
+    assert "px-tail" not in ids and "xtr-tail" not in ids
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
+    generic = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast == generic
+
+    # Control: without hide-cross the cross-session rows stay visible.
+    shown = condensed_reader.read_condensed_page(sdir, **{**kwargs, "hide_cross_session": False})
+    shown_ids = {row["id"] for row in shown.entries}
+    assert "px-tail" in shown_ids or "xtr-tail" in shown_ids
+
+    # Indexed path agrees on the page content (fast path is not a different page).
+    sid_idx = "sess-hide-cross-raw-tail-idx"
+    sdir_idx = _write_session_journal(tmp_path, sid_idx, lines)
+    _build_index_and_companion(tmp_path, sid_idx)
+    indexed = condensed_reader.read_condensed_page(sdir_idx, **{**kwargs, "session_id": sid_idx})
+    assert indexed.condensed_state == "indexed"
+    assert [e["id"] for e in indexed.entries] == ids
+    assert indexed.next_before_id == fast.next_before_id
+    assert indexed.has_more == fast.has_more
+
+
+def test_append_continuation_of_unsettled_tail_live_false_stays_indexed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-closing append inside an unsettled tail stays indexed for live=False."""
+    sid = "sess-append-cont"
+    lines = _live_tail_lines(40, "y" * 800)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    cont = [
+        _entry_line(
+            "ac-cont",
+            1_700_000_200.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-cont", "name": "bash", "arguments": {"op": "run"}}],
+            },
+        ),
+        _entry_line(
+            "tr-cont",
+            1_700_000_201.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-cont",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "continued"}],
+                "is_error": False,
+            },
+        ),
+    ]
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+        fh.write(b"".join(cont))
+
+    sid_ref = "sess-append-cont-ref"
+    sdir_ref = _write_session_journal(tmp_path, sid_ref, lines + cont)
+    _build_index_and_companion(tmp_path, sid_ref)
+
+    for hide in (False, True):
+        got = condensed_reader.read_condensed_page(
+            sdir,
+            limit_turns=12,
+            session_id=sid,
+            live=False,
+            hide_cross_session=hide,
+            snapshot_budget=True,
+        )
+        assert got.condensed_state == "indexed"
+        assert "tr-cont" in [e["id"] for e in got.entries]
+        ref = condensed_reader.read_condensed_page(
+            sdir_ref,
+            limit_turns=12,
+            session_id=sid_ref,
+            live=False,
+            hide_cross_session=hide,
+            snapshot_budget=True,
+        )
+        assert ref.condensed_state == "indexed"
+        assert got.entries == ref.entries
+        assert got.collapsed_segments == ref.collapsed_segments
+        assert got.next_before_id == ref.next_before_id
+        assert got.has_more == ref.has_more
