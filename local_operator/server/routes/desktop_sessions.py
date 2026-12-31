@@ -14,8 +14,9 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Iterator, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -224,7 +225,7 @@ from local_operator.session.retention import COMPUTER_SHAPE, read_desktop_shape
 from local_operator.session.row_clip import (
     ROW_RANGE_MAX_BYTES,
     RowRangeUnsatisfiable,
-    wire_json,
+    wire_json_chunks,
 )
 from local_operator.session.runtime.inline_ui_egress import (
     filter_desktop_image_grid,
@@ -4077,6 +4078,72 @@ def _history_crud_adapter() -> Any:
     return TypeAdapter(CRUDResponse[HistoryPage])
 
 
+#: The placeholder row used to splice batched ``entries`` into a model dump.
+#: A value no transcript row carries; the splice falls back to one whole dump
+#: unless the serialized placeholder occurs exactly once in the skeleton.
+_ENTRY_BATCH_SENTINEL: Final = "__lop-batched-entries-7d3f1a__"
+
+
+@functools.lru_cache(maxsize=8)
+def _entry_list_adapter(entry_type: Any) -> Any:
+    """``TypeAdapter(list[entry_type])``, built once per row model class."""
+    from pydantic import TypeAdapter
+
+    # ``entry_type`` is a runtime class, not a type expression the checker can
+    # subscript: cast the builtin to Any before subscripting it here.
+    return TypeAdapter(cast(Any, list)[entry_type])
+
+
+def _batched_crud_json(adapter: Any, validated: Any) -> Iterator[bytes] | None:
+    """The model's UTF-8 JSON in GIL-yielding pieces, or ``None`` for one dump.
+
+    The one list that grows with a conversation is ``HistoryPage.entries``.
+    Serialising the whole page through Pydantic's Rust encoder holds the GIL
+    for the entire multi-MB document; here the page is dumped with a single
+    placeholder row in that list, and the placeholder is replaced by the rows
+    serialised in ~``BATCH_BYTES`` batches through the same element schema, so
+    a waiting thread gets the GIL between batches. Bytes are identical to one
+    ``adapter.dump_json(validated)`` (pinned by parity test).
+    """
+    from pydantic import BaseModel
+
+    from local_operator.session.batched_json import BATCH_BYTES
+
+    page = getattr(validated, "result", None)
+    if not isinstance(page, BaseModel) or not isinstance(validated, BaseModel):
+        return None
+    entries = getattr(page, "entries", None)
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], BaseModel):
+        return None
+    entry_type = type(entries[0])
+    if any(type(entry) is not entry_type for entry in entries):
+        return None
+    sentinel_entry = entries[0].model_copy(update={"id": _ENTRY_BATCH_SENTINEL})
+    skeleton = adapter.dump_json(
+        validated.model_copy(
+            update={"result": page.model_copy(update={"entries": [sentinel_entry]})}
+        )
+    )
+    sentinel_bytes = _entry_list_adapter(entry_type).dump_json([sentinel_entry])[1:-1]
+    at = skeleton.find(sentinel_bytes)
+    if at < 0 or skeleton.find(sentinel_bytes, at + 1) >= 0:
+        return None
+
+    def pieces() -> Iterator[bytes]:
+        yield skeleton[:at]
+        iterator = iter(entries)
+        count = 1
+        first = True
+        while batch := list(islice(iterator, count)):
+            text = _entry_list_adapter(entry_type).dump_json(batch)[1:-1]
+            yield (b"" if first else b",") + text
+            first = False
+            count = max(1, min(count * 8, count * BATCH_BYTES // max(1, len(text))))
+        yield skeleton[at + len(sentinel_bytes) :]
+
+    return pieces()
+
+
 def _encode_crud_json(adapter: Any, result: Any) -> bytes:
     """Validate and JSON-encode ``CRUDResponse[...]`` off the event loop.
 
@@ -4086,7 +4153,9 @@ def _encode_crud_json(adapter: Any, result: Any) -> bytes:
     ``json.dumps`` on multi-MB session list, snapshot, and history payloads.
     Uses Pydantic's compiled Rust serializer directly to UTF-8 bytes so the
     wire output (including ``exclude_if``, validators, and defaults) is
-    byte-for-byte identical to FastAPI's default path.
+    byte-for-byte identical to FastAPI's default path. A history page's
+    ``entries`` are serialised in GIL-releasing batches (``_batched_crud_json``)
+    with the same output bytes.
     """
     from fastapi.exceptions import ResponseValidationError
     from pydantic import ValidationError
@@ -4100,7 +4169,10 @@ def _encode_crud_json(adapter: Any, result: Any) -> bytes:
         validated = adapter.validate_python(envelope)
     except ValidationError as exc:
         raise ResponseValidationError(errors=exc.errors(), body=envelope) from exc
-    return cast(bytes, adapter.dump_json(validated))
+    pieces = _batched_crud_json(adapter, validated)
+    if pieces is None:
+        return cast(bytes, adapter.dump_json(validated))
+    return b"".join(pieces)
 
 
 @router.get("/v1/desktop/sessions", response_model=CRUDResponse[SessionList])
@@ -10174,15 +10246,17 @@ async def move(session_id: str, body: MoveSession, request: Request):
 def _sse_data(frame: Any) -> str:
     """One SSE ``data:`` record for ``frame``; synchronous so it can run in a thread.
 
-    ``wire_json`` is shared with ``session.row_clip`` on purpose: the row and
-    page budgets are counted in exactly this encoding, so the bound and the
-    record it bounds cannot drift apart. Pre-encoded fan-out frames
-    (:class:`PreEncodedFrame`) already carry the exact wire chunk and return
-    in O(1) without re-serializing per subscriber.
+    ``wire_json_chunks`` is shared with ``session.row_clip`` on purpose: the
+    row and page budgets are counted in exactly this encoding, so the bound and
+    the record it bounds cannot drift apart. The snapshot frame's encode is
+    split into ~``BATCH_BYTES`` C calls so the GIL is handed over between them
+    while the bytes stay identical to one ``wire_json`` call (pinned by test).
+    Pre-encoded fan-out frames (:class:`PreEncodedFrame`) already carry the
+    exact wire chunk and return in O(1) without re-serializing per subscriber.
     """
     if isinstance(frame, PreEncodedFrame):
         return frame.sse_chunk
-    return "data: " + wire_json(frame) + "\n\n"
+    return "data: " + "".join(wire_json_chunks(frame)) + "\n\n"
 
 
 #: A first-snapshot open (route entry -> the snapshot frame's wire text ready)
@@ -10265,6 +10339,7 @@ def _slow_open_fields(
         "history_assemble_ms": ms(timing.history_assemble_s),
         "history_stream_ms": ms(timing.history_stream_s),
         "history_select_cpu_ms": ms(timing.history_select_cpu_s),
+        "history_assemble_cpu_ms": ms(timing.history_assemble_cpu_s),
         "history_select_retry": (
             -1 if timing.history_select_retry is None else timing.history_select_retry
         ),
@@ -10297,7 +10372,8 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         "subscribe_ms=%.1f fork_ms=%.1f header_ms=%.1f offload_queue_ms=%.1f "
         "history_worker_ms=%.1f history_resume_ms=%.1f history_read_ms=%.1f "
         "history_size_ms=%.1f history_select_ms=%.1f history_assemble_ms=%.1f "
-        "history_stream_ms=%.1f history_select_cpu_ms=%.1f history_select_retry=%d "
+        "history_stream_ms=%.1f history_select_cpu_ms=%.1f history_assemble_cpu_ms=%.1f "
+        "history_select_retry=%d "
         "condensed_state=%s gate_delay_ms=%.1f gate_wait_ms=%.1f attach_landed=%d",
         stages["session"],
         stages["chars"],
@@ -10326,6 +10402,7 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         stages["history_assemble_ms"],
         stages["history_stream_ms"],
         stages["history_select_cpu_ms"],
+        stages["history_assemble_cpu_ms"],
         stages["history_select_retry"],
         stages["condensed_state"],
         stages["gate_delay_ms"],

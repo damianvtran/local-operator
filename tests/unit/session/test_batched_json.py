@@ -48,3 +48,45 @@ def test_a_document_of_only_batched_sections(monkeypatch):
     document = {"items": [1, 2, 3], "ranges": {"a": 1, "b": 2}}
     assert batched_json.decode(batched_json.encode(document, SECTIONS)) == document
     assert b"".join(batched_json.encode({}, SECTIONS)) == b"{}"
+
+
+_COMPACT_CASES = [
+    {
+        "a": "ж😀\n\t\x01\u2028",
+        "b": [1, 2.5, -0.0, 1e-7, 1e20, float("inf"), float("nan")],
+        "c": None,
+        "d": True,
+        "e": (1, "x"),
+        "f": {},
+        "g": [],
+    },
+    {2: "int", True: "bool", None: "none", 2.5: "float"},
+    [{"i": i, "text": "ж" * (i % 7), "v": [1, 2, 3]} for i in range(600)],
+    {"payload": {"history": {"entries": [{"id": f"e{i}", "p": "x" * 300} for i in range(500)]}}},
+    [],
+    {},
+    "scalar",
+    42,
+]
+
+
+@pytest.mark.parametrize("case", _COMPACT_CASES)
+@pytest.mark.parametrize("batch", (1, 128, 4096, 1 << 20))
+def test_encode_compact_is_dumps_byte_for_byte(monkeypatch, case, batch):
+    monkeypatch.setattr(batched_json, "BATCH_BYTES", batch)
+    assert "".join(batched_json.encode_compact(case)) == json.dumps(case, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("case", _COMPACT_CASES)
+def test_encode_compact_matches_wire_json_spelling(case):
+    from local_operator.session.row_clip import wire_json, wire_json_chunks
+
+    assert "".join(wire_json_chunks(case)) == wire_json(case)
+
+
+def test_encode_compact_yields_multiple_pieces_for_a_large_list(monkeypatch):
+    monkeypatch.setattr(batched_json, "BATCH_BYTES", 512)
+    value = [{"i": i, "text": "x" * 80} for i in range(200)]
+    pieces = list(batched_json.encode_compact(value))
+    assert len(pieces) > 4
+    assert "".join(pieces) == json.dumps(value, separators=(",", ":"))

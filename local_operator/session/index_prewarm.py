@@ -100,6 +100,8 @@ from local_operator.session.transcript_index import (
     _run_off_loop,
     _sig_matches,
     companion_first,
+    defer_to_interactive_open,
+    defer_to_interactive_open_async,
     probe_index,
     start_refresh,
 )
@@ -330,6 +332,7 @@ def sessions_needing_warm(root: str | Path, *, limit: int = PREWARM_JOURNALS) ->
     A journal with no ``transcript.jsonl`` is not a candidate, and neither is a
     directory this process cannot read: both are skipped rather than reported.
     """
+    defer_to_interactive_open()
     from local_operator.session import compression
 
     sessions_dir = Path(root) / "sessions"
@@ -395,6 +398,7 @@ def sessions_needing_replay(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
     SYNCHRONOUS and it stats/keys every journal, so its caller runs it in a thread
     (``asyncio.to_thread``), for the reason :func:`sessions_needing_warm` states.
     """
+    defer_to_interactive_open()
     from local_operator.resume import is_user_session_origin, session_origin
     from local_operator.session import compression
 
@@ -916,6 +920,15 @@ async def warm_replay_cache(
         # starting a second parse, and a key already materialized is answered from
         # memory (the selection above skips those, so in practice this starts the
         # read). The parse itself is threaded, like the reader's.
+        #
+        # GIVE WAY BEFORE THE SHARED FLIGHT EXISTS. A reader that opens this
+        # conversation while the preheat is in flight joins the future
+        # ``load_cold_replay`` creates, so a deferral inside the build lambda
+        # would make the interactive open sleep out the interactive window its
+        # own ``hold_paint`` just stamped (measured 1013 ms joined vs 9 ms).
+        # Sleeping here, before the future exists, keeps the deferral off every
+        # joined path and only delays the preheat itself.
+        await defer_to_interactive_open_async()
         try:
             replay = await load_cold_replay(
                 key,
@@ -970,6 +983,7 @@ def _cold_record_plan(
     name a safe cache file, and ``(path, False)`` when the record is missing,
     stale, or unreadable and should be filed.
     """
+    defer_to_interactive_open()
     from local_operator.session.cold_metadata import read_cold_metadata, witness_for
 
     path = safe_metadata_path(root, session_id)
@@ -1041,6 +1055,9 @@ def write_tail_anchor(root: str | Path, session_id: str) -> bool:
             return False
         _ANCHOR_IN_FLIGHT.add(key)
     try:
+        # The whole-file anchor scan is background work nobody's first frame
+        # waits on: give way while an interactive open is live.
+        defer_to_interactive_open()
         anchor, pin = build_anchor_settled(directory)
         if anchor is None:
             if pin is not None and durable:
@@ -1210,6 +1227,7 @@ def _resolve_model(root: str | Path, session_id: str) -> bool:
     from local_operator.model.catalogue import collect_unavailable
     from local_operator.session.cold_model import resolve_conversation_model
 
+    defer_to_interactive_open()
     with collect_unavailable() as unavailable:
         resolve_conversation_model(Path(root), Path(root) / "sessions" / session_id)
     return not unavailable
