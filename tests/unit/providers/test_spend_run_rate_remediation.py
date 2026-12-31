@@ -264,9 +264,9 @@ def test_observed_idle_5min_polls_decay_smoothly_toward_zero(tmp_path) -> None:
         if m % 60 == 0 and (m // 60) in (1, 6, 12, 24, 48):
             hourly[m // 60] = rr.daily_usd
 
-    assert 110.0 < hourly[1] < 120.0
+    assert 105.0 < hourly[1] < 110.0  # first idle hour is limited to half pace
     assert hourly[48] < hourly[24] < hourly[12] < hourly[6] < hourly[1]
-    assert 20.0 < hourly[48] < 50.0
+    assert 10.0 < hourly[48] < 13.0  # only the 30% multi-day baseline remains
 
     # Full 10-day taper with contiguous 5-min observed $0 segments converges to exact $0.
     idle_segs = [
@@ -813,6 +813,39 @@ async def test_radient_row_window_and_period_detail_on_wire_and_health() -> None
     assert usage_health(base, "m").state == usage_health(with_row, "m").state
 
 
+@pytest.mark.parametrize("old, new", [(1.0, 5.0), (5.0, 1.0)])
+def test_live_rate_tracks_sustained_changes_across_spend_sources(old, new) -> None:
+    buckets, end, _ = _rad_buckets(0)
+    buckets = buckets[-169:-1]
+    for bucket in buckets:
+        bucket["total_cost"] = old
+    for bucket in buckets[-4:]:
+        bucket["total_cost"] = new
+    radient = radient_series_run_rate(buckets, end, scope="account")
+    cumulative = 1000.0
+    for i in range(len(buckets) + 1):
+        now = end - (len(buckets) - i) * HOUR_MS
+        if i:
+            cumulative += buckets[i - 1]["total_cost"]
+        counter = openrouter_run_rate("fixture", now, cumulative, None, None, None)
+        wallet = balance_drawdown_run_rate("fixture", "wallet", now, 5000 - cumulative)
+    for rate in (radient, counter, wallet):
+        assert rate is not None
+        assert 0.70 < (rate.daily_usd / 24 - old) / (new - old) < 0.85
+        assert rate.monthly_usd == pytest.approx(30 * rate.daily_usd)
+
+
+def test_live_rate_damps_one_off_spike_and_rounding() -> None:
+    buckets, end, _ = _rad_buckets(0)
+    buckets = buckets[:-1]
+    for amounts in ((5, 5, 5, 50), (4.9, 5.1, 4.9, 5.1)):
+        for bucket, amount in zip(buckets[-4:], amounts, strict=True):
+            bucket["total_cost"] = amount
+        rate = radient_series_run_rate(buckets, end, scope="key")
+        assert rate is not None
+        assert rate.daily_usd == pytest.approx(120, rel=0.16 if amounts[-1] == 50 else 0.01)
+
+
 def test_radient_sparse_buckets_match_dense_idle_and_no_prebirth_synthesis() -> None:
     for idle_h in (48, 120):
         dense, t_end, _ = _rad_buckets(0, idle_h=idle_h)
@@ -822,7 +855,9 @@ def test_radient_sparse_buckets_match_dense_idle_and_no_prebirth_synthesis() -> 
         s = radient_series_run_rate(sparse, t_ref_ms, scope="account")
         assert d is not None and s is not None
         assert abs(d.daily_usd - s.daily_usd) < 1e-9, (idle_h, d.daily_usd, s.daily_usd)
-        expected_approx = 38.1 if idle_h == 48 else 12.5
+        # The trailing four observed hours are all idle: only the 30%
+        # multi-day component contributes its prior $38.1 / $12.5 per day.
+        expected_approx = 0.30 * (38.1 if idle_h == 48 else 12.5)
         assert abs(d.daily_usd - expected_approx) < 1.0, (idle_h, d.daily_usd)
 
     # Never synthesize buckets BEFORE the first returned bucket: a payload starting
