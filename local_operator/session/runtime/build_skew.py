@@ -40,7 +40,7 @@ _REPORTED = False
 _DIST_INFO_RE = re.compile(r"^local_operator-([^-]+)\.dist-info$")
 
 #: Stat tuple guarding cached ``installed_versions`` scans.
-_DirStamp = tuple[int, int, int, int, int]
+_DirStamp = tuple[int, int, int, int, int, int]
 _CACHE_LOCK = threading.Lock()
 #: Per-prefix stat-keyed cache: ``root -> (lib_stamp, ((dir_path, stamp), ...), versions)``.
 #: Invalidates immediately whenever ``lib/``, ``lib/python*/``, or ``site-packages/``
@@ -58,7 +58,7 @@ def _dir_stamp(path: str) -> _DirStamp | None:
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink, st.st_size)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink, st.st_size)
 
 
 def loaded_version() -> str:
@@ -109,6 +109,7 @@ def installed_versions(prefix: str | None = None) -> list[str]:
             )
     except OSError:
         return []
+    scan_complete = True
     for py_dir in py_dirs:
         watched.append((py_dir, _dir_stamp(py_dir)))
         site_dir = os.path.join(py_dir, "site-packages")
@@ -125,12 +126,14 @@ def installed_versions(prefix: str | None = None) -> list[str]:
                     if match:
                         found.append(match.group(1))
         except OSError:
+            scan_complete = False
             continue
     result = sorted(found)
-    with _CACHE_LOCK:
-        if len(_INSTALLED_CACHE) >= _INSTALLED_CACHE_MAX and root not in _INSTALLED_CACHE:
-            _INSTALLED_CACHE.clear()
-        _INSTALLED_CACHE[root] = (lib_stamp, tuple(watched), tuple(result))
+    if scan_complete:
+        with _CACHE_LOCK:
+            if len(_INSTALLED_CACHE) >= _INSTALLED_CACHE_MAX and root not in _INSTALLED_CACHE:
+                _INSTALLED_CACHE.clear()
+            _INSTALLED_CACHE[root] = (lib_stamp, tuple(watched), tuple(result))
     return result
 
 

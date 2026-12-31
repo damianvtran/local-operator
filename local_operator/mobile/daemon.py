@@ -1709,6 +1709,11 @@ class SessionTable:
 
     def session_ended(self, session_id: str) -> bool:
         """Whether this daemon observed ``session_id`` end with no live owner."""
+        if any(
+            not candidate.ended and candidate.record.session_id == session_id
+            for candidate in self.entries.values()
+        ):
+            return False
         if session_id in self.ended_sessions:
             return True
         return any(
@@ -7240,7 +7245,7 @@ class MobileDaemon:
         *,
         record: SessionRecord | None = None,
         terminal: bool = False,
-        ended: bool = False,
+        ended: bool | None = None,
         degraded: bool = False,
         live_pid: int = 0,
     ) -> SessionProjection | None:
@@ -7279,7 +7284,15 @@ class MobileDaemon:
             generation = self.display_generation
             projection = await asyncio.to_thread(_durable_projection, session_id)
         if projection is not None:
-            if ended:
+            resolved_ended = (
+                (
+                    _entry_for_session(self, session_id) is None
+                    and self.table.session_ended(session_id)
+                )
+                if ended is None
+                else ended
+            )
+            if resolved_ended:
                 projection.ended = True
             if degraded:
                 projection.degraded = True
@@ -8450,15 +8463,12 @@ class MobileDaemon:
                 # This callback belongs to the current verified client (fenced
                 # above), so it can replace a cached predecessor at a reused
                 # PID. Old callbacks cannot overwrite the replacement.
-                if entry.writer is not None:
-                    entry.writer.close()
-                old_dial = self._dial_tasks.pop(record.pid, None)
-                if old_dial is not None:
-                    old_dial.cancel()
+                self._reap_dead_entry(record.pid, entry)
                 entry = None
             if entry is None:
                 entry = SessionEntry(record)
                 self.table.entries[record.pid] = entry
+            self.table.clear_session_ended(record.session_id)
             # THE OWNER'S PID, restamped on every viewer frame (agent review
             # round 1, B1). ``AttachClient._pump`` rebuilds each repaint after
             # the welcome against a placeholder ``pid=0`` record — the attach

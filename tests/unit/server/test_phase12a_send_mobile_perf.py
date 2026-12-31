@@ -759,3 +759,248 @@ async def test_mobile_service_amain_freezes_after_preimport_and_before_mutable_s
         push_logger.setLevel(prev_push_level)
 
     assert order == ["preimport", "freeze", "table"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regressions (MAJOR-1, MINOR-1, MINOR-2, MINOR-4, NIT-2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unwatched_death_preserves_ended_across_attention_bump_and_subagent_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1: unwatched death -> later phone open -> unrelated AttentionStore bump
+    or subagent detail/history re-capture must never flip U7 ``ended=True`` to ``False``."""
+    from local_operator.session.attention import AttentionStore
+
+    cfg = tmp_path / "cfg"
+    root_sid = "aa1122334455"
+    child_sid = "bb1122334455"
+    other_sid = "cc1122334455"
+    root_dir = cfg / "sessions" / root_sid
+    child_dir = cfg / "sessions" / child_sid
+    other_dir = cfg / "sessions" / other_sid
+    root_dir.mkdir(parents=True)
+    child_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+
+    await Transcript(root_dir).append_message(Message.user("root prompt", id="r-1"))
+    await Transcript(child_dir).append_message(Message.user("child prompt", id="c-1"))
+    await Transcript(root_dir).append_custom(
+        "subagent_roster",
+        {
+            "jobs": [{"id": "job-u7", "status": "completed"}],
+            "records": [
+                {
+                    "job_id": "job-u7",
+                    "label": "Helper",
+                    "outcome": "completed",
+                    "session_dir": str(child_dir),
+                }
+            ],
+        },
+    )
+    await Transcript(other_dir).append_message(Message.user("other", id="o-1"))
+    mobile_daemon_module._durable_fold_cache().invalidate_all()
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    daemon._attention_bootstrapped = True
+
+    # 1. Unwatched session dies and is reaped without folding.
+    dead_rec = _record(root_sid, 3101)
+    dead_entry = SessionEntry(dead_rec)
+    dead_entry.projection = SessionProjection(session_id=root_sid, pid=3101, version=7)
+    daemon.capture_subagent_details(dead_entry.projection, record=dead_rec)
+    daemon.table.entries[3101] = dead_entry
+    monkeypatch.setattr(registry, "scan", lambda: [(dead_rec, "stale")])
+    await daemon._scan_once()
+    assert 3101 not in daemon.table.entries
+    assert daemon.table.session_ended(root_sid) is True
+    assert root_sid not in daemon.session_projections
+
+    # 2. Phone opens/subscribes later (api_session_events seeds ended=True, terminal=False).
+    phone_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=8)
+    daemon.table.session_subscribers[root_sid] = {phone_q}
+    seed = await daemon._capture_durable_projection(
+        root_sid, ended=daemon.table.session_ended(root_sid)
+    )
+    assert seed is not None and seed.ended is True
+
+    # 3. Unrelated conversation bumps global AttentionStore revision -> _scan_once repaints.
+    monkeypatch.setattr(registry, "scan", lambda: [])
+    AttentionStore().publish(f"session/{other_sid}", str(uuid.uuid4()), "result", "complete")
+    await daemon._scan_once()
+    pushed = phone_q.get_nowait()
+    assert pushed["session_id"] == root_sid
+    assert pushed["ended"] is True
+    assert daemon.session_projections[root_sid].ended is True
+
+    # 4. Evict subagent_details and hit both subagent detail and history routes ->
+    #    default ended=None re-capture preserves session_projections[root_sid].ended=True.
+    daemon.subagent_details.clear()
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": "pw"})
+        r_detail = client.get(f"/api/sessions/{root_sid}/agents/job-u7")
+        assert r_detail.status_code == 200
+        assert daemon.session_projections[root_sid].ended is True
+
+        daemon.subagent_details.clear()
+        r_hist = client.get(f"/api/sessions/{root_sid}/agents/job-u7/history")
+        assert r_hist.status_code == 200
+        assert daemon.session_projections[root_sid].ended is True
+
+
+@pytest.mark.asyncio
+async def test_session_ended_false_when_live_entry_owns_session_and_phone_attach_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-1: live non-ended entry overrides ended_sessions and phone attach clears it
+    while reaping any reused-PID predecessor cleanly."""
+    from local_operator.mobile import attach_client as attach_client_module
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=True)
+    sid = "dd1122334455"
+    daemon.table.mark_session_ended(sid)
+    assert daemon.table.session_ended(sid) is True
+
+    # Live non-ended entry immediately reports session_ended=False even before clear().
+    live_rec = _record(sid, 4101, started_at=200.0)
+    daemon.table.entries[4101] = SessionEntry(live_rec)
+    assert daemon.table.session_ended(sid) is False
+
+    # Now simulate PID reuse on a phone-attached restart: stale predecessor at PID 4101
+    # with an older control_key, nonce, writer, and ended receipt on sid.
+    daemon.table.entries.clear()
+    old_rec = _record(sid, 4101, started_at=100.0)
+    old_entry = SessionEntry(old_rec)
+    old_writer = _DummyWriter()
+    old_entry.writer = cast(Any, old_writer)
+    old_entry.ended = True
+    daemon.table.entries[4101] = old_entry
+    daemon._location_courier_nonces[4101] = (cast(Any, old_writer), "old-nonce")
+    daemon.table.mark_session_ended(sid)
+    daemon.table.session_subscribers[sid] = {asyncio.Queue(maxsize=4)}
+
+    class _FakeAttachClient:
+        def __init__(self, on_projection: Any, *_args: Any, **_kwargs: Any) -> None:
+            self._on_projection = on_projection
+            self.connected = False
+
+        async def connect(self, _record: Any, _session_id: str) -> None:
+            self.connected = True
+            self._on_projection(SessionProjection(session_id=sid, pid=0, version=1))
+
+        def close(self) -> None:
+            self.connected = False
+
+    monkeypatch.setattr(attach_client_module, "AttachClient", _FakeAttachClient)
+    await daemon._connect_phone(live_rec)
+
+    assert sid not in daemon.table.ended_sessions
+    assert daemon.table.session_ended(sid) is False
+    assert daemon.table.entries[4101].record.control_key == live_rec.control_key
+    assert old_writer.closed is True
+    assert 4101 not in daemon._location_courier_nonces
+
+
+def test_durable_fold_cache_skips_evicting_locked_inflight_rebuild_and_refreshes_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-2: sweep_idle/get never evict an entry whose rebuild lock is held, and
+    load() refreshes last_accessed before releasing the lock."""
+    d = tmp_path / "sessions" / "inflight-1"
+    d.mkdir(parents=True)
+    asyncio.run(Transcript(d).append_message(Message.user("hello", id="m1")))
+
+    cache = DurableFoldCache(max_entries=8, idle_ttl_s=1.0)
+    state = cache.get(d)
+    state.last_accessed = time.monotonic() - 120.0
+
+    # While state.lock is held (simulating an in-flight rebuild), neither sweep_idle()
+    # nor a concurrent get() may evict or replace the locked DurableFoldState.
+    with state.lock:
+        assert cache.sweep_idle() == 0
+        assert str(d) in cache._states
+        same_state = cache.get(d)
+        assert same_state is state
+
+    # Slow rebuild that exceeds idle_ttl_s refreshes last_accessed before returning.
+    cache2 = DurableFoldCache(max_entries=8, idle_ttl_s=1.0)
+    real_rebuild = cache2._rebuild
+
+    def slow_rebuild(st: Any, path: Path, fp: Any) -> None:
+        st.last_accessed = time.monotonic() - 120.0
+        real_rebuild(st, path, fp)
+
+    monkeypatch.setattr(cache2, "_rebuild", slow_rebuild)
+    loaded = cache2.load(d)
+    assert cache2.sweep_idle() == 0
+    assert cache2._states.get(str(d)) is loaded
+
+
+@pytest.mark.asyncio
+async def test_raise_spool_reader_failure_still_drains_coalesced_trailing_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-4: a failure on the in-flight _raise_reader attempt logs and still drains
+    a coalesced trailing rerun queued while it was running."""
+    entered = threading.Event()
+    release = threading.Event()
+    seen: list[str] = []
+
+    def flaky_raise(_cfg: Path, sid: str) -> None:
+        seen.append(sid)
+        if len(seen) == 1:
+            entered.set()
+            release.wait(timeout=10.0)
+            raise RuntimeError("transient launchctl error")
+
+    monkeypatch.setattr(spooled_module, "_raise_reader", flaky_raise)
+    try:
+        task = desktop_sessions._schedule_raise_spool_reader(tmp_path, "first-fails")
+        assert task is not None
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        desktop_sessions._schedule_raise_spool_reader(tmp_path, "trailing-succeeds")
+        release.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert seen == ["first-fails", "trailing-succeeds"]
+        assert str(tmp_path) not in desktop_sessions._RAISE_READER_TASKS
+    finally:
+        release.set()
+        for t in list(desktop_sessions._RAISE_READER_TASKS.values()):
+            t.cancel()
+        if desktop_sessions._RAISE_READER_TASKS:
+            await asyncio.gather(
+                *desktop_sessions._RAISE_READER_TASKS.values(), return_exceptions=True
+            )
+
+
+def test_build_skew_transient_scandir_error_does_not_poison_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NIT-2: transient OSError while scanning site-packages must not cache an empty list."""
+    build_skew._reset_for_tests()
+    try:
+        site = tmp_path / "lib" / "python3.14" / "site-packages"
+        (site / "local_operator-0.131.0.dist-info").mkdir(parents=True)
+
+        real_scandir = os.scandir
+        failed_once = False
+
+        def flaky_scandir(path: Any = ".") -> Any:
+            nonlocal failed_once
+            if str(path) == str(site) and not failed_once:
+                failed_once = True
+                raise OSError("transient busy dir")
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", flaky_scandir)
+        assert build_skew.installed_versions(str(tmp_path)) == []
+        assert str(tmp_path) not in build_skew._INSTALLED_CACHE
+        assert build_skew.installed_versions(str(tmp_path)) == ["0.131.0"]
+        assert str(tmp_path) in build_skew._INSTALLED_CACHE
+    finally:
+        build_skew._reset_for_tests()

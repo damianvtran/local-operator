@@ -2740,12 +2740,13 @@ def _schedule_raise_spool_reader(root: pathlib.Path, session_id: str) -> asyncio
             while next_target is not None:
                 target_root, target_sid = next_target
                 _RAISE_READER_RERUN.pop(key, None)
-                await asyncio.to_thread(spooled_module._raise_reader, target_root, target_sid)
+                try:
+                    await asyncio.to_thread(spooled_module._raise_reader, target_root, target_sid)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — raising the wake supervisor is best-effort
+                    logger.debug("desktop: background spool reader nudge failed", exc_info=True)
                 next_target = _RAISE_READER_RERUN.pop(key, None)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 — raising the wake supervisor is best-effort
-            logger.debug("desktop: background spool reader nudge failed", exc_info=True)
         finally:
             if _RAISE_READER_TASKS.get(key) is asyncio.current_task():
                 _RAISE_READER_TASKS.pop(key, None)
@@ -3095,7 +3096,8 @@ async def _queue_cold_first_prompt(
     busy queue's ``"queued"``).
 
     A local cold-facade send writes the inbox row + owed-turn obligation
-    (``raise_reader=True`` as a backstop) and hands ONE extra bridge reference
+    (``raise_reader=False``, scheduling the wake-supervisor nudge off-loop via
+    :func:`_schedule_raise_spool_reader`) and hands ONE extra bridge reference
     (acquired BEFORE the row is committed) to ``_hold_warm_for_queued_rows`` so
     ``bridge.warm()`` survives request release even when no SSE viewer is open.
     Receipt caching inside ``receipts.run_prompt`` replays ``request_id`` retries
@@ -3240,8 +3242,10 @@ async def _queue_or_refuse(
     for a runtime seconds away from draining its boot inbox. When the facade is
     not a warm attached non-draining owner, the bridge is local, the session is
     not explicitly stopped, and a runtime record/owner pid exists (or the
-    bridge is cold / warm in flight), write the row with ``raise_reader=True``,
-    schedule ``bridge.warm()`` and answer ``queued``. At-most-once is preserved
+    bridge is cold / warm in flight), write the row with ``raise_reader=False``,
+    coalesce the wake-supervisor nudge off-loop via
+    :func:`_schedule_raise_spool_reader`, schedule ``bridge.warm()`` and answer
+    ``queued``. At-most-once is preserved
     by ``command_id=body.request_id`` and the receipt journal, exactly as above.
 
     Refusals kept unchanged in ALL branches: pinned ``delivery`` in
