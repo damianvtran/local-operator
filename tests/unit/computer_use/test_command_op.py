@@ -780,6 +780,136 @@ async def test_named_query_requires_a_real_search_field(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,payload",
+    [
+        ('Open "#release"', "#release"),
+        ('Go to the "release" channel', "release"),
+        ("Open #release", "Open #release"),
+    ],
+)
+async def test_quoting_a_destination_is_not_an_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, payload: str
+) -> None:
+    reply = {"done": True, "destination": None, "actions": [{"kind": "type", "text": payload}]}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        result = await tool.execute(
+            "route", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert result.is_error and not _wire_paths(host, "/batch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("tail", ["unrequested", "release", None])
+async def test_positioning_does_not_complete_or_authorize_a_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared: bool, tail: str | None
+) -> None:
+    scroll = {"kind": "scroll", "x": 0.25, "y": 0.35, "delta_y": -4, "delta_x": 0}
+    chord = {"kind": "key", "keys": ["meta", "k"]}
+    final = [chord, {"kind": "type", "text": tail}, _SUBMIT] if tail else []
+    schema = {"destination": None} if declared else {}
+    replies = [
+        dict(done=False, actions=[scroll], **schema),
+        dict(done=True, actions=final, **schema),
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        result = await tool.execute(
+            "route",
+            {"op": "command", "command": "Find and open the release channel", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+        assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+        assert [
+            [a["kind"] for a in r["envelope"]["params"]["actions"]]
+            for r in _wire_paths(host, "/batch")
+        ] == [["scroll"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["AXTextArea", "AXButton"])
+async def test_navigation_rejects_whole_control_batch_before_paste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    paste = {"kind": "key", "keys": ["meta", "v"]}
+    replies = [
+        {"done": False, "destination": None, "actions": [_ROW_MISS, paste]},
+        {"done": True, "destination": None, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        _install_list_window(
+            monkeypatch, host, labels=("Message",), use_ax=True, row_role=role, stuck=True
+        )
+        command = "Find and open the release channel without sending a message"
+        result = await tool.execute(
+            "route", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+        assert not _wire_paths(host, "/batch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,payload,field,mode",
+    [
+        ("In this draft, type #release", "#release", None, "type"),
+        ("Type #type in this draft", "#type", None, "type"),
+        ("Escribe #include <iostream> en el editor", "#include <iostream>", None, "type"),
+        ("In the search box, search for #launch", "#launch", "Search", "type"),
+        ("Search for #search", "#search", "Search", "type"),
+        ("Search for #search", "#search", "Find", "type"),
+        *(
+            ("Rechercher #release", "#release", "Rechercher", mode)
+            for mode in ("type", "point", "ref", "batch")
+        ),
+    ],
+)
+async def test_literal_input_is_independent_of_word_order_and_field_language(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    payload: str,
+    field: str | None,
+    mode: str,
+) -> None:
+    write = {"kind": "type", "text": payload}
+    click = {"kind": "click", "ref": "e21"} if mode == "ref" else _ROW_MISS
+    steps = (
+        [[write]] if mode == "type" else [[click, write]] if mode == "batch" else [[click], [write]]
+    )
+    replies = [
+        dict(done=i == len(steps) - 1, destination=None, actions=step)
+        for i, step in enumerate(steps)
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if field and path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
+                body["result"]["tree"]["nodes"][0].update(
+                    role="AXSearchField",
+                    name=field,
+                    bounds={"x": 90, "y": 805, "width": 136, "height": 34},
+                )
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        result = await tool.execute(
+            "input", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert not result.is_error, result.text
+        sent = [a for r in _wire_paths(host, "/batch") for a in r["envelope"]["params"]["actions"]]
+        assert [a["kind"] for a in sent] == [a["kind"] for step in steps for a in step]
+        assert sent[-1]["text"] == payload
+
+
+@pytest.mark.asyncio
 async def test_null_navigation_cannot_commit_to_a_composer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

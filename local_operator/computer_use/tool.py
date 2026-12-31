@@ -6102,6 +6102,9 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                         step.get("completed") and any(k != "wait" for k in step["actions"])
                         for step in steps
                     ),
+                    previously_entered=any(
+                        step.get("completed") and "type" in step["actions"] for step in steps
+                    ),
                     input_label=input_label if input_target == observation.target else "",
                 )
             destination = check if isinstance(check, Destination) else None

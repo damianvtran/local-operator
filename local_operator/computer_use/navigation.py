@@ -89,7 +89,7 @@ class DirectControl:
             hit = _ax_hit(action, geometry, tree)
             if hit is not None:
                 label = hit.name or ""
-                editable = hit.role in {"AXTextField", "AXSearchField", "AXComboBox"}
+                editable = hit.role in _INPUT_ROLES
             else:
                 point = _proposed_point(geometry, action)
                 if "ref" in action or point is None:
@@ -107,7 +107,9 @@ class DirectControl:
                 if len(hits) != 1 or hits[0].confidence < 0.8:
                     raise TargetingError("The point does not identify one readable control.")
                 label = hits[0].text
-                editable = True
+                # OCR lacks AX roles. Only an independently named search
+                # control can host a query, not an arbitrary matching word.
+                editable = _label(label) == "search"
                 _check_landing(tree, point, None)
             # Legacy plans can identify a text field by AX ref alone (e.g.
             # a localized search box). Remember that binding for the next
@@ -123,6 +125,7 @@ class DirectControl:
 
 
 _CLICKS = {"click", "double_click", "triple_click"}
+_INPUT_ROLES = {"AXTextField", "AXSearchField", "AXComboBox"}
 
 
 def _ax_hit(
@@ -156,8 +159,10 @@ def _check_input(
     if submit and steps[-1].get("kind") == "key" and len(steps[-1].get("keys") or ()) == 1:
         steps = steps[:-1]
     if selected and len(steps) == 1 and steps[0].get("kind") == "type":
-        payload = _label(str(steps[0].get("text", "")))
-        if payload != selected and _mentions(command, payload):
+        payload = " ".join(str(steps[0].get("text", "")).casefold().split())
+        if _mentions(command, payload) and (
+            _label(payload) != selected or _mentions(command.partition(payload)[0], selected)
+        ):
             return
     raise TargetingError("Input requires a verified field and requested text.")
 
@@ -183,27 +188,56 @@ def edit_payload(action: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _input_operation(command: str, names: set[str], *, verified: bool) -> str:
-    """A bare editor needs an independent instruction to enter text.
+def _literal_edit(
+    command: str, action: Mapping[str, Any], names: set[str], *, verified: bool
+) -> bool:
+    """Distinguish an authored payload from a proposed destination query.
 
-    Until the destination is verified, consider only the part *before* it:
-    a later instruction to type doesn't authorize editing in the starting
-    view. A name itself is never an instruction, even after a selection.
+    Match the literal span, not words from the name as instructions. A
+    larger requested payload (e.g. code containing a #directive) is distinct
+    from replaying the name alone. A later edit must wait for selection.
     """
-    for token in re.findall(r"[\w][\w.-]*", command):
-        word = token.rstrip(".")
-        if word in names:
-            if not verified:
-                break
-            continue
-        # Match an instruction, not an incidental noun such as a draft
-        # the user wants to open. Named fields can prove other operations.
-        if word in {"type", "paste", "insert", "write", "draft", "edit", "append"}:
-            return "edit"
-        if word in {"search", "find", "filter"}:
-            return "query"
-        if not verified and word not in {"please", "can", "could", "would", "you"}:
-            break
+    if action.get("kind") not in {"type", "paste_text"}:
+        return False
+    payload = " ".join((edit_payload(action) or "").casefold().split())
+    if not _mentions(command, payload):
+        return False
+    before, _, after = command.partition(payload)
+    if not verified and any(
+        _mentions(before, "#" + name) or _mentions(before, name + " channel") for name in names
+    ):
+        return False
+    operation = str(action.get("kind", "")).removesuffix("_text")
+    if _mentions(before, operation) or _mentions(after, "draft"):
+        return True
+    # Quotes alone do not turn a name into a payload, and echoing the
+    # entire instruction is not an independent request to enter text.
+    if _label(payload) in names or not before.strip(' "“'):
+        return False
+    return (before.endswith(('"', "“")) and after.startswith(('"', "”"))) or (
+        bool(after.strip()) and any(_mentions(payload, "#" + name) for name in names)
+    )
+
+
+def _focused_input(tree: Tree | None, selected: str, command: str) -> str:
+    """Use the field's observed role or independent name, never a composer."""
+    focused = (
+        [n for n in tree.nodes if n.focused and n.role in _INPUT_ROLES | {"AXTextArea"}]
+        if tree
+        else []
+    )
+    if not focused:
+        return selected
+    node = focused[0]
+    if len(focused) != 1 or not node.enabled or is_hard_denied_node(node):
+        raise TargetingError("No unique usable input field is focused.")
+    label = _label(node.name or "")
+    if selected and (node.role not in _INPUT_ROLES or label != selected):
+        raise TargetingError("The active input no longer matches the selected field.")
+    if node.role in _INPUT_ROLES and (
+        selected or _mentions(command, label) or node.role == "AXSearchField"
+    ):
+        return label
     return ""
 
 
@@ -288,6 +322,7 @@ def command_destination(
     *,
     previously_verified: bool,
     previously_completed: bool,
+    previously_entered: bool,
     input_label: str,
 ) -> Destination | DirectControl | None:
     """Bind a named selection to the command before interpreting its actions.
@@ -355,47 +390,32 @@ def command_destination(
         picker = any(_picker_shortcut(a) for a in actions)
         if candidates and picker and (clicks or not typed):
             raise TargetingError("A picker requires a single named selection.")
-        payloads = [p for a in actions if (p := edit_payload(a)) is not None]
-        # Only a direct editing instruction can target a bare composer.
-        # Otherwise bind the literal to a distinct field (even without a
-        # Return). A query by itself never authorizes editing a draft.
-        operation = _input_operation(text, typed | marked, verified=previously_verified)
-        require_input = bool(candidates and payloads and not picker and operation != "edit")
-        if candidates and payloads and not picker:
-            if any(not _mentions(text, " ".join(p.casefold().split())) for p in payloads):
-                raise TargetingError("The text is not a literal from the command.")
-        if not clicks and actions and not (typed and picker):
-            if require_input or (_submits(actions) and (candidates or input_label)):
-                if operation == "query" and not input_label and tree:
-                    focused = [n for n in tree.nodes if n.focused and n.role == "AXSearchField"]
-                    if (
-                        len(focused) == 1
-                        and focused[0].enabled
-                        and not is_hard_denied_node(focused[0])
-                    ):
-                        input_label = _label(focused[0].name or "")
-                if tree and any(
-                    node.focused
-                    and (
-                        node.role == "AXTextArea"
-                        or (
-                            node.role in {"AXTextField", "AXSearchField", "AXComboBox"}
-                            and _label(node.name or "") != input_label
-                        )
-                    )
-                    for node in tree.nodes
-                ):
-                    raise TargetingError("The active input no longer matches the selected field.")
-                _check_input(text, actions, input_label, require_input=require_input)
-            if candidates and not previously_verified and not payloads and operation != "edit":
-                # Only passive positioning may precede a selection without
-                # proof. A key chord can itself type or paste into the editor.
-                if plan.done or any(
-                    a.get("kind") not in {"hover", "scroll", "zoom", "wait"} for a in actions
-                ):
-                    raise TargetingError("The action cannot prove the requested selection.")
+        # A picker proposal must reach _check_picker below in its entirety,
+        # even after earlier actions. Positioning is never input evidence.
+        steps = [a for a in actions if a.get("kind") != "wait"]
+        if not actions and (previously_entered or (not candidates and previously_completed)):
             return None
-        if not clicks and previously_completed and (not candidates or operation):
+        if candidates and not picker and actions:
+            if len(steps) == 1 and _literal_edit(
+                text, steps[0], candidates, verified=previously_verified
+            ):
+                return None
+            # Check the whole batch before dispatch: a click cannot authorize
+            # a following paste, shortcut or unrelated AX mutation.
+            if any(a.get("kind") not in _CLICKS | {"hover", "scroll", "zoom"} for a in steps):
+                if clicks:
+                    return DirectControl(text, require_input=True)
+                selected = _focused_input(tree, input_label, text)
+                _check_input(text, actions, selected, require_input=True)
+                return None
+            if not clicks:
+                if not plan.done or previously_verified:
+                    return None
+                raise TargetingError("The action cannot prove the requested selection.")
+        elif not candidates and actions and not clicks:
+            if input_label and _submits(actions):
+                selected = _focused_input(tree, input_label, text)
+                _check_input(text, actions, selected, require_input=True)
             return None
 
         if clicks:
@@ -408,30 +428,15 @@ def command_destination(
                 and _mentions(text, _label(control.name or ""))
             ):
                 return None
-            if plan.destination_supplied:
-                # Disambiguate only possible payloads and submissions. Plain
-                # control batches (including unlabeled icons) pass unchanged.
-                if (
-                    require_input
-                    and not operation
-                    and not (
-                        control and control.role in {"AXTextField", "AXSearchField", "AXComboBox"}
-                    )
-                ):
-                    raise TargetingError("A label alone does not identify a text field.")
-                if previously_verified or payloads or (not plan.done and operation):
-                    return DirectControl(text, require_input=require_input)
-            elif (
-                control
-                and len(actions) == 1
-                and not typed
-                and (not candidates or operation)
-                and control.role
-                in {"AXTextField", "AXSearchField", "AXTextArea", "AXComboBox", "AXSlider"}
-            ):
-                if operation == "query":
+            if plan.destination_supplied and (previously_verified or not candidates):
+                return DirectControl(text)
+            if len(steps) == 1 and not plan.done and not typed:
+                if control and control.role in _INPUT_ROLES:
                     return DirectControl(text, require_input=True)
-                return None
+                if plan.destination_supplied and _mentions(text, "search"):
+                    return DirectControl(text, require_input=True)
+                if not candidates and control and control.role in {"AXTextArea", "AXSlider"}:
+                    return None
 
         if not candidates:
             if title or tree is None or re.search(r'["“”]', text):
