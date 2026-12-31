@@ -129,6 +129,13 @@ async def test_warm_open_overlaps_the_grace_with_the_snapshot_reads(
     assert snapshot_elapsed < grace * 1.5, "snapshot spent grace and history serially"
     assert frame["payload"]["cold"] is True
     assert timing.attach_s is not None and timing.attach_s >= grace * 0.9
+    # The grace split: the wait was the whole grace and the task never landed;
+    # the snapshot gather joined the gate near its completion.
+    assert timing.gate_delay_s is not None and timing.gate_delay_s >= 0.0
+    assert timing.gate_wait_s is not None and timing.gate_wait_s >= grace * 0.9
+    assert timing.attach_landed is False
+    assert timing.gate_join_s is not None and timing.gate_join_s >= grace * 0.8
+    assert timing.attach_s == pytest.approx(timing.gate_delay_s + timing.gate_wait_s, abs=0.01)
     task = bridge.read_attach_task
     assert task is not None and task in bridge.read_attach_outran
     release_attach.set()
@@ -170,6 +177,10 @@ async def test_attach_landing_inside_the_grace_is_still_in_the_first_frame(
     assert frame["payload"]["cold"] is False
     assert frame["payload"]["cold_reason"] is None
     assert timing.attach_s is not None and timing.attach_s < 0.3
+    # The wait ended because the attach task completed, not on the timeout.
+    assert timing.attach_landed is True
+    assert timing.gate_wait_s is not None and 0.0 <= timing.gate_wait_s < 0.3
+    assert timing.gate_delay_s is not None and timing.gate_delay_s >= 0.0
     task = bridge.read_attach_task
     assert task is not None and task not in bridge.read_attach_outran
     await bridge.release()
@@ -210,6 +221,70 @@ async def test_grace_values_are_unchanged_for_owner_and_peer_paths(
     expected = module.REMOTE_READ_FIRST_FRAME_GRACE_S if peer else module.READ_FIRST_FRAME_GRACE_S
     assert seen == [expected]
     assert timing.attach_s is not None
+    await bridge.release()
+
+
+async def test_gate_delay_and_wait_split_under_loop_starvation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``gate_delay_s`` is the wait's late start, not grace spent."""
+    bridge, remote = _bridge(tmp_path, monkeypatch)
+    bridge.attention_task = asyncio.current_task()
+    monkeypatch.setattr(module, "READ_FIRST_FRAME_GRACE_S", 0.15)
+    release_attach = asyncio.Event()
+
+    async def attach(**_: Any) -> bool:
+        await release_attach.wait()
+        return False
+
+    monkeypatch.setattr(remote, "attach_existing", attach)
+    monkeypatch.setattr(bridge, "history", lambda **_: asyncio.sleep(0, result=_page()))
+    timing = module.OpenFrameTiming(time.monotonic())
+    await bridge.acquire(read=True, open_timing=timing)
+    gate = bridge._open_attach_gates[timing]
+    assert not gate.done()
+    # Block the loop the way starvation does: the gate task has been created
+    # but cannot begin its wait until this synchronous sleep returns.
+    time.sleep(0.08)
+    snap_task = asyncio.create_task(bridge.snapshot(open_frame=True, open_timing=timing))
+    frame = await asyncio.wait_for(snap_task, timeout=2.0)
+    assert frame["payload"]["cold"] is True
+    assert timing.gate_delay_s is not None and timing.gate_delay_s >= 0.06
+    assert timing.gate_wait_s is not None and timing.gate_wait_s >= 0.14
+    assert timing.gate_wait_s < 0.4
+    assert timing.attach_landed is False
+    assert timing.attach_s is not None
+    assert timing.attach_s == pytest.approx(timing.gate_delay_s + timing.gate_wait_s, abs=0.01)
+    assert timing.gate_join_s is not None and timing.gate_join_s >= 0.14
+    release_attach.set()
+    await bridge.release()
+
+
+async def test_traced_open_keeps_its_inline_wait_and_records_the_gate_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge, remote = _bridge(tmp_path, monkeypatch)
+    bridge.attention_task = asyncio.current_task()
+    monkeypatch.setattr(module.open_trace, "enabled", lambda: True)
+    monkeypatch.setattr(module.open_trace, "mark", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(module, "READ_FIRST_FRAME_GRACE_S", 0.2)
+    release_attach = asyncio.Event()
+
+    async def attach(**_: Any) -> bool:
+        await release_attach.wait()
+        return False
+
+    monkeypatch.setattr(remote, "attach_existing", attach)
+    timing = module.OpenFrameTiming(time.monotonic())
+    await asyncio.wait_for(bridge.acquire(read=True, open_timing=timing), timeout=2.0)
+    assert bridge._open_attach_gates == {}, "traced open kept the deferred gate"
+    assert timing.attach_landed is False
+    assert timing.gate_delay_s is not None and timing.gate_delay_s >= 0.0
+    assert timing.gate_wait_s is not None and timing.gate_wait_s >= 0.18
+    assert timing.attach_s is not None
+    assert timing.attach_s == pytest.approx(timing.gate_delay_s + timing.gate_wait_s, abs=0.01)
+    assert timing.gate_join_s is None
+    release_attach.set()
     await bridge.release()
 
 
@@ -254,6 +329,11 @@ async def test_cold_built_no_mirror_skip_still_starts_no_gate(
     assert waits == [], "cold-built no-mirror skip awaited a grace"
     assert bridge._open_attach_gates == {}
     assert timing.attach_s is not None and timing.attach_s < 0.1
+    # No grace wait ran, so the gate split stays at its unrun default.
+    assert timing.gate_delay_s is None
+    assert timing.gate_wait_s is None
+    assert timing.attach_landed is None
+    assert timing.gate_join_s is None
     task = bridge.read_attach_task
     assert task is not None and task in bridge.read_attach_outran
     assert bridge._read_attach_ownerless_task is task

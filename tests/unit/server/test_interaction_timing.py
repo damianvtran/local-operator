@@ -124,3 +124,43 @@ async def test_annotate_merges_bounded_scalars_into_the_tracked_row(tmp_path, mo
     assert row["session"] == "s-1"
     assert row["open_ms"] == 512.3
     assert row["chars"] == 42
+
+
+@pytest.mark.asyncio
+async def test_switch_row_records_the_validated_client_stream_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    base = "/v1/desktop/sessions"
+
+    async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            return
+        await send({"type": "http.response.start", "status": 200})
+        timing.painted(scope)
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = timing.InteractionTiming(app)
+    route = base + "/{session_id}/events"
+
+    def scope_for(headers):
+        return {
+            "type": "http",
+            "path": base + "/s-1/events",
+            "route": SimpleNamespace(path=route),
+            "query_string": b"open_frame=1",
+            "method": "GET",
+            "headers": headers,
+        }
+
+    good = b"a" * 32
+    await middleware(scope_for([(b"x-lop-open-trace", good)]), AsyncMock(), AsyncMock())
+    await middleware(scope_for([(b"x-lop-open-trace", b"A" * 32)]), AsyncMock(), AsyncMock())
+    await middleware(
+        scope_for([(b"x-lop-open-trace", good), (b"x-lop-open-trace", good)]),
+        AsyncMock(),
+        AsyncMock(),
+    )
+    await middleware({"type": "lifespan"}, AsyncMock(), AsyncMock())
+    rows = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert [row["op"] for row in rows] == ["switch", "switch", "switch"]
+    assert rows[0]["stream_id"] == good.decode()
+    assert "stream_id" not in rows[1] and "stream_id" not in rows[2]

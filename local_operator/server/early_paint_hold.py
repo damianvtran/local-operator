@@ -110,6 +110,19 @@ def _client_stream_id(scope: Scope) -> str | None:
     return value.decode("ascii") if value is not None and _CLIENT_STREAM.fullmatch(value) else None
 
 
+def client_stream_id(scope: Scope) -> str | None:
+    """The validated client stream id for the interaction row's join key.
+
+    On a first-paint open the desktop main process sends ``X-LOP-Open-Trace``
+    with its 32-hex ``streamId`` (the same id its ``[snapshot-receipt]`` line
+    carries). The ingress trace uses it only when tracing is on; the
+    interaction-timing row records it always-on, through the same single-header
+    validation, so the durable switch row and the renderer receipt line join by
+    one key without a renderer change.
+    """
+    return _client_stream_id(scope)
+
+
 def _needs_paint_hold(route: str, query: bytes) -> bool:
     parts = query.split(b"&")
     if route == "history":
