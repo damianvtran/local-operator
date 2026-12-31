@@ -164,3 +164,194 @@ async def test_switch_row_records_the_validated_client_stream_id(tmp_path, monke
     assert [row["op"] for row in rows] == ["switch", "switch", "switch"]
     assert rows[0]["stream_id"] == good.decode()
     assert "stream_id" not in rows[1] and "stream_id" not in rows[2]
+
+
+STREAM = "a" * 32
+SESSION = "123456abcdef"
+RECEIPT_PATH = "/v1/desktop/interactions/receipt"
+
+
+def _receipt_app():
+    from fastapi import FastAPI
+
+    from local_operator.server.routes import desktop_sessions as routes
+
+    app = FastAPI()
+    app.add_api_route(RECEIPT_PATH, routes.interaction_receipt, methods=["POST"])
+    return app
+
+
+def _valid_body(**overrides):
+    body = {
+        "stream_id": STREAM,
+        "session_id": SESSION,
+        "click_ms": 1700000000000.0,
+        "routed_ms": 1700000000012.0,
+        "parsed_ms": 1700000000080.0,
+        "painted_ms": 1700000000090.0,
+        "sendable_ms": 1700000000085.0,
+        "settled_ms": 1700000000120.0,
+        "renderer_entry_ms": 1700000000005.0,
+        "main_fetch_start_ms": 1700000000001.0,
+        "main_headers_ms": 1700000000002.0,
+        "main_first_data_ms": 1700000000070.0,
+        "main_record_ms": 1700000000040.0,
+        "main_send_ms": 1700000000075.0,
+        "preload_receipt_ms": 1700000000008.0,
+        "main_fold_ms": 12.5,
+        "main_observer_ms": 3.26,
+        "main_emit_ms": 0.5,
+        "preload_ready_ms": 2.0,
+        "chars": 4096,
+        "delivery": "live",
+    }
+    body.update(overrides)
+    return body
+
+
+@pytest.mark.asyncio
+async def test_receipt_route_records_a_bounded_row_keyed_by_stream_id(tmp_path, monkeypatch):
+    import time
+
+    from httpx import ASGITransport, AsyncClient
+
+    loop_thread = threading.get_ident()
+    write_threads: list[int] = []
+    release = threading.Event()
+    real_write = timing._write
+
+    def slow_write(batch):
+        write_threads.append(threading.get_ident())
+        release.wait(5)
+        real_write(batch)
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    monkeypatch.setattr(timing, "_write", slow_write)
+    app = _receipt_app()
+    started = time.monotonic()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(RECEIPT_PATH, json=_valid_body())
+            # The durable write is still blocked in its worker thread: the
+            # request must have answered without waiting on any file I/O.
+            assert response.status_code == 200, response.text
+            assert response.json()["result"] == {"recorded": True}
+            assert time.monotonic() - started < 1.0
+            assert release.is_set() is False
+            release.set()
+            await timing.flush()
+            # Second valid body with different stamps lands as its own row.
+            response = await client.post(
+                RECEIPT_PATH,
+                json=_valid_body(stream_id="b" * 32, click_ms=10, painted_ms=12.5, settled_ms=15),
+            )
+            assert response.status_code == 200
+            await timing.flush()
+    finally:
+        release.set()
+    assert write_threads and loop_thread not in write_threads
+    rows = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert len(rows) == 2
+    first, second = rows
+    assert first["op"] == "receipt"
+    assert first["stream_id"] == STREAM and first["session"] == SESSION
+    assert first["chars"] == 4096 and first["delivery"] == "live"
+    assert first["click_ms"] == 1700000000000.0
+    assert first["routed_ms"] == 1700000000012.0
+    assert first["parsed_ms"] == 1700000000080.0
+    assert first["painted_ms"] == 1700000000090.0
+    assert first["sendable_ms"] == 1700000000085.0
+    assert first["settled_ms"] == 1700000000120.0
+    assert first["renderer_entry_ms"] == 1700000000005.0
+    assert first["main_fetch_start_ms"] == 1700000000001.0
+    assert first["main_headers_ms"] == 1700000000002.0
+    assert first["main_first_data_ms"] == 1700000000070.0
+    assert first["main_record_ms"] == 1700000000040.0
+    assert first["main_send_ms"] == 1700000000075.0
+    assert first["preload_receipt_ms"] == 1700000000008.0
+    assert first["main_fold_ms"] == 12.5
+    assert first["main_observer_ms"] == 3.3  # rounded to 0.1 by record_receipt
+    assert first["main_emit_ms"] == 0.5
+    assert first["preload_ready_ms"] == 2.0
+    assert first["e2e_ms"] == 120.0
+    assert first["paint_e2e_ms"] == 90.0
+    assert set(first) == {
+        "op",
+        "at",
+        "stream_id",
+        "session",
+        "click_ms",
+        "routed_ms",
+        "parsed_ms",
+        "painted_ms",
+        "sendable_ms",
+        "settled_ms",
+        "renderer_entry_ms",
+        "main_fetch_start_ms",
+        "main_headers_ms",
+        "main_first_data_ms",
+        "main_record_ms",
+        "main_send_ms",
+        "preload_receipt_ms",
+        "main_fold_ms",
+        "main_observer_ms",
+        "main_emit_ms",
+        "preload_ready_ms",
+        "chars",
+        "delivery",
+        "e2e_ms",
+        "paint_e2e_ms",
+    }
+    assert second["stream_id"] == "b" * 32
+    assert second["chars"] == 4096 and second["delivery"] == "live"
+    assert second["e2e_ms"] == 5.0 and second["paint_e2e_ms"] == 2.5
+
+
+@pytest.mark.asyncio
+async def test_receipt_route_rejects_junk_cheaply_and_writes_nothing(tmp_path, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    app = _receipt_app()
+    bad_bodies = [
+        _valid_body(stream_id="A" * 32),
+        _valid_body(stream_id="a" * 31),
+        _valid_body(stream_id="g" * 32),
+        _valid_body(session_id="not-a-session"),
+        _valid_body(session_id="ABCDEF123456"),
+        _valid_body(click_ms=-1),
+        _valid_body(click_ms=1e20),
+        _valid_body(click_ms="1700000000000"),
+        _valid_body(click_ms=True),
+        _valid_body(main_fold_ms=10**9),
+        _valid_body(chars=-1),
+        _valid_body(chars=3.5),
+        _valid_body(delivery="free text"),
+        _valid_body(extra="conversation content"),
+        {k: v for k, v in _valid_body().items() if k != "stream_id"},
+        {k: v for k, v in _valid_body().items() if k != "session_id"},
+        _valid_body(stream_id="a" * 5000),
+    ]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for body in bad_bodies:
+            response = await client.post(RECEIPT_PATH, json=body)
+            assert response.status_code == 422, (body, response.status_code)
+        for raw in (b"not json", b"[]"):
+            response = await client.post(
+                RECEIPT_PATH, content=raw, headers={"content-type": "application/json"}
+            )
+            assert response.status_code == 422, (raw, response.status_code)
+    from pydantic import ValidationError
+
+    from local_operator.server.routes import desktop_sessions as routes
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError):
+            routes.OpenReceipt.model_validate(_valid_body(click_ms=non_finite))
+        with pytest.raises(ValidationError):
+            routes.OpenReceipt.model_validate(_valid_body(main_fold_ms=non_finite))
+    assert timing.record_receipt({"stream_id": "bad", "session_id": SESSION}) is False
+    assert timing.record_receipt({"stream_id": STREAM, "session_id": "bad"}) is False
+    assert timing.record_receipt({"session_id": SESSION}) is False
+    await timing.flush()
+    assert not (tmp_path / timing.LOG_NAME).exists()

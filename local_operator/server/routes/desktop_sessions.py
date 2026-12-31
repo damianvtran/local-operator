@@ -47,6 +47,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictFloat,
     StrictInt,
     field_validator,
     model_serializer,
@@ -832,6 +833,55 @@ class Notified(Input):
     # The two routes are otherwise unrelated — this one claims the right to
     # notify and NEVER acknowledges a read.
     completion_token: RequestID
+
+
+#: Renderer receipt stamps are epoch milliseconds (bounded to well past any
+#: plausible clock, ~year 5138) or short spans; strict JSON numbers only, so a
+#: string, boolean, NaN or Infinity is refused before the handler runs.
+ReceiptEpochMs = Annotated[StrictFloat, Field(ge=0, le=1e14)]
+ReceiptSpanMs = Annotated[StrictFloat, Field(ge=0, le=3_600_000)]
+ReceiptChars = Annotated[StrictInt, Field(ge=0, le=100_000_000)]
+
+
+class OpenReceipt(Input):
+    """The renderer's bounded, metadata-only timing receipt for ONE first paint.
+
+    Written by the desktop renderer once the open trace has settled (click ->
+    routed -> snapshot parsed -> painted -> settled, plus the main-process
+    snapshot receipt's own stamps). Every field is a number, an id or a closed
+    label: there is deliberately no free-text field, so conversation content
+    cannot reach the interaction log through this route. The ids and bounds are
+    re-checked in ``interaction_timing.record_receipt`` after pydantic has
+    already refused malformed JSON shapes and unknown keys (``extra=forbid``
+    inherited from ``Input``).
+    """
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    #: 16 random bytes from the desktop main process as lowercase hex: the same
+    #: key its ``X-LOP-Open-Trace`` first-paint header carries, so this row
+    #: joins the ``op:"switch"`` row of the same open.
+    stream_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    session_id: Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
+    click_ms: ReceiptEpochMs | None = None
+    routed_ms: ReceiptEpochMs | None = None
+    parsed_ms: ReceiptEpochMs | None = None
+    painted_ms: ReceiptEpochMs | None = None
+    sendable_ms: ReceiptEpochMs | None = None
+    settled_ms: ReceiptEpochMs | None = None
+    renderer_entry_ms: ReceiptEpochMs | None = None
+    main_fetch_start_ms: ReceiptEpochMs | None = None
+    main_headers_ms: ReceiptEpochMs | None = None
+    main_first_data_ms: ReceiptEpochMs | None = None
+    main_record_ms: ReceiptEpochMs | None = None
+    main_send_ms: ReceiptEpochMs | None = None
+    preload_receipt_ms: ReceiptEpochMs | None = None
+    main_fold_ms: ReceiptSpanMs | None = None
+    main_observer_ms: ReceiptSpanMs | None = None
+    main_emit_ms: ReceiptSpanMs | None = None
+    preload_ready_ms: ReceiptSpanMs | None = None
+    chars: ReceiptChars | None = None
+    delivery: Literal["direct", "live", "replay"] | None = None
 
 
 class Pin(Input):
@@ -8699,6 +8749,36 @@ async def asks(request: Request):
         window = lapsed_visible_ms(root, poll_now=True)
         rows = await run_interactive(request, index_asks, root, lapsed_visible_ms=window)
         return reply({"asks": rows})
+
+
+@router.post(
+    "/v1/desktop/interactions/receipt", response_model=CRUDResponse[dict[str, Any]]
+)
+async def interaction_receipt(body: OpenReceipt):
+    """Record ONE renderer-side open receipt, keyed by its stream id.
+
+    The desktop renderer posts this once, fire-and-forget, after a conversation
+    open has settled: click, routed, snapshot parsed, painted and settled epoch
+    stamps plus the main-process snapshot receipt's bounded scalars. It lands as
+    one compact ``op:"receipt"`` row in ``desktop-interactions.log`` carrying
+    the same ``stream_id`` its ``op:"switch"`` row has (sent as the first-paint
+    ``X-LOP-Open-Trace`` header), so an offline reader joins both into one
+    end-to-end click -> painted -> settled number. ``record_receipt`` derives
+    ``e2e_ms`` and ``paint_e2e_ms`` beside the stamps.
+
+    Cold and loop-only: no bridge, session store or disk write is awaited here.
+    The row is queued on the bounded off-loop writer the interaction middleware
+    already owns (a full queue or slow disk drops a receipt, never the request).
+    An old server that predates this route answers 404 and the renderer ignores
+    it; malformed bodies (bad id shapes, non-finite/out-of-range numbers,
+    unknown keys, any text field) are refused 422 by the model before this runs.
+    """
+    recorded = interaction_timing.record_receipt(body.model_dump(exclude_none=True))
+    return CRUDResponse(
+        status=200,
+        message="Desktop interaction receipt.",
+        result={"recorded": recorded},
+    )
 
 
 @router.post("/v1/desktop/sessions/{session_id}/seen", response_model=CRUDResponse[AttentionState])

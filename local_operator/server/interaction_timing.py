@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import math
+import re
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -73,53 +74,167 @@ def painted(scope: Scope | None) -> None:
         finish(200)
 
 
+#: One bounded queue and writer for the whole process: the middleware's own
+#: interaction rows and the renderer receipts posted to the routes share it.
+#: A full queue or a slow disk drops diagnostics, never the request.
+_pending: deque[dict[str, Any]] = deque(maxlen=128)
+_writer: asyncio.Task[None] | None = None
+_log: RequestLog | None = None
+
+_STREAM_ID = re.compile(r"[0-9a-f]{32}")
+_SESSION_ID = re.compile(r"(?:[0-9a-f]{12}|[0-9a-f]{32})")
+_RECEIPT_EPOCH_FIELDS = (
+    "click_ms",
+    "routed_ms",
+    "parsed_ms",
+    "painted_ms",
+    "sendable_ms",
+    "settled_ms",
+    "renderer_entry_ms",
+    "main_fetch_start_ms",
+    "main_headers_ms",
+    "main_first_data_ms",
+    "main_record_ms",
+    "main_send_ms",
+    "preload_receipt_ms",
+)
+_RECEIPT_SPAN_FIELDS = ("main_fold_ms", "main_observer_ms", "main_emit_ms", "preload_ready_ms")
+_RECEIPT_DELIVERY = ("direct", "live", "replay")
+
+
+def _write(batch: list[dict[str, Any]]) -> None:
+    global _log
+    if _log is None:
+        _log = RequestLog(log_dir() / LOG_NAME)
+    for row in batch:
+        _log.record(row)
+
+
+async def _drain() -> None:
+    global _writer
+    try:
+        while _pending:
+            batch = list(_pending)
+            _pending.clear()
+            try:
+                await asyncio.to_thread(_write, batch)
+            except OSError:
+                pass  # unavailable diagnostics must not affect the request
+    finally:
+        if _writer is asyncio.current_task():
+            _writer = None
+            if _pending:
+                _writer = asyncio.create_task(_drain(), context=contextvars.Context())
+
+
+def _enqueue(row: dict[str, Any]) -> None:
+    global _writer
+    _pending.append(row)
+    if _writer is None or _writer.done():
+        try:
+            _writer = asyncio.create_task(_drain(), context=contextvars.Context())
+        except RuntimeError:
+            pass  # no running loop: the bounded queue keeps the row for flush()
+
+
+async def flush() -> None:
+    """Drain queued rows and close the log (lifespan shutdown and tests)."""
+    global _log
+    while _writer is not None:
+        await _writer
+    if _log is not None:
+        log = _log
+        _log = None
+        try:
+            await asyncio.to_thread(log.close)
+        except OSError:
+            pass
+
+
+def _record(
+    op: str, status: int, start: float, fields: Mapping[str, Any] | None = None
+) -> None:
+    row: dict[str, Any] = {
+        "op": op,
+        "ms": round((time.monotonic() - start) * 1000, 1),
+        "status": status,
+        "at": round(time.time(), 3),
+    }
+    if fields:
+        row.update(fields)
+    _enqueue(row)
+
+
+def _bounded_number(value: Any, cap: float) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0 or number > cap:
+        return None
+    return round(number, 1)
+
+
+def record_receipt(fields: Mapping[str, Any]) -> bool:
+    """Queue ONE renderer open-receipt row for the durable interaction log.
+
+    ``fields`` is the route's validated receipt body (snake_case): the
+    ``stream_id`` join key, the ``session_id`` and bounded numeric stamps. Only
+    the known scalar keys survive here -- never text -- and the row rides the
+    same off-loop, bounded writer as the server's own interaction rows, so a
+    full queue or slow disk can drop a receipt but never stall the request that
+    delivered it. Returns False (and writes nothing) when the join key or the
+    session id is not a valid id. The join to the ``op:"switch"`` row of the
+    same first-paint open is ``stream_id``; ``e2e_ms`` (click -> settled) and
+    ``paint_e2e_ms`` (click -> painted) are derived here when their stamps are
+    present so an offline reader needs no arithmetic.
+    """
+    stream_id = fields.get("stream_id")
+    session_id = fields.get("session_id")
+    if not isinstance(stream_id, str) or _STREAM_ID.fullmatch(stream_id) is None:
+        return False
+    if not isinstance(session_id, str) or _SESSION_ID.fullmatch(session_id) is None:
+        return False
+    row: dict[str, Any] = {
+        "op": "receipt",
+        "at": round(time.time(), 3),
+        "stream_id": stream_id,
+        "session": session_id,
+    }
+    for key in _RECEIPT_EPOCH_FIELDS:
+        number = _bounded_number(fields.get(key), 1e14)
+        if number is not None:
+            row[key] = number
+    for key in _RECEIPT_SPAN_FIELDS:
+        number = _bounded_number(fields.get(key), 1_000_000)
+        if number is not None:
+            row[key] = number
+    chars = fields.get("chars")
+    if isinstance(chars, int) and not isinstance(chars, bool) and 0 <= chars <= 100_000_000:
+        row["chars"] = chars
+    delivery = fields.get("delivery")
+    if delivery in _RECEIPT_DELIVERY:
+        row["delivery"] = delivery
+    click = row.get("click_ms")
+    settled = row.get("settled_ms")
+    if click is not None and settled is not None and settled >= click:
+        row["e2e_ms"] = round(settled - click, 1)
+    painted = row.get("painted_ms")
+    if click is not None and painted is not None and painted >= click:
+        row["paint_e2e_ms"] = round(painted - click, 1)
+    _enqueue(row)
+    return True
+
+
 class InteractionTiming:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self._pending: deque[dict[str, Any]] = deque(maxlen=128)
-        self._writer: asyncio.Task[None] | None = None
-        self._log: RequestLog | None = None
-
-    def _write(self, batch: list[dict[str, Any]]) -> None:
-        if self._log is None:
-            self._log = RequestLog(log_dir() / LOG_NAME)
-        for row in batch:
-            self._log.record(row)
-
-    async def _drain(self) -> None:
-        while self._pending:
-            batch = list(self._pending)
-            self._pending.clear()
-            try:
-                await asyncio.to_thread(self._write, batch)
-            except OSError:
-                pass  # unavailable diagnostics must not affect the request
-
-    def _record(
-        self, op: str, status: int, start: float, fields: Mapping[str, Any] | None = None
-    ) -> None:
-        row: dict[str, Any] = {
-            "op": op,
-            "ms": round((time.monotonic() - start) * 1000, 1),
-            "status": status,
-            "at": round(time.time(), 3),
-        }
-        if fields:
-            row.update(fields)
-        self._pending.append(row)
-        if self._writer is None or self._writer.done():
-            self._writer = asyncio.create_task(self._drain(), context=contextvars.Context())
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             try:
                 await self.app(scope, receive, send)
             finally:
-                if self._writer is not None:
-                    await self._writer
-                if self._log is not None:
-                    await asyncio.to_thread(self._log.close)
-                    self._log = None
+                await flush()
             return
         if scope["type"] != "http" or not scope["path"].startswith(_BASE):
             await self.app(scope, receive, send)
@@ -155,7 +270,7 @@ class InteractionTiming:
             if op and status not in (401, 403):
                 if op == "switch" and stream_id is not None:
                     fields = {**(fields or {}), "stream_id": stream_id}
-                self._record(op, status, start, fields)
+                _record(op, status, start, fields)
 
         if events:
             scope[_PAINT] = finish
