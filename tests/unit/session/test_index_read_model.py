@@ -1967,3 +1967,43 @@ def test_reuse_never_serves_cold_tail_facts_stale_against_an_append_during_selec
     facts = result.value
     assert isinstance(facts, rm.TailFacts)
     assert facts.is_prefix is True, "the appended row must be seen, not the pre-append False"
+
+
+@pytest.mark.asyncio
+async def test_publish_when_idle_defers_behind_an_interactive_open_window(tmp_path, monkeypatch):
+    """A recent interactive open (no paint hold needed) defers the background build."""
+    ti._reset_for_tests()
+    rm.reset_for_tests()
+    _journal(tmp_path)
+    index = ti.refresh_index(tmp_path, SID)
+    assert index is not None
+    rm.reset_for_tests()
+    monkeypatch.setattr(rm, "_MATERIALIZE_IDLE_S", 0.05)
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 0.3)
+
+    built: list[str] = []
+    real_publish = rm.publish
+
+    def spy(root, sid, idx):
+        built.append(sid)
+        return real_publish(root, sid, idx)
+
+    monkeypatch.setattr(rm, "publish", spy)
+
+    # An interactive open just happened (no per-session hold is live).
+    ti.note_interactive_open("other-session")
+    try:
+        rm.schedule_materialize(tmp_path, SID, index)
+        await asyncio.sleep(0.15)
+        assert built == [], "materialization must defer while the window is fresh"
+        assert rm._PENDING and rm._TIMERS
+    finally:
+        # Clear only the interactive window: a full reset would cancel the
+        # re-armed timer this test is about to let fire.
+        ti._INTERACTIVE_AT = 0.0
+        ti._INTERACTIVE_SESSION = None
+
+    deadline = time.monotonic() + 3.0
+    while not built and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert built == [SID]

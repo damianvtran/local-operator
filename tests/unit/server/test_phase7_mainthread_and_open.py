@@ -674,10 +674,12 @@ async def test_condensed_history_collapses_meta_probes_off_mainthread_into_one_h
     monkeypatch.setattr(ds, "fork_instant", spy_fork_instant)
 
     orig_header = index_read_model.header
+    header_kwargs: list[dict[str, Any]] = []
 
-    def spy_header(root: Path, sid: str) -> Any:
+    def spy_header(root: Path, sid: str, **kwargs: Any) -> Any:
         probe_threads["header"].append(threading.get_ident())
-        return orig_header(root, sid)
+        header_kwargs.append(kwargs)
+        return orig_header(root, sid, **kwargs)
 
     monkeypatch.setattr(index_read_model, "header", spy_header)
 
@@ -714,6 +716,9 @@ async def test_condensed_history_collapses_meta_probes_off_mainthread_into_one_h
         assert all(tid != main_tid for tid in tids), f"{stage} ran on MainThread"
     assert timing.fork_s is not None and timing.fork_s >= 0.0
     assert timing.header_s is not None and timing.header_s >= 0.0
+    # The probe asks for the prefix-tolerant header so a moved journal states
+    # a stale publication witness instead of "missing".
+    assert header_kwargs and all(kw.get("prefix_ok") is True for kw in header_kwargs)
 
 
 @pytest.mark.asyncio
@@ -746,14 +751,14 @@ async def test_condensed_history_indexed_companion_stat_runs_off_mainthread(
         token_id="tok1",
         identity="id1",
     )
-    monkeypatch.setattr(
-        index_read_model,
-        "header",
-        lambda _root, _sid: (
-            header_tids.append(threading.get_ident())
-            or SimpleNamespace(state="ready", value=fake_pub)
-        ),
-    )
+    header_kwargs: list[dict[str, Any]] = []
+
+    def spy_header(_root: Any, _sid: Any, **kwargs: Any) -> Any:
+        header_tids.append(threading.get_ident())
+        header_kwargs.append(kwargs)
+        return SimpleNamespace(state="ready", value=fake_pub)
+
+    monkeypatch.setattr(index_read_model, "header", spy_header)
     monkeypatch.setattr(ds.os, "stat", spy_stat)
     monkeypatch.setattr(ds, "fork_instant", lambda _p: None)
 
@@ -795,6 +800,7 @@ async def test_condensed_history_indexed_companion_stat_runs_off_mainthread(
     assert header_tids and all(tid != main_tid for tid in header_tids)
     assert stat_tids and all(tid != main_tid for tid in stat_tids)
     assert timing.header_s is not None and timing.header_s >= 0.0
+    assert header_kwargs and all(kw.get("prefix_ok") is True for kw in header_kwargs)
 
 
 @pytest.mark.asyncio

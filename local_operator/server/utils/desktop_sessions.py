@@ -834,10 +834,17 @@ class _WireCapture:
     double without a store hands over its already caller-owned
     ``frontend_state``. ``attention`` is a private copy, so a receipt landing on
     the loop mid-build cannot change the dict a worker is serializing.
+
+    ``awaited`` marks a capture whose result a viewer or first frame is actually
+    waiting on: every snapshot frame, the settle ``frontend.replace`` and the
+    held-back viewer correction. Those NEVER defer behind the interactive-open
+    window -- deferring them would delay the very frame that is owed. A capture
+    without it is genuinely background work and gives way.
     """
 
     reference: Any
     attention: dict[str, Any]
+    awaited: bool = False
 
 
 @dataclass(slots=True)
@@ -3669,7 +3676,6 @@ class DesktopSessionBridge:
         task: asyncio.Task[bool] | None = None
         draft_bridge: bool | None = None
         attach_landed: bool | None = None
-        built_cold_here = False
         completed = False
         try:
             lock_wait_at = time.monotonic() if phases is not None else 0.0
@@ -3833,8 +3839,6 @@ class DesktopSessionBridge:
                             self.session_id,
                         )
                 assert remote is not None
-                built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
-                warm_cold_here = warm_hit and bool(getattr(remote, "is_cold", False))
                 timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
                 deferred_grace = False
                 if read:
@@ -3884,24 +3888,27 @@ class DesktopSessionBridge:
                             if self.remote_row is not None
                             else READ_FIRST_FRAME_GRACE_S
                         )
-                        # A COLD FACADE THIS ACQUIRE BUILT WITH NO OWNER CLAIM
-                        # MIRROR HAS NOTHING TO WAIT FOR. ``LocalOwner.locate``
-                        # answers ``(None, None)`` from the absent
-                        # ``.session.pid`` mirror without scanning or dialling,
-                        # so the attempt cannot land or classify anything the
-                        # cold frame does not already say; waiting would only
-                        # spend up to ``READ_FIRST_FRAME_GRACE_S`` (e.g. behind
-                        # a busy blocking lane) on an answer that cannot change
-                        # the frame. The attempt still runs single-flight (it
-                        # arms the no-owner memo) and is tracked as ownerless so
-                        # the frame does not report a dial in flight. An
+                        # A COLD LOCAL FACADE WITH NO OWNER CLAIM MIRROR HAS
+                        # NOTHING TO WAIT FOR. ``LocalOwner.locate`` answers
+                        # ``(None, None)`` from the absent ``.session.pid``
+                        # mirror without scanning or dialling, so the attempt
+                        # cannot land or classify anything the cold frame does
+                        # not already say; waiting would only spend up to
+                        # ``READ_FIRST_FRAME_GRACE_S`` (e.g. behind a busy
+                        # blocking lane) on an answer that cannot change the
+                        # frame. The attempt still runs single-flight (it arms
+                        # the no-owner memo) and is tracked as ownerless so the
+                        # frame does not report a dial in flight. This holds
+                        # for ANY cold local facade -- built cold by this
+                        # acquire, warmed cold, or retained from an earlier
+                        # acquire: the mirror's absence is the whole witness,
+                        # and requiring "built here" only spent the grace on
+                        # fast-history opens over retained cold facades. An
                         # EXISTING owner (claim mirror present) and the peer
                         # envelope keep the grace unchanged: a healthy owner's
                         # attach must still land in the first frame.
                         skip_grace = (
-                            (built_cold_here or warm_cold_here)
-                            and self.remote_row is None
-                            and not self._local_owner_claim_possible()
+                            self.remote_row is None and not self._local_owner_claim_possible()
                         )
                         if skip_grace:
                             if phases is not None:
@@ -4373,7 +4380,8 @@ class DesktopSessionBridge:
                 if want_replace and self.remote is remote and not self._closing:
                     for _attempt in range(3):
                         captured_seq = self.sequence
-                        capture = self._capture_wire_state()
+                        # A viewer is owed this correction frame: never defer it.
+                        capture = self._capture_wire_state(awaited=True)
                         cold_fields = self._cold_fields()
                         state = await self._wire_state_off_loop(capture)
                         if self.remote is not remote or self._closing:
@@ -4413,7 +4421,9 @@ class DesktopSessionBridge:
         """
         if not self._view_is_retained():
             return
-        state = await self._wire_state_off_loop(self._capture_wire_state(arriving=True))
+        state = await self._wire_state_off_loop(
+            self._capture_wire_state(arriving=True, awaited=True)
+        )
         payload = {"frontend": state, **self._cold_fields()}
         for sub in list(self.subscribers.values()):
             if sub.awaiting_live and sub.frontend_replace:
@@ -7088,12 +7098,14 @@ class DesktopSessionBridge:
             return reader()[1]
         return remote.frontend_state
 
-    def _capture_wire_state(self, *, arriving: bool = False) -> _WireCapture:
+    def _capture_wire_state(self, *, arriving: bool = False, awaited: bool = False) -> _WireCapture:
         """What ``state()`` serializes, read now, without the clone or the dump.
 
         ``arriving`` is a viewer that does not hold this state yet: it is given
         the unattached state while the facade's own is only retained
-        (:meth:`_view_is_retained`).
+        (:meth:`_view_is_retained`). ``awaited`` marks a frame a viewer or first
+        frame is waiting on (:class:`_WireCapture`), exempt from the
+        interactive-open deferral.
 
         O(attention) on the caller's thread: the canonical state is taken by
         REFERENCE (``AttachedSession.frontend_state_reference``), so a caller on
@@ -7131,7 +7143,7 @@ class DesktopSessionBridge:
                 else self.attention
             )
         )
-        return _WireCapture(reference=reference, attention=attention)
+        return _WireCapture(reference=reference, attention=attention, awaited=awaited)
 
     async def _wire_state_off_loop(
         self, capture: _WireCapture, *, timing: OpenFrameTiming | None = None
@@ -7155,18 +7167,45 @@ class DesktopSessionBridge:
         A build already RUNNING is let finish: a pool thread cannot be
         interrupted, and the entry stays coalescable for the next open of the
         same state meanwhile.
+
+        A BACKGROUND CAPTURE GIVES WAY TO INTERACTIVE OPENS OFF THE POOL: when
+        no frame awaits it (``timing is None`` and not ``capture.awaited``) and
+        ``transcript_index`` stamps a recent interactive open, it waits the
+        short window out on the loop BEFORE submitting, so it holds no worker
+        slot and the open's own build is never queued behind it.
         """
+
+        def _same_capture(candidate: _WireBuild | None) -> bool:
+            return (
+                candidate is not None
+                and not candidate.future.done()
+                # A withdrawn build settles its loop-side wrapper one callback
+                # later; joining it in that window would hand this open a
+                # CancelledError it never asked for.
+                and not candidate.work.cancelled()
+                and candidate.capture.reference is capture.reference
+                and candidate.capture.attention == capture.attention
+            )
+
         inflight = self._wire_inflight
-        if (
-            inflight is not None
-            and not inflight.future.done()
-            # A withdrawn build settles its loop-side wrapper one callback
-            # later; joining it in that window would hand this open a
-            # CancelledError it never asked for.
-            and not inflight.work.cancelled()
-            and inflight.capture.reference is capture.reference
-            and inflight.capture.attention == capture.attention
+        if not _same_capture(inflight) and (
+            timing is None and not capture.awaited and transcript_index.interactive_open_recent()
         ):
+            # A GENUINELY BACKGROUND BUILD GIVES WAY OFF THE POOL (review M3).
+            # Its pydantic/JSON dump holds the GIL for hundreds of ms on a
+            # large roster (~343 ms at 2,000 jobs) -- the convoy an interactive
+            # open's history read loses to -- but it must NOT sleep on a pool
+            # worker: SNAPSHOT_BUILD_WORKERS is 4, so four deferred builds
+            # would starve the very interactive build they protect (249 ms
+            # measured against 0.3 ms). Waiting on the loop holds no slot. A
+            # frame a viewer or first frame awaits (``capture.awaited``, which
+            # every snapshot and settle correction carries) never defers: it
+            # IS the frame being waited on.
+            await transcript_index.defer_to_interactive_open_async()
+            # A build may have started (or finished) while this one gave way:
+            # re-read so the coalescing check below can join it.
+            inflight = self._wire_inflight
+        if inflight is not None and _same_capture(inflight):
             entry = inflight
             future = entry.future
         else:
@@ -7531,7 +7570,7 @@ class DesktopSessionBridge:
         # frame (bumping ``self.sequence``) before this snapshot even captures.
         if attention_timed_out and self._attention_applied_seq == attention_applied_before:
             self.attention_served_stale = True
-        capture = self._capture_wire_state(arriving=True)
+        capture = self._capture_wire_state(arriving=True, awaited=True)
         # THE VERDICT IS ASKED AGAIN HERE, not carried over (review round 1, m1).
         # The read above yields the loop twice, and a facade can finish a resync
         # in that window; applying rows judged "cold" a moment ago would then lay
@@ -7612,7 +7651,7 @@ class DesktopSessionBridge:
             while from_stream and not self._may_serve(remote):
                 history, _ = await _read_history()
                 remote = self.remote
-                capture = self._capture_wire_state(arriving=True)
+                capture = self._capture_wire_state(arriving=True, awaited=True)
                 from_stream = not self._view_is_retained()
                 cold_fields = self._cold_fields()
                 seq, epoch = self.sequence, self.epoch
@@ -8079,7 +8118,12 @@ class DesktopSessionBridge:
             fork_elapsed = (time.monotonic() - fork_t0) if want_timing else 0.0
 
             header_t0 = time.monotonic() if want_timing else 0.0
-            probed_head = index_read_model.header(self.root, self.session_id)
+            # ``prefix_ok=True``: a moved journal (head.state == "stale") whose
+            # exact-token companion is absent still resolves the newest prefix
+            # companion through ``latest.json``, so the head states a stale
+            # publication witness instead of "missing" (the streaming-page
+            # witness below keys on it).
+            probed_head = index_read_model.header(self.root, self.session_id, prefix_ok=True)
             probed_companion: os.stat_result | None = None
             if probed_head.state == "ready":
                 try:
@@ -8150,10 +8194,10 @@ class DesktopSessionBridge:
         # A QUIET RE-OPEN COSTS A DICT LOOKUP: the same request over the same
         # journal + publication identity (the cache key's own witness, see
         # ``condensed_page_cache``) returns the assembled page instead of
-        # decoding/stripping/bounding it again. Any append, compaction or new
-        # companion changes the witness and misses; an APPEND-ONLY miss can
-        # reuse the cached page's older runs (``append_candidate`` ->
-        # ``CondensedAppendBase``) and rebuild only the newest run(s).
+        # decoding/stripping/bounding it again. A new companion changes the
+        # witness and misses; an APPEND-ONLY miss reuses the cached page's
+        # older runs (``append_candidate`` -> ``CondensedAppendBase``) and
+        # rebuilds only the newest run(s).
         cache = condensed_page_cache()
         request_key = (
             str(self.root),
@@ -8174,6 +8218,12 @@ class DesktopSessionBridge:
             snapshot_budget,
             budget,
         )
+        # THE EXACT-ANSWER CACHE KEY: request arguments plus the publication's
+        # content address and the companion file identity, only when the head
+        # is ``ready`` (the publication covers the live journal, verified by
+        # ``header``). A moved journal (``stale``) never looks a page up by
+        # this key: its reusable page is found as an append base below, which
+        # the reader witness-checks before reusing a single row.
         cache_key: tuple[Any, ...] | None = None
         publication_signature: tuple[int, int, float] | None = None
         if head.state == "ready":
@@ -8269,10 +8319,20 @@ class DesktopSessionBridge:
                     else ("condensed-raw", request_key, raw_witness)
                 )
             )
-            candidate: tuple[Any, CondensedPageMeta] | None = None
-            if cache_key is None and head.state == "stale":
-                candidate = cache.append_candidate(request_key)
-            previous = candidate[0] if candidate is not None else None
+            # EVERY MISS ASKS FOR AN APPEND BASE (review n1): the newest cached
+            # page of this request carrying one, on any head state -- a moved
+            # journal's page built before it was ready, or a page from a
+            # republished companion. Every reuse is witness-checked by the
+            # reader (``_verify_append_anchor``: same inode, same or appended
+            # size, suffix digest), so no stale page is ever served.
+            candidate = cache.append_candidate(request_key)
+            # A READY HEAD NEVER SERVES A CACHED PAGE DIRECTLY (review n2): the
+            # companion covers the live journal now, so a cached page's
+            # journal-order facts (e.g. "building" from before the companion
+            # published) can be out of date for the same journal bytes
+            # ``_verify_append_anchor`` witnesses. Reuse only its anchor as a
+            # base; the ready companion answers the frame.
+            previous = candidate[0] if candidate is not None and cache_key is None else None
             candidate_base = candidate[1].append_base if candidate is not None else None
             submitted_at = time.monotonic()
             timing_marks: list[float] = []

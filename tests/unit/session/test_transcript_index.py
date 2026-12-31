@@ -3536,3 +3536,147 @@ async def test_start_refresh_runs_in_process_below_threshold_or_when_monkeypatch
     task2, _ = ti.start_refresh(tmp_path, SID)
     loaded2 = await asyncio.wait_for(task2, timeout=10.0)
     assert loaded2 is not None and patched_calls == 1 and sub_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_hold_paint_and_hold_pick_stamp_the_interactive_open_window(tmp_path):
+    """Both interactive holds stamp the process-wide window; reset clears it."""
+    release = ti.hold_paint(tmp_path, SID)
+    try:
+        assert ti.interactive_open_recent()
+        assert ti._INTERACTIVE_SESSION == SID
+    finally:
+        release()
+    # The release stamps too: the first frame is written and the renderer's
+    # follow-up reads still get the trailing quiet window.
+    assert ti.interactive_open_recent()
+    ti._reset_for_tests()
+    assert not ti.interactive_open_recent()
+    release_pick = ti.hold_pick(tmp_path, SID)
+    try:
+        assert ti.interactive_open_recent()
+        # A pick exempts nobody: its key never names a real session.
+        assert ti._INTERACTIVE_SESSION == f"pick:{SID}"
+    finally:
+        release_pick()
+    assert ti._INTERACTIVE_WINDOW_S <= 0.5, "the window must stay short"
+
+
+def test_defer_to_interactive_open_waits_out_the_window_then_proceeds():
+    ti.note_interactive_open(SID)
+    started = time.monotonic()
+    waited = ti.defer_to_interactive_open(window_s=0.05, budget_s=1.0)
+    elapsed = time.monotonic() - started
+    assert waited > 0.0
+    assert elapsed >= 0.045, "a recent interactive open did not defer the caller"
+    assert elapsed < 0.5
+    # Once the window has passed the next call is free.
+    started = time.monotonic()
+    assert ti.defer_to_interactive_open(window_s=0.05, budget_s=1.0) == 0.0
+    assert time.monotonic() - started < 0.03
+
+
+def test_defer_to_interactive_open_is_bounded_under_nonstop_activity(monkeypatch):
+    """Nonstop clicking delays a background builder by at most its budget."""
+    monkeypatch.setattr(ti, "_YIELD_SLICE_S", 0.005)
+    stop = threading.Event()
+
+    def clicks() -> None:
+        while not stop.is_set():
+            ti.note_interactive_open(SID)
+            time.sleep(0.002)
+
+    clicker = threading.Thread(target=clicks, daemon=True)
+    clicker.start()
+    try:
+        started = time.monotonic()
+        ti.defer_to_interactive_open(window_s=5.0, budget_s=0.05)
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        clicker.join(timeout=1.0)
+    assert elapsed >= 0.04
+    assert elapsed < 0.8, "nonstop interactive activity starved a background builder"
+
+
+@pytest.mark.asyncio
+async def test_defer_to_interactive_open_async_exempts_the_opens_own_session():
+    """The clicked conversation's own build never waits out its own window."""
+    ti.note_interactive_open(SID)
+    started = time.monotonic()
+    await ti.defer_to_interactive_open_async(SID, window_s=5.0, budget_s=0.05)
+    assert time.monotonic() - started < 0.03
+    # Another conversation's cold build defers (bounded by the budget here).
+    started = time.monotonic()
+    await ti.defer_to_interactive_open_async(OTHER, window_s=5.0, budget_s=0.05)
+    assert time.monotonic() - started >= 0.04
+    # A settings pick (no exempt session) defers everyone.
+    ti.note_interactive_open(None)
+    started = time.monotonic()
+    await ti.defer_to_interactive_open_async(SID, window_s=5.0, budget_s=0.05)
+    assert time.monotonic() - started >= 0.04
+
+
+def test_yield_to_any_open_pauses_behind_an_interactive_open(monkeypatch):
+    """The library indexer's pause honours the interactive window too."""
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 0.05)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 2.0)
+    pause = ti.yield_to_any_open()
+    ti.note_interactive_open(OTHER)
+    started = time.monotonic()
+    pause()
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.04, "yield_to_any_open kept the GIL during a recent open"
+    assert elapsed < 0.5
+    # After the window expires the pause costs nothing.
+    time.sleep(0.06)
+    started = time.monotonic()
+    pause()
+    assert time.monotonic() - started < 0.03
+
+
+@pytest.mark.asyncio
+async def test_hold_pick_note_activity_false_pauses_scans_without_rearming_the_window(
+    tmp_path,
+):
+    """A settings-worker retry step keeps its scan hold but does not re-stamp."""
+    ti._reset_for_tests()
+    release = ti.hold_pick(tmp_path, SID, note_activity=False)
+    try:
+        assert not ti.interactive_open_recent()
+        # The pick hold itself is still live for the scan-pause rule.
+        assert ti._PAINT_HOLDS.get(ti._key(tmp_path, f"pick:{SID}"))
+    finally:
+        release()
+    assert not ti.interactive_open_recent()
+    # The default (a POST / first step) still stamps.
+    release_first = ti.hold_pick(tmp_path, SID)
+    try:
+        assert ti.interactive_open_recent()
+    finally:
+        release_first()
+
+
+@pytest.mark.asyncio
+async def test_a_stale_hold_is_not_interactive_activity(tmp_path, monkeypatch):
+    """A hold older than the staleness cap stops deferring background work too.
+
+    The interactive window reads as clear while its hold is stale (the same
+    rule ``_young_hold_besides`` applies), and releasing a hold that had gone
+    stale does not open a fresh window either.
+    """
+    release = ti.hold_paint(tmp_path, SID)
+    try:
+        assert ti.interactive_open_recent()
+        ti._PAINT_HOLD_SINCE[ti._key(tmp_path, SID)] -= ti._YIELD_HOLD_STALE_S + 1
+        assert not ti.interactive_open_recent()
+        assert ti.defer_to_interactive_open(budget_s=1.0) == 0.0
+        started = time.monotonic()
+        ti.yield_to_any_open()()
+        assert time.monotonic() - started < 0.05
+        started = time.monotonic()
+        assert await ti.defer_to_interactive_open_async(SID) == 0.0
+        assert time.monotonic() - started < 0.05
+    finally:
+        release()
+    assert not ti.interactive_open_recent(), "a stale hold's release opened a fresh window"

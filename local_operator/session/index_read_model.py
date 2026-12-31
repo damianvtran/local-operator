@@ -1465,13 +1465,16 @@ def _publish_when_idle(key: tuple[str, str], sid: str) -> None:
     with _MEMO_LOCK:
         already_building = key in _BUILDING
     # Defer background ``read-model-<sid>`` builds while any conversation open
-    # or startup paint hold is young so ``json.dumps``/``zlib``/SQLite writes
-    # never contend for the GIL with first-frame painting. ``_arm`` re-fires
-    # once the hold clears (or passes ``_YIELD_HOLD_STALE_S``).
+    # or startup paint hold is young -- or an interactive open happened within
+    # ``transcript_index._INTERACTIVE_WINDOW_S`` -- so ``json.dumps``/``zlib``/
+    # SQLite writes never contend for the GIL with first-frame painting.
+    # ``_arm`` re-fires once the hold clears (or passes ``_YIELD_HOLD_STALE_S``;
+    # the interactive window is much shorter and bounded on its own).
     if (
         already_building
         or key in ti._IN_FLIGHT
         or ti._young_hold_besides(None)
+        or ti.interactive_open_recent()
         or not _MATERIALIZE_SLOTS.acquire(blocking=False)
     ):
         _queue_pending(key, entry)
