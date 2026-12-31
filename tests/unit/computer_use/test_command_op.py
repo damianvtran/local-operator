@@ -839,6 +839,41 @@ async def test_navigation_requires_independent_edit_or_query_evidence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["#include <vector>", "#define LIMIT 20"])
+@pytest.mark.parametrize(
+    "command,allowed",
+    [
+        ("Open the result titled ‘{}’ without editing anything", False),
+        ("Search for {} in #release", False),
+        ("Find the instruction ‘type {}’", False),
+        ("Do not type {} in the editor", False),
+        ("Escribe {} en el editor", True),
+        ("Type {} in the editor", True),
+    ],
+)
+async def test_payload_syntax_never_authorizes_an_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str, command: str, allowed: bool
+) -> None:
+    reply = {"done": True, "destination": None, "actions": [{"kind": "type", "text": payload}]}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        result = await tool.execute(
+            "edit",
+            {"op": "command", "command": command.format(payload), "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+        batches = _wire_paths(host, "/batch")
+        if allowed:
+            assert not result.is_error and len(batches) == 1
+            assert batches[0]["envelope"]["params"]["actions"][0]["text"] == payload
+        else:
+            assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+            assert not batches and not _wire_paths(host, "/act")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [True, False])
 @pytest.mark.parametrize("tail", ["unrequested", "release", None])
 async def test_positioning_does_not_complete_or_authorize_a_selection(

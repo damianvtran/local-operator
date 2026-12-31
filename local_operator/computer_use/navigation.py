@@ -197,9 +197,8 @@ def _literal_edit(
 ) -> bool:
     """Distinguish an authored payload from a proposed destination query.
 
-    Match the literal span, not words from the name as instructions. A
-    larger requested payload (e.g. code containing a #directive) is distinct
-    from replaying the name alone. A later edit must wait for selection.
+    The text is only the object of the request. Neither its contents nor a
+    mention of an edit elsewhere in the command authorizes writing it.
     """
     if action.get("kind") not in {"type", "paste_text"}:
         return False
@@ -215,28 +214,22 @@ def _literal_edit(
     ):
         return False
     operation = str(action.get("kind", "")).removesuffix("_text")
-    instruction = before.strip(' "“')
-    if _mentions(before, operation) or instruction == "draft":
+    # Require an imperative governing this literal, not a verb inside a
+    # quotation, question or negation. Only discard an earlier action once
+    # its destination was verified. A leading location is not an action.
+    instruction = before.rstrip(" \"“'‘")
+    if verified:
+        instruction = re.split(r"(?:,|\b(?:and|then)) ", instruction)[-1]
+    elif instruction.startswith("in "):
+        instruction = instruction.partition(", ")[2]
+    instruction = instruction.removeprefix("please ")
+    if instruction == "escribe":
+        instruction = "type"
+    if instruction == operation or instruction == "draft":
         return True
     # Insertion into a draft requires both an action and a recipient. An
     # incidental mention of the draft after a navigation is not a request.
-    if instruction == "add" and after.lstrip().startswith("to ") and _mentions(after, "draft"):
-        return True
-    # A bigger substring or paired punctuation is not evidence of an edit.
-    # For source text, require independent syntax evidence: a preprocessor
-    # file literal, not just a #word that could equally well be a view.
-    if (
-        typed
-        or not instruction
-        or not after.strip()
-        or not payload.startswith("#")
-        or " " not in payload
-    ):
-        return False
-    from pygments.lexers.c_cpp import CFamilyLexer
-    from pygments.token import Comment
-
-    return any(token is Comment.PreprocFile for token, _ in CFamilyLexer().get_tokens(payload))
+    return instruction == "add" and after.lstrip().startswith("to ") and _mentions(after, "draft")
 
 
 def _focused_input(tree: Tree | None, selected: str, command: str) -> str:
