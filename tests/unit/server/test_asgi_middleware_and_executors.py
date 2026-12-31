@@ -673,6 +673,59 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
 
 
 @pytest.mark.asyncio
+async def test_the_armed_daemon_standby_warm_waits_for_the_first_paint_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The daemon's standby is forked after the first paint, never at dispatch.
+
+    Measured 0.136.11 serve move: the standby spawned 4.72 s in, its ~1.1 s
+    interpreter import alongside the app import, the lifespan and the first
+    click's open. ``lop serve`` only arms the warm now; the coordinator starts
+    it behind the same paint gate every other speculative boot warm waits for.
+    """
+    from local_operator import bytecode
+    from local_operator.compaction import tokens
+    from local_operator.session.runtime import standby
+
+    monkeypatch.setattr(standby, "_ARMED_DAEMON", [False])
+    warmed: list[dict[str, Any]] = []
+    monkeypatch.setattr(standby, "enable_warming", lambda **kw: warmed.append(kw))
+    monkeypatch.setattr(tokens, "warm_tokenizer", lambda: None)
+    monkeypatch.setattr(bytecode, "warm_bytecode_cache_in_background", lambda: None)
+    standby.arm_daemon_warming()
+
+    probe_app = FastAPI()
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    release = transcript_index.hold_paint(tmp_path, "sess-first-paint")
+    task = asyncio.create_task(
+        app_module._boot_warmup_coordinator(
+            probe_app,
+            tmp_path,
+            executors,
+            stagger_all=False,
+            cancelled=cancelled,
+            owned_library_indexer=[None],
+            wave1_delay_s=0.0,
+            wave2_delay_s=0.0,
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+        assert warmed == [], "the standby warm started while the first paint hold was live"
+        release()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert warmed == [{"daemon": True}]
+    finally:
+        release()
+        cancelled.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
 async def test_announced_desktop_yields_warmup_to_authenticated_sidebar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

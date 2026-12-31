@@ -170,6 +170,31 @@ def test_a_root_that_is_not_a_real_path_is_never_warmed(monkeypatch: pytest.Monk
     assert started == [] and standby._WARMING == [False]
 
 
+def test_the_daemon_warm_is_armed_and_only_starts_when_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Arming records the daemon's warm without starting it; release starts it once.
+
+    The serve daemon used to fork its standby at CLI dispatch (observed spawning
+    4.72 s into the 0.136.11 serve move, its ~1.1 s import alongside the app
+    import, the lifespan and the first click's open). ``arm_daemon_warming`` is
+    what the CLI does now; the boot warmup coordinator releases it behind the
+    first-paint gate with ``start_armed_warming``.
+    """
+    monkeypatch.delenv(standby.DISABLE_ENV, raising=False)
+    monkeypatch.setattr(standby, "_ARMED_DAEMON", [False])
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(standby, "enable_warming", lambda **kw: calls.append(kw))
+    standby.start_armed_warming()
+    assert calls == [], "an unarmed process must not start a daemon warm"
+    standby.arm_daemon_warming()
+    assert calls == [], "arming must not start the supervisor"
+    standby.start_armed_warming()
+    assert calls == [{"daemon": True}]
+    standby.start_armed_warming()
+    assert calls == [{"daemon": True}], "the armed warm starts once"
+
+
 def test_one_standby_per_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A pool that is at its role's depth is not filled further (a TUI holds one)."""
     monkeypatch.delenv(standby.DISABLE_ENV, raising=False)

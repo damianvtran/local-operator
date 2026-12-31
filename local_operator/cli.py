@@ -20286,9 +20286,16 @@ def _dispatch_serve(args: argparse.Namespace, idle_update_control: IdleUpdateCha
     # CLI dispatch, rather than in ``serve_command`` or the app's lifespan:
     # those are what the suite drives in-process, and a test must never
     # leave a warmed interpreter behind.
+    #
+    # ARMED, NOT WARMED HERE. Forking the spare at dispatch put its ~1.1 s
+    # interpreter import alongside the app import, the lifespan and the first
+    # click's open (observed spawning 4.72 s into the measured 0.136.11 serve
+    # move). The warm starts once the server is ready and the first paint holds
+    # have cleared — the boot warmup coordinator's gate — so later runtime
+    # starts still find a warm spare, without competing with the first request.
     from local_operator.session.runtime import standby
 
-    standby.enable_warming(daemon=True)
+    standby.arm_daemon_warming()
     # Use the provided host, port, and reload options for serving the API.
     if idle_update_control is not None:
         return serve_command(

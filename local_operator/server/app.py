@@ -426,6 +426,21 @@ async def _boot_warmup_coordinator(
         if cancelled.is_set():
             return
 
+        # THE DAEMON'S STANDBY SPARE, warmed HERE rather than at CLI dispatch:
+        # the supervisor forks an interpreter whose ~1.1 s import used to run
+        # alongside the app import, the lifespan and the first click's open
+        # (spawning 4.72 s into the measured 0.136.11 serve move). It waits
+        # behind the same first-paint gate as every other speculative boot
+        # warm; ``lop serve`` only ARMS it at dispatch
+        # (``standby.arm_daemon_warming``), so this is a no-op in a process
+        # that never armed one. Never raises.
+        try:
+            from local_operator.session.runtime import standby
+
+            standby.start_armed_warming()
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("standby warm could not start", exc_info=True)
+
         # Wave 1 (serialized on executors.background): project registry, then tokenizer.
         if stagger_all:
             await run_background(executors, _run_project_registry_warm)
@@ -568,6 +583,49 @@ async def _wait_handoff_warm(task: asyncio.Task[Any], remaining_s: float) -> boo
     return True
 
 
+#: Pre-yield lifespan wall time at or beyond which the boot logs one WARNING
+#: line naming its slowest phases. The daemon's console logging runs at WARNING
+#: by default (``logger._get_log_level``), so an INFO timing line never reaches
+#: the desktop log an operator reads when a serve move took ten seconds to come
+#: back. Measured 0.136.11 move: 7.54 s of interpreter + import, then 1.363 s of
+#: this lifespan BEFORE readiness — the phases reported here are where that
+#: second went.
+_BOOT_WARN_S = 0.5
+
+
+class _BootPhases:
+    """Wall-clock phases of the pre-yield lifespan, for one WARNING when slow.
+
+    ``mark`` charges the stretch since the previous mark to a name; ``report``
+    writes nothing on a quiet boot. ``_lifespan`` awaits in dozens of places —
+    these marks sit on the boundaries an operator would otherwise have to
+    reconstruct from a profiler (0.136.11: scheduler start, record + reload
+    watch, watchdog, hub runner, hooks, intents, warmup arm).
+    """
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._last = self._started
+        self.phases: list[tuple[str, float]] = []
+
+    def mark(self, name: str) -> None:
+        now = time.monotonic()
+        self.phases.append((name, now - self._last))
+        self._last = now
+
+    def report(self) -> None:
+        total = time.monotonic() - self._started
+        if total < _BOOT_WARN_S:
+            return
+        slow = [(name, seconds) for name, seconds in self.phases if seconds >= _BOOT_WARN_S]
+        named = slow or sorted(self.phases, key=lambda item: item[1], reverse=True)[:3]
+        logger.warning(
+            "serve boot: lifespan ready in %.2fs (slowest: %s)",
+            total,
+            ", ".join(f"{name} {seconds:.2f}s" for name, seconds in named),
+        )
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize and clean up application state.
@@ -584,6 +642,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # provider clients (security round 2 on #3587, S-r2-1). Every other entry
     # point (CLI, session host, file logging, relay, mobile) already pins them.
     quiet_wire_clients()
+    phases = _BootPhases()
 
     # Initialize on startup by setting up the credential and config managers
     from local_operator.paths import config_dir as resolve_config_dir
@@ -697,6 +756,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
 
+    phases.mark("setup + handoff arm")
     handoff_warm_budget_until: float | None = None
     handoff_warm_task: asyncio.Task[Any] | None = None
     handoff_warm_settled = False
@@ -857,6 +917,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     await _let_handoff_warm_advance()
     await app.state.scheduler_service.start()
+    phases.mark("scheduler start")
     await _let_handoff_warm_advance()
 
     # Publish this daemon's rendezvous record: the file that makes a running
@@ -886,22 +947,32 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # THE MESH PAIRING ATTESTATION LISTENER (`network.pairing_attest`): ONE per serve,
     # at `<config>/run/attest/mesh-pairing.sock`, macOS only. Without it every pairing
     # card answer is refused (`pairing_needs_app`) — fail closed, never a boot gate.
+    # REQUEST-INDEPENDENT, so NOT awaited in this pre-yield body: it is
+    # ``_start_mesh_pairing_attest`` below, a task started after readiness (see
+    # "work that waits for readiness" before ``yield``). Until it binds, every
+    # pairing card answer fails closed exactly as it did before the socket
+    # existed (``no_app_attestation``).
     app.state.mesh_pairing_attest = None
-    try:
-        from local_operator.network import pairing_attest
 
-        if hasattr(app.state, "desktop_idle_update_control"):
-            from local_operator.server.desktop_idle_update import stopping
+    async def _start_mesh_pairing_attest() -> None:
+        try:
+            from local_operator.network import pairing_attest
 
-            # Ordinary rolling reload can hold its HTTP fence across awaits and
-            # then roll back. Only a committed private stop closes pairing.
-            app.state.mesh_pairing_attest = await pairing_attest.start_service(
-                config_dir, admitting=lambda: not stopping(app)
-            )
-        else:
-            app.state.mesh_pairing_attest = await pairing_attest.start_service(config_dir)
-    except Exception:  # noqa: BLE001 — additive, never a boot gate
-        logger.warning("mesh pairing attest listener not started", exc_info=True)
+            if hasattr(app.state, "desktop_idle_update_control"):
+                from local_operator.server.desktop_idle_update import stopping
+
+                # Ordinary rolling reload can hold its HTTP fence across awaits and
+                # then roll back. Only a committed private stop closes pairing.
+                service = await pairing_attest.start_service(
+                    config_dir, admitting=lambda: not stopping(app)
+                )
+            else:
+                service = await pairing_attest.start_service(config_dir)
+        except Exception:  # noqa: BLE001 — additive, never a boot gate
+            logger.warning("mesh pairing attest listener not started", exc_info=True)
+            return
+        app.state.mesh_pairing_attest = service
+
     await _let_handoff_warm_advance()
     # An announcer is what makes this process a DAEMON rather than merely an app
     # that happens to answer HTTP: `serve_command` announces the address it
@@ -1067,6 +1138,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.serve_reload = reload_task
 
     await _let_handoff_warm_advance()
+    phases.mark("serve record + reload watch")
     # THE EVENT-LOOP WATCHDOG (serve wedges of pids 11196 and 9633, 2026-11-11):
     # a thread that dumps every thread's traceback when the loop stops beating
     # and, past a hard bound, re-execs this daemon in place (``loop_watchdog``
@@ -1082,6 +1154,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.warning("serve loop watchdog could not start", exc_info=True)
 
     await _let_handoff_warm_advance()
+    phases.mark("loop watchdog")
     # THE HUB UPDATE RUNNER: one asyncio task per daemon, started AFTER the serve
     # record and the reload task so readiness is never delayed by it (its first
     # tick waits ~45 s; see ``hub_sync.runner``). It runs for a bare-uvicorn daemon
@@ -1116,6 +1189,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.hub_sync = None
 
     await _let_handoff_warm_advance()
+    phases.mark("hub runner")
     # THE TEMPORARY-CHAT SWEEPER. Hosted here too (not only by session
     # processes) so a temporary chat still expires when the desktop is open and
     # every runtime has gone: the delegated sweep runs only inside a session.
@@ -1180,12 +1254,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.org_hub_boot_thread = org_hub_thread
 
     await _let_handoff_warm_advance()
+    phases.mark("daemon hooks")
     # The record was created before the autonomous hub producer. Publish safety
     # only AFTER every real hook exists; absent/failed hub startup stays unknown.
-    if serve_publisher is not None and reload_watch is not None:
+    # REQUEST-INDEPENDENT, so NOT awaited in this pre-yield body: it is
+    # ``_publish_rolling_reload_contract`` below, a task started after readiness
+    # (see "work that waits for readiness" before ``yield``). Until it writes,
+    # the record's ``rolling_reload_contract`` is empty ("unknown") and a
+    # reload is refused — the fail-closed direction.
+
+    async def _publish_rolling_reload_contract(
+        publisher: session_registry.RecordPublisher,
+    ) -> None:
         try:
             contract = serve_reload.rolling_contract(app)
-            await asyncio.to_thread(serve_publisher.heartbeat, rolling_reload_contract=contract)
+            await asyncio.to_thread(publisher.heartbeat, rolling_reload_contract=contract)
         except Exception:  # noqa: BLE001 — failed publication never authorizes reload
             logger.warning("rolling reload capability could not be published", exc_info=True)
 
@@ -1249,6 +1332,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     bind_hub_pool()
     remember_missing_sniffio()
     await _let_handoff_warm_advance()
+    phases.mark("intents + hub pool")
 
     await _let_handoff_warm_advance()
     # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
@@ -1307,6 +1391,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
         )
     await _let_handoff_warm_advance()
+    phases.mark("warmup arm")
+    # WORK THAT WAITS FOR READINESS. Request-independent boot work used to be
+    # awaited in the body above, inside the measured 1.363 s pre-yield stretch
+    # the moving client's first fetch->headers waited behind (0.136.11 serve
+    # move). Neither task is needed to answer a request: the pairing-attest
+    # socket fails closed until it exists, and the record's rolling contract
+    # reads "unknown" (refuse the reload) until published. Created here so
+    # their first step runs on the loop turn after ``yield`` hands readiness to
+    # uvicorn, and settled in the shutdown half below.
+    post_ready: list[asyncio.Task[None]] = [
+        asyncio.create_task(_start_mesh_pairing_attest(), name="mesh-pairing-attest")
+    ]
+    if serve_publisher is not None and reload_watch is not None:
+        post_ready.append(
+            asyncio.create_task(
+                _publish_rolling_reload_contract(serve_publisher),
+                name="rolling-reload-contract",
+            )
+        )
+    phases.report()
     yield
     app.state.boot_sidebar_ready = None
     warmup_cancelled.set()
@@ -1416,6 +1520,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if desktop_receipts is not None:
             desktop_receipts.close()
             app.state.desktop_receipts = None
+        # Settle the post-ready tasks before reading what they installed: the
+        # pairing-attest listener is bound there (``_start_mesh_pairing_attest``),
+        # so a shutdown that beat it still closes the socket it bound, and the
+        # rolling-contract write finishes rather than writing after teardown.
+        for task in post_ready:
+            await asyncio.gather(task, return_exceptions=True)
         mesh_attest = getattr(app.state, "mesh_pairing_attest", None)
         if mesh_attest is not None:
             try:
