@@ -18242,7 +18242,8 @@ def _scan_public_teams(
     reached_end = False
     while page <= _PUBLIC_TEAM_SEARCH_MAX_PAGES:
         try:
-            envelope = client.list_public_teams(page=page, per_page=100, archived=archived)
+            extra = {"archived": True} if archived else {}
+            envelope = client.list_public_teams(page=page, per_page=100, **extra)
         except Exception as exc:  # noqa: BLE001 — the hub's refusal is the report
             print(f"\n\033[1;31mError searching the public hub: {_hub_cause(exc)}\033[0m")
             return None
@@ -18422,10 +18423,11 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
         return 0
 
     try:
+        extra = {"archived": True} if archived else {}
         envelope = client.list_public_teams(
             page=max(1, int(getattr(args, "page", 1) or 1)),
             per_page=max(1, int(getattr(args, "perpage", 20) or 20)),
-            archived=archived,
+            **extra,
         )
     except Exception as exc:  # noqa: BLE001 — the hub's refusal is the report
         print(f"\n\033[1;31mError searching the public hub: {_hub_cause(exc)}\033[0m")
