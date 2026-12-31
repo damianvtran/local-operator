@@ -5406,6 +5406,17 @@ def _marked_temporary_dirs(sessions_dir: Path) -> list[Path]:
     return found
 
 
+class _EmptyProjectLookup:
+    """Sentinel used when ``projects/`` does not exist so per-session checks skip stat."""
+
+    @staticmethod
+    def projects_for_session(_session_id: str) -> tuple[Any, ...]:
+        return ()
+
+
+_NO_PROJECTS = _EmptyProjectLookup()
+
+
 def _temporary_extra_hold(
     directory: Path,
     config_dir: Path,
@@ -5415,6 +5426,8 @@ def _temporary_extra_hold(
     attention: dict[str, dict[str, Any]] | None,
     attention_failed: bool,
     pinned: frozenset[str] | None,
+    project_registry: Any | None = None,
+    project_registry_failed: bool = False,
 ) -> str | None:
     """The holds beyond ``_guard``, in the contract's order; ``None`` when free.
 
@@ -5452,10 +5465,20 @@ def _temporary_extra_hold(
         return "cannot_verify"
     if session_id in pinned:
         return "linked"
+    if project_registry_failed:
+        return "cannot_verify"
     try:
-        from local_operator.projects import ProjectRegistry
+        registry = project_registry
+        if registry is None:
+            projects_dir = Path(config_dir) / "projects"
+            try:
+                os.stat(projects_dir)
+            except FileNotFoundError:
+                return None
+            from local_operator.notifications.items import shared_project_registry
 
-        if ProjectRegistry(config_dir).projects_for_session(session_id):
+            registry = shared_project_registry(config_dir).registry_for_read(force_scan=True)
+        if registry.projects_for_session(session_id):
             return "linked"
     except Exception:  # noqa: BLE001
         return "cannot_verify"
@@ -5634,6 +5657,36 @@ def run_temporary_pass(
         pinned: frozenset[str] | None = pinned_session_ids(config_dir)
     except GuardUnavailable:
         pinned = None
+    # Hoist ONE shared project-registry lookup outside the per-session loop:
+    # instantiating a fresh ``ProjectRegistry(config_dir)`` per marked session
+    # rescanned the entire projects directory N times per pass (measured at
+    # 3.83M allocated objects and N duplicate-name warnings on large stores).
+    # ``force_scan=True`` still validates per-file stat signatures once per
+    # pass so a freshly linked project is observed immediately even on coarse
+    # filesystem mtimes, while reusing the shared ``lite=True`` row cache.
+    project_registry: Any | None = None
+    project_registry_failed = False
+    if marked:
+        projects_dir = config_dir / "projects"
+        has_projects_dir = True
+        try:
+            os.stat(projects_dir)
+        except FileNotFoundError:
+            has_projects_dir = False
+        except OSError:
+            has_projects_dir = True
+        if has_projects_dir:
+            try:
+                from local_operator.notifications.items import shared_project_registry
+
+                project_registry = shared_project_registry(config_dir).registry_for_read(
+                    force_scan=True
+                )
+            except Exception:  # noqa: BLE001 — project links unknown: hold every candidate
+                logger.warning("temporary pass: project registry unreadable", exc_info=True)
+                project_registry_failed = True
+        else:
+            project_registry = _NO_PROJECTS
 
     state: dict[str, Any] = {}
     unvisited = {directory.name for directory in marked}
@@ -5675,6 +5728,8 @@ def run_temporary_pass(
             attention=attention,
             attention_failed=attention_failed,
             pinned=pinned,
+            project_registry=project_registry,
+            project_registry_failed=project_registry_failed,
         )
         if extra is not None:
             hold(extra)

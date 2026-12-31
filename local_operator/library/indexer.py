@@ -72,6 +72,14 @@ SETTLE_S: Final = 0.5
 #: Hard cap on one coalescing window. A build that keeps writing (a long tool
 #: call streaming output) must still be indexed while it runs.
 MAX_COALESCE_S: Final = 2.0
+#: Minimum per-session rescan cooldown on the background worker for sessions
+#: that have already been indexed at least once. Prevents continuously streaming
+#: transcripts or rapid volatile sidecar rewrites from rescanning the same
+#: session on every 0.5–2 s coalescing tick, while keeping first-seen sessions,
+#: synchronous ``scan_session`` / ``rebuild`` calls, and explicit ``wake()``
+#: recovery immediate. Deferred sessions are re-checked automatically once the
+#: cooldown expires so no final write is ever lost.
+RESCAN_COOLDOWN_S: Final = 5.0
 #: Reconcile cadence when the observer is unavailable, and when it is idle. A
 #: timer shorter than the idle value is the spin this module exists to avoid.
 RECONCILE_BACKFILL_S: Final = 60.0
@@ -373,22 +381,18 @@ def _scannable(config_dir: Path, visible: Iterable[tuple[str, float, str, bool]]
 
 
 def _roster_key(session_dir: Path) -> str:
-    """Identity of the parent's roster sidecar, as stored in the checkpoint.
+    """Structural identity of the parent's roster sidecar, stored in the checkpoint.
 
     A roster-only edit adds or retracts whole child journals without touching
-    the parent transcript, so the journal signature cannot see it. This is what
-    makes "a subagent appeared" a dirty event even when no file in the parent
-    session changed.
+    the parent transcript, so the journal signature cannot see it. Keyed ONLY
+    on the structural child-identity digest (never raw file size, mtime, or
+    inode) so volatile generation/usage/progress rewrites match the stored
+    checkpoint and avoid redundant ``_session_entry`` rescans.
     """
     signature = library_index._roster_signature(session_dir)
     if not signature:
         return ""
-    return "{size}:{mtime}:{inode}:{digest}".format(
-        size=signature.get("size", 0),
-        mtime=signature.get("mtime", 0),
-        inode=signature.get("inode", 0),
-        digest=signature.get("digest", ""),
-    )
+    return str(signature.get("digest") or "")
 
 
 #: Session-root filenames whose edits affect the Library index.
@@ -559,9 +563,16 @@ class _DequeQueue(Generic[_T]):
 class LibraryIndexer:
     """One background worker per config root. Use :func:`ensure_started`."""
 
-    def __init__(self, config_dir: str | Path, *, home: str | None = None) -> None:
+    def __init__(
+        self,
+        config_dir: str | Path,
+        *,
+        home: str | None = None,
+        rescan_cooldown_s: float | None = None,
+    ) -> None:
         self.config_dir = Path(config_dir)
         self.home = home or str(Path.home())
+        self._rescan_cooldown_s = rescan_cooldown_s
         self.store = LibraryStore(self.config_dir)
         self._queue: queue.Queue[str] = queue.Queue()
         self._media_cond = threading.Condition()
@@ -582,6 +593,12 @@ class LibraryIndexer:
         self._batch_active = False
         self._observer: Any = None
         self._cwd_cache: OrderedDict[str, str] = OrderedDict()
+        #: Bounded LRU of ``session_id -> monotonic time`` last checked/scanned
+        #: by the background worker, paired with ``_deferred_dirty`` (sessions
+        #: skipped due to cooldown and awaiting their ready deadline).
+        self._last_scanned_at: OrderedDict[str, float] = OrderedDict()
+        self._deferred_dirty: dict[str, float] = {}
+        self._last_scan_was_indexed = False
         self._batch_realpath_cache: dict[str, str] | None = None
         self._batch_deny: Any = None
         self._deny: Any = None
@@ -749,11 +766,33 @@ class LibraryIndexer:
                 logger.debug("library: preview sweep failed", exc_info=True)
         try:
             while not self._stop.is_set():
+                due_deferred = self._pop_due_deferred()
+                if due_deferred:
+                    self._batch_active = True
+                    try:
+                        self.process_dirty(due_deferred)
+                    except Exception as error:  # noqa: BLE001 - keep worker alive
+                        _log_worker_failure("session batch failed", error, self.store)
+                    finally:
+                        self._batch_active = False
+                    try:
+                        self._maybe_finish_backfill()
+                    except Exception:  # noqa: BLE001 - keep the worker alive
+                        logger.warning("library: finish check failed", exc_info=True)
+                    continue
+                idle_timeout = self._idle_timeout()
+                deferred_wait = self._next_deferred_wait()
+                wait_timeout = (
+                    idle_timeout if deferred_wait is None else min(idle_timeout, deferred_wait)
+                )
                 try:
-                    first = self._queue.get(timeout=self._idle_timeout())
+                    first = self._queue.get(timeout=wait_timeout)
                 except queue.Empty:
                     if self._stop.is_set():
                         break
+                    if deferred_wait is not None and deferred_wait < idle_timeout:
+                        # Woke for a cooldown-deferred session, not the idle reconcile.
+                        continue
                     try:
                         self.reconcile()
                     except Exception as error:  # noqa: BLE001 - keep the worker alive
@@ -762,6 +801,12 @@ class LibraryIndexer:
                 if self._stop.is_set() or not first:
                     continue
                 batch, wake = self.coalesce(first)
+                if wake:
+                    # Explicit wake/recovery bypasses any per-session rescan cooldown.
+                    self._last_scanned_at.clear()
+                    self._deferred_dirty.clear()
+                else:
+                    batch.update(self._pop_due_deferred())
                 self._batch_active = True
                 try:
                     self.process_dirty(batch)
@@ -1046,16 +1091,32 @@ class LibraryIndexer:
 
         token = ledger.YIELD_TO.set(open_yield)
         coop_token = files_scan.COOPERATIVE_YIELD.set(_cooperative_yield)
+        cooldown = self._rescan_cooldown() if on_worker else 0.0
         try:
             for session_id in session_ids:
                 if self._stop.is_set():
                     break
+                if cooldown > 0.0:
+                    last = self._last_scanned_at.get(session_id)
+                    if last is not None:
+                        now = time.monotonic()
+                        if now - last < cooldown:
+                            self._deferred_dirty[session_id] = last + cooldown
+                            continue
                 started = time.thread_time()
+                self._last_scan_was_indexed = False
+                did_scan = False
                 try:
-                    if self.scan_session(session_id):
+                    did_scan = self.scan_session(session_id)
+                    if did_scan:
                         scanned += 1
                 except Exception:  # noqa: BLE001 - one session cannot poison the batch
                     logger.warning("library: scan failed for %s", session_id, exc_info=True)
+                if on_worker:
+                    if did_scan or self._last_scan_was_indexed:
+                        self._mark_recently_indexed(session_id, time.monotonic())
+                    else:
+                        self._deferred_dirty.pop(session_id, None)
                 self._rest(time.thread_time() - started)
         finally:
             self._batch_realpath_cache = None
@@ -1063,6 +1124,31 @@ class LibraryIndexer:
             files_scan.COOPERATIVE_YIELD.reset(coop_token)
             ledger.YIELD_TO.reset(token)
         return scanned
+
+    def _rescan_cooldown(self) -> float:
+        value = RESCAN_COOLDOWN_S if self._rescan_cooldown_s is None else self._rescan_cooldown_s
+        return max(0.0, float(value))
+
+    def _mark_recently_indexed(self, session_id: str, now: float) -> None:
+        self._deferred_dirty.pop(session_id, None)
+        self._last_scanned_at[session_id] = now
+        self._last_scanned_at.move_to_end(session_id)
+        while len(self._last_scanned_at) > self._CWD_CACHE_MAX_ENTRIES:
+            self._last_scanned_at.popitem(last=False)
+
+    def _pop_due_deferred(self) -> list[str]:
+        if not self._deferred_dirty:
+            return []
+        now = time.monotonic()
+        due = [sid for sid, ready_at in self._deferred_dirty.items() if ready_at <= now]
+        for sid in due:
+            self._deferred_dirty.pop(sid, None)
+        return due
+
+    def _next_deferred_wait(self) -> float | None:
+        if not self._deferred_dirty:
+            return None
+        return max(0.0, min(self._deferred_dirty.values()) - time.monotonic())
 
     def _rest(self, spent_s: float) -> None:
         """Give the GIL back for a multiple of the CPU just used; ``stop`` ends it."""
@@ -1091,6 +1177,8 @@ class LibraryIndexer:
         delete left ``scan`` reporting 2/2 with one session gone — a progress
         readout that never completes until the next reconcile.
         """
+        self._last_scanned_at.pop(session_id, None)
+        self._deferred_dirty.pop(session_id, None)
         # The existence check must come BEFORE ``forget_session``: that call
         # deletes the checkpoint row, so the old "did it exist?" query inside the
         # same transaction always answered no and the counter never moved.
@@ -1141,6 +1229,7 @@ class LibraryIndexer:
             if str(known.get("title_key") or "") != title_key:
                 self._refresh_title(session_id, title_key)
             if str(known.get("roster_key") or "") == roster_key:
+                self._last_scan_was_indexed = True
                 return False
         if not resume.is_user_session(session_dir):
             # A SUBAGENT'S OWN DIRECTORY IS NOT A LIBRARY SESSION. The watcher
@@ -1218,6 +1307,7 @@ class LibraryIndexer:
             revision,
         )
         self._maybe_finish_backfill()
+        self._last_scan_was_indexed = True
         return True
 
     def _refresh_title(self, session_id: str, title: str) -> None:
@@ -1587,7 +1677,7 @@ def wait_until_idle(indexer: LibraryIndexer, timeout: float = 30.0) -> bool:
     """Block until the worker's queue is empty. Tests only; never on a request path."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if indexer._queue.empty():
+        if indexer._queue.empty() and not indexer._deferred_dirty:
             return True
         time.sleep(0.02)
     return False

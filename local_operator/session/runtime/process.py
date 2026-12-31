@@ -7005,15 +7005,29 @@ async def amain(operator_cap: bytes | None = None) -> int:
 
     loop = asyncio.get_running_loop()
     raw_goal_wake_due = os.environ.pop("LOP_RUNTIME_GOAL_WAKE_DUE", "")
+    # Warm process-lifetime session imports BEFORE freezing the boot heap so a
+    # cold runtime moves those modules + tokenizer rank table into CPython's
+    # permanent generation alongside the runtime server imports (eliminating
+    # repeated Gen-2 traversal over boot-time graphs). Standby-promoted
+    # runtimes already set ``session_imports_warmed()`` in ``standby.py`` and
+    # skip this with 0 ms overhead, and ``spawn_owned_session`` below likewise
+    # skips its duplicate warm hop once the latch is set.
+    try:
+        from local_operator import session_factory as _session_factory
+
+        if not _session_factory.session_imports_warmed():
+            await asyncio.to_thread(_session_factory.warm_session_imports)
+    except Exception:  # noqa: BLE001 — warm-up must never fail boot
+        logger.debug("pre-freeze session import warm skipped", exc_info=True)
     # FREEZE THE BOOT HEAP BEFORE THE SESSION GRAPH EXISTS. This runtime's
     # imported module/route graph is process-lifetime; the session built below
     # stays in the ordinary generations so its own collectable state is never
     # pinned. See `local_operator.gc_policy` for the measured GC pause this
-    # bounds on CPython 3.14.0-3.14.4's incremental collector.
+    # bounds on CPython 3.14.
     try:
-        from local_operator.gc_policy import freeze_startup_heap
+        from local_operator.gc_policy import RUNTIME_GC_THRESHOLDS, freeze_startup_heap
 
-        freeze_startup_heap()
+        freeze_startup_heap(thresholds=RUNTIME_GC_THRESHOLDS)
     except Exception:  # noqa: BLE001 — collector policy must never fail boot
         logger.debug("startup GC freeze unavailable", exc_info=True)
     try:

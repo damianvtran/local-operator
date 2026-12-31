@@ -573,6 +573,33 @@ def run(
     parsed.agent_name = parsed.agent
     team = resolve_startup(parsed)
     factory = session_factory or (lambda: _default_session_factory(parsed, team))
+    if bool(getattr(parsed, "workstream", False)):
+        # Long-lived ``--workstream`` workers stay up across multi-wave runs;
+        # warm process-lifetime session imports (on the real factory path) and
+        # freeze the boot heap with runtime GC thresholds BEFORE constructing
+        # mutable session state. Short-lived one-shot ``exec`` runs stay
+        # untouched so CLI startup latency does not regress.
+        if session_factory is None:
+            try:
+                from local_operator import session_factory as _session_factory
+
+                if not _session_factory.session_imports_warmed():
+                    _session_factory.warm_session_imports()
+            except Exception:  # noqa: BLE001 — warm-up must never fail worker boot
+                logging.getLogger(__name__).debug(
+                    "workstream worker session prewarm skipped", exc_info=True
+                )
+        try:
+            from local_operator.gc_policy import (
+                RUNTIME_GC_THRESHOLDS,
+                freeze_startup_heap,
+            )
+
+            freeze_startup_heap(thresholds=RUNTIME_GC_THRESHOLDS)
+        except Exception:  # noqa: BLE001 — collector policy must never fail boot
+            logging.getLogger(__name__).debug(
+                "workstream worker startup GC freeze unavailable", exc_info=True
+            )
 
     async def async_main() -> int:
         loop = asyncio.get_running_loop()
