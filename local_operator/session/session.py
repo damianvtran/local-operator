@@ -19935,7 +19935,10 @@ class Session:
             details = getattr(message, "details", None) or {}
             ask_id = details.get("ask_id") if isinstance(details, Mapping) else None
             surface = self._ask_answer_surfaces.pop(ask_id, None) if ask_id else None
-            if surface is not None:
+            # Answers carry no viewer declaration. Keep this run's negotiated
+            # hint on the same surface, but never transfer it to another one
+            # or infer it when an answer opens a fresh run.
+            if surface is not None and surface != self._run_input_surface:
                 self._run_input_surface = surface
                 self._run_inline_ui_viewer_capable = False
 
@@ -19968,7 +19971,9 @@ class Session:
                     self._ask_answer_surfaces[ask_id] = previous
 
             return undo_queued
-        if self._is_streaming:
+        # As for a queued answer, a same-surface reply changes nothing, so
+        # a refusal must not undo a later steer from that surface either.
+        if self._is_streaming and clamped != self._run_input_surface:
             previous_run = self._run_input_surface
             previous_inline_ui = self._run_inline_ui_viewer_capable
             self._run_input_surface = clamped
