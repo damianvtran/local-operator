@@ -539,35 +539,35 @@ def decide(
     if not is_conversation_message_id(message_id):
         # The legacy pair lane (``bmsg_``) has its own ask/decide flow (DESIGN §1.2 rule 4).
         raise HoldRefused(409, "hold_not_releasable")
-    store = Store(config_dir)
-    now = time.time() if now is None else float(now)
-    if store.edit_supersession(owner, message_id) is not None:
-        # Human message edit (client design §5.8): the sender changed this
-        # message, and the review moved to the new version. Nothing is signed for
-        # the old bytes — not even an idempotent replay of an earlier word.
-        raise HoldRefused(409, hr.HOLD_SUPERSEDED)
-    existing = store.owner_release(owner, message_id)
-    if existing is not None:
-        if hr.is_batch_release(existing) and not hr.verify_row(
-            existing, hr.anchor_spki(config_dir)[0]
-        ):
-            raise HoldRefused(409, "state_unavailable")
-        if existing["word"] != word:
-            raise HoldRefused(409, "already_decided")
-        return _receipt(existing)
-    release_row, decision, _stored_key, _held_at, reason = _prepare_release(
-        config_dir,
-        store,
-        owner,
-        _conversation_rows(store, owner),
-        message_id=message_id,
-        conversation_id=conversation_id,
-        body_sha256=body_sha256,
-        hold_receipt=hold_receipt,
-        word=word,
-        account_id=account_id,
-        now=now,
-    )
+    with Store.read_session(config_dir) as store:
+        now = time.time() if now is None else float(now)
+        if store.edit_supersession(owner, message_id) is not None:
+            # Human message edit (client design §5.8): the sender changed this
+            # message, and the review moved to the new version. Nothing is signed for
+            # the old bytes — not even an idempotent replay of an earlier word.
+            raise HoldRefused(409, hr.HOLD_SUPERSEDED)
+        existing = store.owner_release(owner, message_id)
+        if existing is not None:
+            if hr.is_batch_release(existing) and not hr.verify_row(
+                existing, hr.anchor_spki(config_dir)[0]
+            ):
+                raise HoldRefused(409, "state_unavailable")
+            if existing["word"] != word:
+                raise HoldRefused(409, "already_decided")
+            return _receipt(existing)
+        release_row, decision, _stored_key, _held_at, reason = _prepare_release(
+            config_dir,
+            store,
+            owner,
+            _conversation_rows(store, owner),
+            message_id=message_id,
+            conversation_id=conversation_id,
+            body_sha256=body_sha256,
+            hold_receipt=hold_receipt,
+            word=word,
+            account_id=account_id,
+            now=now,
+        )
     if _single_release_rides_window(config_dir):
         return _decide_single_via_window(
             config_dir,
@@ -942,74 +942,74 @@ def prepare_batch(
     selection.sort(key=lambda entry: entry[0])
     batch_id = hr.batch_selection_id(owner_key, generation, word, selection)
     marker = hr.BATCH_REF_PREFIX + batch_id
-    store = Store(config_dir)
-    spki, _key_id = hr.anchor_spki(config_dir)
-    sorted_ids = [entry[0] for entry in selection]
+    with Store.read_session(config_dir) as store:
+        spki, _key_id = hr.anchor_spki(config_dir)
+        sorted_ids = [entry[0] for entry in selection]
 
-    if store.has_owner_release_batch(owner, batch_id):
-        committed: list[dict[str, Any]] = []
+        if store.has_owner_release_batch(owner, batch_id):
+            committed: list[dict[str, Any]] = []
+            for mid in sorted_ids:
+                existing_row = store.owner_release(owner, mid)
+                if (
+                    existing_row is None
+                    or spki is None
+                    or existing_row.get("signature") != marker
+                    or not hr.verify_row(existing_row, spki)
+                ):
+                    raise HoldRefused(409, "state_unavailable")
+                committed.append(existing_row)
+            return {
+                "batch_id": batch_id,
+                "receipts": [_receipt(row) for row in committed],
+            }
+
+        # Any overlap outside an exact committed retry refuses BEFORE prompting.
         for mid in sorted_ids:
-            existing_row = store.owner_release(owner, mid)
-            if (
-                existing_row is None
-                or spki is None
-                or existing_row.get("signature") != marker
-                or not hr.verify_row(existing_row, spki)
-            ):
-                raise HoldRefused(409, "state_unavailable")
-            committed.append(existing_row)
-        return {
-            "batch_id": batch_id,
-            "receipts": [_receipt(row) for row in committed],
-        }
+            if store.owner_release(owner, mid) is not None:
+                raise HoldRefused(409, "already_decided")
+        if spki is None:
+            # No operator anchor: refuse BEFORE any window mint could raise a Touch ID
+            # gesture for a batch nothing could verify on consume.
+            raise HoldRefused(409, "release_signing_unavailable")
 
-    # Any overlap outside an exact committed retry refuses BEFORE prompting.
-    for mid in sorted_ids:
-        if store.owner_release(owner, mid) is not None:
-            raise HoldRefused(409, "already_decided")
-    if spki is None:
-        # No operator anchor: refuse BEFORE any window mint could raise a Touch ID
-        # gesture for a batch nothing could verify on consume.
-        raise HoldRefused(409, "release_signing_unavailable")
-
-    policy = store.current_screening_policy(owner)
-    policy_epoch: int | None = int(policy["epoch"]) if policy is not None else None
-    holds_by_id = _conversation_rows(store, owner)
-    now = time.time()
-    selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = []
-    entries: list[list[str]] = []
-    for message_id, conversation_id, kind, binding, token in selection:
-        if store.edit_supersession(owner, message_id) is not None:
-            raise HoldRefused(409, hr.HOLD_SUPERSEDED)
-        release_row, decision, stored_key, held_at, local_reason = _prepare_release(
-            config_dir,
-            store,
-            owner,
-            holds_by_id,
-            message_id=message_id,
-            conversation_id=conversation_id,
-            body_sha256=binding if kind == "body_sha256" else None,
-            hold_receipt=binding if kind == "hold_receipt" else None,
-            word=word,
-            account_id=account_id,
-            now=now,
-        )
-        current_token = hr.batch_decision_token(decision)
-        if not hmac.compare_digest(current_token, token):
-            raise HoldRefused(409, "snapshot_stale")
-        if policy_epoch is None:
-            policy_epoch = int(decision["policy_epoch"])
-        selected.append((release_row, decision, stored_key, held_at, local_reason))
-        entries.append(
-            [
-                message_id,
-                conversation_id,
-                kind,
-                binding,
-                hashlib.sha256(hr.payload_for_row(release_row)).hexdigest(),
-                current_token,
-            ]
-        )
+        policy = store.current_screening_policy(owner)
+        policy_epoch: int | None = int(policy["epoch"]) if policy is not None else None
+        holds_by_id = _conversation_rows(store, owner)
+        now = time.time()
+        selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = []
+        entries: list[list[str]] = []
+        for message_id, conversation_id, kind, binding, token in selection:
+            if store.edit_supersession(owner, message_id) is not None:
+                raise HoldRefused(409, hr.HOLD_SUPERSEDED)
+            release_row, decision, stored_key, held_at, local_reason = _prepare_release(
+                config_dir,
+                store,
+                owner,
+                holds_by_id,
+                message_id=message_id,
+                conversation_id=conversation_id,
+                body_sha256=binding if kind == "body_sha256" else None,
+                hold_receipt=binding if kind == "hold_receipt" else None,
+                word=word,
+                account_id=account_id,
+                now=now,
+            )
+            current_token = hr.batch_decision_token(decision)
+            if not hmac.compare_digest(current_token, token):
+                raise HoldRefused(409, "snapshot_stale")
+            if policy_epoch is None:
+                policy_epoch = int(decision["policy_epoch"])
+            selected.append((release_row, decision, stored_key, held_at, local_reason))
+            entries.append(
+                [
+                    message_id,
+                    conversation_id,
+                    kind,
+                    binding,
+                    hashlib.sha256(hr.payload_for_row(release_row)).hexdigest(),
+                    current_token,
+                ]
+            )
 
     manifest = json.dumps(entries, separators=(",", ":"))
     # Pre-sign self-check against the connector's own decision predicate so an
@@ -1165,19 +1165,6 @@ def _commit_signed_batch(
         )
     except StoreRefused as failure:
         _refuse_store(failure)
-    store = Store(config_dir)
-    written_ids = {str(r["message_id"]) for r in written}
-    for row, _snapshot, _stored_key, _held_at, reason in selected:
-        if reason is None and str(row["message_id"]) in written_ids:
-            try:
-                store.make_message_hold_due(
-                    owner,
-                    str(row["message_id"]),
-                    conversation_id=str(row["conversation_id"]),
-                    now=time.time(),
-                )
-            except StoreRefused:
-                pass
     return sorted(written, key=lambda r: str(r["message_id"]))
 
 
