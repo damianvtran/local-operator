@@ -17205,24 +17205,41 @@ class DesktopSessions:
             return
         await self._wait_for_interactive_idle(session_id=session_id)
 
-    async def _wait_for_interactive_idle(self, *, session_id: str | None = None) -> None:
-        """Wait (bounded) until no ``/events`` open is in flight — unconditionally.
+    async def _wait_for_interactive_idle(
+        self, *, session_id: str | None = None, patient: bool = False
+    ) -> None:
+        """Wait until no ``/events`` open is in flight — unconditionally.
 
         Unlike :meth:`_yield_to_interactive_opens` there is NO resident-bridge
         shortcut here: an ahead-of-time warm read runs on the already-built
         facade (``warm_open_history``), and it must give way to a click's first
         frame exactly as a cold build does. Bounded by
         :data:`INTERACTIVE_ADMISSION_WAIT_S`: delay, never starve.
+
+        ``patient`` keeps waiting for as long as any open is in flight instead
+        of proceeding when that bound expires. The boot-handoff tail passes it:
+        speculative carry-warms have no deadline of their own, and a slow cold
+        click (measured 2.25 s in flight on a 549 MB session) must never be raced
+        by the next tail build once the admission bound passes.
         """
         if self._interactive_opens <= 0:
             return
         started = time.monotonic()
         opens = self._interactive_opens
         timed_out = False
-        try:
-            await asyncio.wait_for(self._idle_event().wait(), INTERACTIVE_ADMISSION_WAIT_S)
-        except TimeoutError:
-            timed_out = True  # proceed regardless: delay, never starve
+        while self._interactive_opens > 0:
+            if self._closed or self.retiring_probe():
+                return
+            try:
+                if patient:
+                    await self._idle_event().wait()
+                else:
+                    await asyncio.wait_for(self._idle_event().wait(), INTERACTIVE_ADMISSION_WAIT_S)
+            except TimeoutError:
+                timed_out = True  # proceed regardless: delay, never starve
+                break
+            if not patient:
+                break
         if open_trace.enabled():
             open_trace.mark(
                 "a.admission.held",
@@ -17301,13 +17318,38 @@ class DesktopSessions:
         session the user has already moved away from, and treating that as the
         view is how a warm pass came to read ``reason=last-viewed`` for a
         session that was not the one on screen while another was open. Only an
-        actual ``/events`` open reaches this, so this id is what the warm queue
-        follows: warmed ahead of the sidebar list and never evicted by a list
-        pass. Loop-only, no lock and no await.
+        actual first-paint ``/events`` open (``open_frame`` / ``condensed``)
+        reaches this: a bare subscription is a headless lease/watch stream (the
+        desktop main process's computer-use lease opens ``.../events`` with no
+        query), and letting one of those overwrite the on-screen id is how the
+        serve-move handoff came to warm the computer session while the desktop's
+        real conversation paid a 1.6 s cold facade build. This id is what the
+        warm queue follows: warmed ahead of the sidebar list and never evicted
+        by a list pass. Loop-only, no lock and no await.
         """
         if self._closed or not SESSION_ID.fullmatch(session_id):
             return
         self._viewed_session = session_id
+
+    def note_interactive_open(self, session_id: str) -> None:
+        """Record that an interactive ``/events`` open just started for this session.
+
+        A click on a carried-but-still-parked handoff-tail id must not sit behind
+        the rest of the boot tail or an older list order: the session being
+        opened right now is the user's actual interest, so it moves to the front
+        of the warm queue and is focus-protected. Nothing is built here — the
+        open's own acquire owns the single-flight facade build, and the tail pass
+        waits for interactive idle before its next build (no starvation).
+        Loop-only, no lock and no await.
+        """
+        if self._closed or not SESSION_ID.fullmatch(session_id):
+            return
+        if session_id not in self._prewarm_candidates:
+            return
+        self._prewarm_candidates = [session_id] + [
+            sid for sid in self._prewarm_candidates if sid != session_id
+        ]
+        self._prewarm_focus_ids.add(session_id)
 
     def note_facade_cold_open(self, session_id: str) -> None:
         """Record that a click on ``session_id`` paid the cold facade build.
@@ -17849,6 +17891,26 @@ class DesktopSessions:
             while self._prewarm_candidates:
                 if self._closed or self.retiring_probe():
                     return
+                # THE BOOT-HANDOFF TAIL WAITS FOR THE FIRST PAINT (fix A,
+                # 0.136.7 live receipt): only the handoff's FIRST id (the
+                # conversation on screen) warms during boot; any other carried
+                # id waits until an interactive open has completed, so no
+                # speculative cold build races the first click. A click that
+                # already finished before the tail is reached passes at once.
+                # PEEK BEFORE POPPING: a click on a parked tail id promotes that
+                # id to the front of the queue (``note_interactive_open``), and
+                # the pass must serve the promoted head after the wait rather
+                # than the candidate it peeked before the wait.
+                peek = self._viewed_session
+                if peek is None or peek not in self._prewarm_candidates:
+                    peek = self._prewarm_candidates[0]
+                if (
+                    self._prewarm_reasons.get(peek, "list") in ("handoff", "handoff-tail")
+                    and peek != self._handoff_first_id
+                ):
+                    await self._await_first_interactive_open()
+                    if self._closed or self.retiring_probe():
+                        return
                 # THE VIEWED SESSION FIRST: the conversation the UI has open is
                 # the likeliest next warm and is preferred ahead of list order.
                 viewed = self._viewed_session
@@ -17860,21 +17922,21 @@ class DesktopSessions:
                     session_id = self._prewarm_candidates.pop(0)
                 reason = self._prewarm_reasons.pop(session_id, "list")
                 is_handoff = reason in ("handoff", "handoff-tail")
-                # THE BOOT-HANDOFF TAIL WAITS FOR THE FIRST PAINT (fix A,
-                # 0.136.7 live receipt): only the handoff's FIRST id (the
-                # conversation on screen) warms during boot; any other carried
-                # id waits until an interactive open has completed, so no
-                # speculative cold build races the first click. A click that
-                # already finished before the tail is reached passes at once.
+                # A candidate that was NOT the peeked head (the viewed session,
+                # or a clicked tail id promoted while the gate was closed) still
+                # obeys the first-paint gate.
                 if is_handoff and session_id != self._handoff_first_id:
                     await self._await_first_interactive_open()
                     if self._closed or self.retiring_probe():
                         return
                 # NEVER COLD-BUILD UNDER AN IN-FLIGHT INTERACTIVE OPEN: the
                 # build holds the GIL and stretches the click's snapshot.
-                # Bounded wait (delay, never starve); ``session()`` repeats the
-                # gate at the door for every other non-interactive caller.
-                await self._wait_for_interactive_idle(session_id=session_id)
+                # Bounded wait for ordinary prewarms (delay, never starve); the
+                # carried handoff tail waits for idle outright (``patient``) so
+                # a slow cold click cannot be raced once the admission bound
+                # expires. ``session()`` repeats the gate at the door for every
+                # other non-interactive caller.
+                await self._wait_for_interactive_idle(session_id=session_id, patient=is_handoff)
                 is_focus = session_id in self._prewarm_focus_ids or session_id == viewed
                 self._prewarm_focus_ids.discard(session_id)
                 prio = 0 if is_focus else 1
@@ -17974,7 +18036,7 @@ class DesktopSessions:
                     # then await the warm so only one background page read runs
                     # at a time and the next candidate's cold build never
                     # fights it for GIL.
-                    await self._wait_for_interactive_idle(session_id=session_id)
+                    await self._wait_for_interactive_idle(session_id=session_id, patient=is_handoff)
                     warm_task = self.warm_open_history(session_id)
                     if warm_task is not None:
                         await asyncio.shield(warm_task)

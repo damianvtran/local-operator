@@ -2155,12 +2155,19 @@ async def test_only_the_viewed_session_is_the_last_viewed_focus_after_a_stream_e
 async def test_events_route_records_the_open_session_for_sticky_prewarm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The /events OPEN records the session in view; stream end does not."""
+    """The /events OPEN records the session in view; stream end does not.
+
+    Only a FIRST-PAINT open counts (``open_frame`` / ``condensed``): a bare
+    ``/events`` subscription is a headless lease/watch stream (the desktop main
+    process's computer-use lease opens ``.../events`` with no query) and must
+    not be recorded as the conversation on screen.
+    """
     app = FastAPI()
     app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
     pool = module.DesktopSessions(tmp_path)
     app.state.desktop_sessions = pool
     session_id = await pool.create(str(tmp_path))
+    other = await pool.create(str(tmp_path))
     opened: list[str] = []
     monkeypatch.setattr(pool, "note_view_open", lambda sid: opened.append(sid))
     try:
@@ -2170,13 +2177,104 @@ async def test_events_route_records_the_open_session_for_sticky_prewarm(
             epoch=None,
             after_seq=0,
             frontend_replace=0,
+            open_frame=1,
+            condensed=1,
         )
-        assert opened == [session_id], "the open records the session the UI has in view"
+        assert opened == [session_id], "the paint open records the session the UI has in view"
         iterator = cast(Any, response.body_iterator)
         await anext(iterator)
         await iterator.aclose()
         await asyncio.sleep(0)
         assert opened == [session_id], "stream end re-stamps recent views, not the open-view id"
+
+        # A BARE subscription (no open_frame / condensed) for another session is
+        # the desktop's computer-lease stream, not the conversation on screen.
+        bare = await routes.events(
+            other,
+            cast(Any, SimpleNamespace(app=app)),
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+        )
+        assert opened == [session_id], "a bare lease stream must not displace the on-screen view"
+        bare_iterator = cast(Any, bare.body_iterator)
+        await anext(bare_iterator)
+        await bare_iterator.aclose()
+        await asyncio.sleep(0)
+        assert opened == [session_id]
+    finally:
+        await pool.close()
+
+
+async def test_the_handoff_leads_with_the_painted_open_not_a_later_bare_lease_stream(
+    tmp_path: Path,
+) -> None:
+    """0.136.8 receipt: a bare computer-lease /events open overwrote on-screen id.
+
+    The desktop main process's computer-use lease stream opens
+    ``GET .../sessions/{lease}/events`` with NO query string; the renderer's open
+    carries ``open_frame=1&condensed=1``. The lease stream reconnected right
+    after the renderer's open, became ``_viewed_session`` (last writer wins),
+    and the serve-move handoff put the computer session first while the
+    conversation on screen fell to the parked tail and paid a 1599.7 ms cold
+    facade build.
+    """
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = module.DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    on_screen = await pool.create(str(tmp_path))
+    lease = await pool.create(str(tmp_path))
+    request = cast(Any, SimpleNamespace(app=app))
+    try:
+        painted = await routes.events(
+            on_screen,
+            request,
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+            open_frame=1,
+            condensed=1,
+        )
+        body = cast(Any, painted.body_iterator)
+        await anext(body)
+        await body.aclose()
+        await asyncio.sleep(0)
+
+        bare = await routes.events(
+            lease,
+            request,
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+        )
+        bare_body = cast(Any, bare.body_iterator)
+        await anext(bare_body)
+        await bare_body.aclose()
+        await asyncio.sleep(0)
+
+        assert pool._viewed_session == on_screen, "the bare lease stream did not take the view"
+        handoff = pool.prewarm_handoff_ids()
+        assert handoff[0] == on_screen, "the painted on-screen session leads the handoff"
+        assert lease in handoff, "the lease stream is still carried behind it"
+    finally:
+        await pool.close()
+
+
+async def test_the_painted_open_leads_the_handoff_even_when_a_lease_view_is_newer(
+    tmp_path: Path,
+) -> None:
+    """Ordering: the paint-recorded view outranks a newer bare-stream recency."""
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        on_screen = await pool.create(str(tmp_path))
+        lease = await pool.create(str(tmp_path))
+        pool.note_view_open(on_screen)
+        pool.note_viewed(on_screen)
+        pool.note_viewed(lease)  # the lease stream's /events open landed later
+        handoff = pool.prewarm_handoff_ids()
+        assert handoff[0] == on_screen
+        assert lease in handoff
     finally:
         await pool.close()
 
@@ -2331,8 +2429,8 @@ async def test_a_click_during_a_multi_id_handoff_pass_is_not_starved_by_the_tail
         assert builds == [ids[0]], "only the handoff's first id warms before the first open"
         assert pool._prewarm_task is pass_task, "the pass stays ONE task, never re-spawned"
         assert (
-            pool._prewarm_candidates == ids[2:]
-        ), "the tail is still queued (ids[1] is parked in the first-open gate, not dropped)"
+            pool._prewarm_candidates == ids[1:]
+        ), "the tail is still queued (ids[1] is parked at the first-open gate, not dropped)"
 
         # The first click: route-entry hold taken, snapshot not yet painted.
         release = pool.hold_interactive_open()
@@ -2387,6 +2485,69 @@ async def test_the_handoff_warm_read_waits_for_an_in_flight_click(
         assert warm_calls == [sid], "the warm read ran once the click settled"
     finally:
         build_gate.set()
+        await pool.close()
+
+
+async def test_a_click_on_a_parked_handoff_tail_id_promotes_it_and_never_races_the_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First carried id != clicked id: clicked parked id is promoted first, and
+    the tail still waits for the in-flight open past the admission bound.
+
+    The 0.136.8 receipt's click on a parked tail id took 2.25 s in flight (cold
+    facade 1599.7 ms): the tail must not race it after
+    ``INTERACTIVE_ADMISSION_WAIT_S`` (bounded wait would proceed at 2.0 s), and
+    the clicked id becomes the next candidate the pass settles.
+    """
+
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "INTERACTIVE_ADMISSION_WAIT_S", 0.05)
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(4)]
+    try:
+        assert pool.seed_prewarm_handoff(ids) == len(ids)
+        pass_task = pool._prewarm_task
+        assert pass_task is not None, "the handoff pass starts synchronously"
+        for _ in range(100):
+            if builds:
+                break
+            await asyncio.sleep(0.01)
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        assert builds == [ids[0]], "only the first carried id warms before the first open"
+        assert pool._prewarm_candidates == ids[1:]
+
+        # The desktop's first open is the LAST carried id (clicked, parked in
+        # the tail while ids[1] is parked at the first-paint gate).
+        release_click = pool.hold_interactive_open()
+        pool.note_interactive_open(ids[3])
+        assert pool._prewarm_candidates[0] == ids[3], "the clicked parked id leads the queue"
+        assert ids[3] in pool._prewarm_focus_ids, "the clicked id is focus-protected"
+
+        # A different, instant interactive open paints first and opens the
+        # tail gate while the clicked open is STILL in flight.
+        pool.hold_interactive_open()()
+        for _ in range(30):
+            await asyncio.sleep(0.01)  # 0.3 s > patched admission bound (0.05 s)
+        assert builds == [ids[0]], "no tail build races the in-flight clicked open"
+        assert pool._prewarm_task is pass_task
+
+        release_click()
+        await _drain_prewarm(pool)
+        assert builds == [
+            ids[0],
+            ids[3],
+            ids[1],
+            ids[2],
+        ], "the clicked parked id is warmed first, then the rest in handoff order"
+    finally:
         await pool.close()
 
 
