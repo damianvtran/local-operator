@@ -3045,6 +3045,17 @@ class AttachedSession:
         or folds ``history()`` and none of them has a page reader to fall back
         on.
         """
+        # GIVE WAY TO AN INTERACTIVE OPEN (transcript_index's interactive-open
+        # window). A cold facade build holds the GIL (journal parse, model
+        # synthesis, state normalisation) while the conversation the user just
+        # clicked needs it for its history read; one that is not THAT
+        # conversation's own build (a background read, prewarm, a re-acquire
+        # after detach) waits out the short trailing window instead. The
+        # clicked session's own build is exempt, and with no recent open this
+        # is one float compare.
+        from local_operator.session import transcript_index
+
+        await transcript_index.defer_to_interactive_open_async(session_id=session_id)
         trace = open_trace.ColdOpenTrace(session_id, _trace_span) if open_trace.enabled() else None
         outcome = "failed"
         self = None

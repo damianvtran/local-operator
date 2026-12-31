@@ -860,6 +860,16 @@ class _ColdSnapshotCut:
     seeded_ids: set[str] = field(default_factory=set)
 
 
+def _append_anchor_size(candidate: tuple[Any, Any]) -> int:
+    """The source-witness size a cached page's append anchor covers (-1 when none)."""
+    base = candidate[1].append_base
+    anchor = getattr(base, "anchor", None)
+    try:
+        return int(getattr(anchor, "size", -1))
+    except (TypeError, ValueError):
+        return -1
+
+
 def _read_condensed_sized(
     directory: Any,
     *,
@@ -3669,7 +3679,6 @@ class DesktopSessionBridge:
         task: asyncio.Task[bool] | None = None
         draft_bridge: bool | None = None
         attach_landed: bool | None = None
-        built_cold_here = False
         completed = False
         try:
             lock_wait_at = time.monotonic() if phases is not None else 0.0
@@ -3833,8 +3842,6 @@ class DesktopSessionBridge:
                             self.session_id,
                         )
                 assert remote is not None
-                built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
-                warm_cold_here = warm_hit and bool(getattr(remote, "is_cold", False))
                 timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
                 deferred_grace = False
                 if read:
@@ -3884,24 +3891,27 @@ class DesktopSessionBridge:
                             if self.remote_row is not None
                             else READ_FIRST_FRAME_GRACE_S
                         )
-                        # A COLD FACADE THIS ACQUIRE BUILT WITH NO OWNER CLAIM
-                        # MIRROR HAS NOTHING TO WAIT FOR. ``LocalOwner.locate``
-                        # answers ``(None, None)`` from the absent
-                        # ``.session.pid`` mirror without scanning or dialling,
-                        # so the attempt cannot land or classify anything the
-                        # cold frame does not already say; waiting would only
-                        # spend up to ``READ_FIRST_FRAME_GRACE_S`` (e.g. behind
-                        # a busy blocking lane) on an answer that cannot change
-                        # the frame. The attempt still runs single-flight (it
-                        # arms the no-owner memo) and is tracked as ownerless so
-                        # the frame does not report a dial in flight. An
+                        # A COLD LOCAL FACADE WITH NO OWNER CLAIM MIRROR HAS
+                        # NOTHING TO WAIT FOR. ``LocalOwner.locate`` answers
+                        # ``(None, None)`` from the absent ``.session.pid``
+                        # mirror without scanning or dialling, so the attempt
+                        # cannot land or classify anything the cold frame does
+                        # not already say; waiting would only spend up to
+                        # ``READ_FIRST_FRAME_GRACE_S`` (e.g. behind a busy
+                        # blocking lane) on an answer that cannot change the
+                        # frame. The attempt still runs single-flight (it arms
+                        # the no-owner memo) and is tracked as ownerless so the
+                        # frame does not report a dial in flight. This holds
+                        # for ANY cold local facade -- built cold by this
+                        # acquire, warmed cold, or retained from an earlier
+                        # acquire: the mirror's absence is the whole witness,
+                        # and requiring "built here" only spent the grace on
+                        # fast-history opens over retained cold facades. An
                         # EXISTING owner (claim mirror present) and the peer
                         # envelope keep the grace unchanged: a healthy owner's
                         # attach must still land in the first frame.
                         skip_grace = (
-                            (built_cold_here or warm_cold_here)
-                            and self.remote_row is None
-                            and not self._local_owner_claim_possible()
+                            self.remote_row is None and not self._local_owner_claim_possible()
                         )
                         if skip_grace:
                             if phases is not None:
@@ -7177,6 +7187,15 @@ class DesktopSessionBridge:
                 # Recorded where the wait actually ends: on the worker thread
                 # when it picks the submitted build up, not on the loop.
                 queue_wait.append(time.monotonic() - submitted_at)
+                if timing is None:
+                    # A BACKGROUND wire build (settle publishes, non-open
+                    # snapshots): no first frame waits on it, and its
+                    # pydantic/JSON dump holds the GIL for hundreds of ms on a
+                    # large roster (~343 ms at 2,000 jobs) -- the convoy an
+                    # interactive open's history read loses to. The open's OWN
+                    # snapshot build passes ``timing`` and never defers: it IS
+                    # the frame being waited on.
+                    transcript_index.defer_to_interactive_open()
                 return _wire_state_of(capture)
 
             work = _snapshot_pool().submit(build)
@@ -8079,16 +8098,24 @@ class DesktopSessionBridge:
             fork_elapsed = (time.monotonic() - fork_t0) if want_timing else 0.0
 
             header_t0 = time.monotonic() if want_timing else 0.0
-            probed_head = index_read_model.header(self.root, self.session_id)
+            # ``prefix_ok=True``: a moved journal (head.state == "stale") whose
+            # exact-token companion is absent still resolves the newest prefix
+            # companion through ``latest.json``, so the read gets a publication
+            # witness instead of "missing" (the stale cache lookup + append
+            # reuse below key on it).
+            probed_head = index_read_model.header(self.root, self.session_id, prefix_ok=True)
             probed_companion: os.stat_result | None = None
-            if probed_head.state == "ready":
+            if probed_head.state in ("ready", "stale") and probed_head.value is not None:
+                # A STALE publication's companion is still the prefix its
+                # append-prefix page extends: stat it too so the page built
+                # for that publication stays findable by its witness key.
                 try:
                     probed_companion = os.stat(probed_head.value.path)
                 except OSError:
                     probed_companion = None
             probed_observed_source: Any = None
             probed_raw_source: Any = None
-            if probed_companion is None:
+            if probed_companion is None or probed_head.state == "stale":
                 try:
                     probed_observed_source = compression.observe_transcript_source(
                         session_dir, plain_only=True
@@ -8150,10 +8177,10 @@ class DesktopSessionBridge:
         # A QUIET RE-OPEN COSTS A DICT LOOKUP: the same request over the same
         # journal + publication identity (the cache key's own witness, see
         # ``condensed_page_cache``) returns the assembled page instead of
-        # decoding/stripping/bounding it again. Any append, compaction or new
-        # companion changes the witness and misses; an APPEND-ONLY miss can
-        # reuse the cached page's older runs (``append_candidate`` ->
-        # ``CondensedAppendBase``) and rebuild only the newest run(s).
+        # decoding/stripping/bounding it again. A new companion changes the
+        # witness and misses; an APPEND-ONLY miss reuses the cached page's
+        # older runs (``append_candidate`` -> ``CondensedAppendBase``) and
+        # rebuilds only the newest run(s).
         cache = condensed_page_cache()
         request_key = (
             str(self.root),
@@ -8174,16 +8201,25 @@ class DesktopSessionBridge:
             snapshot_budget,
             budget,
         )
+        # THE WITNESS KEY OF THE HEAD'S PUBLICATION (ready OR stale): request
+        # arguments plus the publication's content address and the companion
+        # file identity. It is the exact-answer cache key only when the head
+        # is ``ready`` (the publication covers the live journal, verified by
+        # ``header``); for a STALE publication (the journal moved on) the same
+        # key still finds the page built for that publication, so the miss
+        # reuses its older runs through the append path -- never served as
+        # the answer.
+        publication_key: tuple[Any, ...] | None = None
         cache_key: tuple[Any, ...] | None = None
         publication_signature: tuple[int, int, float] | None = None
-        if head.state == "ready":
-            pub = head.value
-            publication_signature = pub.signature
+        head_pub = head.value if head.state in ("ready", "stale") else None
+        if head_pub is not None:
+            publication_signature = head_pub.signature
             if companion is not None:
-                cache_key = request_key + (
-                    pub.signature,
-                    pub.token_id,
-                    pub.identity,
+                publication_key = request_key + (
+                    head_pub.signature,
+                    head_pub.token_id,
+                    head_pub.identity,
                     (
                         companion.st_dev,
                         companion.st_ino,
@@ -8191,6 +8227,8 @@ class DesktopSessionBridge:
                         companion.st_mtime_ns,
                     ),
                 )
+                if head.state == "ready":
+                    cache_key = publication_key
         # A STREAMING PAGE HAS A WITNESS TOO: the streamed fallback (and the
         # append-prefix bailout that lands there) used to be recomputed on
         # every open while the journal was unchanged and no companion was
@@ -8269,9 +8307,24 @@ class DesktopSessionBridge:
                     else ("condensed-raw", request_key, raw_witness)
                 )
             )
+            # EVERY MISS ASKS FOR AN APPEND BASE. On a stale head the page
+            # built for that exact publication (``publication_key``, above)
+            # is the most relevant base -- a moved journal still finds it --
+            # and any other cached page of this request carrying an append
+            # base is the fallback (a non-stale miss too, e.g. a republished
+            # companion). Every reuse is witness-checked by the reader
+            # (``_verify_append_anchor``: same inode, same or appended size,
+            # suffix digest), so no stale page is ever served.
             candidate: tuple[Any, CondensedPageMeta] | None = None
-            if cache_key is None and head.state == "stale":
-                candidate = cache.append_candidate(request_key)
+            if publication_key is not None and publication_key != cache_key:
+                found = cache.get_with_meta(publication_key)
+                if found is not None and found[1].append_base is not None:
+                    candidate = found
+            newest = cache.append_candidate(request_key)
+            if newest is not None and (
+                candidate is None or _append_anchor_size(newest) > _append_anchor_size(candidate)
+            ):
+                candidate = newest
             previous = candidate[0] if candidate is not None else None
             candidate_base = candidate[1].append_base if candidate is not None else None
             submitted_at = time.monotonic()

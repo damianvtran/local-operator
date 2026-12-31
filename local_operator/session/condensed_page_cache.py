@@ -121,6 +121,21 @@ class CondensedPageCache:
             self.hits += 1
             return cached[0]
 
+    def get_with_meta(self, key: Any) -> tuple[Any, CondensedPageMeta] | None:
+        """Value and provenance of ``key`` WITHOUT counting a page hit.
+
+        Used to recover a cached page's append base from a stale publication's
+        witness key (a moved journal still finds the page built for that
+        publication): the page is reused only through the reader's anchor /
+        append verification, never served as the answer, so it is not a hit.
+        """
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is None:
+                return None
+            meta = self._meta.get(key)
+            return (cached[0], meta) if meta is not None else None
+
     def append_candidate(self, request_key: Any) -> tuple[Any, CondensedPageMeta] | None:
         """Newest cached page of ``request_key`` carrying an append base.
 
