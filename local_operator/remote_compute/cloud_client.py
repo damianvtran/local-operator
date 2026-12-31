@@ -777,6 +777,7 @@ class CloudComputeClient:
         self,
         *,
         model: str | None = None,
+        effort: str | None = None,
         compute_mode: str = "cheap",
         prompt: str | None = None,
         client_request_id: str | None = None,
@@ -806,6 +807,10 @@ class CloudComputeClient:
         # concrete cloud default model, so forward `"default"` or a real ID and omit None.
         if isinstance(model, str) and model.strip():
             body["model"] = model.strip()
+        # The runner consumes session_config on first boot. Sending this only as a
+        # later mutation races the first prompt, particularly on a prepared VM.
+        if effort:
+            body["effort"] = effort
         if prompt is not None and prompt != "":
             body["prompt"] = prompt
         if repo_url:
@@ -898,6 +903,97 @@ class CloudComputeClient:
             "POST", f"/sessions{_session_path(session_id)}/stop", body={"mode": mode}, timeout=30.0
         )
         return payload if isinstance(payload, dict) else {}
+
+    async def session_settings(self, session_id: str) -> dict[str, Any]:
+        """Read the actual runner's catalogues, never a local team or login inventory."""
+        payload = await self._request("GET", f"/sessions{_session_path(session_id)}/settings")
+        if not isinstance(payload, dict):
+            raise RemoteComputeError("invalid_request", code="invalid_request", status=502)
+        # A fresh VM has only its ephemeral run token. The daemon's mobile picker
+        # deliberately excludes environment-only credentials, so /api/models can
+        # legitimately omit every Pass model. Fetch the owner's actual offers on
+        # the same pinned API origin, never an ambient desktop provider catalogue.
+        models = payload.get("models")
+        if isinstance(models, list) and not any(
+            isinstance(row, dict) and row.get("provider") == "radient" for row in models
+        ):
+            offered = await self._pass_model_choices()
+            models.extend(offered)
+            if not offered:
+                payload["degraded"] = True
+        return payload
+
+    async def _pass_model_choices(self) -> list[dict[str, Any]]:
+        """Only display and selection fields cross into the desktop picker."""
+        headers = await self._headers()
+        try:
+            response = await self.client.get(
+                self.api_url + "/v1/models", headers=headers, timeout=4.0, follow_redirects=False
+            )
+            if response.status_code != 200:
+                return []
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            return []
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        choices: list[dict[str, Any]] = []
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict):
+                continue
+            model_id = row.get("id")
+            if not isinstance(model_id, str) or not model_id.strip():
+                continue
+            name = row.get("name") if isinstance(row.get("name"), str) else None
+            choice: dict[str, Any] = {
+                "provider": "radient",
+                "model_id": model_id,
+                "selector": f"radient/{model_id}",
+                "label": name or model_id,
+                "name": name or model_id,
+                "connected": True,
+                "aggregated": True,
+            }
+            reasoning = row.get("reasoning")
+            efforts = reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
+            if isinstance(efforts, list) and all(isinstance(e, str) for e in efforts):
+                choice["efforts"] = efforts
+            choices.append(choice)
+        return choices
+
+    async def change_session_settings(
+        self,
+        session_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+        team: str | None = None,
+        team_bundle: dict[str, Any] | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send one typed mutation. An explicit empty team detaches the active team."""
+        body = {
+            key: value
+            for key, value in (
+                ("provider", provider),
+                ("model_id", model_id),
+                ("effort", effort),
+                ("team", team),
+                ("team_bundle", team_bundle),
+                ("request_id", request_id or str(uuid.uuid4())),
+            )
+            if value is not None
+        }
+        payload = await self._request(
+            "PATCH", f"/sessions{_session_path(session_id)}/settings", body=body
+        )
+        if (
+            not isinstance(payload, dict)
+            or payload.get("ok") is not True
+            or payload.get("request_id") != body["request_id"]
+        ):
+            raise RemoteComputeError("relay_not_ready", code="relay_not_ready", status=502)
+        return {"ok": True, "request_id": body["request_id"]}
 
     async def patch_session(
         self,

@@ -497,3 +497,144 @@ async def test_list_sessions_route_bounds_slow_cloud_work(
     payload = json.loads(bytes(resp2.body))["result"]
     assert payload["sessions"] == []
     assert "cloud_listing" in payload["degraded"]
+
+
+def test_settings_target_authenticated_runner_and_preserve_effort(monkeypatch):
+    """Exercise actual FastAPI -> cloud client -> HTTP requests, including refusal redaction."""
+    import httpx
+
+    from local_operator.remote_compute import cloud_teams
+
+    seen = []
+    selected = []
+    importable = False
+
+    def selected_bundle(root, name):
+        if name != "qa":
+            raise ValueError("private")
+        selected.append(name)
+        return {
+            "kind": "lop.mesh.definitions.v1",
+            "version": 1,
+            "teams": [{"name": name}],
+            "agents": [],
+        }
+
+    monkeypatch.setattr(
+        cloud_teams, "cloud_team_choices", lambda root: [{"name": "qa"}, {"name": "Checks"}]
+    )
+    monkeypatch.setattr(cloud_teams, "cloud_team_bundle", selected_bundle)
+
+    def remote(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer synthetic"
+        body = json.loads(request.content) if request.content else {}
+        seen.append((request.method, request.url.path, body))
+        if request.method == "POST":
+            return httpx.Response(202, json={"session_id": "one", "status": "provisioning"})
+        if request.url.path == "/v1/models":
+            model = {
+                "id": "a/b",
+                "name": "B",
+                "reasoning": {"supported_efforts": ["low", "high"]},
+                "description": "private",
+            }
+            return httpx.Response(200, json={"data": [model]})
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "teams": [{"name": "checks", "source": "local"}],
+                    "models": [],
+                    "cloud_team_import": importable,
+                },
+            )
+        if body.get("team") == "unavailable":
+            return httpx.Response(409, json={"code": "relay_not_ready", "message": "private"})
+        return httpx.Response(200, json={"ok": True, "request_id": body["request_id"]})
+
+    async def headers(self):
+        return {"Authorization": "Bearer synthetic"}
+
+    def factory():
+        client = CloudComputeClient(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(remote)),
+            base_url="https://api.radienthq.com",
+        )
+        client._owns_client = True
+        return client
+
+    monkeypatch.setattr(CloudComputeClient, "_headers", headers)
+    monkeypatch.setattr(bff, "_client_factory", factory)
+    app = FastAPI()
+    app.include_router(bff.router)
+    app.dependency_overrides[require_desktop] = lambda: None
+    base = "/v1/desktop/cloud-sessions"
+    settings = base + "/cloud:one/settings"
+    with TestClient(app) as client:
+        assert client.post(base, json={"prompt": "first", "effort": "high"}).status_code == 202
+        assert seen[-1][2]["effort"] == "high"
+        read = client.get(settings)
+        assert read.headers["cache-control"] == "no-store"
+        assert read.json()["teams"] == [{"name": "checks"}]
+        assert seen[-2][1] == "/v1/remote-compute/cloud/sessions/one/settings"
+        assert seen[-1][1] == "/v1/models"
+        assert read.json()["models"][0]["selector"] == "radient/a/b"
+        assert read.json()["models"][0]["efforts"] == ["low", "high"]
+        assert "private" not in read.text
+        for change in (
+            {"provider": "radient", "model_id": "a/b", "effort": "low"},
+            {"team": "checks"},
+            {"team": ""},
+            {"effort": "high"},
+        ):
+            response = client.patch(settings, json=change)
+            assert response.status_code == 200 and response.json()["ok"]
+            assert seen[-1][2] == {**change, "request_id": response.json()["request_id"]}
+        assert client.patch(settings, json={"op": "prompt"}).status_code == 422
+        assert client.patch(settings, json={"team": "qa", "team_bundle": {}}).status_code == 422
+        importable = True
+        assert client.get(settings).json()["teams"] == [
+            {"name": "checks"},
+            {"name": "qa", "source": "local"},
+        ]
+        assert selected == []
+        assert (
+            client.patch(settings, json={"team": "qa", "team_source": "local"}).status_code == 200
+        )
+        assert selected == ["qa"]
+        assert seen[-1][2]["team_bundle"]["teams"] == [{"name": "qa"}]
+        assert "team_source" not in seen[-1][2]
+        calls = len(seen)
+        for change in ({"team": "other"}, {"team": ""}, {"team": "qa", "effort": "high"}):
+            error = client.patch(settings, json={**change, "teamSource": "local"})
+            assert error.status_code == 400 and "private" not in error.text
+        assert calls == len(seen) and selected == ["qa"]
+        refused = client.patch(settings, json={"team": "unavailable"})
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "relay_not_ready"
+        assert "private" not in refused.text and "synthetic" not in refused.text
+
+
+@pytest.mark.asyncio
+async def test_cancel_cloud_stream_while_backpressured(monkeypatch):
+    """A detached view must release the upstream even with a full queue."""
+    closed = asyncio.Event()
+    saturated = asyncio.Event()
+
+    class Stream:
+        async def stream(self, session_id):
+            for index in range(100):
+                if index == 2:
+                    saturated.set()
+                yield {"event": "projection", "data": {"index": index}}
+
+        async def aclose(self):
+            closed.set()
+
+    monkeypatch.setattr(bff, "_client_factory", Stream)
+    response = await bff.cloud_session_stream("cloud:one")
+    events = response.body_iterator
+    assert await anext(events) == ": connected\n\n"
+    await asyncio.wait_for(saturated.wait(), timeout=2)
+    await asyncio.wait_for(events.aclose(), timeout=2)
+    assert closed.is_set()

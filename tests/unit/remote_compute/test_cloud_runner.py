@@ -1421,6 +1421,101 @@ def test_projection_false_after_optimistic_dispatch_is_not_a_turn_end(tmp_path):
     asyncio.run(go())
 
 
+def test_recover_completed_projection_without_streaming_edge(tmp_path):
+    """A short command can finish before the supervisor opens its first SSE."""
+    sup, ctl = _supervisor_for_sse(tmp_path, _HistoryLoopback())
+    sup.state.active_turn = True
+
+    def terminal(row_id):
+        return "event: projection\ndata: " + json.dumps(
+            {
+                "streaming": False,
+                "stop_reason": "completed",
+                "transcript": [{"id": row_id, "kind": "assistant", "final": True}],
+            }
+        )
+
+    async def go():
+        # An idle seed before dispatch is not a result. A terminal repaint is.
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert not ctl.posts
+        await sup._handle_daemon_sse_block(terminal("first"))
+        await sup._handle_daemon_sse_block(terminal("first"))
+        assert [ep for ep, _ in ctl.posts] == ["sync"]
+        assert not sup.state.active_turn
+        # A subsequent turn can also finish entirely during a reconnect.
+        await sup._handle_daemon_sse_block(terminal("second"))
+        assert sup.state.turn_counter == 2
+        assert len(ctl.posts) == 2
+
+    asyncio.run(go())
+
+
+def test_terminal_notice_retries_a_history_race(tmp_path, monkeypatch):
+    attempts = []
+
+    def handle(request: httpx.Request):
+        attempts.append(request.url.path)
+        if len(attempts) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"entries": [{"kind": "notice", "terminal": True}]})
+
+    async def go():
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:4098", transport=httpx.MockTransport(handle)
+        ) as http:
+            sup, ctl = _supervisor_for_sse(tmp_path, http)
+
+            async def retry(_: float):
+                assert not sup.state.mirror_committed and not ctl.posts
+
+            monkeypatch.setattr(sup, "_interruptible_sleep", retry)
+            terminal = "event: projection\ndata: " + json.dumps(
+                {
+                    "streaming": False,
+                    "stop_reason": "aborted",
+                    "transcript": [{"id": "err-123", "kind": "notice", "terminal": True}],
+                }
+            )
+            await sup._handle_daemon_sse_block(terminal)
+            await sup._handle_daemon_sse_block(terminal)
+            assert sup.state.mirror_committed and len(ctl.posts) == 1
+            assert len(attempts) == 2
+
+    asyncio.run(go())
+
+
+def test_drain_mirrors_daemon_entries_and_aborts_running_turn(tmp_path):
+    """The drain path uses the same daemon history and command dialect as live."""
+    seen = []
+
+    def handle(request: httpx.Request):
+        if request.url.path.endswith("/command"):
+            seen.append(json.loads(request.content)["op"])
+            return httpx.Response(200, json={"ok": True})
+        assert request.url.path.endswith("/history")
+        return httpx.Response(
+            200, json={"entries": [{"id": "a", "kind": "assistant", "text": "done"}]}
+        )
+
+    async def go():
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:4098", transport=httpx.MockTransport(handle)
+        ) as http:
+            sup, ctl = _supervisor_for_sse(tmp_path, http)
+            sup.state.active_turn = True
+            sup.turn_drain_wait_s = 0
+            await sup._perform_drain()
+            assert seen == ["abort"]
+            assert any(
+                payload.get("messages_tail") == [{"id": "a", "kind": "assistant", "text": "done"}]
+                for ep, payload in ctl.posts
+                if ep == "sync"
+            )
+
+    asyncio.run(go())
+
+
 def test_explicit_turn_event_names_still_drive_active_turn(tmp_path):
     """Compatibility: explicit turn_* SSE names still start and end a turn."""
     loopback = _HistoryLoopback()
@@ -1819,6 +1914,32 @@ def _bootstrap_fixture(gateway_port: int = 4188) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("connected", [True, False])
+def test_first_prompt_ack_and_effort_on_ready(tmp_path, connected):
+    """One control POST on the fast path; never defer an ack across a relay wait."""
+    captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
+    bootstrap = _bootstrap_fixture(4188)
+    bootstrap["queued_commands"] = bootstrap["queued_commands"][:1]
+    bootstrap["session_config"]["effort"] = "high"
+
+    async def go():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=_make_daemon_asgi(captured)),
+            base_url="http://127.0.0.1:4098",
+        ) as http:
+            sup, ctl = _supervisor_for_sse(tmp_path, http)
+            sup.relay_connector = SimpleNamespace(connected=connected)
+            await sup._step8_start_session_and_drain(bootstrap)
+            assert captured["start_bodies"][0]["effort"] == "high"
+            assert captured["start_bodies"][0]["model_id"] == "anthropic/claude-sonnet-4"
+            assert len(ctl.posts) == (1 if connected else 2)
+            assert ctl.posts[-1][1]["status"] == "ready"
+            assert ctl.posts[0][1]["delivered_command_ids"] == ["cmd-two"]
+            assert not sup.state.delivered_pending_ack
+
+    asyncio.run(go())
+
+
 def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
@@ -1922,8 +2043,8 @@ def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
     for c in prompt_cmds:
         assert c["delivery"] == "queue"
     for c in captured["commands"]:
-        if c.get("op") == "interrupt":
-            assert "text" not in c
+        if c.get("op") != "prompt":
+            assert c["op"] == "abort" and "text" not in c
 
     # Ready sync reported AFTER session exists, with acked delivered_command_ids.
     ready_syncs = [

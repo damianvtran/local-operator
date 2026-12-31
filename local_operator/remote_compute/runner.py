@@ -1752,8 +1752,9 @@ class CloudRunnerSupervisor:
         self._seen_turn_end_keys: set[str] = set()
         # Whether the current active_turn has shown `streaming: true` on a
         # daemon projection: a dispatch sets active_turn optimistically before
-        # the turn begins, and only an observed streaming turn can end.
+        # the turn begins. An idle projection alone is not a completion.
         self._turn_streaming_seen: bool = False
+        self._last_terminal_row: str | None = None
         self.repo_cwd: Path | None = None
         self.repo_clone_error: str | None = None
         self._repo_url: str = ""
@@ -2278,7 +2279,7 @@ class CloudRunnerSupervisor:
         queued = bootstrap.get("queued_commands")
         commands = list(queued) if isinstance(queued, list) else []
         commands.sort(key=lambda c: int(c.get("seq") or 0) if isinstance(c, dict) else 0)
-        for cmd in commands:
+        for index, cmd in enumerate(commands):
             if not isinstance(cmd, dict):
                 continue
             cid = str(cmd.get("command_id") or "")
@@ -2296,6 +2297,16 @@ class CloudRunnerSupervisor:
             if ok:
                 self.state.delivered_pending_ack.add(cid)
                 self.state.delivered_all.add(cid)
+                self.state.active_turn = True
+                # Ready already carries the delivered IDs and applies the same
+                # generation-scoped acknowledgement. On a connected relay the
+                # final prompt can ride that very next POST, removing a control
+                # round trip from the common one-prompt boot. Never hold an ack
+                # across another command or a wait for the relay to connect.
+                if index == len(commands) - 1 and (
+                    self.relay_connector is None or self.relay_connector.connected
+                ):
+                    continue
                 await self._post_sync(
                     {
                         "cloud_session_id": self.state.cloud_session_id,
@@ -2305,7 +2316,6 @@ class CloudRunnerSupervisor:
                     }
                 )
                 self.state.delivered_pending_ack.clear()
-                self.state.active_turn = True
 
         relay_ok = True
         if self.relay_connector is not None and self._start_servers:
@@ -2339,8 +2349,19 @@ class CloudRunnerSupervisor:
         if status == 401:
             self._revoke_now()
             raise RunnerBootError("Run token revoked before ready sync completed.")
+        if not 200 <= status < 300:
+            raise RunnerBootError(f"Ready sync refused (HTTP {status}).")
+        self.state.delivered_pending_ack.clear()
         self.state.session_status = "running"
         self.state.last_activity_unix = int(time.time())
+        if self._daemon is not None and hasattr(self._daemon, "cloud_team_target"):
+            # Only a successful ready CAS opens this path. Revocation and
+            # every drain close it synchronously via supervisor_stopping.
+            self._daemon.cloud_team_target = lambda: (
+                None
+                if self.state.supervisor_stopping or self.state.terminal
+                else (daemon_session_id, self.config_dir)
+            )
         return daemon_session_id
 
     async def _post_sync(self, body: dict[str, Any]) -> int:
@@ -2413,6 +2434,9 @@ class CloudRunnerSupervisor:
                         lo = mid + 1
                 if best:
                     clean["messages_tail"] = best
+        if body.get("messages_tail") and "messages_tail" not in clean:
+            # A single oversize result must not acknowledge an empty mirror.
+            return 413
         status, _, _ = await self.control.post("sync", clean, timeout=25.0)
         if status == 401:
             self._revoke_now()
@@ -2531,8 +2555,6 @@ class CloudRunnerSupervisor:
         candidate = max(self._mirror_seq + 1, int(time.time() * 1000))
         nxt = max(candidate, base + 1, 1)
         self._mirror_seq = nxt
-        self.state.last_mirror_cursor = nxt
-        self.state.session_transcript_head_cursor = nxt
         return nxt
 
     async def _prepare_repo_workspace(self, bootstrap: Mapping[str, Any]) -> None:
@@ -2731,23 +2753,26 @@ class CloudRunnerSupervisor:
             return True
         return False
 
-    async def _post_turn_mirror(self) -> bool:
+    async def _post_turn_mirror(self, *, final: bool = False) -> bool:
         """Mirror passive `messages_tail` from loopback history on turn end.
 
         Passive sync (no `status` key so P3 takes the mirror branch); `mirror_committed`
         flips True ONLY after `/sync` answers 2xx.
         """
         dsid = self.state.daemon_session_id
-        if not dsid or self.control is None or self.state.supervisor_stopping:
+        if not dsid or self.control is None or (self.state.supervisor_stopping and not final):
             return False
         loopback = self._ensure_loopback_client()
+        # A drain reads the same daemon history shape (entries) as a live turn.
+        # Never advance the mirror cursor on an unreadable history response.
+        self.state.mirror_committed = False
         messages: list[dict[str, Any]] = []
         try:
             resp = await loopback.get(
                 f"/api/sessions/{dsid}/history",
                 headers=self._loopback_auth(),
                 params={"limit": 200},
-                timeout=15.0,
+                timeout=8.0 if final else 15.0,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -2761,7 +2786,9 @@ class CloudRunnerSupervisor:
                     if isinstance(raw_msgs, list):
                         messages = [m for m in raw_msgs[-200:] if isinstance(m, dict)]
         except (httpx.HTTPError, ValueError):
-            pass
+            return False
+        if not messages:
+            return False
         cursor_int = self._next_mirror_cursor_int()
         payload: dict[str, Any] = {
             "cloud_session_id": self.state.cloud_session_id,
@@ -2778,6 +2805,10 @@ class CloudRunnerSupervisor:
             payload["title"] = self.state.title
         status = await self._post_sync(payload)
         ok = bool(200 <= status < 300)
+        if ok:
+            # Snapshot pointers must never jump past a failed history sync.
+            self.state.last_mirror_cursor = cursor_int
+            self.state.session_transcript_head_cursor = cursor_int
         self.state.mirror_committed = ok
         return ok
 
@@ -3210,7 +3241,9 @@ class CloudRunnerSupervisor:
         if not dsid:
             return
         loopback = self._ensure_loopback_client()
-        timeout = httpx.Timeout(connect=5.0, read=None, write=15.0, pool=5.0)
+        # The daemon sends SSE keepalives. A silent half-open response
+        # otherwise prevents recovery until this entire segment is drained.
+        timeout = httpx.Timeout(connect=5.0, read=45.0, write=15.0, pool=5.0)
         sse_path = f"/api/sessions/{dsid}/events"
         while not self.state.supervisor_stopping and not self.state.terminal:
             try:
@@ -3226,7 +3259,11 @@ class CloudRunnerSupervisor:
                         continue
                     block: list[str] = []
                     async for line in resp.aiter_lines():
-                        if self.state.supervisor_stopping:
+                        # A graceful drain waits for the current turn. Keep its
+                        # observer alive until that boundary (never on revoke).
+                        if self.state.terminal or (
+                            self.state.supervisor_stopping and not self.state.active_turn
+                        ):
                             return
                         stripped = (
                             line.decode("utf-8") if isinstance(line, (bytes, bytearray)) else line
@@ -3237,6 +3274,10 @@ class CloudRunnerSupervisor:
                                 block = []
                         else:
                             block.append(stripped)
+                    # Clean EOF is still a disconnect. Do not spin against an
+                    # unavailable daemon returning an empty 200 response.
+                    if not self.state.supervisor_stopping and not self.state.terminal:
+                        await self._interruptible_sleep(2.0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — reconnect after brief backoff
@@ -3310,9 +3351,34 @@ class CloudRunnerSupervisor:
                 if not self.state.active_turn:
                     turn_started = True
             else:
-                if self.state.active_turn and self._turn_streaming_seen:
-                    turn_ended = True
-                elif self.state.active_turn:
+                # A fast reply can finish before the first subscription, or
+                # entirely during a reconnect. The daemon publishes an explicit
+                # terminal reason AND a stable, final reply ID. A bare idle
+                # seed or pointer to the previous turn must not commit a new
+                # mirror. Avoid using text (identical replies are legitimate).
+                rows = obj.get("transcript")
+                terminal_id = None
+                if obj.get("stop_reason") in ("completed", "aborted") and isinstance(rows, list):
+                    for row in reversed(rows):
+                        if not isinstance(row, dict):
+                            continue
+                        # Errors and interrupted turns may never have produced
+                        # assistant text. The daemon seals a terminal notice.
+                        if row.get("kind") == "notice" and row.get("terminal") is True:
+                            terminal_id = row.get("id")
+                            break
+                        if row.get("kind") not in ("assistant", "user", "steer"):
+                            continue
+                        if row.get("kind") == "assistant" and row.get("final") is True:
+                            terminal_id = row.get("id")
+                        break
+                if isinstance(terminal_id, str) and terminal_id:
+                    if terminal_id != self._last_terminal_row:
+                        turn_id = f"terminal:{terminal_id}"
+                        turn_ended = True
+                    self._last_terminal_row = terminal_id
+                turn_ended = turn_ended or (self.state.active_turn and self._turn_streaming_seen)
+                if not turn_ended and self.state.active_turn:
                     # The dispatch sets active_turn optimistically before the
                     # turn starts streaming; a still-false projection in that
                     # gap is "not started yet", not a turn end.
@@ -3336,8 +3402,14 @@ class CloudRunnerSupervisor:
                     self._seen_turn_end_keys.discard(oldest)
                 self.state.turn_counter += 1
                 self.state.snapshot_dirty = True
-                await self._post_turn_mirror()
-                if self._workspace_dirty() and not self.state.supervisor_stopping:
+                committed = await self._post_turn_mirror()
+                if not committed and not self.state.supervisor_stopping:
+                    # The durable history can lag a fast terminal projection.
+                    # Retry once, interruptibly, without delaying healthy runs
+                    # or waiting for another turn that might never arrive.
+                    await self._interruptible_sleep(0.25)
+                    await self._post_turn_mirror()
+                if not self.state.supervisor_stopping and self._workspace_dirty():
                     await self._upload_snapshot_pair()
 
     async def _roll_watchdog_loop(self) -> None:
@@ -3411,7 +3483,7 @@ class CloudRunnerSupervisor:
                 await asyncio.wait_for(
                     loopback.post(
                         f"/api/sessions/{dsid}/command",
-                        json={"op": "interrupt", "command_id": str(uuid.uuid4())},
+                        json={"op": "abort", "command_id": str(uuid.uuid4())},
                         headers=self._loopback_auth(),
                         timeout=5.0,
                     ),
@@ -3422,7 +3494,7 @@ class CloudRunnerSupervisor:
             self.state.active_turn = False
         if dsid and not self.state.supervisor_stopping_mirror_skip:
             try:
-                await asyncio.wait_for(self._post_turn_mirror_final(), timeout=15.0)
+                await asyncio.wait_for(self._post_turn_mirror(final=True), timeout=15.0)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -3461,49 +3533,6 @@ class CloudRunnerSupervisor:
             except Exception:  # noqa: BLE001 — `/sync` already carried drain-complete
                 pass
         return 0
-
-    async def _post_turn_mirror_final(self) -> bool:
-        """Drain-safe passive transcript mirror; `mirror_committed` only after 2xx."""
-        dsid = self.state.daemon_session_id
-        if not dsid or self.control is None:
-            return False
-        loopback = self._ensure_loopback_client()
-        messages: list[dict[str, Any]] = []
-        try:
-            resp = await loopback.get(
-                f"/api/sessions/{dsid}/history",
-                headers=self._loopback_auth(),
-                params={"limit": 200},
-                timeout=8.0,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, dict):
-                    raw_msgs = (
-                        data.get("messages_tail") or data.get("messages") or data.get("items") or []
-                    )
-                    if isinstance(raw_msgs, list):
-                        messages = [m for m in raw_msgs[-200:] if isinstance(m, dict)]
-        except (httpx.HTTPError, ValueError):
-            pass
-        cursor_int = self._next_mirror_cursor_int()
-        payload: dict[str, Any] = {
-            "cloud_session_id": self.state.cloud_session_id,
-            "daemon_session_id": dsid,
-            "active_generation": self.state.active_generation,
-            "restore_state": self.state.restore_state,
-            "last_mirror_cursor": cursor_int,
-            "head_cursor": cursor_int,
-            "session_transcript_head_cursor": cursor_int,
-            "messages_tail": messages,
-            "mirror_committed": True,
-        }
-        if self.state.title:
-            payload["title"] = self.state.title
-        status = await self._post_sync(payload)
-        ok = bool(200 <= status < 300)
-        self.state.mirror_committed = ok
-        return ok
 
     async def _cleanup(self) -> None:
         self.state.supervisor_stopping = True
@@ -3942,7 +3971,7 @@ def build_mobile_daemon(mobile_password: str, *, port: int = MOBILE_LOOPBACK_POR
     daemon.password = mobile_password
     daemon.watch_display_settings()
     daemon.watch_ask_visibility()
-    app = build_app(daemon)
+    app = build_app(daemon, cloud_runner=True)
     return daemon, app
 
 

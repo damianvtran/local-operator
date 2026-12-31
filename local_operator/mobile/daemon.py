@@ -6359,6 +6359,9 @@ class MobileDaemon:
     ) -> None:
         self.port = port
         self.password = password
+        # Only the cloud supervisor supplies this capability, and only for its
+        # ready, pinned session. A local daemon cannot opt in via request data.
+        self.cloud_team_target: Callable[[], tuple[str, Path] | None] | None = None
         # Phone location courier key custody: RAM ONLY, keyed by (pid, start_time)
         # so a recycled pid never inherits an older generation's key. Bounded by
         # ``courier_auth.MAX_COURIER_KEYS``. Never serialized, logged or on disk.
@@ -9670,7 +9673,7 @@ async def _local_command_cold_paths(
     return (None, answer, detail, outcome)
 
 
-def build_app(daemon: MobileDaemon):
+def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
     """The Starlette app. Imported inside the function so ``lop`` without the
     server extra never pays for starlette at startup."""
     from starlette.applications import Starlette
@@ -15686,7 +15689,45 @@ def build_app(daemon: MobileDaemon):
         if denied is not None:
             return denied
         payload = await asyncio.to_thread(_start_targets_payload)
+        if cloud_runner and daemon.cloud_team_target and daemon.cloud_team_target():
+            payload["cloud_team_import"] = True
         return _etag_json_response(request, payload)
+
+    async def api_cloud_team(request: Request) -> Response:
+        """The owner's selected roster, on an already authenticated cloud relay."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.remote_compute.cloud_teams import (
+            MAX_BYTES,
+            install_cloud_team,
+        )
+
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_BYTES + 4096:
+                return JSONResponse({"ok": False}, status_code=413)
+            body.extend(chunk)
+        target = daemon.cloud_team_target and daemon.cloud_team_target()
+        if not target:
+            return JSONResponse({"ok": False}, status_code=403)
+        session_id, root = target
+        try:
+            payload = json.loads(body)
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"session_id", "team", "team_bundle"}
+                or payload["session_id"] != session_id
+            ):
+                return JSONResponse({"ok": False}, status_code=400)
+            await asyncio.to_thread(
+                install_cloud_team, root, payload["team"], payload["team_bundle"]
+            )
+        except Exception:
+            # Definitions contain private prompt text. Never reflect parser,
+            # validation or registry exceptions into relay responses or logs.
+            return JSONResponse({"ok": False}, status_code=400)
+        return JSONResponse({"ok": True})
 
     async def api_transcribe(request: Request) -> Response:
         """Record-then-upload speech-to-text for the phone's voice mic.
@@ -17840,6 +17881,7 @@ def build_app(daemon: MobileDaemon):
         # The new-chat target picker's listing (agents + teams); gated by the
         # ``session_start.agent/team`` capability flags.
         Route("/api/start-targets", api_start_targets),
+        *([Route("/api/cloud/team", api_cloud_team, methods=["POST"])] if cloud_runner else []),
         Route("/api/usage", api_usage),
         # The ONLY phone usage path that reaches vendors and writes the cache;
         # GET /api/usage above stays write-free (see PAID_USAGE.md "Refresh").
