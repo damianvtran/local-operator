@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "locale": "pt",
+  "namespace": "cli.cloud_prepare",
+  "history_sha256": "68c017f96d86d3642f4dd8129acc482c42c76e856dd7933d988874edd947324d",
+  "entries": [
+    {
+      "locale": "pt",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "7ee30c5d76337b4d016de7e6c2506fcd2eeabce813cf09f20fd08ee6f7afc85a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "Primary audit, 27/27. MAJOR quote.idle: use “Timeout de inatividade do rascunho:” per pt.md:152–160, not “Tempo limite”. Financial meaning intact. ICU/literals, long and pseudo renders checked. Target SHA256 d144ee4b5b11ff93."
+    },
+    {
+      "locale": "pt",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "7ee30c5d76337b4d016de7e6c2506fcd2eeabce813cf09f20fd08ee6f7afc85a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Safety audit 2: 91fac5324bc9; translator 90d264edd562. 27/27: rate, billing, hold, wake, consent, retry, queue; ICU, tokens, long renders. pt-BR você; prompt, reserva temporária vs cobrança. SHA256 d144ee4b5b11…"
+    },
+    {
+      "locale": "pt",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "7ee30c5d76337b4d016de7e6c2506fcd2eeabce813cf09f20fd08ee6f7afc85a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Primary audit delta, session 0036d61a2ba4: quote.idle now uses Timeout per pt.md. Verified image-pull and post-prompt clocks, stop delay, ICU and normal/long/pseudo folds. Other 26 unchanged. Target SHA256 a91d453748847689c48c4687c14a216a2ca8cf96bfb45d504da7af2eba9dd971."
+    },
+    {
+      "locale": "pt",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "7ee30c5d76337b4d016de7e6c2506fcd2eeabce813cf09f20fd08ee6f7afc85a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Safety audit 2 delta 91fac5324bc9; translator 90d264edd562. pt quote.idle: Timeout per pt.md:152–160; pull start, idle windows, stop caveat, yes and wake intact. Other 26 keys unchanged. Target SHA256 a91d453748847689c48c4687c14a216a2ca8cf96bfb45d504da7af2eba9dd971."
+    }
+  ]
+}

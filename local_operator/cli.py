@@ -83,6 +83,7 @@ from local_operator.i18n.keys import cli_aida_help as _ad
 from local_operator.i18n.keys import cli_browser as _b
 from local_operator.i18n.keys import cli_browser_help as _bh
 from local_operator.i18n.keys import cli_browser_node as _bn
+from local_operator.i18n.keys import cli_cloud_prepare as _cp
 from local_operator.i18n.keys import cli_config as _cc
 from local_operator.i18n.keys import cli_config_help as _cf
 from local_operator.i18n.keys import cli_credential_help as _cr
@@ -1840,9 +1841,38 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help="Radient Cloud sessions",  # i18n: ignore CLI help summary
     )
     cloud_sub = cloud_parser.add_subparsers(dest="cloud_command")
+    cloud_prepare_p = cloud_sub.add_parser(
+        "prepare",
+        parents=[parent_parser],
+        allow_abbrev=False,
+        help=_cp.help_prepare().envelope(locale=help_locale)["text"],
+    )
+    cloud_prepare_p.add_argument(
+        "--mode",
+        choices=("cheap", "fast"),
+        required=True,
+        help=_cp.help_mode().envelope(locale=help_locale)["text"],
+    )
+    cloud_prepare_p.add_argument(
+        "--model",
+        default=argparse.SUPPRESS,
+        help=_cp.help_model().envelope(locale=help_locale)["text"],
+    )
+    approval = cloud_prepare_p.add_mutually_exclusive_group()
+    approval.add_argument(
+        "--quote-only",
+        action="store_true",
+        help=_cp.help_quote().envelope(locale=help_locale)["text"],
+    )
+    approval.add_argument(
+        "--accept", metavar="CODE", help=_cp.help_accept().envelope(locale=help_locale)["text"]
+    )
     cloud_resume_p = cloud_sub.add_parser("resume", parents=[parent_parser])
     cloud_resume_p.add_argument("session_id")
     cloud_resume_p.add_argument("prompt", nargs="?", default=None)
+    cloud_resume_p.add_argument(
+        "--prepared", metavar="CODE", help=_cp.help_prepared().envelope(locale=help_locale)["text"]
+    )
     cloud_credentials_p = cloud_sub.add_parser(
         "credentials",
         parents=[parent_parser],
@@ -9603,6 +9633,12 @@ def cloud_command(args: argparse.Namespace) -> int:
     from local_operator.tunnels.errors import LoginRequired
 
     action = getattr(args, "cloud_command", None)
+    # Even a malformed receipt must never fall through to ordinary resume,
+    # which can wake a sleeping session or start the interactive viewer.
+    if action == "prepare" or getattr(args, "prepared", None) is not None:
+        from local_operator.remote_compute.cloud_prepare import prepared_command
+
+        return prepared_command(args)
     if action == "credentials":
         from local_operator.remote_compute.credential_lease_publish import (
             cloud_credentials_command,

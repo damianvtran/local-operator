@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "cli.cloud_prepare",
+  "history_sha256": "10a577c2297b9d1b6ac8b49857cf47212b7c0644dc874dfbe384c321b65e0796",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "7ee30c5d76337b4d016de7e6c2506fcd2eeabce813cf09f20fd08ee6f7afc85a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Primary audit, 27/27. Professional вы/impersonal UI; код одобрения vs подтверждение. Billing interval, settlement rate, hold and guarded wake preserved. ICU/literals, long and pseudo renders checked. Target SHA256 5fdb1c8926b91c89."
+    },
+    {
+      "locale": "ru",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "7ee30c5d76337b4d016de7e6c2506fcd2eeabce813cf09f20fd08ee6f7afc85a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Safety audit 2: 91fac5324bc9; translator 90d264edd562. 27/27: rate, billing, hold, wake, consent, retry, queue; ICU, tokens, long renders. вы; промпт, одобрение vs подтверждение, блокировка vs списание. SHA256 5fdb1c8926b9…"
+    }
+  ]
+}
