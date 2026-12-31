@@ -2602,14 +2602,15 @@ async def test_archive_only_condensed_flight_key_carries_its_source_witness(
 
 
 @pytest.mark.asyncio
-async def test_stale_publication_finds_the_cached_page_for_its_publication(
+async def test_stale_publication_read_reuses_the_cached_page_as_its_append_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A moved journal still finds the page built for its stale publication.
+    """A moved journal finds the page built for its stale publication as an append base.
 
-    The witness key derived from the stale publication finds the ready-era page
-    and it is reused as the APPEND BASE (only the appended run is re-decoded),
-    never served as the answer.
+    ``header(..., prefix_ok=True)`` states the stale publication; the miss asks
+    ``append_candidate`` for the cached page and the reader reuses its older
+    runs behind the anchor witness -- only the appended run is re-decoded, and
+    the stale page is never counted as a hit or served as the answer.
     """
     from local_operator.session import condensed_page_cache as condensed_cache
     from local_operator.session import condensed_reader
@@ -2624,13 +2625,7 @@ async def test_stale_publication_finds_the_cached_page_for_its_publication(
     assert "ans-9" not in [row["id"] for row in first["entries"]]
 
     appended_rows = _append_dense_turn(tmp_path, sid, 9, tools_per_turn=2)
-    # The stale-publication lookup alone must find the cached page: disable the
-    # request-wide append scan to prove the witness key is what found it.
-    monkeypatch.setattr(
-        type(condensed_cache.condensed_page_cache()),
-        "append_candidate",
-        lambda self, key: None,
-    )
+    assert index_read_model.header(tmp_path, sid, prefix_ok=True).state == "stale"
     calls: list[int] = []
     real_partition = condensed_reader._partition_entries_into_runs
 
@@ -2648,18 +2643,22 @@ async def test_stale_publication_finds_the_cached_page_for_its_publication(
 
 
 @pytest.mark.asyncio
-async def test_append_candidate_is_consulted_on_a_non_stale_miss(
+async def test_a_ready_miss_consults_append_candidate_and_never_serves_the_page_directly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A ready head that misses the cache still reuses a cached page's append base.
+    """Ready-head miss: append_candidate is asked, and the cached page is only a base.
 
     Republishing the same companion for an unchanged journal moves the cache
-    witness (the companion file identity), so the ready-key lookup misses while
-    ``head.state`` stays "ready". The request-wide append candidate answers it
-    (the anchor witnesses an unchanged journal), with no re-partition work.
+    witness (the companion file identity) while ``head.state`` stays "ready".
+    The miss consults ``append_candidate`` (was stale-only) but a ready head
+    never returns the cached page directly (review n2): its journal-order facts
+    can predate the companion, so the reader gets only the anchor base and the
+    ready companion answers the frame.
     """
+    import dataclasses
+
+    from local_operator.server.utils import desktop_sessions as module
     from local_operator.session import condensed_page_cache as condensed_cache
-    from local_operator.session import condensed_reader
 
     condensed_cache.reset_condensed_page_cache()
     sid = "c0de0000e002"
@@ -2670,6 +2669,16 @@ async def test_append_candidate_is_consulted_on_a_non_stale_miss(
     assert first["condensed_state"] == "indexed"
     assert index_read_model.header(tmp_path, sid).state == "ready"
 
+    # White-box: make the cached page carry a stale journal-order fact (the
+    # "building" state a page can latch before the companion published).
+    cache = condensed_cache.condensed_page_cache()
+    key = next(iter(cache._entries))
+    value, size = cache._entries[key]
+    cache._entries[key] = (
+        dataclasses.replace(value, journal_order_state="building", needs_index_refresh=True),
+        size,
+    )
+
     companion = index_read_model.header(tmp_path, sid).value
     assert companion is not None
     companion_path = companion.path
@@ -2679,18 +2688,34 @@ async def test_append_candidate_is_consulted_on_a_non_stale_miss(
     os.utime(companion_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
     assert index_read_model.header(tmp_path, sid).state == "ready"
 
-    calls: list[int] = []
-    real_partition = condensed_reader._partition_entries_into_runs
+    candidates: list[Any] = []
+    real_candidate = type(cache).append_candidate
 
-    def spy_partition(entries: Any, **kwargs: Any) -> Any:
-        calls.append(len(entries))
-        return real_partition(entries, **kwargs)
+    def spy_candidate(self: Any, request_key: Any) -> Any:
+        found = real_candidate(self, request_key)
+        candidates.append(found)
+        return found
 
-    monkeypatch.setattr(condensed_reader, "_partition_entries_into_runs", spy_partition)
+    monkeypatch.setattr(type(cache), "append_candidate", spy_candidate)
+    reader_kwargs: list[dict[str, Any]] = []
+    real_read = module.read_condensed_page
+
+    def spy_read(*args: Any, **kwargs: Any) -> Any:
+        reader_kwargs.append(kwargs)
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy_read)
     second = await bridge.history(condensed=True, limit=12, journal_order=True)
-    assert calls == [], "the append candidate answered an unchanged journal without a rebuild"
+    assert candidates and candidates[0] is not None, "append_candidate was not consulted"
+    assert len(reader_kwargs) == 1
+    assert reader_kwargs[0].get("append_base") is not None, "the cached anchor was not offered"
+    assert (
+        reader_kwargs[0].get("append_previous") is None
+    ), "a ready head returned the cached page directly (stale journal-order facts)"
+    assert second["journal_order_state"] == "ready"
     assert second["entries"] == first["entries"]
     assert second["condensed_state"] == "indexed"
+    assert condensed_cache.condensed_page_cache().hits == 0
 
 
 @pytest.mark.asyncio

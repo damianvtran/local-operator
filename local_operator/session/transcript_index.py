@@ -6472,13 +6472,19 @@ _PAINT_RELEASED: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, asyncio.
 _DEFERRED: set[tuple[str, str]] = set()
 
 
-def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
+def hold_paint(
+    config_dir: str | Path, session_id: str, *, note_activity: bool = True
+) -> Callable[[], None]:
     """Take a paint hold on one session; returns its idempotent release.
 
     Call from the event loop. The returned function may be called any number of
     times from any exit path (snapshot written, error, disconnect, generator
     close) and releases exactly once, which is what lets the route call it from
     every one of those paths without counting.
+
+    ``note_activity=False`` keeps the hold's scan-pausing effect without
+    stamping the interactive-open activity window: for a worker's background
+    retry steps, which are no longer the user's click (``hold_pick``).
     """
     key = _key(config_dir, session_id)
     loop = asyncio.get_running_loop()
@@ -6492,7 +6498,8 @@ def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
     # activity window so GIL-heavy background builders that no first frame
     # waits on defer (``defer_to_interactive_open``). The session id is kept
     # so this conversation's own facade build is exempt.
-    note_interactive_open(session_id)
+    if note_activity:
+        note_interactive_open(session_id)
     released = False
 
     def release() -> None:
@@ -6511,12 +6518,15 @@ def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
             current[1].set()
         # The first frame is written: keep the trailing quiet window so the
         # renderer's immediate follow-up reads get the interpreter too.
-        note_interactive_open(session_id)
+        if note_activity:
+            note_interactive_open(session_id)
 
     return release
 
 
-def hold_pick(config_dir: str | Path, session_id: str) -> Callable[[], None]:
+def hold_pick(
+    config_dir: str | Path, session_id: str, *, note_activity: bool = True
+) -> Callable[[], None]:
     """Make background scans give way to a settings pick; returns the release.
 
     Under a key of its own (no session id contains a colon), not the session's: a
@@ -6526,8 +6536,13 @@ def hold_pick(config_dir: str | Path, session_id: str) -> Callable[[], None]:
     another conversation's open: at most :data:`_YIELD_BUDGET_S` before it starts and
     the same while it runs, and nothing at all once the hold is
     :data:`_YIELD_HOLD_STALE_S` old.
+
+    ``note_activity=False`` (a settings-intent worker's RETRY steps) pauses
+    scans without re-arming the interactive-open activity window: only the
+    POST itself, or the worker's first step, is the user's action; a retry
+    1-30 s later must not keep deferring unrelated background builders.
     """
-    return hold_paint(config_dir, f"pick:{session_id}")
+    return hold_paint(config_dir, f"pick:{session_id}", note_activity=note_activity)
 
 
 # ---------------------------------------------------------------------------

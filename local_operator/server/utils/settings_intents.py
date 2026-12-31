@@ -1082,6 +1082,7 @@ class SettingsApplier:
 
     async def _run(self, session_id: str) -> None:
         state = self._state(session_id)
+        first_step = True
         try:
             while not self._closed:
                 # A sleeping retry/prune is not live work. But it must not
@@ -1092,8 +1093,14 @@ class SettingsApplier:
                 self._active_steps += 1
                 # Someone is watching this pick land. Background index scans give way
                 # to it exactly as they did to its POST (``server.early_paint_hold``);
-                # their own pause budget still bounds a slow attempt.
-                release = transcript_index.hold_pick(self._config_dir, session_id)
+                # their own pause budget still bounds a slow attempt. Only the FIRST
+                # step stamps the interactive-open window: a RETRY 1-30 s later is
+                # not the user's action and must not keep deferring unrelated
+                # background builders (review n3).
+                release = transcript_index.hold_pick(
+                    self._config_dir, session_id, note_activity=first_step
+                )
+                first_step = False
                 try:
                     delay = await self._step(session_id)
                 finally:

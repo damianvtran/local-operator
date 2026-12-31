@@ -3633,3 +3633,25 @@ def test_yield_to_any_open_pauses_behind_an_interactive_open(monkeypatch):
     started = time.monotonic()
     pause()
     assert time.monotonic() - started < 0.03
+
+
+@pytest.mark.asyncio
+async def test_hold_pick_note_activity_false_pauses_scans_without_rearming_the_window(
+    tmp_path,
+):
+    """A settings-worker retry step keeps its scan hold but does not re-stamp."""
+    ti._reset_for_tests()
+    release = ti.hold_pick(tmp_path, SID, note_activity=False)
+    try:
+        assert not ti.interactive_open_recent()
+        # The pick hold itself is still live for the scan-pause rule.
+        assert ti._PAINT_HOLDS.get(ti._key(tmp_path, f"pick:{SID}"))
+    finally:
+        release()
+    assert not ti.interactive_open_recent()
+    # The default (a POST / first step) still stamps.
+    release_first = ti.hold_pick(tmp_path, SID)
+    try:
+        assert ti.interactive_open_recent()
+    finally:
+        release_first()
