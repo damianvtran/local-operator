@@ -51,16 +51,22 @@ import time
 
 logger = logging.getLogger("local_operator.gc_policy")
 
-#: Target CPython cyclic-GC thresholds for long-lived server/runtime/relay
-#: processes. Paired with :func:`freeze_startup_heap` (which moves boot-time
-#: objects into the permanent generation), ``(4_000, 15, 25)`` raises Gen-0 2x,
-#: Gen-1 1.5x, and Gen-2 2.5x above CPython 3.14.5+'s classic 3-generation
-#: default ``(2000, 10, 10)`` (``(700, 10, 10)`` on 3.12-3.13). Reference
-#: counting still frees acyclic short-lived request/JSON transients immediately
-#: before cyclic GC wakes up, while keeping Gen-0 12.5x smaller and Gen-1 ~40x
-#: smaller than the earlier ``(50_000, 50, 50)`` setting that batched up to
-#: ~458k survivors on CPython 3.14.7 into 6-29 s stop-the-world pauses.
-SERVE_GC_THRESHOLDS: tuple[int, int, int] = (4_000, 15, 25)
+#: Target CPython cyclic-GC thresholds for long-lived server/relay processes
+#: (``lop serve``, ``mobile.service``). Paired with :func:`freeze_startup_heap`
+#: (which moves boot-time objects into the permanent generation),
+#: ``(4_000, 15, 75)`` keeps Gen-0/Gen-1 small so young pauses stay ``< 20 ms``
+#: while raising Gen-2 3x above the previous ``(4_000, 15, 25)`` floor to
+#: cut ``collected=0..50`` stop-the-world full-heap sweeps on CPython 3.14.7.
+#: Reference counting still frees acyclic short-lived request/JSON transients
+#: immediately before cyclic GC wakes up.
+SERVE_GC_THRESHOLDS: tuple[int, int, int] = (4_000, 15, 75)
+
+#: Target CPython cyclic-GC thresholds for long-lived session runtimes and
+#: ``--workstream`` exec workers. Keeps young generations tight while raising
+#: Gen-2 6x above the previous ``25`` (8x fewer full-heap sweeps alongside
+#: Gen-1 ``20``) so multi-hour agent sessions do not stall for 572-2,834 ms
+#: every 8-14 s collecting 0-50 objects.
+RUNTIME_GC_THRESHOLDS: tuple[int, int, int] = (4_000, 20, 150)
 
 #: Log a diagnostic WARNING when any single cyclic-GC pause reaches this many
 #: milliseconds so future heap regressions surface with ground-truth telemetry.
@@ -92,11 +98,15 @@ def _slow_gc_callback(phase: str, info: dict[str, int]) -> None:
             elapsed_ms = (time.perf_counter_ns() - _gc_starts.pop()) / 1_000_000.0
             if elapsed_ms >= _slow_pause_ms:
                 logger.warning(
-                    "slow GC pause: generation=%s collected=%s uncollectable=%s elapsed=%.1fms",
+                    "slow GC pause: generation=%s collected=%s uncollectable=%s "
+                    "elapsed=%.1fms pid=%d tracked=%d frozen=%d",
                     info.get("generation"),
                     info.get("collected"),
                     info.get("uncollectable"),
                     elapsed_ms,
+                    os.getpid(),
+                    len(gc.get_objects()),
+                    gc.get_freeze_count(),
                 )
     except Exception:  # noqa: BLE001 — a GC callback must never raise into CPython GC
         return
@@ -106,26 +116,35 @@ def tune_serve_gc(
     *,
     force: bool = False,
     slow_pause_ms: float = SLOW_GC_PAUSE_MS,
+    thresholds: tuple[int, int, int] | None = None,
 ) -> bool:
     """Raise Gen-0/Gen-1/Gen-2 GC thresholds and install the slow-GC pause logger.
 
     Idempotent per process (compared by PID so forked children re-apply safely).
     Never lowers caller-configured higher thresholds and never re-enables a
     disabled collector (``threshold0 == 0``). Never raises.
+
+    Args:
+        force: re-apply even if this PID already tuned GC.
+        slow_pause_ms: warning floor for :func:`_slow_gc_callback`.
+        thresholds: optional ``(gen0, gen1, gen2)`` floor; defaults to
+            :data:`SERVE_GC_THRESHOLDS`. Session runtimes pass
+            :data:`RUNTIME_GC_THRESHOLDS`.
     """
     global _tuned_pid, _original_thresholds, _slow_pause_ms
     pid = os.getpid()
     if not force and _tuned_pid == pid:
         return False
     try:
+        desired = SERVE_GC_THRESHOLDS if thresholds is None else thresholds
         current = gc.get_threshold()
         if current[0] > 0:
             if _original_thresholds is None:
                 _original_thresholds = current
             target = (
-                max(current[0], SERVE_GC_THRESHOLDS[0]),
-                max(current[1], SERVE_GC_THRESHOLDS[1]),
-                max(current[2], SERVE_GC_THRESHOLDS[2]),
+                max(current[0], desired[0]),
+                max(current[1], desired[1]),
+                max(current[2], desired[2]),
             )
             if target != current:
                 gc.set_threshold(*target)
@@ -144,7 +163,11 @@ def tune_serve_gc(
         return False
 
 
-def freeze_startup_heap(*, force: bool = False) -> bool:
+def freeze_startup_heap(
+    *,
+    force: bool = False,
+    thresholds: tuple[int, int, int] | None = None,
+) -> bool:
     """Move the objects currently alive to the permanent generation and tune GC.
 
     Runs one full collection first, then ``gc.freeze()``, then installs
@@ -159,6 +182,8 @@ def freeze_startup_heap(*, force: bool = False) -> bool:
     Args:
         force: run even if this process already froze its startup heap. Tests
             use it; production call sites leave it false.
+        thresholds: optional ``(gen0, gen1, gen2)`` floor forwarded to
+            :func:`tune_serve_gc`; defaults to :data:`SERVE_GC_THRESHOLDS`.
     """
     global _frozen_pid
     pid = os.getpid()
@@ -170,7 +195,7 @@ def freeze_startup_heap(*, force: bool = False) -> bool:
         gc.collect()
         gc.freeze()
         _frozen_pid = pid
-        tune_serve_gc(force=force)
+        tune_serve_gc(force=force, thresholds=thresholds)
         logger.debug(
             "startup heap frozen: %d objects in permanent generation",
             gc.get_freeze_count(),

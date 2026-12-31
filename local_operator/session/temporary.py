@@ -433,9 +433,17 @@ def admission_refusal(config_dir: Path, session_id: str) -> str:
 
 
 def _linked_to_project(config_dir: Path, session_id: str) -> bool:
-    from local_operator.projects import ProjectRegistry
+    try:
+        os.stat(Path(config_dir) / "projects")
+    except FileNotFoundError:
+        return False
+    from local_operator.notifications.items import shared_project_registry
 
-    return bool(ProjectRegistry(config_dir).projects_for_session(session_id))
+    return bool(
+        shared_project_registry(config_dir)
+        .registry_for_read(force_scan=True)
+        .projects_for_session(session_id)
+    )
 
 
 def write_mark(

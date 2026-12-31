@@ -27,6 +27,32 @@ from local_operator.session.coalescing_writer import EVIDENCE_WRITER
 logger = logging.getLogger(__name__)
 
 
+def _git_ancestor_sig(path: Path) -> tuple[str, int] | None:
+    """Locate the nearest ancestor ``.git`` entry (dir or file) without spawning git.
+
+    Returns ``(entry_path, mtime_ns)`` when found, or ``None`` when no ancestor
+    contains a ``.git`` directory (ordinary repo) or ``.git`` file (linked
+    worktree / submodule). Zero subprocesses.
+    """
+    try:
+        current = path.resolve()
+    except OSError:
+        current = path
+    for candidate in (current, *current.parents):
+        git_entry = candidate / ".git"
+        try:
+            st = git_entry.stat()
+            return (str(git_entry), st.st_mtime_ns)
+        except OSError:
+            continue
+    return None
+
+
+def _has_git_ancestor(path: Path) -> bool:
+    """Return True if ``path`` or any ancestor has a ``.git`` directory or file."""
+    return _git_ancestor_sig(path) is not None
+
+
 def restore_hint(root: str | Path, commit: str) -> str:
     """An explicit overlay recovery command, including previously untracked files.
 
@@ -76,6 +102,10 @@ class WipCheckpointer:
         self.last_snapshot = 0.0
         self.last_receipt = 0.0
         self.number = 0
+        self._not_a_git_repo = False
+        self._not_a_git_repo_logged = False
+        self._not_a_git_repo_sig: tuple[str, int] | None = None
+        self._git_root_verified = False
         try:
             saved = json.loads(self.path.read_text())
             if (
@@ -87,6 +117,11 @@ class WipCheckpointer:
                 self.step = str(saved.get("step") or "")
                 self.step_at = float(saved.get("last_step_at") or 0)
                 self.root = Path(saved["root"]) if saved.get("root") else None
+                # Only trust a restored ``root`` as a verified git repo when a
+                # real commit was recorded; a restored non-git skip receipt
+                # populates ``root`` with ``cwd`` (retained for ``clear()``)
+                # and must still take the zero-subprocess non-git fast path.
+                self._git_root_verified = bool(self.result.get("commit"))
         except (OSError, ValueError, TypeError):
             pass
 
@@ -151,24 +186,61 @@ class WipCheckpointer:
                 os.unlink(name)
         self.last_receipt = time.monotonic()
 
+    def _record_not_a_git_repo(self, reason: str, sig: tuple[str, int] | None) -> dict[str, Any]:
+        """Latch non-git state, log once at DEBUG, and write skip receipt once."""
+        self._not_a_git_repo = True
+        self._not_a_git_repo_sig = sig
+        if not self._not_a_git_repo_logged:
+            logger.debug("WIP checkpoint skipped (%s): %s", self.cwd, reason)
+            self._not_a_git_repo_logged = True
+        same_receipt = (
+            self.result.get("skipped") == reason
+            and not self.result.get("commit")
+            and self.path.exists()
+        )
+        if not same_receipt:
+            self.result = {**self.result, "skipped": reason, "at": time.time()}
+            try:
+                self._write()
+            except OSError:
+                logger.warning("Could not write WIP skip receipt", exc_info=True)
+        return self.result
+
     def snapshot(self, force: bool = False) -> dict[str, Any]:
         """Return checkpoint metadata or a diagnostic ``skipped`` receipt.
 
         Force bypasses only the time debounce. Comparing tree identities avoids
         empty commits even when the worktree remains dirty relative to HEAD.
         """
-        if (
-            not force
-            and self.last_snapshot
-            and time.monotonic() - self.last_snapshot < self.interval_s
-        ):
+        now = time.monotonic()
+        if not force and self.last_snapshot and now - self.last_snapshot < self.interval_s:
             return self.result
-        self.last_snapshot = time.monotonic()
+        self.last_snapshot = now
+        # Pure-Python ancestor check avoids spawning ``git`` subprocesses on
+        # non-git workspaces (e.g. ``~/``, scratch folders). When latched as
+        # non-git, re-probe only if a ``.git`` ancestor appears or changes
+        # (so ``git init`` mid-run recovers automatically with zero steady-state
+        # subprocesses).
+        ancestor_sig: tuple[str, int] | None = None
+        if self._not_a_git_repo:
+            ancestor_sig = _git_ancestor_sig(self.cwd)
+            if ancestor_sig is None or ancestor_sig == self._not_a_git_repo_sig:
+                return self.result
+            self._not_a_git_repo = False
+            self._not_a_git_repo_logged = False
+            self._not_a_git_repo_sig = None
+            self._git_root_verified = False
+            self.root = None
+        elif not self._git_root_verified:
+            ancestor_sig = _git_ancestor_sig(self.root or self.cwd)
+            if ancestor_sig is None:
+                return self._record_not_a_git_repo("not a git repository", None)
         index = ""
         try:
             if self._git("rev-parse", "--is-bare-repository") == "true":
                 raise ValueError("bare repository")
             self.root = Path(self._git("rev-parse", "--show-toplevel"))
+            self._git_root_verified = True
             try:
                 head = self._git("rev-parse", "--verify", "HEAD")
             except subprocess.CalledProcessError:
@@ -237,6 +309,15 @@ class WipCheckpointer:
                 "at": time.time(),
             }
             self._write()
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 128 and not self._git_root_verified:
+                return self._record_not_a_git_repo(str(exc), ancestor_sig)
+            logger.warning("WIP checkpoint skipped: %s", exc)
+            self.result = {**self.result, "skipped": str(exc), "at": time.time()}
+            try:
+                self._write()
+            except OSError:
+                logger.warning("Could not write WIP skip receipt", exc_info=True)
         except Exception as exc:  # Checkpointing must never end a child run.
             logger.warning("WIP checkpoint skipped: %s", exc)
             self.result = {**self.result, "skipped": str(exc), "at": time.time()}
