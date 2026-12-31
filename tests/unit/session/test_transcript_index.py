@@ -3694,6 +3694,39 @@ async def test_a_live_hold_keeps_the_interactive_window_open_past_the_trailing_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lease_last", [True, False])
+async def test_a_bare_lease_sharing_a_paint_hold_key_leaves_no_stale_activity(
+    tmp_path, monkeypatch, lease_last
+):
+    """A lease hold (``note_activity=False``) sharing the session key with a
+    paint hold must not leave the paint's take stamp on record after the last
+    release: a later bare lease take would then read as a live interactive
+    hold for up to ``_YIELD_HOLD_STALE_S``.
+    """
+    ti._reset_for_tests()
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 0.02)
+    release_paint = ti.hold_paint(tmp_path, SID)
+    release_lease = ti.hold_paint(tmp_path, SID, note_activity=False)
+    assert ti.interactive_open_recent(), "the paint hold must stamp the window"
+    if lease_last:
+        release_paint()
+        release_lease()
+    else:
+        release_lease()
+        release_paint()
+    await asyncio.sleep(0.05)  # drain any trailing window
+    release_second = ti.hold_paint(tmp_path, SID, note_activity=False)
+    try:
+        assert ti.interactive_open_remaining() == 0.0
+        assert (
+            not ti.interactive_open_recent()
+        ), "a new bare lease hold re-armed the previous paint hold's stamp"
+    finally:
+        release_second()
+    ti._reset_for_tests()
+
+
+@pytest.mark.asyncio
 async def test_a_stale_hold_is_not_interactive_activity(tmp_path, monkeypatch):
     """A hold older than the staleness cap stops deferring background work too.
 

@@ -6527,7 +6527,14 @@ def hold_paint(
         still_a_first_frame = since is None or time.monotonic() - since <= _YIELD_HOLD_STALE_S
         if note_activity and still_a_first_frame:
             note_interactive_open(session_id)
-        elif note_activity and _INTERACTIVE_KEY == key:
+        elif _INTERACTIVE_KEY == key:
+            # The clear is NOT gated on ``note_activity``: a bare lease hold
+            # (``note_activity=False``) shares the session key with a paint
+            # hold, and when the lease is the last release at count 0 the
+            # paint's take stamp must not outlive the hold -- a later bare
+            # lease take would otherwise read as a live interactive hold for
+            # up to ``_YIELD_HOLD_STALE_S``. Count 0 means no hold on this key
+            # is live, so this cannot clear a live paint hold's stamp.
             _clear_interactive_open()
 
     return release
