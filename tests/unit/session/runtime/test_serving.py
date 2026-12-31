@@ -1788,6 +1788,48 @@ async def test_provisional_label_is_not_rewritten_or_stored_on_session() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_call", [False, True])
+async def test_topicless_opener_waits_for_new_material(during_call: bool) -> None:
+    handle, session = make_handle()
+    session.title_replies = ["<title/>"]
+    session.title_reply = "<title>Ledger review</title>"
+    opener = "Hey how's it going"
+    request = "Review the quarterly ledger"
+    handle._maybe_name_conversation(opener)
+    if during_call:
+        handle._maybe_name_conversation(request)
+    await _settle(handle)
+    if not during_call:
+        _quiet_turn_settled(handle)
+        handle._retry_naming_after_route_change()
+        await _settle(handle)
+        assert len(session._complete_calls) == 1
+        assert handle._name_retry_timer is None
+        assert session.conversation_name == ""
+        handle._maybe_name_conversation(request)
+    await _settle(handle)
+    assert session.conversation_name == "Ledger review"
+    assert opener in session._complete_calls[0][1]
+    assert all(request in prompt for _, prompt in session._complete_calls[1:])
+
+
+@pytest.mark.asyncio
+async def test_topicless_heal_keeps_fallback_without_further_retries() -> None:
+    handle, session = make_handle()
+    opener = "recover the stale PR work"
+    session.title_replies = ["<first wrapped>", "<second wrapped>", "<title/>"]
+    handle._maybe_name_conversation(opener)
+    await _settle(handle)
+    handle._maybe_heal_name()
+    await _settle(handle)
+    _quiet_turn_settled(handle)
+    await _settle(handle)
+    assert session.conversation_name == fallback_from_opener(opener)
+    assert len(session._complete_calls) == 3
+    assert handle._name_retry_timer is None
+
+
+@pytest.mark.asyncio
 async def test_failed_first_name_retries_on_timer_and_stops_at_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5052,8 +5094,7 @@ async def test_no_accepted_title_writes_nothing_and_keeps_the_intent(
 
     assert session.conversation_name == ""
     assert session_tags.read_entity_tags(tmp_path, "session", session.session_id)["tags"] == []
-    # The latch allows one retry while unnamed; the intent rides it rather than
-    # being spent on an answer that never accepted a title.
+    # The next substantive prompt can still name and tag the session.
     assert auto_tag.read(tmp_path, session.session_id) is not None
 
 
