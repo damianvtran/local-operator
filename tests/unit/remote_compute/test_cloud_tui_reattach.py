@@ -8,7 +8,12 @@ from typing import Any, cast
 
 import pytest
 
-from local_operator.harness.types import AgentMessage, Message, MessageEndEvent
+from local_operator.harness.types import (
+    AgentMessage,
+    Message,
+    MessageEndEvent,
+    MessageUpdateEvent,
+)
 from local_operator.remote_compute.cloud_client import (
     CloudComputeClient,
     CloudStreamEvent,
@@ -73,6 +78,10 @@ class _Streams:
             await asyncio.Event().wait()
         finally:
             self.calls.append("close")
+
+    async def get_session(self, sid: str) -> dict[str, Any]:
+        self.calls.append("detail")
+        return {"session_id": sid, "status": "running"}
 
     async def history(self, sid: str, *, limit: int) -> dict[str, Any]:
         self.calls.append("poll")
@@ -174,6 +183,118 @@ async def test_no_reattach_without_a_status_only_transition(frames: list[CloudSt
     finally:
         await facade.dispose()
     assert streams.calls == ["open c_test None", "close"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["provisioning", "running"])
+async def test_empty_snapshot_does_not_block_readiness_or_reclaim(initial: str) -> None:
+    first = [_frame("snapshot", 1, session={"status": initial}, messages_tail=[])]
+    if initial == "running":
+        first.append(_frame("session_status", 2, status="reclaiming"))
+    first.append(_frame("session_status", len(first) + 1, status="provisioning"))
+    first.append(_frame("session_status", len(first) + 1, status="running"))
+    reply = {"id": "a", "role": "assistant", "text": "reply"}
+    streams = _Streams(
+        first,
+        [
+            _frame("snapshot", 1, "second", session={"status": "running"}, messages_tail=[reply]),
+            _projection(2, "second", "reply"),
+        ],
+    )
+    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    events: list[Any] = []
+    facade.subscribe(events.append)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        assert streams.calls == ["open c_test None", "close", f"open c_test first-{len(first)}"]
+        assert [_text(e.message) for e in events if isinstance(e, MessageEndEvent)] == ["reply"]
+    finally:
+        await facade.dispose()
+
+
+@pytest.mark.asyncio
+async def test_short_handoff_tail_does_not_forget_hydrated_prefix() -> None:
+    earlier, prompt = _snapshot("provisioning").data["messages_tail"]
+    reply = {"id": "a", "role": "assistant", "text": "reply"}
+    streams = _Streams(
+        [_snapshot("provisioning"), _frame("session_status", 2, status="running")],
+        [
+            _frame(
+                "snapshot",
+                1,
+                "second",
+                session={"status": "running"},
+                messages_tail=[prompt, reply],
+            ),
+            _frame("projection", 2, "second", messages=[earlier, prompt, reply]),
+        ],
+    )
+    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    # The TUI replays these rows synchronously before subscribing.
+    facade._handle_stream_event(_snapshot("provisioning"))
+    events: list[Any] = []
+    facade.subscribe(events.append)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        assert [_text(e.message) for e in events if isinstance(e, MessageEndEvent)] == ["reply"]
+        assert [_text(m) for m in facade.history()] == ["earlier", "prompt", "reply"]
+    finally:
+        await facade.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_gap_resync_delivers_new_reply_or_missing_suffix_once(
+    handoff: bool, partial: bool
+) -> None:
+    reply = {"id": "a", "role": "assistant", "text": "fresh-reply"}
+
+    class _Resync(_Streams):
+        async def history(self, sid: str, *, limit: int) -> dict[str, Any]:
+            self.calls.append("history")
+            self.waiting.set()
+            return {"messages": [reply]}
+
+    prefix = (
+        [[_snapshot("provisioning"), _frame("session_status", 2, status="running")]]
+        if handoff
+        else []
+    )
+    streams = _Resync(
+        *prefix,
+        [
+            _snapshot("running", "active"),
+            (
+                _projection(2, "active", "fresh")
+                if partial
+                else _frame("session_status", 2, "active", status="running")
+            ),
+            _projection(4, "active", "gap"),
+        ],
+    )
+    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    facade._handle_stream_event(_snapshot("running"))
+    events: list[Any] = []
+    facade.subscribe(events.append)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        assert streams.calls[-2:] == ["detail", "history"]
+        assert streams.calls.count("history") == 1
+        assert [_text(e.message) for e in events if isinstance(e, MessageEndEvent)] == [
+            "fresh" if partial else "fresh-reply"
+        ]
+        assert [e.delta for e in events if isinstance(e, MessageUpdateEvent)] == (
+            ["-reply"] if partial else []
+        )
+        count = len(events)
+        # A subsequent snapshot and projection repeat the mirror's answer.
+        facade._handle_stream_event(_frame("snapshot", 1, "next", messages_tail=[reply]))
+        facade._handle_stream_event(_projection(2, "next", "fresh-reply"))
+        assert len(events) == count
+        assert [_text(m) for m in facade.history()] == ["earlier", "prompt", "fresh-reply"]
+    finally:
+        await facade.dispose()
 
 
 @pytest.mark.asyncio
