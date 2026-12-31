@@ -748,6 +748,64 @@ async def test_titled_window_executes_the_step_after_verified_selection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "label,role,payload,allowed",
+    [
+        ("Search", None, "invoices", True),
+        ("Search", "AXSearchField", "invoices", True),
+        ("Search", "AXTextArea", "invoices", False),
+        ("Archive", None, "invoices", False),
+        ("Search", None, "unrequested", False),
+        ("Search", None, "#general", False),
+    ],
+)
+async def test_verified_selection_then_control_submission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    role: str | None,
+    payload: str,
+    allowed: bool,
+) -> None:
+    replies = [
+        {"done": False, "destination": "general", "actions": [_ROW_MISS]},
+        {
+            "done": True,
+            "destination": None,
+            "actions": [_ROW_MISS, {"kind": "type", "text": payload}, _SUBMIT],
+        },
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        hits = _install_list_window(
+            monkeypatch, host, labels=(label, "# general", "regional"), use_ax=bool(role)
+        )
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if role and hits and path == "/observe" and env["params"]["mode"] == "ax":
+                body["result"]["tree"]["nodes"][0].update(
+                    role=role, actions=["AXSetValue"], focused=role == "AXTextArea"
+                )
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        command = "Open the general channel, then search for invoices"
+        result = await tool.execute(
+            "search", {"op": "command", "app_id": APP_A, "command": command}, None, None, ctx
+        )
+        batches = _wire_paths(host, "/batch")
+        if allowed:
+            assert not result.is_error and hits == ["# general", "Search"], result.text
+            actions = batches[1]["envelope"]["params"]["actions"]
+            assert [a["kind"] for a in actions] == ["click", "type", "key"]
+            assert actions[1]["text"] == "invoices" and actions[2]["keys"] == ["enter"]
+        else:
+            assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+            assert hits == ["# general"] and len(batches) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "request_text,plan,options",
     [
         ("Go to the general channel", {"actions": [_ROW_MISS, _ROW_MISS]}, {}),
@@ -1059,6 +1117,422 @@ async def test_command_keyboard_destination_checks_payload_and_title(
         assert not any(
             req["envelope"]["params"].get("include_ocr") for req in _wire_paths(host, "/observe")
         )
+
+
+def _sparse_window_tree() -> dict[str, Any]:
+    """Anonymized native shape: truncated, no focus, controls or view labels."""
+    rows = [
+        {
+            "ref": f"e{i}",
+            "role": role,
+            "parent": "e1" if i > 1 else None,
+            "bounds": {"x": 0, "y": y, "width": 1728, "height": height},
+        }
+        for i, (role, y, height) in enumerate(
+            (("AXWindow", 33, 994), ("AXToolbar", 33, 40), ("AXGroup", 73, 954)), 1
+        )
+    ]
+    rows.extend({"ref": f"e{i}", "role": "AXGroup", "parent": "e3"} for i in range(101, 133))
+    return {"kind": "full", "truncated": True, "nodes": rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "shortcut",
+        "toolbar",
+        "split",
+        "separate",
+        "ambiguous",
+        "stale",
+        "not_a_list",
+        "wrong_title",
+        "inside_toolbar",
+        "changed_after",
+        "app_root",
+        "app_root_toolbar",
+        "pinned",
+    ],
+)
+async def test_command_sparse_window_navigation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    shortcut = {"kind": "key", "keys": ["meta", "k"]}
+    query = [{"kind": "type", "text": "project"}, {"kind": "key", "keys": ["enter"]}]
+    replies = [{"done": True, "destination": "project", "actions": [shortcut, *query]}]
+    if scenario in {"toolbar", "inside_toolbar", "app_root_toolbar"}:
+        # The raw point is in the toolbar, not on the requested row.
+        replies[0]["actions"] = [{"kind": "click", "x": 0.5, "y": 0.02}]
+    if scenario == "split":
+        replies = [
+            {"done": False, "destination": None, "actions": [shortcut]},
+            {"done": True, "destination": None, "actions": query},
+        ]
+    if scenario == "separate":
+        replies = [
+            {"done": i == 2, "destination": None, "actions": [step]}
+            for i, step in enumerate([shortcut, *query])
+        ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        labels = ("#updates", "#project-news", "#project")
+        if scenario == "ambiguous":
+            labels = (*labels, "#project")
+        if scenario == "not_a_list":
+            labels = ("#project",)
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=labels,
+            row_tops={"separate": (170, 440, 456), "inside_toolbar": (45, 29, 3)}.get(scenario),
+            start_title="updates (Channel) - Workspace",
+            post_title="project (Channel) - Workspace",
+            stale=scenario == "stale",
+            stuck=scenario == "wrong_title",
+        )
+        dispatch = host._dispatch
+        snapshots = 0
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal snapshots
+            status, body = dispatch(path, env)
+            if path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
+                tree = _sparse_window_tree()
+                snapshots += 1
+                if scenario in {"app_root", "app_root_toolbar"} and snapshots == 1:
+                    tree["nodes"][0].update(role="AXApplication", ref="e99")
+                if scenario in {"changed_after", "pinned"} and hits:
+                    tree["nodes"][0]["ref"] = "e999"
+                body["result"]["tree"] = tree
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        res = await tool.execute(
+            "sparse",
+            {
+                "op": "command",
+                "command": "Go to the project channel",
+                "app_id": APP_A,
+                "window_id": "w1" if scenario == "pinned" else None,
+            },
+            None,
+            None,
+            ctx,
+        )
+        actions = [
+            action["kind"]
+            for req in _wire_paths(host, "/batch")
+            for action in req["envelope"]["params"]["actions"]
+        ]
+        clicked = scenario in {
+            "shortcut",
+            "toolbar",
+            "split",
+            "separate",
+            "wrong_title",
+            "changed_after",
+            "pinned",
+        }
+        assert actions == (["click"] if clicked else []), res.text
+        assert hits == (["#project"] if clicked else [])
+        if clicked and scenario not in {"wrong_title", "changed_after"}:
+            assert not res.is_error and res.details and res.details["stop_reason"] == "done"
+            assert res.details["steps"][0]["verified_by"] == "window_title"
+            assert len(calls) == len(replies)
+        else:
+            assert res.is_error and _err_details(res)["stop_reason"] == "unverified_target"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["marker", "before_wait", "after_wait", "view", "workspace", "root", "mixed"]
+)
+async def test_split_picker_never_replays_query_into_composer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """The composer gains focus after a successful switch, before the next decision."""
+    query = {"kind": "type", "text": "#project"}
+    wait = {"kind": "wait", "duration_ms": 1}
+    tail = {
+        "before_wait": [query, wait],
+        "after_wait": [wait, query],
+        "mixed": [query, {"kind": "key", "keys": ["meta", "s"]}],
+    }.get(scenario, [query])
+    replies = [
+        {
+            "done": False,
+            "destination": "project",
+            "actions": [{"kind": "key", "keys": ["meta", "k"]}],
+        },
+        {"done": True, "destination": None, "actions": tail},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("#updates", "#news", "#project"),
+            start_title="updates (Channel) - Workspace",
+            post_title="project (Channel) - Workspace",
+        )
+        dispatch = host._dispatch
+        verified = False
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal verified
+            status, body = dispatch(path, env)
+            if status == 200 and path == "/observe":
+                obs = body["result"]
+                if verified and scenario == "view":
+                    obs["window_title"] = "project (DM) - Workspace"
+                if verified and scenario == "workspace":
+                    obs["window_title"] = "project (Channel) - Other"
+                if env["params"]["mode"] == "ax":
+                    tree = _sparse_window_tree()
+                    if verified:
+                        tree["nodes"].append({"ref": "e300", "role": "AXTextArea", "focused": True})
+                        if scenario == "root":
+                            tree["nodes"][0]["ref"] = "e999"
+                    obs["tree"] = tree
+                    verified = bool(hits)
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        command = "Open #project" if scenario == "marker" else "Go to the project channel"
+        result = await tool.execute(
+            "tail", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert len(calls) == 2 and hits == ["#project"], result.text
+        assert len(_wire_paths(host, "/batch")) == 1, result.text
+        if scenario in {"marker", "before_wait", "after_wait"}:
+            assert not result.is_error and result.details
+            assert result.details["steps"][-1]["verified_by"] == "window_title"
+        else:
+            assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,expected",
+    [
+        ("visible", ["press"]),
+        ("toolbar_buttons", []),
+        ("toolbar_list", []),
+        ("toolbar_geometry", []),
+        ("plain_group", []),
+        ("picker", ["key", "set_value", "press"]),
+        ("shortcut_only", ["key", "set_value", "press"]),
+        ("web", ["key", "set_value", "press"]),
+        ("sparse", ["key", "set_value", "press"]),
+        ("opening", ["key", "set_value", "press"]),
+        ("loading", ["key", "set_value", "press"]),
+        ("wrong_view", ["key", "set_value", "press"]),
+        ("wrong_app", ["key"]),
+        ("wrong_window", ["key"]),
+        ("changed_root", ["key"]),
+        ("interrupted", ["key"]),
+        ("stale", ["key"]),
+        ("composer", ["key"]),
+        ("existing_value", ["key"]),
+        ("draft", []),
+        ("already_focused", []),
+        ("protected", ["key"]),
+        ("unrelated_text", ["key"]),
+        ("ambiguous", ["key", "set_value"]),
+        ("outside_picker", ["key", "set_value"]),
+        ("wrong_query", ["key", "set_value"]),
+        ("no_destination", []),
+    ],
+)
+async def test_command_quick_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, expected: list[str]
+) -> None:
+    """Drive a dynamic picker through the real tool, leases, AX cache and batch API.
+
+    Like the native host, publish no subrole and omit an empty field's value.
+    Opening a picker does not focus a result. Only pressing the exact matching
+    row from the current observation can change the active title.
+    """
+    actions: list[dict[str, Any]] = [{"kind": "key", "keys": ["meta", "k"]}]
+    if scenario != "shortcut_only":
+        actions.append({"kind": "type", "text": "#project"})
+    if scenario not in {"picker", "shortcut_only", "no_destination"}:
+        actions.append({"kind": "key", "keys": ["return"]})
+    plan = {
+        "done": True,
+        "destination": None if scenario == "no_destination" else "project",
+        "actions": actions,
+    }
+    async with _command_env(tmp_path, monkeypatch, replies=[plan]) as (
+        host,
+        controller,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        dispatch = host._dispatch
+        executed: list[str] = []
+        latest = ""
+        query = ""
+        chosen = ""
+        delayed = False
+
+        def node(ref: str, role: str, parent: str, name: str = "") -> dict[str, Any]:
+            return {
+                "ref": ref,
+                "parent": parent,
+                "role": role,
+                "name": name,
+                "bounds": {"x": 8, "y": int(ref[1:]) * 20, "width": 100, "height": 18},
+                "actions": ["AXPress"] if role == "AXRow" else [],
+            }
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal latest, query, chosen, delayed
+            status, body = dispatch(path, env)
+            params = env.get("params", {})
+            if path == "/batch" and status == 200:
+                for action in params["actions"]:
+                    op = action.get("ax_op", action["kind"])
+                    executed.append(op)
+                    if action.get("observation_id") != latest:
+                        continue
+                    if op == "set_value" and action["ref"] == "e5":
+                        query = action["value"]
+                    if op == "press" and action["ref"] == "e7":
+                        chosen = "project"
+            if path != "/observe" or status != 200:
+                return status, body
+            obs = body["result"]
+            latest = obs["observation_id"]
+            category = "DM" if chosen and scenario == "wrong_view" else "Channel"
+            obs["window_title"] = f"{chosen or 'updates'} ({category}) - Workspace"
+            obs["tree"] = None
+            if params["mode"] != "ax":
+                return status, body
+            nodes = [
+                {"ref": "e1", "role": "AXWindow", "focused": True},
+                node("e2", "AXList", "e1"),
+                node("e3", "AXRow", "e2", "#updates"),
+            ]
+            if scenario in {"visible", "toolbar_geometry"}:
+                nodes.append(node("e7", "AXRow", "e2", "#project"))
+                if scenario == "toolbar_geometry":
+                    nodes.append(node("e20", "AXToolbar", "e1"))
+                    nodes[-1]["bounds"] = nodes[-2]["bounds"]
+            if scenario in {"toolbar_buttons", "toolbar_list", "plain_group"}:
+                nodes.append(node("e7", "AXRow", "e2", "#project"))
+                if scenario != "plain_group":
+                    nodes.append(node("e20", "AXToolbar", "e1"))
+                    nodes[1]["parent"] = "e20"
+                if scenario != "toolbar_list":
+                    nodes[1].update(role="AXGroup", name="Shortcuts")
+                    for n in nodes[2:4]:
+                        n.update(role="AXButton", name=n["name"].lstrip("#"))
+            if not executed and scenario in {"web", "draft", "already_focused"}:
+                role = "AXSearchField" if scenario == "already_focused" else "AXTextArea"
+                composer = node("e9", role, "e1", "Message")
+                composer["focused"] = True
+                if scenario == "draft":
+                    composer["value"] = "unfinished"
+                nodes.append(composer)
+            if executed and executed[0] == "key":
+                if scenario == "opening" and not delayed:
+                    delayed = True
+                    obs["tree"] = {"kind": "full", "nodes": nodes}
+                    return status, body
+                if scenario == "wrong_window":
+                    obs["target"]["window_id"] = "other"
+                if scenario == "changed_root":
+                    nodes[0]["ref"] = "e90"
+                if scenario == "interrupted":
+                    controller.direct_interrupted = True
+                if scenario == "wrong_app":
+                    obs["target"]["app_id"] = "com.example.Other"
+                if scenario == "stale":
+                    obs["captured_at"] -= 50
+                field = node("e5", "AXComboBox", "e4", "Search")
+                field["focused"] = True
+                if scenario == "web":
+                    field["role"] = "AXTextField"
+                    if query:
+                        field["ref"] = "e10"
+                if scenario == "protected":
+                    field["redacted"] = True
+                if scenario == "composer":
+                    field["role"] = "AXTextArea"
+                if scenario == "existing_value" or (query and scenario == "wrong_query"):
+                    field["value"] = "draft"
+                elif query:
+                    field["value"] = query
+                nodes.extend([node("e4", "AXGroup", "e1"), field, node("e6", "AXList", "e4")])
+                if scenario == "unrelated_text":
+                    field["role"] = "AXTextField"
+                    nodes.pop()
+                if scenario == "web" and not query:
+                    nodes.append(node("e11", "AXRow", "e6", "#updates"))
+                if query and scenario == "loading" and not delayed:
+                    delayed = True
+                elif query:
+                    parent = "e2" if scenario == "outside_picker" else "e6"
+                    nodes.append(node("e7", "AXRow", parent, "#project"))
+                    alternative = "#project" if scenario == "ambiguous" else "#project-news"
+                    nodes.append(node("e8", "AXRow", "e6", alternative))
+            obs["tree"] = (
+                _sparse_window_tree()
+                if scenario == "sparse" and not executed
+                else {"kind": "full", "nodes": nodes}
+            )
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        command = "Please open the project channel (#project) and confirm the header."
+        if scenario == "visible":
+            command = "Go to the project channel"
+        res = await tool.execute(
+            "picker", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert len(calls) == 1
+        assert executed == expected, res.text
+        if "key" in executed:
+            key = _wire_paths(host, "/batch")[0]["envelope"]["params"]["actions"][0]
+            assert key["keys"] == ["meta", "k"]
+        if "set_value" in executed:
+            assert query == "project"
+        if scenario in {
+            "visible",
+            "picker",
+            "shortcut_only",
+            "web",
+            "opening",
+            "loading",
+            "sparse",
+        }:
+            assert not res.is_error and chosen == "project", res.text
+            assert res.details and res.details["stop_reason"] == "done"
+            assert res.details["steps"][0]["verified_by"] == "window_title"
+            assert res.details["steps"][0]["completed"] == len(executed)
+        elif scenario == "interrupted":
+            assert res.is_error
+            assert _err_details(res)["stop_reason"] == "interrupted"
+            assert _err_details(res)["steps"][0]["actions"] == ["key"]
+        else:
+            assert res.is_error
+            assert _err_details(res)["stop_reason"] == "unverified_target"
 
 
 @pytest.mark.asyncio

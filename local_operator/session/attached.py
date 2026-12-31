@@ -4334,6 +4334,24 @@ class AttachedSession:
         else:
             await self._ensure_bound(deadline=deadline, wait_for_publication=wait_for_publication)
 
+    async def prewarm_computer_context(self, *, session_id: str, include_observation: bool) -> bool:
+        """One best-effort hint on a bound desktop socket. Never dial or retry."""
+        client = self._client
+        if (
+            self._surface != "desktop"
+            or self._session_id != session_id
+            or client is None
+            or self.is_cold
+        ):
+            return False
+        detail, _ = await client.request_ack_with_duplicate(
+            "desktop_computer_prewarm",
+            session_id=session_id,
+            include_observation=include_observation,
+            deadline_s=2.5,  # Desktop abandons this fire-and-forget hint after 2.5 s.
+        )
+        return detail == "prewarmed"
+
     async def update_desktop_watch(
         self, *, visible: bool, can_notify: bool, timeout: float | None = None
     ) -> None:

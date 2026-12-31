@@ -2439,6 +2439,59 @@ async def test_a_failed_first_publish_leaves_no_readable_record_behind(
 
 
 @pytest.mark.asyncio
+async def test_computer_prewarm_is_bound_to_the_local_desktop_attachment() -> None:
+    from local_operator.mobile.attach_client import AttachClient
+
+    hints: list[bool] = []
+
+    class Owner(FakeHandle):
+        session_id = "s1"
+
+        async def call_on_session(self, fn: Callable[..., Any]) -> Any:
+            return fn(self)
+
+        def trigger_context_prewarm(self, *, force: bool, include_observation: bool) -> bool:
+            assert force
+            hints.append(include_observation)
+            return True
+
+    runtime = RuntimeServer(Owner(), kind="daemon")
+    runtime.start()
+    try:
+        record = await _wait_record()
+        viewers = [
+            ("terminal", "local", ""),
+            ("desktop", "remote", ""),
+            ("desktop", "local", "mobile"),
+            ("desktop", "local", ""),
+        ]
+        for surface, locality, origin in viewers:
+            client = AttachClient(
+                lambda _: None, lambda _: None, surface=surface, locality=locality, origin=origin
+            )
+            try:
+                await client.connect(record, "s1")
+                for sid, include in [("s2", True), ("s1", 1), ("s1", False)]:
+                    detail, _ = await client.request_ack_with_duplicate(
+                        "desktop_computer_prewarm", session_id=sid, include_observation=include
+                    )
+                    accepted = (
+                        surface == "desktop"
+                        and locality == "local"
+                        and not origin
+                        and sid == "s1"
+                        and include is False
+                    )
+                    assert detail == ("prewarmed" if accepted else "skipped")
+            finally:
+                await client.detach()
+        assert hints == [False]
+        assert runtime.watching_surfaces() == frozenset()
+    finally:
+        runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_desktop_watch_lease_separates_visibility_and_notification_delivery() -> None:
     from local_operator.mobile.attach_client import AttachClient
     from local_operator.session.runtime.types import DESKTOP_WATCH_LEASE_S

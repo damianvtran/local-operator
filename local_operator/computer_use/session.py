@@ -385,6 +385,7 @@ class ComputerSession(Session):
         self._steered_workers_context: tuple[int, tuple[str, ...]] | None = None
         self._reflex_task: asyncio.Task[None] | asyncio.Task[str | None] | None = None
         self._reflex_abort: AbortSignal | None = None
+        self._reflex_dispatch: asyncio.Future[None] | None = None
         self._reflex_bench = ReflexRouteBench()
         self._action_gate = asyncio.Lock()
         self._system2_computer_active: bool = False
@@ -1583,6 +1584,7 @@ class ComputerSession(Session):
         if abort is not None:
             abort.abort(reason)
         task = self._reflex_task
+        self._reflex_dispatch = None
         self._reflex_task = None
         if task is not None and not task.done():
             task.cancel()
@@ -1971,6 +1973,7 @@ class ComputerSession(Session):
                     snapshot=snapshot,
                     abort=abort,
                     directive=directive,
+                    dispatched=self._reflex_dispatch,
                 )
             except asyncio.CancelledError:
                 raise
@@ -2998,6 +3001,8 @@ class ComputerSession(Session):
                 self._turn_reflex_abort = turn_reflex_abort
                 abort = AbortSignal()
                 self._reflex_abort = abort
+                if input_mode == "dictated" and tiers.fast is not None:
+                    self._reflex_dispatch = asyncio.get_running_loop().create_future()
                 self._reflex_task = asyncio.create_task(
                     self._run_reflex_lane(
                         utterance=text,
@@ -3197,6 +3202,22 @@ class ComputerSession(Session):
         if not preserve_claimed_steer:
             self._claimed_hud_steer = None
         try:
+            # create_task alone does not start a request. On a resumed voice
+            # turn the synchronous opening work can monopolize this loop while
+            # the fast lane is still awaiting local route and metadata reads.
+            # Yield priority only to its first dispatch, never to the answer.
+            # The base prompt already holds the turn lock. Reuse the existing
+            # head-start ceiling so a slow lookup cannot strand the slow lane.
+            dispatch, lane = self._reflex_dispatch, self._reflex_task
+            if dispatch is not None and lane is not None:
+                if not dispatch.done() and not lane.done():
+                    await asyncio.wait(
+                        {dispatch, lane},
+                        timeout=HEAD_START_CAP_S,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                if dispatch is self._reflex_dispatch:
+                    self._reflex_dispatch = None
             await super()._run_turn_pipeline(initial, **kwargs)
         except asyncio.CancelledError:
             await self._finish_steer(cancelled=True)

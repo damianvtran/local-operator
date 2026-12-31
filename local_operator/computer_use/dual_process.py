@@ -2154,6 +2154,7 @@ async def invoke_reflex_model(
     abort: AbortSignal,
     timeout_s: float = REFLEX_OUTER_TIMEOUT_S,
     directive: TurnEvent | None = None,
+    dispatched: asyncio.Future[None] | None = None,
 ) -> ReflexDecision | None:
     """Run one isolated ``purpose='computer_reflex'`` call on ``tier``.
 
@@ -2183,6 +2184,21 @@ async def invoke_reflex_model(
             isolated=True,
             purpose="computer_reflex",
         )
+        if dispatched is not None and not dispatched.done():
+            from local_operator.model.configure import SessionStreamFn
+            from local_operator.providers.failover import isolated_dispatch
+
+            if isinstance(stream_fn, SessionStreamFn):
+                token = isolated_dispatch.set((abort, dispatched))
+                try:
+                    return await _consume(request)
+                finally:
+                    isolated_dispatch.reset(token)
+            # A custom stream is its own adapter. No failover signal exists.
+            dispatched.set_result(None)
+        return await _consume(request)
+
+    async def _consume(request: ChatRequest) -> str:
         stream = stream_fn(request, abort)
         if asyncio.iscoroutine(stream):
             stream = await stream

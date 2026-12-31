@@ -12,7 +12,13 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from local_operator.computer_use.policy import is_hard_denied_node
-from local_operator.computer_use.protocol import FrameGeometry, OcrBlock, Rect, Tree
+from local_operator.computer_use.protocol import (
+    FrameGeometry,
+    Node,
+    OcrBlock,
+    Rect,
+    Tree,
+)
 from local_operator.computer_use.system1 import CommandStepDecision
 from local_operator.computer_use.targeting import (
     AxTarget,
@@ -160,6 +166,79 @@ def _mentions(text: str, name: str) -> bool:
     return bool(name and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)", text))
 
 
+def _picker_shortcut(action: Mapping[str, Any]) -> bool:
+    return (
+        action.get("kind") == "key"
+        and action.get("keys") == ["meta", "k"]
+        and action.get("phase", "press") == "press"
+        and action.get("simultaneous", True) is True
+    )
+
+
+def _picker_query(steps: Sequence[Mapping[str, Any]], name: str) -> bool:
+    return (
+        bool(steps)
+        and steps[0].get("kind") == "type"
+        and str(steps[0].get("text")).casefold() in {name, "#" + name}
+        and (
+            len(steps) == 1
+            or (
+                len(steps) == 2
+                and steps[1].get("kind") == "key"
+                and steps[1].get("keys") in (["enter"], ["return"])
+            )
+        )
+    )
+
+
+def _check_picker(actions: Sequence[Mapping[str, Any]], destination: Destination) -> None:
+    """A proposed shortcut is a request to select, never a batch to replay.
+
+    Accept a legacy query and submit only when they describe this exact
+    selection. The executor reconstructs every action from fresh AX evidence.
+    """
+    steps = [a for a in actions if a.get("kind") != "wait"]
+    if steps and _picker_shortcut(steps[0]) and destination.category:
+        if len(steps) == 1 or _picker_query(steps[1:], destination.name):
+            return
+    raise TargetingError("A picker requires a named view and an exact selection.")
+
+
+def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
+    """Identify an already executed query without consulting the newly focused editor.
+
+    Split plans can propose the query and submit separately, with passive
+    waits. Neither the active title nor the next model reply may rebind the
+    original selection. Do not replay a tail mixed with unrelated actions.
+    """
+    steps = [a for a in plan.actions if a.get("kind") != "wait"]
+    if steps and not any(
+        a.get("kind") in {"type", "paste_text"} and _label(str(a.get("text"))) == selected.name
+        for a in steps
+    ):
+        if not _submits(steps):
+            return False
+        # A new control can take its own query and submit in one batch.
+        # DirectControl.verify must still prove the click and literal payload.
+        if (
+            plan.destination_supplied
+            and plan.destination is None
+            and steps[0].get("kind") == "click"
+        ):
+            return False
+    if (
+        (plan.destination and _label(plan.destination) != selected.name)
+        or (plan.destination_type and _label(plan.destination_type) != selected.category)
+        or (
+            steps
+            and not _picker_query(steps, selected.name)
+            and not (len(steps) == 1 and _submits(steps) and len(steps[0]["keys"]) == 1)
+        )
+    ):
+        raise TargetingError("The remaining actions conflict with the completed selection.")
+    return True
+
+
 def command_destination(
     command: str,
     title: str | None,
@@ -231,10 +310,12 @@ def command_destination(
         candidates = typed or marked
         if plan.destination_supplied and not candidates and not _submits(actions):
             return None
-        # A prior verified input may be followed by its literal query in the
-        # next step. A passive wait, key chord, or arbitrary earlier action is
-        # not a selection or input proof.
-        if not clicks and actions:
+        # A split plan can propose just the opening chord first. A spoken
+        # name/type can prove a *visible row* below, never keyboard permission.
+        picker = any(_picker_shortcut(a) for a in actions)
+        if not clicks and actions and not (typed and picker):
+            if candidates and picker:
+                raise TargetingError("A picker requires an explicit destination.")
             if _submits(actions) and (candidates or input_label):
                 if tree and any(
                     node.focused
@@ -299,8 +380,174 @@ def command_destination(
         or actions[0].get("button", "left") != "left"
         or any(a.get("kind") != "wait" for a in actions[1:])
     ):
-        raise TargetingError("Select a named destination with one left click on a visible row.")
+        _check_picker(actions, selection)
     return selection
+
+
+def picker_ocr_row(
+    destination: Destination, title: str | None, blocks: Sequence[OcrBlock]
+) -> dict[str, float] | None:
+    """Find the exact marked row in an independently identified visible list.
+
+    A keyboard proposal has no spatial prior. Require the current title's
+    marked row, the requested row and a third distinct, aligned list label.
+    A lone mention in content or an ambiguous label is never a click target.
+    """
+    active, category, _ = _title_parts(title)
+    if not active or category != "channel" or category != destination.category:
+        return None
+    matches = [b for b in blocks if _label(b.text) == destination.name]
+    if not matches:
+        return None
+    if len(matches) != 1 or not matches[0].text.lstrip().startswith("#"):
+        raise TargetingError("No unique marked destination is visible.")
+    row = matches[0]
+    rect = row.bounds
+    aligned = [
+        b
+        for b in blocks
+        if b.confidence >= 0.8
+        and b.text.lstrip().startswith("#")
+        and b.bounds.width > 0
+        and rect.height / 2 <= b.bounds.height <= 1.5 * rect.height
+        and abs(b.bounds.x - rect.x) <= rect.height
+        and abs(b.bounds.y - rect.y) >= rect.height
+    ]
+    names = {_label(b.text) for b in aligned} - {""}
+    if (
+        row.confidence < 0.8
+        or active not in names
+        or len(names) < 2
+        or not any(abs(b.bounds.y - rect.y) <= 4 * rect.height for b in aligned)
+    ):
+        raise TargetingError("The destination is not in a confirmed list.")
+    b = row.normalized_bounds
+    return {"u": b.x + b.width / 2, "v": b.y + b.height / 2}
+
+
+def picker_field(tree: Tree, before: Tree) -> Node | None:
+    """Require a newly presented search control, not a pre-existing editor.
+
+    Native AX omits empty strings and subroles. A generic AXTextField with
+    a suggestive label is not proof. Bind set_value to this exact control
+    instead of typing into whichever element has focus at dispatch time.
+    """
+    focused = [n for n in tree.nodes if n.focused and n.role not in {"AXWindow", "AXApplication"}]
+    if not focused:
+        return None  # The new panel may not be mounted yet.
+    if len(focused) != 1:
+        raise TargetingError("No unique focused picker control.")
+    field = focused[0]
+    parent = next((n for n in tree.nodes if n.ref == field.parent), None)
+    # Web controls can expose a plain text field *inside* an AXComboBox,
+    # or a field and a list of suggestions inside a newly mounted group.
+    # Do not infer a search control from a name, placeholder, or AXWebArea.
+    search_roles = {"AXSearchField", "AXComboBox"}
+    if (
+        not parent
+        or parent.role in {"AXWindow", "AXApplication", "AXWebArea"}
+        or any(n.ref in {field.ref, parent.ref} for n in before.nodes)
+        or ax_target_for_ref(tree, field.ref) is None
+        or not parent.enabled
+        or is_hard_denied_node(parent)
+    ):
+        raise TargetingError("The shortcut did not open a new searchable control.")
+    if field.role == "AXTextField" and parent.role not in search_roles:
+        # The host drops AXSearchField when it is only a subrole. A plain
+        # text box alone (even one named Search) is insufficient evidence.
+        lists = {n.ref for n in tree.nodes if n.role == "AXList" and n.parent == parent.ref}
+        if not any(
+            n.parent in lists and (n.name or "").startswith("#") and is_activation_node(n)
+            for n in tree.nodes
+        ):
+            return None
+    elif field.role not in search_roles | {"AXTextField"}:
+        raise TargetingError("The shortcut did not focus a searchable control.")
+    return field
+
+
+def picker_may_open(tree: Tree, destination: Destination, title: str) -> bool:
+    """Never toggle a picker twice, or invoke a shortcut in a draft editor.
+
+    A default, empty composer in a confirmed list view may have focus. Only
+    the shortcut runs here. The composer is never a candidate for set_value.
+    """
+    active, category, _ = _title_parts(title)
+    for n in tree.nodes:
+        if not n.focused:
+            continue
+        if n.role in {"AXTextField", "AXComboBox", "AXSearchField"} or is_hard_denied_node(n):
+            return False
+        if n.role == "AXTextArea" and (
+            n.value
+            or category != destination.category
+            or not any(
+                row.role in {"AXRow", "AXLink", "AXButton"}
+                and row.parent
+                and _label(row.name or "") == active
+                and is_activation_node(row)
+                for row in tree.nodes
+            )
+        ):
+            return False
+    return True
+
+
+def picker_row(
+    tree: Tree, destination: Destination, title: str, field: Node | None = None
+) -> str | None:
+    """A row must belong to the active list or the new picker's results.
+
+    In particular, neither a same-named sidebar entry behind a picker nor
+    a message containing the label is evidence of a selectable result.
+    """
+    active, category, _ = _title_parts(title)
+    rows = [n for n in tree.nodes if n.role in {"AXRow", "AXLink", "AXButton", "AXMenuItem"}]
+    matches = [n for n in rows if _label(n.name or "") == destination.name]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise TargetingError("Multiple rows match the requested destination.")
+    row = matches[0]
+    nodes = {n.ref: n for n in tree.nodes}
+    parent = nodes.get(row.parent or "")
+    target = ax_target_for_ref(tree, row.ref)
+    if (
+        target is None
+        or not target.press_op
+        or _in_toolbar(tree, target.center)
+        or not parent
+        or not parent.enabled
+        or is_hard_denied_node(parent)
+        or parent.role not in {"AXList", "AXTable", "AXOutline", "AXMenu"}
+    ):
+        raise TargetingError("The requested row cannot be activated safely.")
+    # A toolbar can contain lists and buttons resembling a view selector.
+    # Require the complete parent chain, including its containing window.
+    ancestor = parent
+    seen: set[str] = set()
+    while ancestor.role != "AXWindow":
+        owner = nodes.get(ancestor.parent or "")
+        if ancestor.role == "AXToolbar" or ancestor.ref in seen or owner is None:
+            raise TargetingError("The proposed list has no safe window context.")
+        seen.add(ancestor.ref)
+        ancestor = owner
+    if ancestor.parent or ancestor.ref != tree.nodes[0].ref:
+        raise TargetingError("The proposed list belongs to a different window.")
+    if field is None:
+        if category != destination.category or not any(
+            n.parent == row.parent
+            and n.role == row.role
+            and _label(n.name or "") == active
+            and (n.name or "").startswith("#") == (row.name or "").startswith("#")
+            for n in rows
+        ):
+            raise TargetingError("The requested row is not in the active list.")
+    elif parent.parent not in {field.ref, field.parent} or (
+        destination.category == "channel" and not (row.name or "").startswith("#")
+    ):
+        raise TargetingError("The requested row is not a scoped picker result.")
+    return row.ref
 
 
 def destination_ax_target(tree: Tree | None, destination: str) -> AxTarget | None:
@@ -353,6 +600,16 @@ def _same_ax_list(tree: Tree | None, active: str, source: AxTarget, target: AxTa
     )
 
 
+def _in_toolbar(tree: Tree, point: tuple[float, float]) -> bool:
+    return any(
+        n.role == "AXToolbar"
+        and n.bounds
+        and n.bounds.x <= point[0] <= n.bounds.x + n.bounds.width
+        and n.bounds.y <= point[1] <= n.bounds.y + n.bounds.height
+        for n in tree.nodes
+    )
+
+
 def destination_click(
     action: Mapping[str, Any],
     destination: Destination,
@@ -360,6 +617,7 @@ def destination_click(
     tree: Tree | None,
     ax: AxTarget | None,
     blocks: Sequence[OcrBlock],
+    title: str | None = None,
 ) -> dict[str, Any]:
     """Resolve a single nearby row. Never fall back to the predicted point."""
     result = dict(action)
@@ -383,7 +641,14 @@ def destination_click(
         landing = ax.center
     else:
         width, height = geometry.model_visible.width, geometry.model_visible.height
-        x, y = action["u"] * width, action["v"] * height
+        # A point in a sparse shell's toolbar is not a selection. The same
+        # stronger list proof as a keyboard proposal may replace it.
+        if tree and tree.truncated and _in_toolbar(tree, point):
+            row = picker_ocr_row(destination, title, blocks)
+            if row is None:
+                raise TargetingError("The toolbar does not identify a destination.")
+            result.update(row)
+        x, y = result["u"] * width, result["v"] * height
         matches = [
             block
             for block in blocks
@@ -438,6 +703,10 @@ def destination_click(
         landing = center
         result.update(u=u, v=v, x=pixels[0], y=pixels[1])
 
+    # Toolbar points can propose a search. A redirected selection must
+    # actually leave the toolbar, including an OCR-only landing.
+    if tree and _in_toolbar(tree, landing):
+        raise TargetingError("The destination lies in the toolbar.")
     _check_landing(tree, landing, ax)
     return result
 

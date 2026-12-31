@@ -36,6 +36,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
@@ -5454,6 +5455,23 @@ def _is_abort_error(exc: BaseException, signal: AbortSignal | None) -> bool:
     return isinstance(exc, ProviderError) and exc.kind == "aborted"
 
 
+# Optional scheduling notice scoped to one isolated caller and its abort
+# signal. Keep it off ChatRequest and the shared session stream: neither a
+# parallel turn nor an inherited task with a different signal can satisfy it.
+isolated_dispatch: ContextVar[tuple[AbortSignal, asyncio.Future[None]] | None] = ContextVar(
+    "isolated_dispatch", default=None
+)
+
+
+def _note_isolated_dispatch(request: ChatRequest, signal: AbortSignal | None) -> None:
+    # Only at adapter entry are credentials, request shape and route known.
+    # Stream construction precedes their asynchronous preparation.
+    if request.isolated and (notice := isolated_dispatch.get()) is not None:
+        owner, dispatched = notice
+        if signal is owner and not dispatched.done():
+            dispatched.set_result(None)
+
+
 async def stream_with_failover(
     request: ChatRequest,
     auth: FailoverAuthStore,
@@ -6371,6 +6389,7 @@ async def _stream_with_failover_events(
                     )
                     scope = scope_for(current_request, key, access) if callable(scope_for) else None
                     turn_state.observe_attempt(*(scope or ("", "")))
+                _note_isolated_dispatch(request, signal)
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint
                 ):

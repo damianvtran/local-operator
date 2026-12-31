@@ -68,6 +68,11 @@ from local_operator.computer_use.navigation import (
     command_destination,
     destination_ax_target,
     destination_click,
+    picker_field,
+    picker_may_open,
+    picker_ocr_row,
+    picker_row,
+    selection_tail,
 )
 from local_operator.computer_use.ocr_grounding import (
     format_ocr_blocks,
@@ -5375,8 +5380,26 @@ async def _command_capture_ax(
     return observation
 
 
-def _fresh_destination_observation(previous: Sequence[Observation], current: Observation) -> bool:
+def _window_ref(observation: Observation) -> str | None:
+    if observation.tree and observation.tree.nodes:
+        root = observation.tree.nodes[0]
+        if root.role == "AXWindow" and root.parent is None:
+            return root.ref
+    return None
+
+
+def _fresh_destination_observation(
+    previous: Sequence[Observation], current: Observation, *, require_root: bool = False
+) -> bool:
     """Reject stale or replayed evidence, including the latest preflight."""
+    # An unpinned target identifies the app, not its window. Keep the same
+    # AXWindow through the postcondition, even across intervening OCR frames.
+    if current.target and not current.target.window_id and current.mode == "ax":
+        roots = [_window_ref(s) for s in previous if s.mode == "ax" or s.tree]
+        if require_root or any(roots):
+            root = _window_ref(current)
+            if not root or not roots or any(ref != root for ref in roots):
+                return False
     return (
         current.target is not None
         and current.target == previous[0].target
@@ -5465,7 +5488,13 @@ async def _command_ground_destination(
         assert binding.frame
         projected.update(observation_id=binding.observation_id, frame_id=binding.frame.frame_id)
     grounded = destination_click(
-        projected, destination, frame.geometry, tree, ax, binding.ocr_blocks or ()
+        projected,
+        destination,
+        frame.geometry,
+        tree,
+        ax,
+        binding.ocr_blocks or (),
+        title=next((s.window_title for s in evidence if s.window_title), None),
     )
     # A recognized label is already precise. Never re-snap it to the edge
     # of a nearby control, or escalate it to an unrelated AX press.
@@ -5481,6 +5510,124 @@ async def _command_ground_destination(
     if "x" in action and "y" in action:
         record["planned_frame_point"] = [action["x"], action["y"]]
     return resolved, record, binding
+
+
+async def _command_prepare_picker(
+    oc: _OpContext,
+    target: Target,
+    evidence: list[Observation],
+    destination: Destination,
+    title: str,
+    completed: list[str],
+    digest: str,
+    crop: Rect | None,
+) -> dict[str, Any] | ToolResult:
+    """Resolve a keyboard proposal to one observation-bound row selection.
+
+    Keep the usual batch gates, interruption checks and lease for each phase.
+    No typing, submission, guessed point or additional model call is needed.
+    The caller executes the final selection and verifies the resulting title.
+    """
+
+    async def refresh() -> Tree:
+        obs = await _command_capture_ax(oc, target)
+        if (
+            not obs
+            or not obs.tree
+            or not obs.tree.nodes
+            or obs.tree.kind != "full"
+            or obs.window_title != title
+            or not _fresh_destination_observation(evidence, obs, require_root=True)
+        ):
+            raise TargetingError("The picker window could not be revalidated.")
+        evidence.append(obs)
+        return obs.tree
+
+    async def dispatch(**action: Any) -> ToolResult | None:
+        if refusal := _command_interrupt_refusal(oc):
+            return refusal
+        action["observation_id"] = evidence[-1].observation_id
+        result = await _command_execute_step(oc, [action])
+        if oc.worker_record is None and oc.params.lease_id is None:
+            oc.lease = oc.controller.direct_lease
+        if result.is_error:
+            return result
+        completed.append(action["kind"])
+        return None
+
+    before = await refresh()
+    ref = picker_row(before, destination, title)
+    if not ref and before.truncated and host_supports_capability(oc.client, "vision_ocr"):
+        # A web app may publish just the window shell. Check the visible
+        # list before changing the view, bound to an unchanged native frame.
+        proof = await _command_control_ocr(oc, target, evidence, digest, crop)
+        if isinstance(proof, ToolResult):
+            return proof
+        if point := picker_ocr_row(destination, title, proof.ocr_blocks or ()):
+            if refusal := _command_interrupt_refusal(oc):
+                return refusal
+            assert proof.frame
+            return destination_click(
+                {
+                    "kind": "click",
+                    **point,
+                    "observation_id": proof.observation_id,
+                    "frame_id": proof.frame.frame_id,
+                },
+                destination,
+                proof.frame.geometry,
+                before,
+                None,
+                proof.ocr_blocks or (),
+            )
+    if not ref:
+        if destination.from_row:
+            raise TargetingError("A picker shortcut requires an explicit destination.")
+        if not picker_may_open(before, destination, title):
+            raise TargetingError("The current focus does not support opening a picker.")
+        if error := await dispatch(kind="key", keys=["meta", "k"]):
+            return error
+        panel = await refresh()
+        field = None if panel == before else picker_field(panel, before)
+        if field is None:
+            await asyncio.sleep(0.12)
+            field = picker_field(await refresh(), before)
+        if field is None or field.value:
+            raise TargetingError("An empty picker field was not confirmed.")
+        if error := await dispatch(
+            kind="ax_action", ref=field.ref, ax_op="set_value", value=destination.name
+        ):
+            return error
+        # Allow asynchronous results one short retry, without replaying input.
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(0.12)
+            tree = await refresh()
+            current = picker_field(tree, before)
+            if current is None:
+                continue
+            if (
+                (current.parent, current.role) != (field.parent, field.role)
+                or (
+                    current.ref != field.ref
+                    and (current.bounds != field.bounds or current.name != field.name)
+                )
+                or current.value != destination.name
+            ):
+                raise TargetingError("The picker did not confirm the requested query.")
+            ref = picker_row(tree, destination, title, current)
+            if ref:
+                break
+        if not ref:
+            raise TargetingError("No exact picker result is available.")
+    if refusal := _command_interrupt_refusal(oc):
+        return refusal
+    return {
+        "kind": "ax_action",
+        "observation_id": evidence[-1].observation_id,
+        "ref": ref,
+        "ax_op": "press",
+    }
 
 
 async def _command_verify_destination(
@@ -5708,6 +5855,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     last_observation: Observation | None = None
     input_label = ""
     input_target: Target | None = None
+    verified_selection: tuple[Destination, Observation] | None = None
     # Structure (AX tree) state: refreshed whenever the screen changed, used to
     # aim clicks by element ref and to snap a vision point onto the element it
     # landed on. Optional refinement: no usable tree degrades to vision-only.
@@ -5917,21 +6065,35 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         grounded_click = None
         click_record: dict[str, Any] = {}
         planned_actions = plan.actions
+        picker_actions: list[str] = []
         next_input = ""
         try:
-            check = command_destination(
-                command_text,
-                step_title,
-                plan,
-                ax_tree,
-                frame.geometry,
-                previously_verified=any(step.get("verified_by") for step in steps),
-                previously_completed=any(
-                    step.get("completed") and any(k != "wait" for k in step["actions"])
-                    for step in steps
-                ),
-                input_label=input_label if input_target == observation.target else "",
-            )
+            if verified_selection and selection_tail(plan, verified_selection[0]):
+                # Revalidate the original view, never the name/workspace of
+                # the current editor. Even a split Return must not be sent.
+                check, anchor = verified_selection
+                if not check.matches(step_title) or any(
+                    not _fresh_destination_observation([anchor], s)
+                    or (s.window_title and not check.matches(s.window_title))
+                    for s in evidence
+                ):
+                    raise TargetingError("The verified destination changed between steps.")
+                evidence.insert(0, anchor)
+            else:
+                verified_selection = None
+                check = command_destination(
+                    command_text,
+                    step_title,
+                    plan,
+                    ax_tree,
+                    frame.geometry,
+                    previously_verified=any(step.get("verified_by") for step in steps),
+                    previously_completed=any(
+                        step.get("completed") and any(k != "wait" for k in step["actions"])
+                        for step in steps
+                    ),
+                    input_label=input_label if input_target == observation.target else "",
+                )
             destination = check if isinstance(check, Destination) else None
             if check:
                 if observation.target is None or (
@@ -5939,6 +6101,17 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     and observation.target.window_id != target.window_id
                 ):
                     raise TargetingError("The destination requires the requested target window.")
+                if (
+                    destination
+                    and not observation.target.window_id
+                    and ax_tree
+                    and (
+                        ax_tree.truncated
+                        or (ax_tree.nodes and ax_tree.nodes[0].role == "AXApplication")
+                    )
+                    and not _window_ref(evidence[-1])
+                ):
+                    raise TargetingError("The destination requires a window-scoped observation.")
                 if interrupt := _command_interrupt_refusal(oc):
                     stop_reason, stop_error = "interrupted", interrupt
                     break
@@ -5956,6 +6129,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                             }
                         )
                         if not plan.done:
+                            verified_selection = destination, evidence[-1]
+                            ax_stale = True
                             continue
                         stop_reason = "done"
                         break
@@ -6004,6 +6179,35 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                             )
                             break
                         grounded_click, click_record, last_observation = prepared
+                    else:
+                        selection = await _command_prepare_picker(
+                            oc,
+                            target,
+                            evidence,
+                            check,
+                            step_title or "",
+                            picker_actions,
+                            shot_digest,
+                            active_crop,
+                        )
+                        if isinstance(selection, ToolResult):
+                            stop_error = selection
+                            stop_reason = _command_stop_reason_for_code(
+                                str((selection.details or {}).get("code")), default="action_failed"
+                            )
+                            steps.append(
+                                {
+                                    "index": step_index,
+                                    "outcome": "failed",
+                                    "actions": picker_actions,
+                                    "completed": len(picker_actions),
+                                    "model_ms": plan.latency_ms,
+                                    "error": stop_reason,
+                                }
+                            )
+                            break
+                        planned_actions = [selection]
+                        last_observation = evidence[-1]
         except (TargetingError, TimeoutError) as exc:
             stop_reason = "unverified_target"
             stop_error = _error_result(
@@ -6013,7 +6217,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 {
                     "index": step_index,
                     "outcome": "invalid",
-                    "actions": [],
+                    "actions": picker_actions,
+                    "completed": len(picker_actions),
                     "model_ms": plan.latency_ms,
                     "error": stop_reason,
                 }
@@ -6137,10 +6342,13 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         else:
             resolved_actions, clicks, resolve_error = _command_resolve_planned_actions(
                 planned_actions,
-                tree=ax_tree,
+                # An OCR-bound picker point must not snap to a neighbor.
+                tree=None if destination else ax_tree,
                 geometry=frame.geometry,
                 normalized_points=host_supports_capability(oc.client, NORMALIZED_POINTS_CAPABILITY),
             )
+            if destination and clicks:
+                clicks[0]["source"] = "destination_ocr"
         if resolve_error is not None:
             # An unresolvable ref degrades to ONE vision-only re-plan (no
             # directory next round) instead of aborting the command; a second
@@ -6223,7 +6431,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         row: dict[str, Any] = {
             "index": step_index,
             "outcome": "ok" if not step_result.is_error else "failed",
-            "actions": [str(action.get("kind")) for action in resolved_actions],
+            "actions": picker_actions + [str(action.get("kind")) for action in resolved_actions],
             "model_ms": plan.latency_ms,
         }
         if clicks:
@@ -6233,7 +6441,9 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         if dropped_clicks:
             row["dropped_clicks"] = dropped_clicks
         if not step_result.is_error:
-            row["completed"] = int(step_details.get("completed", len(resolved_actions)) or 0)
+            row["completed"] = len(picker_actions) + int(
+                step_details.get("completed", len(resolved_actions)) or 0
+            )
         if plan.done and not destination:
             row["done"] = True
         steps.append(row)
@@ -6258,6 +6468,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 )
                 break
             row["verified_by"] = "window_title"
+            verified_selection = destination, evidence[-1]
             ax_stale = True
         if plan.done:
             row["done"] = True
