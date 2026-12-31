@@ -2583,9 +2583,7 @@ def test_history_and_archive_capabilities_fold_only_from_history_aware_responses
     entry = doc["server"]["sources"][source]
     assert entry["history"] == 0 and entry["archive"] == 0
 
-    svc._fold_capability(
-        doc, {"revision_cas": 1, "history": 1, "archive": 1}, source, kind="agent"
-    )
+    svc._fold_capability(doc, {"revision_cas": 1, "history": 1, "archive": 1}, source, kind="agent")
     assert entry["history"] == 1 and entry["archive"] == 1
     # An ordinary skill/team observation does not clear the history attestation.
     svc._fold_capability(doc, {"revision_cas": 1, "skills": 1}, source, kind="skill")

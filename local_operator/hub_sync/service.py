@@ -3261,9 +3261,7 @@ def _eligibility(
     # refusal names it as its own reason.
     items = doc.get("items") if isinstance(doc, Mapping) else None
     item = (
-        items.get(st.item_key(record.kind, record.local_id))
-        if isinstance(items, Mapping)
-        else None
+        items.get(st.item_key(record.kind, record.local_id)) if isinstance(items, Mapping) else None
     )
     if isinstance(item, Mapping) and item.get("error_class") == "archived":
         return {"can_auto_push": False, "reason": "item-archived"}

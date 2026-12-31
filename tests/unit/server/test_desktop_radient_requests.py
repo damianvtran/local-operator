@@ -9,6 +9,7 @@ interface local-operator-ui's ``RadientOperation`` union must match.
 """
 
 import json
+from typing import Any
 
 import pytest
 
@@ -363,7 +364,7 @@ def test_every_carried_code_has_a_desktop_sentence() -> None:
 # --- hub version history / archive lifecycle ---------------------------------
 
 
-def _request(operation: str, **extra) -> dict:
+def _request(operation: str, **extra: Any) -> dict[str, Any]:
     body = {"operation": operation, **extra}
     action = operation.rsplit(".", 1)[-1]
     if action not in {"revisions", "list"}:
@@ -470,7 +471,7 @@ def _request(operation: str, **extra) -> dict:
     ],
 )
 def test_history_endpoint_maps_every_public_and_org_operation(
-    operation: str, extra: dict, expected: tuple[str, str]
+    operation: str, extra: dict[str, Any], expected: tuple[str, str]
 ) -> None:
     payload = {"operation": operation, **extra}
     method, _ = expected
@@ -600,12 +601,22 @@ def test_history_and_list_query_vocabulary() -> None:
         )
         assert body.query["archived"] == "true"
     # teams/skills public lists paginate; revisions lists paginate; org skills refuse page.
-    assert RadientRequest.model_validate(
-        {"operation": "teams.list", "query": {"page": 2, "per_page": 5, "archived": "false"}}
-    ).query["page"] == 2
-    assert RadientRequest.model_validate(
-        {"operation": "agents.revisions", "agent_id": "ag-1", "query": {"page": 1, "per_page": 10}}
-    ).query["per_page"] == 10
+    assert (
+        RadientRequest.model_validate(
+            {"operation": "teams.list", "query": {"page": 2, "per_page": 5, "archived": "false"}}
+        ).query["page"]
+        == 2
+    )
+    assert (
+        RadientRequest.model_validate(
+            {
+                "operation": "agents.revisions",
+                "agent_id": "ag-1",
+                "query": {"page": 1, "per_page": 10},
+            }
+        ).query["per_page"]
+        == 10
+    )
     with pytest.raises(ValueError, match="Unsupported query fields"):
         RadientRequest.model_validate(
             {"operation": "org_skills.list", "tenant_id": "t-1", "query": {"page": 1}}
@@ -615,9 +626,7 @@ def test_history_and_list_query_vocabulary() -> None:
             {"operation": "agents.revisions", "agent_id": "ag-1", "query": {"archived": "true"}}
         )
     with pytest.raises(ValueError, match="Invalid archived filter"):
-        RadientRequest.model_validate(
-            {"operation": "agents.list", "query": {"archived": "yes"}}
-        )
+        RadientRequest.model_validate({"operation": "agents.list", "query": {"archived": "yes"}})
     # `visibility` stays uncaller-supplied for the org agent list.
     with pytest.raises(ValueError, match="Unsupported query fields"):
         RadientRequest.model_validate(
@@ -673,7 +682,7 @@ async def test_history_refusal_keeps_status_code_and_details() -> None:
 
     failure = await _upstream_refusal_for("agents.rollback", Response(), "token")
     assert failure.status_code == 412
-    detail = failure.detail
+    detail: dict[str, Any] = failure.detail  # type: ignore[assignment]
     assert detail["code"] == "remote-revision-changed"
     assert detail["text"] == "This item changed elsewhere; refresh and try again"
     assert detail["details"]["current_revision"] == 4

@@ -15,10 +15,10 @@ single, because the failure mode is a fourth literal in a fourth place.
 import re
 from argparse import Namespace
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
-from pydantic import SecretStr
 
 from local_operator import cli
 from local_operator.cli import agents_delete_command
@@ -92,7 +92,7 @@ class _FakeHistoryClient:
     """Records the history/archive calls the CLI makes, with the target each sent."""
 
     def __init__(self) -> None:
-        self.calls: list[tuple[tuple, dict]] = []
+        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
     def archive_agent(self, agent_id: str, **kwargs):
         from local_operator.clients.radient import hub_item_path
@@ -129,9 +129,7 @@ def _run_delete(
     return agents_delete_command(args, MagicMock(), Path(".")), fake
 
 
-def test_agents_delete_archives_by_default(
-    monkeypatch: pytest.MonkeyPatch, capsys
-) -> None:
+def test_agents_delete_archives_by_default(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     """Hub-history-archive: `agents delete --id` archives first (reversible)."""
     agent_id = "8f14e45f-ceea-467a-9c1c-1f0e2f0a1234"
     result, fake = _run_delete(
@@ -231,7 +229,6 @@ def test_the_hub_base_is_read_in_exactly_one_place() -> None:
     fourth reading here.
     """
     from local_operator import agent_sync
-    from local_operator.providers import radient_credentials
 
     cli_source = Path(cli.__file__).read_text()
     # Any URL-shaped Radient host rather than two remembered spellings: the

@@ -20,7 +20,7 @@ from local_operator.clients._http import APIError
 
 class FakeClient:
     def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple, dict]] = []
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     # -- revisions -----------------------------------------------------------
 
@@ -70,8 +70,13 @@ class FakeClient:
 
     def list_team_revisions(self, hub_id: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("list_team_revisions", (hub_id,), kwargs))
-        return {"family": "team", "item_id": hub_id, "content_revision": 1, "revision": '"t1"',
-                "revisions": []}
+        return {
+            "family": "team",
+            "item_id": hub_id,
+            "content_revision": 1,
+            "revision": '"t1"',
+            "revisions": [],
+        }
 
     def archive_team(self, hub_id: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("archive_team", (hub_id,), kwargs))

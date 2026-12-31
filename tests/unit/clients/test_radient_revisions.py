@@ -77,9 +77,7 @@ REVISIONS = {
 }
 
 
-def test_list_agent_revisions_public_shape(
-    radient_client: RadientClient, base_url: str
-) -> None:
+def test_list_agent_revisions_public_shape(radient_client: RadientClient, base_url: str) -> None:
     with patch("requests.get", return_value=_envelope(REVISIONS)) as mock_get:
         result = radient_client.list_agent_revisions("ag-1")
 
@@ -103,9 +101,7 @@ def test_list_agent_revisions_org_path_and_pagination(
     assert kwargs["params"] == {"page": 2, "per_page": 10}
 
 
-def test_list_team_revisions_public_and_org(
-    radient_client: RadientClient, base_url: str
-) -> None:
+def test_list_team_revisions_public_and_org(radient_client: RadientClient, base_url: str) -> None:
     with patch("requests.get", return_value=_envelope(REVISIONS)) as mock_get:
         radient_client.list_team_revisions("tm-1", visibility="public")
     assert mock_get.call_args.args[0] == f"{base_url}/teams/tm-1/revisions"
@@ -120,9 +116,7 @@ def test_list_team_revisions_public_and_org(
     assert mock_get.call_args.args[0] == f"{base_url}/tenants/org-a/teams/tm-1/revisions"
 
 
-def test_list_skill_revisions_public_and_org(
-    radient_client: RadientClient, base_url: str
-) -> None:
+def test_list_skill_revisions_public_and_org(radient_client: RadientClient, base_url: str) -> None:
     with patch("requests.get", return_value=_envelope(REVISIONS)) as mock_get:
         radient_client.list_skill_revisions("skill-1")
     assert mock_get.call_args.args[0] == f"{base_url}/skills/skill-1/revisions"
@@ -173,9 +167,7 @@ def test_rollback_omits_if_match_when_absent(
     assert IF_MATCH_HEADER not in mock_post.call_args.kwargs["headers"]
 
 
-def test_rollback_team_and_skill_paths(
-    radient_client: RadientClient, base_url: str
-) -> None:
+def test_rollback_team_and_skill_paths(radient_client: RadientClient, base_url: str) -> None:
     with patch("requests.post", return_value=_envelope({})) as mock_post:
         radient_client.rollback_team(
             "tm-1", content_revision=2, visibility="org", tenant_id="org-a", if_match='"r"'
@@ -225,9 +217,7 @@ def test_archive_and_restore_post_with_optional_if_match(
     assert mock_post.call_args.args[0] == f"{base_url}/skills/skill-1/restore"
 
 
-def test_unified_delete_paths(
-    radient_client: RadientClient, base_url: str
-) -> None:
+def test_unified_delete_paths(radient_client: RadientClient, base_url: str) -> None:
     ok = MagicMock()
     ok.status_code = 204
     with patch("requests.delete", return_value=ok) as mock_delete:
