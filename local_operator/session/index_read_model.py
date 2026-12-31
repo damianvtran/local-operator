@@ -1715,13 +1715,32 @@ def _read(
     identical-token replacement) is never reused for a witnessed selection; it
     is selected from scratch so its witness names the bytes actually read.
 
+    SELECTORS ARE NOT ALL PURE FUNCTIONS OF THE COMPANION: the append-prefix
+    selectors read the LIVE journal inside ``select()`` (the manifest's
+    ``ready`` vs ``building`` state, ``cold_tail_facts``/``condensed_window``
+    ``is_prefix``, a selector's own ``_journal_signature``) and the retry loop
+    exists partly to close that window. Reuse therefore ALSO requires the live
+    journal signature now to equal the one captured immediately BEFORE the
+    select that produced the selection: an append that landed during or after
+    that select forces a fresh select, exactly as if no reuse existed.
+
     ``retries_out`` (when given) receives one entry: how many re-attempts the
     read took (0 or 1), so a slow caller can tell a retry from a slow select.
     """
     attempts = 0
-    # ``(publication, selection, companion file identity)`` of a select whose
-    # publication moved underneath it, kept only for the same-content retry.
-    previous: tuple[Publication, Any, tuple[int, int, int, int] | None] | None = None
+    root_path = Path(root)
+    # ``(publication, selection, companion file identity, live journal signature
+    # before the select)`` of a select whose publication moved underneath it,
+    # kept only for the same-content retry.
+    previous: (
+        tuple[
+            Publication,
+            Any,
+            tuple[int, int, int, int] | None,
+            tuple[int, int, float] | None,
+        ]
+        | None
+    ) = None
     try:
         for _ in range(2):
             attempts += 1
@@ -1731,19 +1750,23 @@ def _read(
                 prefix_ok
                 and probe.state == "stale"
                 and isinstance(probe.value, Publication)
-                and _extends(probe.value, _journal_signature(Path(root), sid))
+                and _extends(probe.value, _journal_signature(root_path, sid))
             ):
                 current = _prefix_current
             elif probe.state != "ready":
                 return probe
             pub = probe.value
             if previous is not None and _same_content_address(pub, previous[0]):
-                prior_value, prior_identity = previous[1], previous[2]
+                prior_value, prior_identity, prior_live = previous[1], previous[2], previous[3]
                 try:
                     same_companion = not witness_file or _file_identity(pub.path) == prior_identity
                 except OSError:
                     same_companion = False
-                if same_companion and current(pub):
+                if (
+                    same_companion
+                    and current(pub)
+                    and _journal_signature(root_path, sid) == prior_live
+                ):
                     return Result(
                         "ready",
                         (pub, prior_value) if with_publication else prior_value,
@@ -1755,6 +1778,11 @@ def _read(
                 # after open, a witness first statted inside select would name the NEW
                 # file even though SQLite read the OLD one. Retry that selection.
                 initial = _file_identity(pub.path) if witness_file else None
+                # The live journal witness BEFORE select runs: a selector that reads
+                # the live journal folds what it saw at some instant at or after
+                # this capture, so reuse requires the live signature to still match
+                # it (see the docstring).
+                live_before = _journal_signature(root_path, sid)
                 with closing(
                     sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)
                 ) as db:
@@ -1765,7 +1793,7 @@ def _read(
                     continue
                 if current(pub):
                     return Result("ready", (pub, value) if with_publication else value)
-                previous = (pub, value, initial)
+                previous = (pub, value, initial, live_before)
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
                 if not current(pub):
                     continue

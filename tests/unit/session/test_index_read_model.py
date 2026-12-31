@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import os
 import sqlite3
@@ -1892,3 +1893,77 @@ def test_condensed_window_reports_its_retry_count(publication):
     assert result.state == "ready"
     assert isinstance(result.value, rm.CondensedWindowSelection)
     assert retries == [0]
+
+
+def _append_message_row(root: Path) -> None:
+    path = root / "sessions" / SID / "transcript.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "id": "u9",
+                    "ts": 9.0,
+                    "type": "message",
+                    "payload": {
+                        "kind": "message",
+                        "role": "user",
+                        "content": [{"text": "late"}],
+                    },
+                }
+            )
+            + "\n"
+        )
+
+
+def _inject_append_on_selector_live_read(root: Path, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Append a message row right after the selector's OWN live journal read.
+
+    The append lands between the selector's live read and its return, so the
+    post-select ``current()`` check fails and the read retries: the window the
+    retry loop exists for. ``list[bool]`` records whether it fired.
+    """
+    real_signature = rm._journal_signature
+    fired: list[bool] = []
+
+    def racing_signature(root_arg: Path, sid_arg: str) -> tuple[int, int, float] | None:
+        signature = real_signature(root_arg, sid_arg)
+        frame = inspect.currentframe()
+        caller = frame.f_back if frame is not None else None
+        if not fired and caller is not None and caller.f_code.co_name == "select":
+            fired.append(True)
+            _append_message_row(root)
+        return signature
+
+    monkeypatch.setattr(rm, "_journal_signature", racing_signature)
+    return fired
+
+
+def test_reuse_never_serves_a_manifest_state_stale_against_an_append_during_select(
+    publication, monkeypatch
+):
+    """A live-journal selector must re-run after an append, not reuse its selection.
+
+    ``checkpoint_manifest``'s selector reads the live journal signature to choose
+    ``ready`` vs ``building``. Reuse on a same-content retry would answer the
+    pre-append ``ready`` where a fresh select sees the appended non-neutral row
+    and answers ``building``.
+    """
+    root, _index = publication
+    fired = _inject_append_on_selector_live_read(root, monkeypatch)
+    result = rm.checkpoint_manifest(root, SID, prefix_ok=True)
+    assert fired == [True], "the selector's own live read triggered the append"
+    assert result.state == "building"
+
+
+def test_reuse_never_serves_cold_tail_facts_stale_against_an_append_during_select(
+    publication, monkeypatch
+):
+    """``is_prefix`` is a live-journal fact: an append during select forbids reuse."""
+    root, _index = publication
+    fired = _inject_append_on_selector_live_read(root, monkeypatch)
+    result = rm.cold_tail_facts(root, SID, prefix_ok=True)
+    assert fired == [True], "the selector's own live read triggered the append"
+    assert result.state == "ready"
+    facts = result.value
+    assert isinstance(facts, rm.TailFacts)
+    assert facts.is_prefix is True, "the appended row must be seen, not the pre-append False"
