@@ -4,19 +4,28 @@ A cloud session can be seeded from a session that lives on this laptop: the
 same copy set the mesh's session mobility carries (``network.sync``'s member
 manifest — transcript, title, attachment, origin, turn-journal, inbox, asks,
 goal, boot-prompt, scratchpad and the attachment blobs the transcript
-references) is packed into a session snapshot, uploaded through a presigned
-owner URL, and a seed request asks the control plane to create a cloud session
-whose ``prior_daemon_session_id`` is this laptop session. The runner's
-``_step4_restore_snapshots`` path restores that snapshot into
+references) is packed into a session snapshot, uploaded to a server-minted S3
+key, and confirmed. The seed request asks the control plane to create a NEW
+cloud session whose ``prior_daemon_session_id`` is this laptop session; the
+runner's ``_step4_restore_snapshots`` path restores that snapshot into
 ``sessions/<prior_daemon_session_id>`` and resumes the conversation.
+
+Flow (agent-server S4, ``POST /cloud/sessions/seed``):
+  1. pack the copy set into ``.tar.zst`` (root dir ``<session_id>/``);
+  2. ``POST /v1/remote-compute/cloud/sessions/seed`` (Idempotency-Key) with
+     ``prior_daemon_session_id``, ``session_sha256``, ``session_size_bytes``,
+     ``copy_trigger`` (required: ``laptop_offline`` | ``user_requested``), the
+     advisory ``copy_set`` basenames and the laptop's wake/monitor rows →
+     202 ``{session_id, …, seed: {snapshot_id, upload_url, upload_expires_at}}``;
+  3. PUT the archive to ``seed.upload_url`` (presigned, no bearer header);
+  4. ``POST …/cloud/sessions/:sid/seed/complete`` with
+     ``{snapshot_id, sha256, size_bytes}`` → 200 session detail.
 
 THE CLOUD COPY IS A COPY, NOT A MOVE. Nothing here deletes, prunes or retires
 the laptop session: the transcript stays, the laptop's wake/monitor index stays
-armed. No double-fire is a usage rule of the feature (the cloud copy is created
-only when the laptop was offline or the user asked), not an effect of this
-code; the seed DOES carry the laptop's wake/monitor index rows as data so the
-server records what the cloud copy should have, and the runner rebuilds its
-own derived indexes cold from the restored transcript on arrival.
+armed. ``copy_trigger`` records why the copy was made (the laptop was offline
+or the user asked) — no double-fire is that usage rule, not an effect of this
+code.
 
 There is no secret in the snapshot: the token scan the runner applies to its
 own snapshots runs here at build time too, so a session whose transcript holds
@@ -26,6 +35,7 @@ a run token or a JWT-shaped bearer is refused rather than uploaded.
 from __future__ import annotations
 
 import json
+import re
 import tarfile
 import tempfile
 from collections.abc import Mapping
@@ -35,9 +45,19 @@ from typing import Any
 from local_operator.remote_compute.cloud_client import CloudComputeClient
 from local_operator.remote_compute.errors import InvalidRequest, RemoteComputeError
 
-#: Compressed archive ceiling for one seed snapshot (the runner accepts a
-#: compressed session snapshot well below its expanded cap).
-SEED_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+#: Compressed archive ceiling for one seed snapshot (the server's cloud snapshot
+#: ceiling: 512 MiB).
+SEED_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+
+#: The seed route's two copy triggers (design §4.9 precondition).
+COPY_TRIGGERS = ("laptop_offline", "user_requested")
+
+#: Server bounds for the carried wake/monitor rows.
+MAX_CARRIED_ROWS = 100
+ROW_ID_MAX = 64
+
+#: ``copy_set`` entries must be plain basenames (the server refuses anything else).
+_COPY_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 #: Overlap between scan chunks so a bearer straddling two reads is still seen.
 _SCAN_OVERLAP_BYTES = 64
@@ -51,6 +71,27 @@ def _resolve_root(config_dir: Path | None) -> Path:
     return default_config_dir()
 
 
+def _valid_rows(rows: Any) -> list[dict[str, Any]]:
+    """Rows the seed route accepts: an object with a unique short string ``id``."""
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        row_id = row.get("id")
+        if not isinstance(row_id, str) or not row_id.strip() or len(row_id) > ROW_ID_MAX:
+            continue
+        if row_id in seen:
+            continue
+        seen.add(row_id)
+        out.append(dict(row))
+        if len(out) >= MAX_CARRIED_ROWS:
+            break
+    return out
+
+
 def read_wake_rows(config_dir: Path, session_id: str) -> list[dict[str, Any]]:
     """The session's wake index rows (the ``schedules`` list), or ``[]``."""
     from local_operator.wakes import store as wake_store
@@ -58,8 +99,7 @@ def read_wake_rows(config_dir: Path, session_id: str) -> list[dict[str, Any]]:
     entry = wake_store.read_entry(Path(config_dir), session_id)
     if not isinstance(entry, Mapping):
         return []
-    rows = entry.get("schedules")
-    return [dict(row) for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
+    return _valid_rows(entry.get("schedules"))
 
 
 def read_monitor_rows(config_dir: Path, session_id: str) -> list[dict[str, Any]]:
@@ -69,8 +109,7 @@ def read_monitor_rows(config_dir: Path, session_id: str) -> list[dict[str, Any]]
     entry = monitor_store.read_entry(Path(config_dir), session_id)
     if not isinstance(entry, Mapping):
         return []
-    rows = entry.get("monitors")
-    return [dict(row) for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
+    return _valid_rows(entry.get("monitors"))
 
 
 def _read_title(config_dir: Path, session_id: str) -> str | None:
@@ -88,6 +127,41 @@ def _read_title(config_dir: Path, session_id: str) -> str | None:
     if isinstance(data, str) and data.strip():
         return data
     return None
+
+
+def copy_set_basenames(root: Path, session_id: str) -> list[str]:
+    """The advisory ``copy_set`` names: what the archive carries, as basenames.
+
+    Exact copy-set files plus content-tree names (the trees' contents are inside
+    the archive but a tree name is the entry the mesh's copy set names), plus
+    ``attachments`` when the transcript references any blob. Filtered to the
+    server's plain-basename rule; bounded to 128 entries.
+    """
+    from local_operator.network import sync
+
+    directory = sync.session_dir(Path(root), session_id)
+    names: list[str] = []
+    try:
+        names.extend(str(name) for name in sync.copy_set(Path(root), session_id))
+        names.extend(str(name) for name in sync.content_trees(directory))
+        if sync.referenced_attachments_in(directory):
+            names.append("attachments")
+    except Exception:  # noqa: BLE001 — advisory metadata; never fail the seed on it
+        return []
+    out: list[str] = []
+    for name in sorted(dict.fromkeys(names)):
+        if (
+            not name
+            or len(name) > 128
+            or name in (".", "..")
+            or ".." in name
+            or _COPY_NAME_RE.fullmatch(name) is None
+        ):
+            continue
+        out.append(name)
+        if len(out) >= 128:
+            break
+    return out
 
 
 def _scan_for_forbidden(path: Path, needles: list[bytes]) -> bool:
@@ -146,7 +220,7 @@ def build_session_seed_archive(
             f"this device holds no session {session_id}.", code="invalid_request", status=400
         )
     # A compressed transcript is restored to the plain journal the copy set
-    # names (the mesh's own precondition; idiomatic and idempotent).
+    # names (the mesh's own precondition; idempotent).
     sync.restore_transcript(directory)
     try:
         manifest = sync.build_manifest(Path(root), session_id, whole_transcript=True)
@@ -198,6 +272,7 @@ def build_session_seed_archive(
 
 async def _put_seed_archive(upload_url: str, path: Path, size_bytes: int) -> bool:
     """PUT archive bytes to the presigned URL — no bearer or cookie headers."""
+    import asyncio
     import urllib.parse
 
     import httpx
@@ -219,8 +294,6 @@ async def _put_seed_archive(upload_url: str, path: Path, size_bytes: int) -> boo
                 )
         return 200 <= resp.status_code < 300
 
-    import asyncio
-
     return await asyncio.to_thread(_do_put)
 
 
@@ -228,19 +301,23 @@ async def seed_cloud_session(
     client: CloudComputeClient,
     session_id: str,
     *,
+    copy_trigger: str,
     config_dir: Path | None = None,
-    prompt: str | None = None,
+    title: str | None = None,
     model: str | None = None,
     effort: str | None = None,
-    compute_mode: str = "cheap",
-    title: str | None = None,
+    compute_mode: str | None = None,
+    budget_usd: float | None = None,
+    idle_timeout_seconds: int | None = None,
+    allow_on_demand_fallback: bool | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Upload one laptop session snapshot and seed a new cloud session from it.
 
-    Returns the server's seed response (``session_id`` + whatever metadata the
-    route adds). ``wakes`` / ``monitors`` carry the laptop's index rows as data;
-    the laptop's own session is left untouched (a copy, not a move).
+    Returns ``{session_id, prior_daemon_session_id, status, snapshot_id, seed}``
+    where ``seed`` is the session detail's seed summary. ``wakes`` / ``monitors``
+    carry the laptop's index rows as data; the laptop's own session is left
+    untouched (a copy, not a move).
     """
     root = _resolve_root(config_dir)
     wakes = read_wake_rows(root, session_id)
@@ -249,53 +326,72 @@ async def seed_cloud_session(
 
     with tempfile.TemporaryDirectory(prefix="cloud-seed-") as tmp:
         built = build_session_seed_archive(root, session_id, Path(tmp))
-        upload = await client.create_session_seed_upload(
-            sha256=built.sha256, size_bytes=built.size_bytes
-        )
-        snapshot_id = upload.get("snapshot_id")
-        upload_url = upload.get("upload_url") or upload.get("url")
-        if not isinstance(snapshot_id, str) or not snapshot_id:
-            raise RemoteComputeError("Radient returned a seed upload without snapshot_id.")
-        if not isinstance(upload_url, str) or not upload_url:
-            raise RemoteComputeError("Radient returned a seed upload without a URL.")
-        uploaded = await _put_seed_archive(upload_url, built.path, built.size_bytes)
-        if not uploaded:
-            raise RemoteComputeError("the session snapshot upload was refused.")
-        return await client.seed_session(
-            snapshot_id=snapshot_id,
-            sha256=built.sha256,
-            size_bytes=built.size_bytes,
+        seeded = await client.seed_session(
             prior_daemon_session_id=session_id,
+            session_sha256=built.sha256,
+            session_size_bytes=built.size_bytes,
+            copy_trigger=copy_trigger,
+            idempotency_key=idempotency_key,
             title=resolved_title,
-            prompt=prompt,
             model=model,
             effort=effort,
             compute_mode=compute_mode,
+            budget_usd=budget_usd,
+            idle_timeout_seconds=idle_timeout_seconds,
+            allow_on_demand_fallback=allow_on_demand_fallback,
+            copy_set=copy_set_basenames(root, session_id),
             wakes=wakes,
             monitors=monitors,
-            idempotency_key=idempotency_key,
         )
+        cloud_session_id = str(seeded.get("session_id") or "")
+        raw_seed = seeded.get("seed")
+        seed_info: Mapping[str, Any] = raw_seed if isinstance(raw_seed, Mapping) else {}
+        snapshot_id = str(seed_info.get("snapshot_id") or "")
+        upload_url = str(seed_info.get("upload_url") or "")
+        if not cloud_session_id or not snapshot_id or not upload_url:
+            raise RemoteComputeError("Radient returned a seed response without an upload target.")
+        uploaded = await _put_seed_archive(upload_url, built.path, built.size_bytes)
+        if not uploaded:
+            raise RemoteComputeError("the session snapshot upload was refused.")
+        detail = await client.complete_session_seed(
+            cloud_session_id,
+            snapshot_id=snapshot_id,
+            sha256=built.sha256,
+            size_bytes=built.size_bytes,
+        )
+    raw_summary = detail.get("seed")
+    seed_summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
+    return {
+        "session_id": cloud_session_id,
+        "prior_daemon_session_id": session_id,
+        "status": str(detail.get("status") or seeded.get("status") or ""),
+        "snapshot_id": snapshot_id,
+        "seed": dict(seed_summary),
+    }
 
 
 def format_seed_row(row: Mapping[str, Any]) -> str:
     """One result line: session_id / prior_daemon_session_id — never material."""
     return (
         f"session_id={row.get('session_id', '')} "
-        f"prior_daemon_session_id={row.get('prior_daemon_session_id', '')}"
+        f"prior_daemon_session_id={row.get('prior_daemon_session_id', '')} "
+        f"status={row.get('status', '')}"
     )
 
 
 def cloud_seed_command(args: Any) -> int:
-    """``lop cloud seed <session_id> [--prompt TEXT] [--model ID] [--effort E]``."""
+    """``lop cloud seed <session_id> --trigger laptop_offline|user_requested``."""
     import asyncio
     import sys
 
     from local_operator.remote_compute.cloud_client import has_radient_login
 
     session_id = str(getattr(args, "session_id", "") or "").strip()
-    if not session_id:
+    copy_trigger = str(getattr(args, "trigger", "") or "").strip()
+    if not session_id or copy_trigger not in COPY_TRIGGERS:
         print(
-            "Usage: lop cloud seed <session_id> [--prompt TEXT]", file=sys.stderr
+            "Usage: lop cloud seed <session_id> --trigger laptop_offline|user_requested",
+            file=sys.stderr,
         )  # i18n: ignore CLI usage line
         return 2
     if not has_radient_login():
@@ -310,10 +406,16 @@ def cloud_seed_command(args: Any) -> int:
             return await seed_cloud_session(
                 client,
                 session_id,
-                prompt=getattr(args, "prompt", None),
+                copy_trigger=copy_trigger,
+                title=getattr(args, "title", None),
                 model=getattr(args, "model", None),
                 effort=getattr(args, "effort", None),
-                compute_mode=getattr(args, "compute_mode", "cheap") or "cheap",
+                compute_mode=getattr(args, "compute_mode", None),
+                budget_usd=getattr(args, "budget_usd", None),
+                idle_timeout_seconds=getattr(args, "idle_timeout_seconds", None),
+                allow_on_demand_fallback=(
+                    True if getattr(args, "allow_on_demand_fallback", False) else None
+                ),
             )
         finally:
             await client.aclose()
@@ -328,9 +430,11 @@ def cloud_seed_command(args: Any) -> int:
 
 
 __all__ = [
+    "COPY_TRIGGERS",
     "SEED_MAX_ARCHIVE_BYTES",
     "build_session_seed_archive",
     "cloud_seed_command",
+    "copy_set_basenames",
     "format_seed_row",
     "read_monitor_rows",
     "read_wake_rows",

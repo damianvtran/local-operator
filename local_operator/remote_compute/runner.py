@@ -2054,35 +2054,69 @@ class CloudRunnerSupervisor:
             logger.info("definitions profile wrote mcp.json for %d server(s)", len(names))
         return names
 
-    def _rebuild_restored_indexes(self, bootstrap: Mapping[str, Any]) -> None:
-        """Rebuild wakes/monitors indexes from the restored transcript (§4.9).
+    def _apply_seed_indexes(self, bootstrap: Mapping[str, Any]) -> None:
+        """Rebuild/seed the wakes+monitors indexes of a restored laptop copy (§4.9).
 
-        A restored session arrives with no derived index on the runner's fresh
-        config dir; ``carry.rebuild_indexes`` reads the transcript's own
-        ``wake_schedules``/``monitor_schedules`` entries (the source of truth)
-        and writes the index cold, the same step a mesh move's promote runs.
-        Best effort: the transcript still carries the rows if this fails.
+        A completed laptop→cloud seed carries ``session_config.seed``
+        ``{source_daemon_session_id, copy_trigger, wakes, monitors}``. The
+        restored transcript is the rows' source of truth, so the indexes are
+        rebuilt cold from it first (``carry.rebuild_indexes``, the mesh
+        move-promote step); the carried rows then fill any index that still has
+        no entry (e.g. the transcript rebuild could not see a row the laptop's
+        index held). Best effort — a transcript still carries the rows.
         """
-        if self.state.restore_state != "restored":
-            return
         session_config = bootstrap.get("session_config")
         if not isinstance(session_config, Mapping):
             return
-        prior = session_config.get("prior_daemon_session_id")
+        seed_raw = session_config.get("seed")
+        seed: Mapping[str, Any] = seed_raw if isinstance(seed_raw, Mapping) else {}
+        prior = session_config.get("prior_daemon_session_id") or seed.get(
+            "source_daemon_session_id"
+        )
         if not isinstance(prior, str) or not is_hex_session_id(prior):
             return
-        try:
-            from local_operator.network import carry
+        if self.state.restore_state == "restored":
+            try:
+                from local_operator.network import carry
 
-            report = carry.rebuild_indexes(self.config_dir, prior)
-        except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
-            logger.warning("restored session index rebuild failed: %s", type(exc).__name__)
-            return
-        logger.info(
-            "restored session indexes rebuilt: wakes=%s monitors=%s",
-            report.get("wakes"),
-            report.get("monitors"),
-        )
+                report = carry.rebuild_indexes(self.config_dir, prior)
+                logger.info(
+                    "restored session indexes rebuilt: wakes=%s monitors=%s",
+                    report.get("wakes"),
+                    report.get("monitors"),
+                )
+            except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
+                logger.warning("restored session index rebuild failed: %s", type(exc).__name__)
+        self._apply_carried_seed_rows(prior, seed)
+
+    def _apply_carried_seed_rows(self, prior: str, seed: Mapping[str, Any]) -> None:
+        """Write the seed's carried wake/monitor rows when no index entry exists."""
+        from local_operator.monitors import store as monitor_store
+        from local_operator.network.carry import resolve_cwd
+        from local_operator.wakes import store as wake_store
+
+        session_dir = self.config_dir / "sessions" / prior
+        for kind, store in (("wakes", wake_store), ("monitors", monitor_store)):
+            rows = seed.get(kind)
+            if not isinstance(rows, list):
+                continue
+            clean = [
+                dict(row)
+                for row in rows
+                if isinstance(row, Mapping)
+                and isinstance(row.get("id"), str)
+                and str(row.get("id")).strip()
+            ]
+            if not clean or store.read_entry(self.config_dir, prior) is not None:
+                continue
+            try:
+                cwd = resolve_cwd(session_dir, None)
+                if kind == "wakes":
+                    store.write_entry(self.config_dir, prior, cwd=cwd, schedules=clean)
+                else:
+                    store.write_entry(self.config_dir, prior, cwd=cwd, monitors=clean)
+            except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
+                logger.warning("carried %s rows not written: %s", kind, type(exc).__name__)
 
     # -- Steps 5–7: daemon, gateway, relay -----------------------------------
 
@@ -3775,9 +3809,9 @@ class CloudRunnerSupervisor:
             t_phase = _log_phase("step4b_repo", t_phase)
 
             # Step 4c: definitions profile -> mcp.json (references only) and the
-            # restored session's derived wake/monitor indexes (design §4.8/§4.9).
+            # restored laptop copy's wake/monitor indexes (design §4.8/§4.9).
             self._apply_definitions_profile(bootstrap)
-            self._rebuild_restored_indexes(bootstrap)
+            self._apply_seed_indexes(bootstrap)
             t_phase = _log_phase("step4c_profile", t_phase)
 
             # Step 5: in-process loopback mobile/daemon uvicorn + config + model env.

@@ -1997,9 +1997,16 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "session_id", help="Laptop session id to copy"
     )  # i18n: ignore CLI flag help
     cloud_seed_p.add_argument(
-        "--prompt",
+        "--trigger",
+        dest="trigger",
+        choices=("laptop_offline", "user_requested"),
+        required=True,
+        help="Why the copy is made: the laptop is offline or the user asked",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--title",
         default=None,
-        help="First prompt for the seeded cloud session",
+        help="Title for the seeded cloud session",
     )  # i18n: ignore CLI flag help
     cloud_seed_p.add_argument(
         "--model",
@@ -2015,8 +2022,29 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "--mode",
         dest="compute_mode",
         choices=("cheap", "fast"),
-        default="cheap",
+        default=None,
         help="Compute mode for the seeded session",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--budget-usd",
+        dest="budget_usd",
+        type=float,
+        default=None,
+        help="Session budget in USD",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--idle-timeout-seconds",
+        dest="idle_timeout_seconds",
+        type=int,
+        default=None,
+        help="Session idle timeout in seconds",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
+        "--allow-on-demand-fallback",
+        dest="allow_on_demand_fallback",
+        action="store_true",
+        default=False,
+        help="Allow an on-demand fallback pool for the seeded session",
     )  # i18n: ignore CLI flag help
 
     sessions_subparsers = sessions_parser.add_subparsers(
