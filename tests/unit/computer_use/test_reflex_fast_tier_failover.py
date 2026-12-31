@@ -22,6 +22,7 @@ import pytest
 
 from local_operator.analytics.store import AnalyticsStore
 from local_operator.computer_use.dual_process import (
+    DesktopContextCache,
     FrontmostContextSnapshot,
     ReflexActionReceipt,
     TurnActionLedger,
@@ -199,6 +200,73 @@ def test_only_eligible_unpinned_routes_can_move(isolated_env: Path) -> None:
     # the time window. No unbounded scans of chat or planner activity.
     _seed_routes(isolated_env, purpose="turn", repeats=32)
     assert rank(first, second) == (first, second)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("owned", [False, True])
+async def test_reflex_prewarm_is_single_flight_session_work_until_teardown(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, owned: bool
+) -> None:
+    """An attach probe can outlast a turn without being a queued steer."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    cancelling = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    final_hook: list[bool] = []
+
+    def resolve(_: ComputerSession) -> ResolvedModelTiers:
+        loop.call_soon_threadsafe(started.set)
+        if release.wait(30):
+            finished.set()
+        return _TIERS
+
+    async def observe_shutdown() -> None:
+        # A sibling cancellation signals the actual disposal checkpoint. No
+        # sleeps or assumptions about how quickly the local resolver runs.
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling.set()
+
+    monkeypatch.setattr(ComputerSession, "resolve_model_tiers", resolve)
+    monkeypatch.setattr(DesktopContextCache, "start_prewarm", lambda *a, **kw: None)
+    directory = isolated_env / "sessions" / "prewarm"
+    directory.mkdir(parents=True)
+    session = ComputerSession(
+        transcript=Transcript(directory),
+        model=_TIERS.large.to_model_spec(),
+        stream_fn=lambda *_: pytest.fail("unexpected model call"),
+        tools=[],
+        system_blocks_provider=lambda *_: [],
+        cwd=str(isolated_env),
+    )
+    session.add_dispose_hook(lambda: final_hook.append(finished.is_set()), last=True)
+    session._spawn_background(observe_shutdown())
+    try:
+        async with asyncio.timeout(20):
+            await started.wait()
+            assert not session._bg_tasks
+            warm = session._reflex_prewarm
+            assert warm is not None and warm in session._background_tasks
+            session.trigger_context_prewarm()
+            assert session._reflex_prewarm is warm and not warm.done()
+
+            shutdown = asyncio.create_task(
+                session.shutdown_owned_work("test") if owned else session.dispose()
+            )
+            await cancelling.wait()
+            assert warm.cancelling() and not warm.done()
+            assert not session.trigger_context_prewarm()
+            release.set()
+            result = await shutdown
+            if owned:
+                assert result is not None and result.complete
+            assert warm.cancelled() and warm not in session._background_tasks
+            assert final_hook == [True]
+    finally:
+        release.set()
+        await session.dispose()
 
 
 @pytest.mark.asyncio()

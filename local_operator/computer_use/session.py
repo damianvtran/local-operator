@@ -564,21 +564,32 @@ class ComputerSession(Session):
         resolve = self.resolve_model_tiers
         has_computer = any(tool.name == "computer" for tool in self._tools)
 
-        async def warm() -> None:
+        def prepare() -> None:
+            if self._disposed:
+                return
             with contextlib.suppress(Exception):
-                await asyncio.to_thread(resolve)
-            if has_computer:
+                resolve()
+            if has_computer and not self._disposed:
                 # The first real action can otherwise block the loop for
                 # ~100 ms importing the guard checkpoint. Warm only the code:
                 # the runner still checks every call against live policy.
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        importlib.import_module, "local_operator.guardrails.check"
-                    )
+                    importlib.import_module("local_operator.guardrails.check")
 
-        self._reflex_prewarm = task = asyncio.create_task(warm())
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        async def warm() -> None:
+            # Cancelling to_thread cannot stop an auth-store read already in
+            # progress. Drain the worker at teardown before final hooks close
+            # the store. No turn or speech-onset handler joins this task.
+            worker = asyncio.create_task(asyncio.to_thread(prepare))
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
+
+        # This is session maintenance, never a Computer wake or steer. The
+        # session task group cancels and joins it on either shutdown path.
+        self._reflex_prewarm = self._spawn_background(warm())
 
     def trigger_context_prewarm(
         self,
@@ -3523,6 +3534,7 @@ class ComputerSession(Session):
                 await cache.aclose()
         await super().dispose()
         # Break any remaining reference cycles cleanly so disposed sessions collect.
+        self._reflex_prewarm = None
         self._computer_tier_resolver_cache = None
         self._computer_hud_tool = None
         self._reflex_task = None
