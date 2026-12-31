@@ -1743,7 +1743,7 @@ def decorate_rows(
         schedules = scheduled_rows(schedules)
         age: float | None = None
         if record_state is not None:
-            age = registry.heartbeat_age_s(record_state[0])
+            age = registry.heartbeat_age_s(record_state[0], for_display=True)
         updated.append(
             row._replace(
                 live_state=live_state,

@@ -224,6 +224,39 @@ def test_display_records_prefer_heartbeat_over_file_order() -> None:
     ]
 
 
+def test_heartbeat_skew_policy_is_bounded_and_only_for_display(tmp_path: Path) -> None:
+    from local_operator.session.runtime.types import HEARTBEAT_INTERVAL_S
+
+    record = _record()
+    now = time.time()
+    record.heartbeat_at = now + HEARTBEAT_INTERVAL_S
+    assert registry.classify(record, now=now, for_display=True).state == "live"
+    record.heartbeat_at += 1
+    assert (
+        registry.classify(record, now=now, for_display=True, check_zombie=False).state == "wedged"
+    )
+    assert registry.classify(record, now=now).state == "live"
+    # An unusable timestamp must not beat a quiet owner even if a cached
+    # scan originally considered it live. It must still beat a stale PID.
+    record.heartbeat_at = now + 3600
+    quiet = _record()
+    quiet.pid += 1
+    quiet.heartbeat_at = now - 90
+    rows = [(record, "live"), (quiet, "wedged")]
+    for order in (rows, rows[::-1]):
+        assert registry.display_records(order) == [(quiet, "wedged")]
+    assert registry.display_records([(quiet, "stale"), (record, "wedged")]) == [(record, "wedged")]
+
+    registry.ensure_run_dir(tmp_path)
+    path = registry.record_path(record.pid, tmp_path)
+    payload = record.to_json()
+    del payload["heartbeat_at"]
+    path.write_text(json.dumps(payload))
+    assert registry.scan(tmp_path, for_display=True)[0][1] == "wedged"
+    assert registry.scan(tmp_path)[0][1] == "live"
+    assert path.exists()
+
+
 def _legacy_record(root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[SessionRecord, Path]:
     """One old busy publication, before either form of process identity survived."""
     from dataclasses import replace

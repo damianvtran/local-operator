@@ -657,13 +657,39 @@ class Liveness(NamedTuple):
     heartbeat_age_s: float
 
 
-def heartbeat_age_s(record: DiscoveryRecord, *, now: float | None = None) -> float:
-    """Age without re-probing a PID already classified by the registry scan."""
-    # A future stamp is clock skew, never evidence against the process.
-    return max(0.0, (time.time() if now is None else now) - record.heartbeat_at)
+def read_record_payload(path: Path, *, for_display: bool) -> dict[str, Any]:
+    """Use the same clock policy on full scans and feed-only record reads."""
+    data = json.loads(path.read_text())
+    if for_display and isinstance(data, dict):
+        # SessionRecord's writer-side default is time.time(). Letting it
+        # fill a missing key here would mint a fresh beat on every read.
+        # Zero denotes an unknown stamp for display and keeps the file
+        # readable, outside the sweep for unparseable records.
+        data.setdefault("heartbeat_at", 0.0)
+    return data
 
 
-def zombie_probe_due(record: Any, now: float) -> bool:
+def heartbeat_age_s(
+    record: DiscoveryRecord, *, now: float | None = None, for_display: bool = False
+) -> float | None:
+    """Age without re-probing a PID already classified by the registry scan.
+
+    Lists tolerate one heartbeat interval of skew. Beyond that a backward
+    clock jump could give an abandoned record hours of apparent freshness.
+    A missing or malformed timestamp is equally inconclusive. Report no
+    measured age in these cases, keeping the occupied PID visible without
+    letting it claim to be answering. Action paths retain their usual clamp.
+    """
+    moment = time.time() if now is None else now
+    beat = record.heartbeat_at
+    if for_display and (
+        type(beat) not in (int, float) or not 0 < beat <= moment + HEARTBEAT_INTERVAL_S
+    ):
+        return None
+    return max(0.0, moment - beat)
+
+
+def zombie_probe_due(record: Any, now: float, *, for_display: bool = False) -> bool:
     """Whether the DERIVED zombie-probe policy spends a probe on this record.
 
     ONE HOME for the gate, because two callers need the same answer: the
@@ -673,10 +699,11 @@ def zombie_probe_due(record: Any, now: float) -> bool:
     ``HEARTBEAT_INTERVAL_S * 1.5`` rule would be exactly the drift this module's
     single-owner contract exists to prevent.
 
-    The age is clamped the way :func:`classify` clamps it: a stamp dated in the
-    future is clock skew, never evidence against the process.
+    An untrustworthy display timestamp takes the same batched identity
+    check as a quiet owner. It can never prove PID reuse by itself.
     """
-    return heartbeat_age_s(record, now=now) > HEARTBEAT_INTERVAL_S * 1.5
+    age = heartbeat_age_s(record, now=now, for_display=for_display)
+    return age is None or age > HEARTBEAT_INTERVAL_S * 1.5
 
 
 def _birth_mismatch(sample: procstate.ProcessSample, scheme: str | None, token: str | None) -> bool:
@@ -821,7 +848,8 @@ def classify(
       publication with kernel account and start evidence. Automated rescue, deletion
       and other action gates still require the previous evidence.
     - ``wedged`` — the pid exists and the owner has not written a beat inside
-      ``HEARTBEAT_TIMEOUT_S``. **DEGRADED-RESPONSIVENESS EVIDENCE, and that is
+      ``HEARTBEAT_TIMEOUT_S``. For display this includes an occupied PID
+      with no trustworthy heartbeat time. **DEGRADED-RESPONSIVENESS EVIDENCE, and that is
       the whole of the claim.** The beat is authored by the runtime's own
       event loop, so for the in-process kinds a long turn, a starved
       scheduler or a loop parked in a blocking call produces exactly this
@@ -861,26 +889,31 @@ def classify(
     already answered is skipped.
     """
     moment = time.time() if now is None else now
-    age = heartbeat_age_s(record, now=moment)
+    age = heartbeat_age_s(record, now=moment, for_display=for_display)
+    quiet = age is None or age > HEARTBEAT_TIMEOUT_S
     if sample is not None:
         zombie = sample.zombie
     if zombie is not None:
         alive = pid_alive(record.pid, check_zombie=False) and not zombie
     else:
-        zombie_probe = zombie_probe_due(record, moment) if check_zombie is None else check_zombie
+        zombie_probe = (
+            zombie_probe_due(record, moment, for_display=for_display)
+            if check_zombie is None
+            else check_zombie
+        )
         alive = pid_alive(record.pid, check_zombie=zombie_probe)
     if not alive or (
-        age > HEARTBEAT_TIMEOUT_S
+        quiet
         and sample is not None
         and session_root is not None
         and _reused_session_pid(record, session_root, sample, for_display=for_display, now=moment)
     ):
         state: Literal["live", "wedged", "stale"] = "stale"
-    elif age > HEARTBEAT_TIMEOUT_S:
+    elif quiet:
         state = "wedged"
     else:
         state = "live"
-    return Liveness(state=state, pid_alive=alive, heartbeat_age_s=age)
+    return Liveness(state=state, pid_alive=alive, heartbeat_age_s=age or 0.0)
 
 
 _CWDS: StatDirCache[tuple[str, str]] = StatDirCache(maxsize=1024)
@@ -991,24 +1024,30 @@ def display_records(scanned: list[tuple[T, str]]) -> list[tuple[T, str]]:
     """One representative per session for the catalogue and its change feed.
 
     Atomic files are named by PID, so neither PID order nor the last filename
-    identifies a current owner. Prefer an answering owner to a quiet one and
-    keep even a sole stale row for feed invalidation. A newer heartbeat breaks
+    identifies a current owner. An occupied PID with a credible heartbeat
+    outranks an occupied one with an unusable clock, even when the credible
+    beat establishes a stall. Keep even a sole stale row for feed invalidation.
+    Among credible owners prefer an answering one. A newer heartbeat breaks
     ties, then runtime start, then PID for deterministic handling of equal
     timestamps. This is a presentation rule, never a way to resolve conflicting
     writers. The CLI and roster retain every distinct process for diagnosis.
     """
     priority = {"live": 2, "wedged": 1, "stale": 0}
+    now = time.time()
 
     def stamp(value: object) -> float:
         if (type(value) is int or type(value) is float) and 0 < value < math.inf:
             return value
         return 0.0
 
-    def rank(pair: tuple[T, str]) -> tuple[int, float, float, float]:
+    def rank(pair: tuple[T, str]) -> tuple[bool, bool, int, float, float, float]:
         record, state = pair
+        credible = heartbeat_age_s(record, now=now, for_display=True) is not None
         return (
+            state != "stale",
+            credible,
             priority.get(state, -1),
-            stamp(getattr(record, "heartbeat_at", None)),
+            stamp(record.heartbeat_at) if credible else 0.0,
             stamp(getattr(record, "started_at", None)),
             stamp(getattr(record, "pid", None)),
         )
@@ -1154,7 +1193,7 @@ def scan(
     paths = directory.iterdir() if strict else directory.glob("*.json")
     for path in sorted(p for p in paths if p.suffix == ".json"):
         try:
-            record = parse(json.loads(path.read_text()))
+            record = parse(read_record_payload(path, for_display=for_display))
         except Exception as exc:  # noqa: BLE001 — one entry costs itself, never its neighbours
             if strict:
                 raise
@@ -1195,7 +1234,8 @@ def scan(
         quiet = [
             record.pid
             for _path, record in parsed
-            if (check_zombie or zombie_probe_due(record, now)) and pid_alive(record.pid)
+            if (check_zombie or zombie_probe_due(record, now, for_display=for_display))
+            and pid_alive(record.pid)
         ]
         if quiet:
             samples = process_samples(quiet)

@@ -543,9 +543,9 @@ def build_roster(
         busy = None
         leaving = ""
         has_record = record is not None
-        if record is not None or elsewhere is not None:
-            source = record if record is not None else elsewhere
-            heartbeat = max(0.0, moment - float(getattr(source, "heartbeat_at", 0.0) or 0.0))
+        source = record if record is not None else elsewhere
+        if source is not None:
+            heartbeat = registry.heartbeat_age_s(source, now=moment, for_display=True)
             busy = bool(getattr(source, "busy", False))
             leaving = str(getattr(source, "leaving", "") or "")
         elif isinstance(boot, dict) and boot.get("started_at"):

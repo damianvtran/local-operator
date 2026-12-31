@@ -1894,6 +1894,98 @@ def test_list_and_feed_follow_the_answering_pid_across_handoffs(tmp_path, winner
         asyncio.run(feed.close())
 
 
+@pytest.mark.parametrize("winner_first", [True, False])
+@pytest.mark.parametrize("expected", ["approval", "wedged"])
+@pytest.mark.parametrize("bad_beat", ["future", float("nan"), float("inf"), None, "torn"])
+def test_suspect_heartbeat_cannot_mask_an_owner(tmp_path, winner_first, expected, bad_beat):
+    """A bad clock must not suppress either an approval or a genuine stall."""
+    from local_operator.session_lease import LEASE_NAME
+
+    sid = "ae" * 6
+    directory = _listable_session(tmp_path, sid)
+    pids = sorted((os.getpid(), _FOREIGN_LIVE_PID), key=lambda pid: f"{pid}.json")
+    owner, other = pids if winner_first else reversed(pids)
+    now = time.time()
+    winner = _record_publish(tmp_path, sid, pid=owner, pending="approval", started_at=now - 300)
+    if expected == "wedged":
+        data = json.loads(winner.read_bytes())
+        data["heartbeat_at"] = now - HEARTBEAT_TIMEOUT_S - 30
+        winner.write_text(json.dumps(data))
+    lease = dict(
+        generation="current",
+        pid=owner,
+        birth_scheme=procstate.birth_scheme(),
+        birth_token=procstate.birth_token(owner),
+    )
+    (directory / LEASE_NAME).write_text(json.dumps(lease))
+    old = _record(sid, pid=other, started_at=now - 600, busy=True)
+    old.heartbeat_at = now + 3600 if bad_beat == "future" else bad_beat
+    path = registry.record_path(other, tmp_path)
+    publication = json.dumps(old.to_json())
+    path.write_text(publication)
+
+    feed = _feed(tmp_path)
+    try:
+        feed._take_baseline()
+        assert load_catalog(tmp_path)[0].status_code == expected
+        assert feed._record_paths[sid] == winner
+        row = feed._row_for(sid)
+        assert row is not None and status_of(row, None)[0] == expected
+        asyncio.run(feed._probe_status())
+        assert feed._record_paths[sid] == winner
+        assert path.read_text() == publication  # no sweep for an unreadable timestamp
+    finally:
+        asyncio.run(feed.close())
+
+
+def test_future_rewrite_of_a_stale_record_waits_for_a_probe(tmp_path, monkeypatch):
+    """A fresh mtime cannot prove reuse again, nor can a bad beat prove work."""
+    sid = "ac" * 6
+    _listable_session(tmp_path, sid)
+    registry.ensure_run_dir(tmp_path)
+    pid = _FOREIGN_LIVE_PID
+    path = registry.record_path(pid, tmp_path)
+    beat = time.time() - 300
+    old = _record(sid, pid=pid, started_at=beat - 600, busy=True, heartbeat_at=beat)
+    path.write_text(json.dumps(old.to_json()))
+    os.utime(path, (beat + 3, beat + 3))
+    uid = path.stat().st_uid + 1
+    sample = procstate.ProcessSample(
+        False, "other", started_us=int(beat + 96) * 1_000_000, real_uid=uid, effective_uid=uid
+    )
+    monkeypatch.setattr(registry, "process_samples", lambda pids: {pid: sample})
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+    try:
+        assert feed._records[sid][1] == "stale"
+        old.heartbeat_at = time.time() + 100 * 86400
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(old.to_json()))
+        temp.replace(path)
+        feed._registry_fingerprint = None
+        feed._status_probed_at = feed._unattributed_probed_at = time.monotonic()
+        _tick(feed)
+        assert not _statuses(_queued(subscription))
+        assert feed._records[sid][1] == "stale"
+        asyncio.run(feed._probe_status())
+        entry = load_catalog(tmp_path)[0]
+        assert entry.status_code == "wedged" and entry.row.heartbeat_age_s is None
+        assert feed._records[sid][1] == "wedged"
+        row = feed._row_for(sid)
+        assert row is not None and row.heartbeat_age_s is None
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["wedged"]
+
+        winner = _record_publish(tmp_path, sid, pending="approval")
+        asyncio.run(feed._probe_status())
+        assert load_catalog(tmp_path)[0].status_code == "approval"
+        assert feed._record_paths[sid] == winner
+        assert [f["payload"]["code"] for f in _statuses(_queued(subscription))] == ["approval"]
+        assert path.exists()
+    finally:
+        asyncio.run(feed.close())
+
+
 def test_reassigned_pid_cannot_publish_the_next_sessions_status_under_the_old_id(tmp_path):
     old, new = "cc" * 6, "cd" * 6
     for sid in (old, new):
@@ -2736,7 +2828,7 @@ def test_list_and_feed_age_use_the_scan_verdict_without_reprobing(tmp_path, monk
 
     feed = _feed(tmp_path)
     record = _record(sid, busy=True)
-    record.heartbeat_at = time.time() + 3600  # future stamps still clamp to zero
+    record.heartbeat_at = time.time() + 1  # small clock corrections still clamp to zero
     feed._records[sid] = (record, "live")
     probes.clear()
     projected = feed._row_for(sid)

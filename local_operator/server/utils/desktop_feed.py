@@ -3378,7 +3378,7 @@ class DesktopFeed:
             subagents_queued = getattr(record, "subagents_queued", None)
             # The worker already classified this record. Do not repeat even
             # kill(pid, 0) here: this status loop runs on the event loop.
-            age = registry.heartbeat_age_s(record)
+            age = registry.heartbeat_age_s(record, for_display=True)
         entry = self._wake_index.get(session_id) or {}
         schedules = entry.get("schedules") or () if isinstance(entry, dict) else ()
         # The monitors PAIR, read from this feed's own index cache — the
@@ -3440,7 +3440,9 @@ class DesktopFeed:
                 needs_probe = True
                 continue
             try:
-                record = SessionRecord.from_json(json.loads(path.read_text()))
+                record = SessionRecord.from_json(
+                    registry.read_record_payload(path, for_display=True)
+                )
             except (OSError, ValueError, TypeError):
                 logger.debug("desktop feed could not read record %s", path, exc_info=True)
                 needs_probe = True
@@ -3453,7 +3455,10 @@ class DesktopFeed:
             ):
                 needs_probe = True
                 continue
-            verdict = registry.classify(record, check_zombie=False)
+            # A corrupt or far-future beat can look freshly written after
+            # clamping. Let the bounded scan check identity and competitors
+            # before replacing a cached verdict or announcing new activity.
+            verdict = registry.classify(record, check_zombie=False, for_display=True)
             if verdict.state != "live":
                 needs_probe = True
                 continue
