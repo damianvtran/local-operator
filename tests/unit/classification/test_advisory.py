@@ -412,6 +412,8 @@ async def test_radient_login_during_native_401_reresolve_prevents_second_post(
 
 @pytest.mark.parametrize("failure", ["401", "refusal", "timeout"])
 async def test_advisory_breaker_does_not_open_native_typed_breaker(bare_manager, failure):
+    from tests.unit.classification.test_guardrail_leg_cap import _deadlines
+
     posts = []
     blocked = asyncio.Event()
 
@@ -423,6 +425,8 @@ async def test_advisory_breaker_does_not_open_native_typed_breaker(bare_manager,
             )
         assert http.url.host == "us-central1-aiplatform.googleapis.com"
         if failure == "timeout":
+            # Let the service's real deadline cancel the in-flight Vertex POST.
+            clock.now += subject.timeout_s
             await blocked.wait()
         if failure == "401":
             return httpx.Response(401)
@@ -430,20 +434,23 @@ async def test_advisory_breaker_does_not_open_native_typed_breaker(bare_manager,
 
     subject = service(bare_manager, Auth(**{GOOGLE_VERTEX: VERTEX}), transport, timeoutMs=100)
     try:
-        for index in range(3):
-            rec = await subject.recommend_resources(next_request(index), automatic=True)
-            assert rec.skipped == ("timeout" if failure == "timeout" else "error")
-        assert posts.count("us-central1-aiplatform.googleapis.com") >= 3
-        attempted = list(posts)
-        assert (
-            await subject.recommend_resources(next_request(3), automatic=True)
-        ).skipped == "no-vendor"
-        assert posts == attempted  # Structured circuit actually stopped new HTTP.
-        store_row(bare_manager, "TYPESAFE_API_KEY", "local-typesafe")
-        question = Question("check", "choice", "", {"yes": "yes", "no": "no"})
-        answer = await subject.decide(state="a fresh typed question", question=question)
-        assert answer is not None and answer.value == "yes"
-        assert posts == [*attempted, "api.typesafe.ai"]
+        # Worker scheduling during credential checks must not spend either lane's
+        # budget. Only the blocked POST advances the loop clock.
+        with _deadlines() as clock:
+            for index in range(3):
+                rec = await subject.recommend_resources(next_request(index), automatic=True)
+                assert rec.skipped == ("timeout" if failure == "timeout" else "error")
+            assert posts.count("us-central1-aiplatform.googleapis.com") >= 3
+            attempted = list(posts)
+            assert (
+                await subject.recommend_resources(next_request(3), automatic=True)
+            ).skipped == "no-vendor"
+            assert posts == attempted  # Structured circuit actually stopped new HTTP.
+            store_row(bare_manager, "TYPESAFE_API_KEY", "local-typesafe")
+            question = Question("check", "choice", "", {"yes": "yes", "no": "no"})
+            answer = await subject.decide(state="a fresh typed question", question=question)
+            assert answer is not None and answer.value == "yes"
+            assert posts == [*attempted, "api.typesafe.ai"]
     finally:
         await subject.aclose()
 

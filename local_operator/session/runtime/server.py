@@ -13693,7 +13693,9 @@ class RuntimeServer:
             # daemons have nobody consuming full repaints. Emit a tiny status
             # metadata frame only when turn/gate/title/job badges moved so list
             # views and push counts stay live without cap_projection_frame.
-            self._frame_cap_warned = False
+            # Keep ``_frame_cap_warned`` latched while unwatched so re-watching
+            # a still-degraded session does not spam duplicate warnings; it
+            # resets only in ``_projection_payload`` once ``not degraded``.
             if not force_unwatched:
                 await self._push_unwatched_status_meta()
             return
@@ -13810,7 +13812,17 @@ class RuntimeServer:
         # inline on the serving loop.
         conn.sending_welcome = True
         try:
-            frame = dict(self._welcome_frame(conn))
+            # Slim welcomes (full-TUI/desktop attach) read only identity fields
+            # and finish in microseconds on the loop. Full daemon/legacy
+            # welcomes run off-loop via ``asyncio.to_thread`` so a near-cap
+            # projection never stalls the runtime event loop on dial.
+            if (
+                self._uses_slim_welcome(conn)
+                and getattr(self._handle, "session_projection_seed", None) is not None
+            ):
+                frame = dict(self._welcome_frame(conn))
+            else:
+                frame = dict(await asyncio.to_thread(self._welcome_frame, conn))
             # Per-connection challenge nonce for phone courier HMAC proofs. Always
             # present on welcome (fresh per ``_ClientConn``, never persisted).
             frame["location_courier_nonce"] = conn.location_courier_nonce
@@ -13836,20 +13848,18 @@ class RuntimeServer:
         finally:
             conn.sending_welcome = False
 
+    def _uses_slim_welcome(self, conn: _ClientConn) -> bool:
+        """True for full-TUI/desktop attaches that consume welcome for identity only."""
+        return conn.wants_events and conn.wants_frontend
+
     def _welcome_frame(self, conn: _ClientConn) -> dict[str, Any]:
         """The welcome for THIS connection: identity-only, or the full projection."""
-        # The welcome for THIS connection: identity-only, or the full projection.
-        # The split is by who READS the payload, which is a property of the client
-        # rather than of the daemon. A connection that asked for the canonical
-        # frontend AND the raw event stream is a full terminal or the desktop, and
-        # the only client of that shape builds ``AttachClient`` with
-        # ``on_projection = lambda _projection: None`` — it consumes the welcome
-        # for identity and nothing else. Phone and daemon connections asked for
-        # no canonical frontend, are the clients that render the projection, and
-        # keep their welcome byte-identical.
-        # ``None`` from ``_slim_welcome_frame`` (a reduced handle with no seed)
-        # falls back to the full projection rather than guessing at identity.
-        if conn.wants_events and conn.wants_frontend:
+        # Full-TUI/desktop attaches consume welcome for identity only and keep
+        # the slim frame. Phone/daemon connections (including watch-gated
+        # daemons) need the full projection so ``entry.projection`` carries
+        # live transcript/asks/gates immediately; ``_push_to`` builds that
+        # projection off-loop via ``asyncio.to_thread``.
+        if self._uses_slim_welcome(conn):
             slim = self._slim_welcome_frame()
             if slim is not None:
                 return slim

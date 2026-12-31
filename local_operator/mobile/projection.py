@@ -2346,7 +2346,8 @@ def cap_projection_frame(
     # than a sum of known fields). Everything else is measured for real.
     if cap_bytes >= PROJECTION_FRAME_SOFT_CAP_BYTES and _frame_skips_measurement(projection):
         return data, False
-    if _frame_bytes(data) <= cap_bytes:
+    total = _frame_bytes(data)
+    if total <= cap_bytes:
         return data, False
 
     # INCREMENTAL ACCOUNTING. The cascade below used to re-measure the WHOLE
@@ -2357,14 +2358,20 @@ def cap_projection_frame(
     # ``json.dumps → _frame_bytes → cap_projection_frame``, and one of those
     # fired the 300 s stall bound and killed the runtime. A tier edits ONE
     # top-level key, so the running total is adjusted by that key's own subtree
-    # delta instead of re-serialising everything. ``fixture`` (the entry dump
-    # above) seeds ``total`` from a REAL full measurement, and the closing check
-    # below is still a real full measurement, so a bug in this bookkeeping
-    # cannot pass an oversized frame — it can only make an intermediate tier
-    # decision, which the final check overrides.
-    sizes = {key: _subtree_bytes(value) for key, value in data.items()}
-    total = _frame_bytes(data)
+    # delta instead of re-serialising everything. ``total`` above already holds
+    # the real full measurement, and each key's baseline ``sizes[key]`` is
+    # measured lazily via :func:`touch` right before a tier first mutates that
+    # key (avoiding both a duplicate full-frame dump and eager per-key dumps
+    # for untouched subtrees). The closing check below is still a real full
+    # measurement, so a bug in this bookkeeping cannot pass an oversized frame.
+    sizes: dict[str, int] = {}
     dirty: set[str] = set()
+
+    def touch(key: str) -> None:
+        """Snapshot ``key``'s pre-mutation byte size lazily and mark dirty."""
+        if key not in sizes:
+            sizes[key] = _subtree_bytes(data[key]) if key in data else 0
+        dirty.add(key)
 
     def fits() -> bool:
         """Whether the frame fits ``cap_bytes``, measuring only dirty keys."""
@@ -2387,42 +2394,44 @@ def cap_projection_frame(
     # shown — and by the shape each of those rows publishes, not by the largest
     # shape it has ever had.
     rows = data.get("subagents") or []
-    for row in rows:
-        row_id = str(row.get("job_id") or "")
-        row_memo = _frame_cap_row_memo(projection, row_id)
-        row["prompt"] = _frame_capped(
-            row_memo,
-            "prompt",
-            str(row.get("prompt") or ""),
-            FRAME_CAP_PROMPT_CHARS,
-            _compact,
-        )
-        row["result_text"] = _frame_capped(
-            row_memo,
-            "result_text",
-            str(row.get("result_text") or ""),
-            FRAME_CAP_RESULT_CHARS,
-            _compact_multiline,
-        )
-        row["error_text"] = _frame_capped(
-            row_memo,
-            "error_text",
-            str(row.get("error_text") or ""),
-            FRAME_CAP_ERROR_CHARS,
-            _compact_multiline,
-        )
-        # A hydrated child transcript on the wire predates the lazy /history
-        # fetch; if one is still embedded it is pure frame weight.
-        row["transcript"] = []
-    dirty.add("subagents")
-    if fits():
-        return data, True
+    if rows:
+        touch("subagents")
+        for row in rows:
+            row_id = str(row.get("job_id") or "")
+            row_memo = _frame_cap_row_memo(projection, row_id)
+            row["prompt"] = _frame_capped(
+                row_memo,
+                "prompt",
+                str(row.get("prompt") or ""),
+                FRAME_CAP_PROMPT_CHARS,
+                _compact,
+            )
+            row["result_text"] = _frame_capped(
+                row_memo,
+                "result_text",
+                str(row.get("result_text") or ""),
+                FRAME_CAP_RESULT_CHARS,
+                _compact_multiline,
+            )
+            row["error_text"] = _frame_capped(
+                row_memo,
+                "error_text",
+                str(row.get("error_text") or ""),
+                FRAME_CAP_ERROR_CHARS,
+                _compact_multiline,
+            )
+            # A hydrated child transcript on the wire predates the lazy /history
+            # fetch; if one is still embedded it is pure frame weight.
+            row["transcript"] = []
+        if fits():
+            return data, True
 
     # Tier 1b: the pending card's option prose. The card is the loudest thing
     # on the phone, so the card and its option LABELS always survive — only
     # the consequence lines under them are bounded.
     pending = data.get("pending")
     if isinstance(pending, dict):
+        touch("pending")
         pending["title"] = _compact(str(pending.get("title") or ""), FRAME_CAP_PENDING_TITLE_CHARS)
         pending["detail"] = _compact_multiline(
             str(pending.get("detail") or ""), FRAME_CAP_PENDING_DETAIL_CHARS
@@ -2432,7 +2441,6 @@ def cap_projection_frame(
                 option["description"] = _compact(
                     str(option.get("description") or ""), FRAME_CAP_PENDING_DETAIL_CHARS
                 )
-        dirty.add("pending")
         if fits():
             return data, True
 
@@ -2449,33 +2457,34 @@ def cap_projection_frame(
     # row (``set_subagent_hydrated_details`` copies the store's strings), so a
     # byte-identical shortcut here has to be the identity memo — a "skip it
     # when it is already short" gate would republish a raw double space.
-    for row in data.get("subagents") or []:
-        row_id = str(row.get("job_id") or "")
-        row_memo = _frame_cap_row_memo(projection, row_id)
-        for phase_index, phase in enumerate(row.get("todos") or []):
-            for item_index, item in enumerate(phase.get("items") or []):
-                item["text"] = _frame_capped(
-                    row_memo,
-                    ("todo_text", phase_index, item_index),
-                    str(item.get("text") or ""),
-                    FRAME_CAP_TODO_TEXT_CHARS,
-                    _compact,
-                )
-                item["reason"] = _frame_capped(
-                    row_memo,
-                    ("todo_reason", phase_index, item_index),
-                    str(item.get("reason") or ""),
-                    FRAME_CAP_TODO_TEXT_CHARS,
-                    _compact,
-                )
-    dirty.add("subagents")
-    if fits():
-        return data, True
-    for row in data.get("subagents") or []:
-        row["todos"] = []
-    dirty.add("subagents")
-    if fits():
-        return data, True
+    if rows:
+        touch("subagents")
+        for row in rows:
+            row_id = str(row.get("job_id") or "")
+            row_memo = _frame_cap_row_memo(projection, row_id)
+            for phase_index, phase in enumerate(row.get("todos") or []):
+                for item_index, item in enumerate(phase.get("items") or []):
+                    item["text"] = _frame_capped(
+                        row_memo,
+                        ("todo_text", phase_index, item_index),
+                        str(item.get("text") or ""),
+                        FRAME_CAP_TODO_TEXT_CHARS,
+                        _compact,
+                    )
+                    item["reason"] = _frame_capped(
+                        row_memo,
+                        ("todo_reason", phase_index, item_index),
+                        str(item.get("reason") or ""),
+                        FRAME_CAP_TODO_TEXT_CHARS,
+                        _compact,
+                    )
+        if fits():
+            return data, True
+        touch("subagents")
+        for row in rows:
+            row["todos"] = []
+        if fits():
+            return data, True
 
     # Tier 2: shed the DERIVED roster graph WHEN THAT ALONE BUYS THE FRAME.
     #
@@ -2502,17 +2511,20 @@ def cap_projection_frame(
         for field in FRAME_CAP_DERIVED_ROSTER_FIELDS
     )
     if derived_bytes and total - derived_bytes <= cap_bytes:
+        touch("subagents")
         for row in data.get("subagents") or []:
             for field in FRAME_CAP_DERIVED_ROSTER_FIELDS:
                 row[field] = []
-        dirty.add("subagents")
         if fits():
             return data, True
 
     # Tier 3: drop expand payloads. Bounded display/condense facts for job
     # results, monitor alerts, and detached media tools still decide visibility
     # and grouping, so losing them here could change the verdict.
-    for entry in data.get("transcript") or []:
+    transcript_rows = data.get("transcript") or []
+    if transcript_rows:
+        touch("transcript")
+    for entry in transcript_rows:
         raw_details = entry.get("details")
         if not isinstance(raw_details, dict):
             raw_details = {}
@@ -2564,8 +2576,7 @@ def cap_projection_frame(
             entry["details"] = _tier3_notice_recovery_details(raw_details)
         else:
             entry["details"] = {}
-    dirty.add("transcript")
-    if fits():
+    if transcript_rows and fits():
         return data, True
 
     # Tier 3b: re-offer the derived graph now that details are gone. Tier 2's
@@ -2574,10 +2585,10 @@ def cap_projection_frame(
     # roster whose graph plus details is the whole weight sends the tail and the
     # text to the floor and drops the graph afterwards anyway.
     if derived_bytes and total - derived_bytes <= cap_bytes:
+        touch("subagents")
         for row in data.get("subagents") or []:
             for field in FRAME_CAP_DERIVED_ROSTER_FIELDS:
                 row[field] = []
-        dirty.add("subagents")
         if fits():
             return data, True
 
@@ -2606,8 +2617,8 @@ def cap_projection_frame(
         head_cut = len(trimmed) < len(entries)
         entries = trimmed
         if head_cut and not data.get("transcript_has_older"):
+            touch("transcript_has_older")
             data["transcript_has_older"] = True
-            dirty.add("transcript_has_older")
         if first_user is not None and first_user not in entries:
             entries = [first_user, *entries[1:]]
             # THE PINNED-HEAD FACT reaches the client here, because the client
@@ -2615,13 +2626,13 @@ def cap_projection_frame(
             # ``PROJECTION_TRANSCRIPT_LIMIT`` while still pinning the opener,
             # and length is the only thing it could otherwise test (see
             # ``ProjectionFold._cap_tail``).
-            data["transcript_head_pinned"] = True
             # IN THE ACCOUNTING TOO: this key is a real part of the frame, and
             # leaving it out of ``sizes`` runs ``total`` low until the final
             # full measurement — the very window the tiers decide in.
-            dirty.add("transcript_head_pinned")
+            touch("transcript_head_pinned")
+            data["transcript_head_pinned"] = True
+        touch("transcript")
         data["transcript"] = entries
-        dirty.add("transcript")
         if fits():
             return data, True
         limit = max(FRAME_CAP_TRANSCRIPT_FLOOR, limit // 2)
@@ -2631,12 +2642,13 @@ def cap_projection_frame(
     # and the remaining choice is the graph or the reader's words. The graph
     # wins that comparison: it is a derivation of ``parent_job_id``, which stays
     # on every row, and the transcript is not recoverable without a fetch.
-    for row in data.get("subagents") or []:
-        for field in FRAME_CAP_DERIVED_ROSTER_FIELDS:
-            row[field] = []
-    dirty.add("subagents")
-    if fits():
-        return data, True
+    if rows:
+        touch("subagents")
+        for row in rows:
+            for field in FRAME_CAP_DERIVED_ROSTER_FIELDS:
+                row[field] = []
+        if fits():
+            return data, True
 
     # Tier 6: truncate row text. Tiers 1-5 cannot shrink a single oversized
     # row, so this is the only tier that bounds the pasted-file case.
@@ -2669,7 +2681,10 @@ def cap_projection_frame(
     for spare_answers in (True, False):
         text_limit = FRAME_CAP_ENTRY_TEXT_CHARS
         while True:
-            for entry in data.get("transcript") or []:
+            transcript_entries = data.get("transcript") or []
+            if transcript_entries:
+                touch("transcript")
+            for entry in transcript_entries:
                 answer_text = spare_answers and (entry.get("kind") in FRAME_CAP_ANSWER_TEXT_KINDS)
                 for field in ("text", "summary", "error"):
                     value = entry.get(field)
@@ -2687,8 +2702,7 @@ def cap_projection_frame(
                         # Keep this fact across runtime -> relay serialization.
                         # The retained ID names a prefix, not the final result end.
                         entry["text_complete"] = False
-            dirty.add("transcript")
-            if fits():
+            if transcript_entries and fits():
                 return data, True
             if text_limit <= FRAME_CAP_ENTRY_TEXT_FLOOR:
                 break
@@ -2710,13 +2724,13 @@ def cap_projection_frame(
     # reads.
     rows = data.get("subagents")
     if rows:
+        touch("subagents")
         data["subagents"] = [
             {key: row[key] for key in FRAME_CAP_ROSTER_IDENTITY_FIELDS if key in row}
             for row in rows
         ]
-    dirty.add("subagents")
-    if fits():
-        return data, True
+        if fits():
+            return data, True
 
     final_size = _frame_bytes(data)
     if final_size > cap_bytes:

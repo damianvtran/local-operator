@@ -319,6 +319,34 @@ def read_token_from_fd(fd: int, *, close_fd: bool = True) -> str:
     return token
 
 
+# cloud-entrypoint.sh puts the venv and git wrapper first, then the remaining
+# system directories from python:3.12-slim (none for an empty PATH).
+_CLOUD_PATH = "/opt/lop/bin:/usr/local/bin:/usr/bin:/bin"
+_CLOUD_IMAGE_PATH = "/opt/lop/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin"
+_CLOUD_TOKENIZER_CACHE = "/opt/tiktoken-cache"
+
+
+def _has_baked_tokenizer() -> bool:
+    """Check the image's cl100k_base seed, never an inherited cache location."""
+    # tiktoken names the file by SHA-1 of the public ranks URL and verifies its
+    # SHA-256 on read. The non-root task must not be able to replace it or
+    # redirect any component into /workspace. Never follow a link to check it.
+    cache = Path(_CLOUD_TOKENIZER_CACHE)
+    seed = cache / "9b5ad71b2ce5302211f9c61530b329a4922fc6a4"
+    try:
+        for path, kind in (
+            (cache.parent, stat.S_ISDIR),
+            (cache, stat.S_ISDIR),
+            (seed, stat.S_ISREG),
+        ):
+            info = os.lstat(path)
+            if not kind(info.st_mode) or info.st_uid != 0 or os.access(path, os.W_OK):
+                return False
+        return os.access(seed, os.R_OK)
+    except OSError:
+        return False
+
+
 def build_reexec_env(base_env: Mapping[str, str], *, token_fd: int) -> dict[str, str]:
     """Allowlisted minimal env for the single token-scrub re-exec.
 
@@ -353,7 +381,17 @@ def build_reexec_env(base_env: Mapping[str, str], *, token_fd: int) -> dict[str,
         for k in allow_keys
         if base_env.get(k) is not None and str(base_env.get(k)) != ""
     }
-    clean.setdefault("PATH", "/opt/lop/bin:/usr/local/bin:/usr/bin:/bin")
+    clean.setdefault("PATH", _CLOUD_PATH)
+    # Do not allowlist these names: only restore the image's exact constants.
+    # Otherwise the session can rediscover PATH via a login shell or block on
+    # a network fetch despite the image having primed both before token load.
+    if base_env.get("LOCAL_OPERATOR_PATH_PRIMED") == "1" and clean["PATH"] in (
+        _CLOUD_PATH,
+        _CLOUD_IMAGE_PATH,
+    ):
+        clean["LOCAL_OPERATOR_PATH_PRIMED"] = "1"
+    if base_env.get("TIKTOKEN_CACHE_DIR") == _CLOUD_TOKENIZER_CACHE and _has_baked_tokenizer():
+        clean["TIKTOKEN_CACHE_DIR"] = _CLOUD_TOKENIZER_CACHE
     clean.setdefault("LANG", "C.UTF-8")
     clean["TERM"] = "xterm-256color"
     clean[ENV_REEXECED] = "1"

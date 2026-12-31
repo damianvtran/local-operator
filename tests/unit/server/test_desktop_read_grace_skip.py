@@ -1,16 +1,17 @@
-"""The read-attach grace is skipped only when a cold-built facade has no owner.
+"""The read-attach grace is skipped when a cold local facade has no owner.
 
 ``DesktopSessionBridge.acquire(read=True)`` waits up to
 ``READ_FIRST_FRAME_GRACE_S`` for a running owner's attach to land in the first
-frame. A facade THIS acquire built cold for a local session with no
-``.session.pid`` claim mirror has no owner for the attempt to find:
-``LocalOwner.locate`` answers ``(None, None)`` from the absent mirror without
-scanning or dialling, so the wait can only spend the grace (e.g. behind a busy
-blocking lane) on an answer that cannot change the cold frame. That case skips
-the wait; the single-flight attempt still runs and is tracked as ownerless so
+frame. A cold local facade with no ``.session.pid`` claim mirror has no owner
+for the attempt to find: ``LocalOwner.locate`` answers ``(None, None)`` from the
+absent mirror without scanning or dialling, so the wait can only spend the
+grace (e.g. behind a busy blocking lane) on an answer that cannot change the
+cold frame. That case skips the wait -- for ANY cold local facade, not only one
+THIS acquire built (a retained/warmed cold facade has the same absent-mirror
+witness); the single-flight attempt still runs and is tracked as ownerless so
 the frame does not report an attaching dial. An existing local owner (claim
-mirror present), an already-present cold facade, the peer envelope and the warm
-path keep the existing behaviour.
+mirror present), the peer envelope and the warm path keep the existing
+behaviour.
 """
 
 from __future__ import annotations
@@ -183,8 +184,10 @@ async def test_a_warm_facade_starts_no_attempt_and_waits_not(make_bridge, monkey
 
 
 @pytest.mark.asyncio
-async def test_a_pre_existing_cold_facade_keeps_the_grace(make_bridge, monkeypatch) -> None:
-    """Only a facade THIS acquire built cold skips; a retained cold one keeps wait."""
+async def test_a_retained_cold_facade_with_no_owner_skips_the_grace(
+    make_bridge, monkeypatch
+) -> None:
+    """Any cold local facade with no claim mirror skips; "built here" is irrelevant."""
     gate = asyncio.Event()
 
     async def attach(**_: Any) -> bool:
@@ -192,6 +195,35 @@ async def test_a_pre_existing_cold_facade_keeps_the_grace(make_bridge, monkeypat
         return False
 
     bridge, remote = make_bridge(attach=attach, marker=False)
+    bridge.remote = remote
+    waits: list[float] = []
+    monkeypatch.setattr(module, "asyncio", _AsyncioProxy(asyncio.wait, waits))
+
+    acquired = await asyncio.wait_for(bridge.acquire(read=True), timeout=5.0)
+
+    assert acquired is remote
+    assert waits == [], "a retained cold facade with no owner claim mirror awaited the grace"
+    task = bridge.read_attach_task
+    assert task is not None and not task.done()
+    assert bridge._read_attach_ownerless_task is task
+    assert bridge._cold_fields()["attaching"] is False
+    gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    await bridge.release()
+
+
+@pytest.mark.asyncio
+async def test_a_retained_cold_facade_with_an_owner_marker_keeps_the_grace(
+    make_bridge, monkeypatch
+) -> None:
+    """The `.session.pid` claim mirror present keeps the grace for a retained facade too."""
+    gate = asyncio.Event()
+
+    async def attach(**_: Any) -> bool:
+        await gate.wait()
+        return False
+
+    bridge, remote = make_bridge(attach=attach, marker=True)
     bridge.remote = remote
     waits: list[float] = []
     monkeypatch.setattr(module, "asyncio", _AsyncioProxy(asyncio.wait, waits))

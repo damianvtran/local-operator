@@ -34,6 +34,7 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +48,7 @@ except ImportError:  # pragma: no cover - Windows
 from local_operator import resume
 from local_operator.library import classify, identity
 from local_operator.library.atomic import unique_temp
+from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_VERSION
 from local_operator.session_files import ledger, service
 from local_operator.session_files.scan import ORIGINS, FileRecord, resolve_path
 
@@ -104,30 +106,95 @@ _GENERATED_ORIGINS: Final = frozenset({"generated"})
 #: add or retract a whole journal, and a signature that watched only
 #: ``transcript.jsonl`` served the old family forever.
 ROSTER_SIDECAR: Final = "subagent-roster.v1.json"
-#: Last parsed digest per sidecar, keyed on its stat identity. The full hash is
-#: only re-read when the file moved; an atomic replace changes the inode, which
-#: is the writer's actual pattern.
-_ROSTER_DIGESTS: dict[str, tuple[tuple[int, int, int], str]] = {}
+#: Maximum entries held in :data:`_ROSTER_DIGESTS` per process.
+_ROSTER_DIGESTS_MAX: Final[int] = 2048
+#: Last structural digest per sidecar, keyed by resolved path ->
+#: ``((st_size, st_mtime_ns, st_ino), structural_digest)``. Bounded LRU so
+#: long-lived processes never accumulate unbounded sidecar entries, while still
+#: avoiding re-parsing an unchanged sidecar file.
+_ROSTER_DIGESTS: OrderedDict[str, tuple[tuple[int, int, int], str]] = OrderedDict()
+_ROSTER_DIGESTS_LOCK = threading.Lock()
+
+
+def _structural_roster_digest(raw: bytes) -> str:
+    """Hash ONLY the roster sidecar fields consumed by Library indexing.
+
+    ``family.contained_descendants`` and ``family._prove_child`` read only the
+    sidecar validity envelope (``version``, non-negative int ``generation``,
+    ``jobs`` list, ``records`` list) and, per record with a non-empty
+    ``session_dir``, the structural tuple ``(session_dir, depth, label)`` where
+    ``label`` falls back to ``agent_role``. Hashing only those structural fields
+    keeps the digest identical across volatile progress/generation/usage
+    rewrites while invalidating immediately on any child addition, removal,
+    depth/label/role change, or schema-validity transition. Malformed or
+    unrecognised payloads fall back to hashing raw bytes so corrupt files still
+    behave deterministically.
+    """
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return f"raw:{hashlib.sha256(raw).hexdigest()}"
+    if not isinstance(payload, dict):
+        return f"raw:{hashlib.sha256(raw).hexdigest()}"
+    generation = payload.get("generation")
+    jobs = payload.get("jobs")
+    records = payload.get("records")
+    if (
+        payload.get("version") != SUBAGENT_ROSTER_VERSION
+        or isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation < 0
+        or not isinstance(jobs, list)
+        or not isinstance(records, list)
+    ):
+        return f"raw:{hashlib.sha256(raw).hexdigest()}"
+    structural: list[tuple[str, int, str]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        raw_dir = record.get("session_dir")
+        if not raw_dir:
+            continue
+        dir_str = str(raw_dir).rstrip("/")
+        raw_depth = record.get("depth")
+        depth = raw_depth if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 1
+        raw_label = record.get("label") or record.get("agent_role")
+        label = str(raw_label) if raw_label else ""
+        structural.append((dir_str, depth, label))
+    canonical = json.dumps(structural, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return f"v1:{hashlib.sha256(canonical).hexdigest()}"
 
 
 def _roster_signature(session_dir: Path) -> dict[str, Any] | None:
-    """Identity of the parent roster sidecar, ``None`` when there is none."""
+    """Structural identity of the parent roster sidecar, ``None`` when absent."""
     path = session_dir / ROSTER_SIDECAR
     try:
         info = path.stat()
     except OSError:
         return None
-    key = (info.st_size, info.st_mtime_ns, info.st_ino)
-    held = _ROSTER_DIGESTS.get(str(path))
-    if held is not None and held[0] == key:
-        digest = held[1]
-    else:
+    resolved = os.path.realpath(str(path))
+    stat_key = (info.st_size, info.st_mtime_ns, info.st_ino)
+    with _ROSTER_DIGESTS_LOCK:
+        held = _ROSTER_DIGESTS.get(resolved)
+        if held is not None and held[0] == stat_key:
+            _ROSTER_DIGESTS.move_to_end(resolved)
+            digest: str | None = held[1]
+        else:
+            digest = None
+    if digest is None:
         try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
         except OSError:
-            digest = ""
-        _ROSTER_DIGESTS[str(path)] = (key, digest)
-    return {"size": info.st_size, "mtime": info.st_mtime_ns, "inode": info.st_ino, "digest": digest}
+            return {"digest": ""}
+        digest = _structural_roster_digest(raw)
+        with _ROSTER_DIGESTS_LOCK:
+            _ROSTER_DIGESTS[resolved] = (stat_key, digest)
+            _ROSTER_DIGESTS.move_to_end(resolved)
+            while len(_ROSTER_DIGESTS) > _ROSTER_DIGESTS_MAX:
+                _ROSTER_DIGESTS.popitem(last=False)
+    return {"digest": digest}
 
 
 def _roster_matches(cached: Any, current: dict[str, Any] | None) -> bool:
@@ -135,12 +202,7 @@ def _roster_matches(cached: Any, current: dict[str, Any] | None) -> bool:
         return True
     if not isinstance(cached, dict) or not isinstance(current, dict):
         return False
-    return (
-        cached.get("digest") == current.get("digest")
-        and cached.get("size") == current.get("size")
-        and cached.get("mtime") == current.get("mtime")
-        and cached.get("inode") == current.get("inode")
-    )
+    return cached.get("digest") == current.get("digest")
 
 
 def origin_group(origins: list[str] | tuple[str, ...]) -> str:

@@ -1091,6 +1091,11 @@ async def test_a_settle_behind_a_newer_attempt_still_corrects_its_cold_paint(
         monkeypatch.setattr(bridge, "_read_attach_settled", settled)
 
         await bridge.acquire(read=True)  # reader A, outruns T1
+        # No owner claim mirror: this acquire skips the grace wait, so the
+        # single-flight attempt it started has not run yet. Let it start (it
+        # blocks on its gate) before reading its gate.
+        for _ in range(5):
+            await asyncio.sleep(0)
         first = bridge.read_attach_task
         assert first is not None and not first.done()
         gates[0].set()

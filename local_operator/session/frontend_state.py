@@ -33,7 +33,7 @@ from collections.abc import (
     Sized,
 )
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
@@ -2352,6 +2352,120 @@ def _plan_shape(node: Any) -> tuple[bool, int] | None:
         return None
 
 
+def _todos_fingerprint(
+    session_id: str | None, live: bool, *, todo_store: Mapping[str, Any] | None = None
+) -> Any:
+    """Exact cheap fingerprint of ``TODO_STORE[session_id]`` without Pydantic.
+
+    Matches :func:`_with_lineage`'s ``has_plan`` rule (``None`` when no plan,
+    ``()`` for an empty live/registered plan, tuple of phase/item values
+    otherwise) so unchanged live and comms-only rows keep frozen identity
+    across 50 ms roster ticks while any in-place todo mutation invalidates.
+    """
+    if not session_id:
+        return None
+    if todo_store is None:
+        try:
+            from local_operator.tools.builtin import TODO_STORE
+
+            todo_store = TODO_STORE
+        except Exception:  # noqa: BLE001 — an unreadable store is "no plan"
+            return () if live else None
+    raw = todo_store.get(session_id)
+    if raw is None:
+        return () if live else None
+    if not raw:
+        return ()
+    parts: list[Any] = []
+    for entry in raw:
+        if isinstance(entry, dict) and "items" in entry:
+            items = tuple(
+                (
+                    tuple(
+                        (
+                            k,
+                            v if type(v) in _IMMUTABLE_JOB_SCALARS else _freeze_value(v),
+                        )
+                        for k, v in sorted(item.items())
+                    )
+                    if isinstance(item, dict)
+                    else item
+                )
+                for item in (entry.get("items") or ())
+            )
+            extras = tuple(
+                (k, v if type(v) in _IMMUTABLE_JOB_SCALARS else _freeze_value(v))
+                for k, v in sorted(entry.items())
+                if k not in {"name", "items"}
+            )
+            parts.append((entry.get("name"), items, extras))
+        elif isinstance(entry, dict):
+            parts.append(
+                tuple(
+                    (k, v if type(v) in _IMMUTABLE_JOB_SCALARS else _freeze_value(v))
+                    for k, v in sorted(entry.items())
+                )
+            )
+        else:
+            parts.append(entry)
+    return tuple(parts)
+
+
+def _lineage_fingerprint(
+    job_id: str,
+    job_launch_message_id: str,
+    comms: Any,
+    *,
+    job_for_facts: Any,
+    todo_store: Mapping[str, Any] | None = None,
+) -> tuple[Any, ...] | None:
+    """Structural fingerprint of every field :func:`_with_lineage` stamps.
+
+    Returns ``None`` when ``comms`` has no node for ``job_id`` (in which case
+    ``_with_lineage`` returns the job unchanged).
+    """
+    try:
+        node = comms.node(job_id)
+    except Exception:  # noqa: BLE001
+        node = None
+    if node is None:
+        return None
+    session_id = getattr(node, "session_id", None)
+    session_dir = getattr(node, "session_dir", None)
+    live = bool(getattr(node, "live", False))
+    facts_of = getattr(comms, "composer_facts", None)
+    facts: dict[str, Any] = {}
+    if callable(facts_of):
+        try:
+            facts = dict(
+                cast(Callable[..., dict[str, Any]], facts_of)(job_id, job=job_for_facts) or {}
+            )
+        except Exception:  # noqa: BLE001
+            facts = {}
+    raw_prompts = getattr(node, "launch_prompts", None)
+    prompts_fp: tuple[tuple[Any, Any], ...] | None
+    if isinstance(raw_prompts, Mapping):
+        prompts_fp = tuple(
+            (k, v if type(v) in _IMMUTABLE_JOB_SCALARS else _freeze_value(v))
+            for k, v in raw_prompts.items()
+        )
+    else:
+        prompts_fp = None
+    return (
+        getattr(node, "parent_job_id", None),
+        session_id,
+        str(session_dir) if session_dir is not None else None,
+        bool(facts.get("streaming", False)),
+        int(facts.get("queued_steers", 0) or 0),
+        bool(facts.get("input_ready", False)),
+        bool(facts.get("paused", False)),
+        str(getattr(node, "launch_message_id", "") or job_launch_message_id or ""),
+        prompts_fp,
+        tuple(getattr(node, "attempt_aliases", ()) or ()),
+        _todos_fingerprint(session_id, live, todo_store=todo_store),
+    )
+
+
 def _freeze_row(row: Any) -> Any:
     """Freeze ONE retained trajectory row into canonical immutable containers.
 
@@ -2462,7 +2576,9 @@ def _job_summary(job: "JobState", *, fold_usage: bool = False) -> dict[str, Any]
     values.update({name: _wire_value(value) for name, value in (job.model_extra or {}).items()})
     if fold_usage:
         _fold_job_usage_in_place(values)
-        values = {name: _wire_value(value) for name, value in values.items()}
+        for name in ("usage", "descendant_usage"):
+            if name in values:
+                values[name] = _wire_value(values[name])
     return to_jsonable_python(values)
 
 
@@ -2984,6 +3100,11 @@ class _LiveRows:
     def __init__(self, epoch: str) -> None:
         self._epoch = epoch
         self._rows: dict[str, tuple[Any, int, Any, JobState]] = {}
+        # Lineage-stamped ALREADY-FROZEN rows keyed by job_id ->
+        # ``(base_frozen, lineage_fingerprint, stamped_frozen)`` so unchanged
+        # live jobs preserve object identity across ``_with_lineage()`` on
+        # every 50 ms tick (hitting ``item is prev_jobs[idx]`` in O(1)).
+        self._lined: dict[str, tuple[JobState, tuple[Any, ...], JobState]] = {}
 
     def rebind(self, epoch: str) -> None:
         if epoch != self._epoch:
@@ -2992,12 +3113,37 @@ class _LiveRows:
 
     def clear(self) -> None:
         self._rows.clear()
+        self._lined.clear()
 
     def retain(self, ids: set[str]) -> None:
         for key in self._rows.keys() - ids:
             del self._rows[key]
+        for key in self._lined.keys() - ids:
+            del self._lined[key]
 
-    def row(self, job: Any, window: _FrozenSequence | None) -> "JobState":
+    def adopt_from(self, jobs: Iterable[Any]) -> None:
+        """Point each cached entry at the canonical frozen row in ``_state.jobs``."""
+        for job in jobs:
+            if getattr(job, "roster_released", False):
+                continue
+            job_id = getattr(job, "id", "")
+            lined = self._lined.get(job_id)
+            if lined is not None:
+                if lined[2] is not job:
+                    self._lined[job_id] = (lined[0], lined[1], _freeze_job(job))
+                continue
+            entry = self._rows.get(job_id)
+            if entry is not None and entry[3] is not job:
+                self._rows[job_id] = (entry[0], entry[1], entry[2], _freeze_job(job))
+
+    def row(
+        self,
+        job: Any,
+        window: _FrozenSequence | None,
+        comms: Any = None,
+        *,
+        todo_store: Mapping[str, Any] | None = None,
+    ) -> "JobState":
         revision = getattr(job, "projection_revision", None)
         job_id = str(getattr(job, "id", "") or "")
         previous = self._rows.get(job_id)
@@ -3008,7 +3154,7 @@ class _LiveRows:
             and previous[1] == revision
             and previous[2] is window
         ):
-            frozen = previous[3]
+            base = previous[3]
             # Pricing has an independent clock: a cold paint memo can warm, or
             # an unstamped aggregate can cross a pricing window without a job
             # mutation. Cache immutable structure, never that derived money.
@@ -3016,19 +3162,39 @@ class _LiveRows:
                 job, default_model_label=str(getattr(job, "model_label", None) or "")
             )
             knowledge = _cost_knowledge(cost, unknown)
-            if cost != frozen.direct_cost or knowledge != frozen.direct_cost_knowledge:
-                frozen = frozen.model_copy(
+            if cost != base.direct_cost or knowledge != base.direct_cost_knowledge:
+                base = base.model_copy(
                     update={"direct_cost": cost, "direct_cost_knowledge": knowledge}
                 )
-                _mark_frozen_job(frozen)
-                self._rows[job_id] = (job, revision, window, frozen)
-            return frozen
-        frozen = _freeze_job(JobState.from_job(job, window=window))
-        if type(revision) is int:
-            self._rows[job_id] = (job, revision, window, frozen)
+                _mark_frozen_job(base)
+                self._rows[job_id] = (job, revision, window, base)
         else:
-            self._rows.pop(job_id, None)
-        return frozen
+            base = _freeze_job(JobState.from_job(job, window=window))
+            if type(revision) is int:
+                self._rows[job_id] = (job, revision, window, base)
+            else:
+                self._rows.pop(job_id, None)
+                self._lined.pop(job_id, None)
+                return _freeze_job(_with_lineage(base, comms)) if comms is not None else base
+        if comms is None:
+            self._lined.pop(job_id, None)
+            return base
+        lineage_fp = _lineage_fingerprint(
+            job_id,
+            str(getattr(base, "launch_message_id", "") or ""),
+            comms,
+            job_for_facts=base,
+            todo_store=todo_store,
+        )
+        if lineage_fp is None:
+            self._lined.pop(job_id, None)
+            return base
+        prev_lined = self._lined.get(job_id)
+        if prev_lined is not None and prev_lined[0] is base and prev_lined[1] == lineage_fp:
+            return prev_lined[2]
+        stamped = _freeze_job(_with_lineage(base, comms))
+        self._lined[job_id] = (base, lineage_fp, stamped)
+        return stamped
 
 
 class _ReleasedRows:
@@ -3262,6 +3428,93 @@ class _ReleasedRows:
         return built
 
 
+class _CommsNodeRows:
+    """Per-job memo of comms-only durable records (historical graph nodes).
+
+    After a cold restart or on a long-running manager with hundreds of durable
+    subagent graph records not present in live ``jobs.list()``, ``_jobs`` used
+    to instantiate a fresh ``JobState``, call ``_with_lineage`` (``model_copy``
+    with raw containers), and force ``mutate`` to freeze and value-compare all
+    200+ rows on every 50 ms tick. Caching the ALREADY-FROZEN lineage-stamped
+    ``JobState`` keyed by structural fingerprint and adopting canonical rows
+    from ``_state.jobs`` lets every unchanged durable row hit
+    ``item is prev_jobs[idx]`` in O(1).
+    """
+
+    __slots__ = ("_by_job", "_epoch")
+
+    def __init__(self, epoch: str) -> None:
+        self._by_job: dict[str, tuple[tuple[Any, ...], JobState]] = {}
+        self._epoch = epoch
+
+    def rebind(self, epoch: str) -> None:
+        if epoch != self._epoch:
+            self._epoch = epoch
+            self._by_job.clear()
+
+    def clear(self) -> None:
+        self._by_job.clear()
+
+    def retain(self, job_ids: Iterable[str]) -> None:
+        live = set(job_ids)
+        for job_id in [key for key in self._by_job if key not in live]:
+            del self._by_job[job_id]
+
+    def adopt_from(self, jobs: Iterable[Any]) -> None:
+        for job in jobs:
+            if getattr(job, "roster_released", False):
+                continue
+            entry = self._by_job.get(getattr(job, "id", ""))
+            if entry is None or entry[1] is job:
+                continue
+            if not getattr(job, "restored", False):
+                continue
+            self._by_job[job.id] = (entry[0], _freeze_job(job))
+
+    def row(
+        self, node: Any, comms: Any, *, todo_store: Mapping[str, Any] | None = None
+    ) -> "JobState":
+        job_id = str(getattr(node, "job_id", "") or "")
+        label = node.label
+        status = getattr(node, "status", "gone")
+        prompt = getattr(node, "prompt", "")
+        agent_role = getattr(node, "agent_role", "")
+        effort = getattr(node, "effort", "")
+        result_text = getattr(node, "result_text", "")
+        error_text = getattr(node, "error_text", "")
+        lineage_fp = _lineage_fingerprint(
+            job_id, "", comms, job_for_facts=node, todo_store=todo_store
+        )
+        mark = (
+            label,
+            status,
+            prompt,
+            agent_role,
+            effort,
+            result_text,
+            error_text,
+            lineage_fp,
+        )
+        entry = self._by_job.get(job_id)
+        if entry is not None and entry[0] == mark:
+            return entry[1]
+        row = JobState(
+            id=job_id,
+            type="task",
+            label=label,
+            status=status,
+            restored=True,
+            prompt=prompt,
+            agent_role=agent_role,
+            effort=effort,
+            result_text=result_text,
+            error_text=error_text,
+        )
+        built = _freeze_job(_with_lineage(row, comms))
+        self._by_job[job_id] = (mark, built)
+        return built
+
+
 def _jobs_equal(current: Sequence["JobState"], candidate: Sequence["JobState"]) -> bool:
     """Compare changed rows only; stable refreshes reuse frozen job identities."""
     return len(current) == len(candidate) and all(
@@ -3318,7 +3571,11 @@ def _capped_overlap_tail(old: Sequence[Any], trajectory: Sequence[Any]) -> list[
     overlap = tail_start - head_start + 1
     if not 0 < overlap < len(trajectory) or overlap > len(old):
         return None
-    if list(old[len(old) - overlap :]) != list(trajectory[:overlap]):
+    start = len(old) - overlap
+    if not (
+        all(old[start + i] is trajectory[i] for i in range(overlap))
+        or list(old[start:]) == list(trajectory[:overlap])
+    ):
         return None
     return list(trajectory[overlap:])
 
@@ -6820,6 +7077,97 @@ def _fold_serialized_usage_rows_in_place(container: dict[str, Any], key: str) ->
     container[key] = [item.model_dump(mode="json") for item in folded]
 
 
+#: Weakref-safe caches for folded wire usage dicts/lists keyed by frozen usage
+#: object identity. Every entry holds weak references with release callbacks and
+#: verifies referent identity on lookup so GC frees entries automatically and
+#: recycled ``id()`` addresses can never collide.
+_FOLDED_USAGE_CACHE_MAX: Final[int] = 2048
+_FOLDED_USAGE_CACHE_LOCK = threading.RLock()
+_FOLDED_USAGE_CACHE: dict[int, tuple[weakref.ReferenceType[_FrozenUsage], dict[str, Any]]] = {}
+_FOLDED_DESCENDANT_CACHE: dict[
+    tuple[int, ...],
+    tuple[tuple[weakref.ReferenceType[_FrozenFrontendUsage], ...], list[dict[str, Any]]],
+] = {}
+
+
+def _clone_wire_value(value: Any) -> Any:
+    """Clone plain JSON wire containers."""
+    value_type = type(value)
+    if value_type is dict:
+        return {key: _clone_wire_value(item) for key, item in value.items()}
+    if value_type is list:
+        return [_clone_wire_value(item) for item in value]
+    return value
+
+
+def _get_cached_folded_usage(usage: "_FrozenUsage") -> dict[str, Any] | None:
+    with _FOLDED_USAGE_CACHE_LOCK:
+        entry = _FOLDED_USAGE_CACHE.get(id(usage))
+        if entry is None or entry[0]() is not usage:
+            return None
+        wire = entry[1]
+    return cast("dict[str, Any]", _clone_wire_value(wire))
+
+
+def _put_cached_folded_usage(usage: "_FrozenUsage", wire: dict[str, Any]) -> None:
+    key = id(usage)
+
+    def _release(dead_ref: Any, k: int = key) -> None:
+        with _FOLDED_USAGE_CACHE_LOCK:
+            entry = _FOLDED_USAGE_CACHE.get(k)
+            if entry is not None and entry[0] is dead_ref:
+                _FOLDED_USAGE_CACHE.pop(k, None)
+
+    try:
+        ref = weakref.ref(usage, _release)
+    except TypeError:  # pragma: no cover
+        return
+    with _FOLDED_USAGE_CACHE_LOCK:
+        if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX and key not in _FOLDED_USAGE_CACHE:
+            _FOLDED_USAGE_CACHE.pop(next(iter(_FOLDED_USAGE_CACHE)), None)
+        _FOLDED_USAGE_CACHE[key] = (ref, wire)
+
+
+def _get_cached_folded_descendants(
+    descendants: "_FrozenSequence",
+) -> tuple[tuple[int, ...], list[dict[str, Any]] | None]:
+    key = tuple(id(item) for item in descendants)
+    with _FOLDED_USAGE_CACHE_LOCK:
+        entry = _FOLDED_DESCENDANT_CACHE.get(key)
+        if entry is None:
+            return key, None
+        refs, wire = entry
+        if len(refs) != len(descendants) or not all(
+            ref() is item for ref, item in zip(refs, descendants)
+        ):
+            return key, None
+    return key, cast("list[dict[str, Any]]", _clone_wire_value(wire))
+
+
+def _put_cached_folded_descendants(
+    key: tuple[int, ...],
+    descendants: "_FrozenSequence",
+    wire: list[dict[str, Any]],
+) -> None:
+    def _release(dead_ref: Any, k: tuple[int, ...] = key) -> None:
+        with _FOLDED_USAGE_CACHE_LOCK:
+            entry = _FOLDED_DESCENDANT_CACHE.get(k)
+            if entry is not None and any(ref is dead_ref for ref in entry[0]):
+                _FOLDED_DESCENDANT_CACHE.pop(k, None)
+
+    try:
+        refs = tuple(weakref.ref(item, _release) for item in descendants)
+    except TypeError:  # pragma: no cover
+        return
+    with _FOLDED_USAGE_CACHE_LOCK:
+        if (
+            len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX
+            and key not in _FOLDED_DESCENDANT_CACHE
+        ):
+            _FOLDED_DESCENDANT_CACHE.pop(next(iter(_FOLDED_DESCENDANT_CACHE)), None)
+        _FOLDED_DESCENDANT_CACHE[key] = (refs, wire)
+
+
 def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
     """Fold one job row's receipt lists, losslessly (see above).
 
@@ -6837,22 +7185,40 @@ def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
     if isinstance(usage, BaseModel):
         components = getattr(usage, "cost_components", None)
         if components is not None and len(components) > 1:
-            if any(getattr(component, "__pydantic_extra__", None) for component in components):
-                # The serialized fold re-validates every receipt as ``Usage``,
-                # whose schema has no ``extra="allow"``; that route drops
-                # unknown receipt fields. Preserve the exact wire shape here
-                # instead of folding the model, which would retain them.
-                serialized = to_jsonable_python(_wire_value(usage))
-                if isinstance(serialized, dict):
-                    _fold_serialized_usage_rows_in_place(serialized, "cost_components")
-                    job["usage"] = serialized
-            else:
-                try:
-                    folded = _folded_components(list(components))
-                except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
-                    pass
+            frozen_usage = usage if isinstance(usage, _FrozenUsage) else None
+            if frozen_usage is not None:
+                cached_usage = _get_cached_folded_usage(frozen_usage)
+                if cached_usage is not None:
+                    job["usage"] = cached_usage
+                    usage = None
+            if usage is not None:
+                if any(getattr(component, "__pydantic_extra__", None) for component in components):
+                    # The serialized fold re-validates every receipt as ``Usage``,
+                    # whose schema has no ``extra="allow"``; that route drops
+                    # unknown receipt fields. Preserve the exact wire shape here
+                    # instead of folding the model, which would retain them.
+                    serialized = to_jsonable_python(_wire_value(usage))
+                    if isinstance(serialized, dict):
+                        _fold_serialized_usage_rows_in_place(serialized, "cost_components")
+                        if frozen_usage is not None:
+                            _put_cached_folded_usage(frozen_usage, _clone_wire_value(serialized))
+                        job["usage"] = serialized
                 else:
-                    job["usage"] = usage.model_copy(update={"cost_components": folded})
+                    try:
+                        folded = _folded_components(list(components))
+                    except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
+                        pass
+                    else:
+                        folded_model = usage.model_copy(update={"cost_components": folded})
+                        if frozen_usage is not None:
+                            wire_usage = to_jsonable_python(_wire_value(folded_model))
+                            if isinstance(wire_usage, dict):
+                                _put_cached_folded_usage(frozen_usage, wire_usage)
+                                job["usage"] = _clone_wire_value(wire_usage)
+                            else:
+                                job["usage"] = folded_model
+                        else:
+                            job["usage"] = folded_model
     elif isinstance(usage, dict):
         _fold_serialized_usage_rows_in_place(usage, "cost_components")
 
@@ -6860,6 +7226,18 @@ def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
     if isinstance(descendants, (list, _FrozenSequence)) and len(descendants) > 1:
         first = descendants[0]
         if isinstance(first, BaseModel):
+            frozen_descendants = (
+                descendants
+                if isinstance(descendants, _FrozenSequence)
+                and all(isinstance(component, _FrozenFrontendUsage) for component in descendants)
+                else None
+            )
+            desc_key: tuple[int, ...] = ()
+            if frozen_descendants is not None:
+                desc_key, cached_desc = _get_cached_folded_descendants(frozen_descendants)
+                if cached_desc is not None:
+                    job["descendant_usage"] = cached_desc
+                    return
             if any(getattr(component, "__pydantic_extra__", None) for component in descendants):
                 # Same rule as the usage container: the wire-bound fold drops
                 # extras because it re-validates each receipt as ``Usage``.
@@ -6868,13 +7246,23 @@ def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
                     folded = _folded_components([Usage.model_validate(row) for row in rows])
                 except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
                     return
-                job["descendant_usage"] = [item.model_dump(mode="json") for item in folded]
+                wire_desc = [item.model_dump(mode="json") for item in folded]
+                if frozen_descendants is not None:
+                    _put_cached_folded_descendants(desc_key, frozen_descendants, wire_desc)
+                    job["descendant_usage"] = _clone_wire_value(wire_desc)
+                else:
+                    job["descendant_usage"] = wire_desc
             else:
                 try:
                     folded = _folded_components(list(descendants))
                 except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
                     return
-                job["descendant_usage"] = [item.model_dump(mode="json") for item in folded]
+                wire_desc = [item.model_dump(mode="json") for item in folded]
+                if frozen_descendants is not None:
+                    _put_cached_folded_descendants(desc_key, frozen_descendants, wire_desc)
+                    job["descendant_usage"] = _clone_wire_value(wire_desc)
+                else:
+                    job["descendant_usage"] = wire_desc
         elif isinstance(first, dict):
             _fold_serialized_usage_rows_in_place(job, "descendant_usage")
 
@@ -8434,6 +8822,7 @@ class FrontendStateStore:
         #: must rebuild.
         self._released_rows = _ReleasedRows(self._state.epoch)
         self._live_rows = _LiveRows(self._state.epoch)
+        self._comms_node_rows = _CommsNodeRows(self._state.epoch)
         #: The FOLLOWER's last wire body per job, as received (before the reducer
         #: rewrites ``trajectory``/``todos`` on it), so a ``jobs`` delta can keep
         #: the canonical row of every child whose body did not move -- see
@@ -8940,6 +9329,7 @@ class FrontendStateStore:
         self._trajectory_windows.clear()
         self._released_rows.clear()
         self._live_rows.clear()
+        self._comms_node_rows.clear()
         self._follower_windows.reset(state.epoch)
         self._receipt_keys = []
         self._receipt_window = None
@@ -9629,44 +10019,55 @@ class FrontendStateStore:
                 if value is prev_jobs:
                     continue
                 # Fast-path per-item identity before calling _freeze_job so
-                # unchanged frozen JobState instances pay zero copy/validation.
+                # unchanged frozen JobState instances pay zero copy/validation,
+                # and track ``jobs_changed`` inline so we avoid a redundant
+                # second full-roster ``_jobs_equal`` pass afterward.
                 prev_len = len(prev_jobs)
                 prev_by_id: dict[str, JobState] | None = None
                 candidate_jobs: list[JobState] = []
-                all_identical = True
+                jobs_changed = False
                 for idx, item in enumerate(value):
                     if idx < prev_len and item is prev_jobs[idx]:
                         candidate_jobs.append(item)
                         continue
-                    all_identical = False
                     if isinstance(item, JobState):
                         if prev_by_id is None:
                             prev_by_id = {job.id: job for job in prev_jobs}
                         prior = prev_by_id.get(item.id)
                         if prior is item:
                             candidate_jobs.append(item)
+                            if idx >= prev_len or prev_jobs[idx] is not item:
+                                jobs_changed = True
                             continue
                         frozen_item = item if _is_frozen_job(item) else _freeze_job(item)
                         if prior is not None and prior == frozen_item:
                             candidate_jobs.append(prior)
+                            if idx >= prev_len or prev_jobs[idx] is not prior:
+                                jobs_changed = True
                             continue
                         candidate_jobs.append(frozen_item)
+                        jobs_changed = True
                     else:
-                        candidate_jobs.append(_freeze_job(JobState.model_validate(item)))
-                if all_identical and len(candidate_jobs) == prev_len:
+                        frozen_item = _freeze_job(JobState.model_validate(item))
+                        if prev_by_id is None:
+                            prev_by_id = {job.id: job for job in prev_jobs}
+                        prior = prev_by_id.get(frozen_item.id)
+                        if prior is not None and prior == frozen_item:
+                            candidate_jobs.append(prior)
+                            if idx >= prev_len or prev_jobs[idx] is not prior:
+                                jobs_changed = True
+                            continue
+                        candidate_jobs.append(frozen_item)
+                        jobs_changed = True
+                if not jobs_changed and len(candidate_jobs) == prev_len:
                     continue
-                if not _jobs_equal(prev_jobs, candidate_jobs):
-                    frozen_seq = tuple.__new__(_FrozenSequence, tuple(candidate_jobs))
-                    normalized[key] = frozen_seq
-                    wire_changes[key] = frozen_seq
-                    prev_jobs_by_id = prev_by_id
+                frozen_seq = tuple.__new__(_FrozenSequence, tuple(candidate_jobs))
+                normalized[key] = frozen_seq
+                wire_changes[key] = frozen_seq
+                prev_jobs_by_id = prev_by_id
                 continue
             current_attr = getattr(self._state, key)
-            if (
-                key != "attention"
-                and value is current_attr
-                and (value is None or type(value) in _IMMUTABLE_JOB_SCALARS)
-            ):
+            if key != "attention" and _field_unchanged_fast(value, current_attr):
                 continue
             candidate = _json_value(value)
             if key == "attention":
@@ -9700,9 +10101,11 @@ class FrontendStateStore:
             for job in wire_changes["jobs"]:
                 job_id = job.id
                 seen.add(job_id)
-                trajectory = job.trajectory
                 prior = previous.get(job_id)
-                if prior is not None and (prior is job or prior == job):
+                # Canonicalization above already mapped every equal row back to
+                # ``prior`` by identity, so a pointer check avoids a 3rd full
+                # ``JobState.__eq__`` walk per row.
+                if prior is job:
                     # NOTHING ABOUT THIS ROW MOVED. Skipping it is the whole
                     # point of ``job_deltas``: a 185-row roster that ships every
                     # row on every 50 ms tick measured 383,608 bytes for a
@@ -9710,15 +10113,22 @@ class FrontendStateStore:
                     # trajectory prefix test, the deepcopy of appended rows, the
                     # summary serialisation) is paid for changed rows only.
                     continue
+                trajectory = job.trajectory
                 if prior is None or prior.todos != job.todos:
                     todo_updates[job_id] = job_todos_wire_value(job.todos)
-                old = prior.trajectory if prior is not None else []
+                old = prior.trajectory if prior is not None else ()
+                old_len = len(old)
                 # THREE arms, in order of cost, and the middle one is what keeps
                 # a long-running child cheap. See `_capped_overlap_tail` for the
-                # algebra and the refusals.
-                appended = None
-                if trajectory[: len(old)] == old:
-                    appended = trajectory[len(old) :]
+                # algebra and the refusals. Fast-path elementwise identity first
+                # so reused frozen rows avoid slicing and value-comparing 500
+                # event dicts on every append.
+                appended: Sequence[Any] | None = None
+                if len(trajectory) >= old_len and (
+                    all(old[i] is trajectory[i] for i in range(old_len))
+                    or trajectory[:old_len] == old
+                ):
+                    appended = trajectory[old_len:]
                 else:
                     # The window rotated past its cap (or was rebuilt). Recover
                     # the appended tail when the rotation is provable, so a full
@@ -10167,6 +10577,7 @@ class FrontendStateStore:
             self._trajectory_windows.clear()
             self._released_rows.clear()
             self._live_rows.clear()
+            self._comms_node_rows.clear()
         selected = getattr(session, "model", None)
         effective = getattr(session, "effective_model", None) or selected
         last_usage = None
@@ -10177,7 +10588,11 @@ class FrontendStateStore:
             except Exception:
                 last_usage = None
         jobs = self._jobs(
-            session, self._retained_windows(), self._released_memo(), self._live_memo()
+            session,
+            self._retained_windows(),
+            self._released_memo(),
+            self._live_memo(),
+            self._comms_node_memo(),
         )
         child_costs: dict[str, float] = dict(current.child_costs)
         for job in jobs:
@@ -10483,10 +10898,14 @@ class FrontendStateStore:
             self._install(_freeze_state_jobs(FrontendSessionState.model_validate(payload)))
             self._trajectory_windows.adopt_from(self._state.jobs)
             self._released_rows.adopt_from(self._state.jobs)
+            self._live_rows.adopt_from(self._state.jobs)
+            self._comms_node_rows.adopt_from(self._state.jobs)
         else:
             self.mutate(**changes)
             self._trajectory_windows.adopt_from(self._state.jobs)
             self._released_rows.adopt_from(self._state.jobs)
+            self._live_rows.adopt_from(self._state.jobs)
+            self._comms_node_rows.adopt_from(self._state.jobs)
         return self.state
 
     def _spend_of(self, session: Any) -> SessionSpend:
@@ -10844,26 +11263,54 @@ class FrontendStateStore:
         the cost.
         """
         jobs = self._jobs(
-            session, self._retained_windows(), self._released_memo(), self._live_memo()
+            session,
+            self._retained_windows(),
+            self._released_memo(),
+            self._live_memo(),
+            self._comms_node_memo(),
         )
-        child_costs = dict(self._state.child_costs)
+        current_child_costs = self._state.child_costs
+        child_costs: dict[str, float] | None = None
         selected = getattr(session, "model", None)
+        default_label = _label(selected)
         for job in jobs:
-            _carry_child_cost(child_costs, job, default_model_label=_label(selected))
+            existing = (
+                child_costs.get(job.id)
+                if child_costs is not None
+                else current_child_costs.get(job.id)
+            )
+            stored = _carry_child_cost_value(existing, job, default_model_label=default_label)
+            if stored is not None and stored != existing:
+                if child_costs is None:
+                    child_costs = dict(current_child_costs)
+                child_costs[job.id] = stored
+        effective_child_costs = current_child_costs if child_costs is None else child_costs
         ledger = _ledger_cost(session)
-        update = self.mutate(
-            jobs=jobs,
-            child_costs=child_costs,
-            **ledger,
-            # Live child spend moves the published total on this same cadence;
-            # without this the band reads a stale object until the next turn
-            # event while the ledger itself has already moved (review M1).
-            **(self._channels_change(session, ledger=ledger, child_costs=child_costs)),
+        changes: dict[str, Any] = {"jobs": jobs, **ledger}
+        if child_costs is not None:
+            changes["child_costs"] = child_costs
+        # Live child spend moves the published total on this same cadence;
+        # without this the band reads a stale object until the next turn
+        # event while the ledger itself has already moved (review M1). Omit
+        # when unchanged so ``mutate`` never deep-dumps ``spend_channels`` on
+        # steady-state ticks.
+        channels_change = self._channels_change(
+            session, ledger=ledger, child_costs=effective_child_costs
         )
-        # After the reducer has decided, so the memo hands back the object the
+        if channels_change:
+            candidate_channels = channels_change["spend_channels"]
+            if (
+                type(candidate_channels) is not type(self._state.spend_channels)
+                or candidate_channels != self._state.spend_channels
+            ):
+                changes["spend_channels"] = candidate_channels
+        update = self.mutate(**changes)
+        # After the reducer has decided, so the memos hand back the object the
         # state actually holds -- see :meth:`_TrajectoryWindows.adopt_from`.
         self._trajectory_windows.adopt_from(self._state.jobs)
         self._released_rows.adopt_from(self._state.jobs)
+        self._live_rows.adopt_from(self._state.jobs)
+        self._comms_node_rows.adopt_from(self._state.jobs)
         return update
 
     def refresh_model_selection(self, session: Any) -> FrontendUpdate | None:
@@ -11656,12 +12103,17 @@ class FrontendStateStore:
         self._live_rows.rebind(self._state.epoch)
         return self._live_rows
 
+    def _comms_node_memo(self) -> _CommsNodeRows:
+        self._comms_node_rows.rebind(self._state.epoch)
+        return self._comms_node_rows
+
     @staticmethod
     def _jobs(
         session: Any,
         windows: _TrajectoryWindows | None = None,
         released: "_ReleasedRows | None" = None,
         live: "_LiveRows | None" = None,
+        comms_nodes: "_CommsNodeRows | None" = None,
     ) -> list[JobState]:
         """One roster row per job, reusing frozen retained windows when given a memo.
 
@@ -11728,6 +12180,16 @@ class FrontendStateStore:
         # source for the rule, so the dock and the canonical roster cannot drift
         # into two answers about the same child.
         released_of = _released_predicate(manager, comms)
+        # Resolve TODO_STORE once per tick rather than acquiring the import lock
+        # once per roster row (250+ times every 50 ms).
+        todo_store: Mapping[str, Any] | None = None
+        if comms is not None:
+            try:
+                from local_operator.tools.builtin import TODO_STORE
+
+                todo_store = TODO_STORE
+            except Exception:  # noqa: BLE001
+                todo_store = None
         values: list[JobState] = []
         seen: set[str] = set()
         released_seen: set[str] = set()
@@ -11764,17 +12226,17 @@ class FrontendStateStore:
                     if windows is None
                     else windows.window(job_id, getattr(job, "trajectory", None))
                 )
-                value = (
-                    live.row(job, window)
-                    if live is not None
-                    else JobState.from_job(job, window=window)
-                )
+                if live is not None:
+                    value = live.row(job, window, comms, todo_store=todo_store)
+                else:
+                    raw_value = JobState.from_job(job, window=window)
+                    value = _with_lineage(raw_value, comms) if comms is not None else raw_value
                 # Marked SEEN only once the row is built: a job whose row raises is
                 # skipped from ``values``, so keeping it in ``seen`` would keep its
                 # memo entry -- and that entry pins the job's raw row list, which
                 # is exactly what ``retain`` exists to release.
                 seen.add(job_id)
-                values.append(_with_lineage(value, comms) if comms is not None else value)
+                values.append(value)
             except Exception:
                 # One malformed extension row cannot erase unrelated jobs.
                 continue
@@ -11787,6 +12249,7 @@ class FrontendStateStore:
             # full (or left the roster) must not keep a memo entry pinning it.
             released.retain(released_seen)
         nodes = getattr(comms, "nodes", None)
+        comms_node_seen: set[str] = set()
         if callable(nodes):
             known = {job.id for job in values}
             graph_nodes = nodes()
@@ -11794,6 +12257,10 @@ class FrontendStateStore:
                 if node.job_id in known:
                     continue
                 if scope is not None and node.job_id not in scope:
+                    continue
+                comms_node_seen.add(node.job_id)
+                if comms_nodes is not None:
+                    values.append(comms_nodes.row(node, comms, todo_store=todo_store))
                     continue
                 # After a cold restart nested execution ledgers no longer exist,
                 # but the shared durable graph still does. These are reader rows
@@ -11811,6 +12278,8 @@ class FrontendStateStore:
                     error_text=getattr(node, "error_text", ""),
                 )
                 values.append(_with_lineage(row, comms))
+        if comms_nodes is not None:
+            comms_nodes.retain(comms_node_seen)
         return values
 
 
@@ -12298,6 +12767,28 @@ def _spend_channels_payload(
         return None
 
 
+def _carry_child_cost_value(
+    existing: float | None, job: Any, *, default_model_label: str
+) -> float | None:
+    """Compute the carried floor cost for ``job`` without mutating any dict."""
+    knowledge = getattr(job, "direct_cost_knowledge", None)
+    if knowledge is not None:
+        # The runtime already priced this row's subtree when it built the row
+        # (``JobState.from_job``, on the loop that owns the live managers), and a
+        # frozen row has no live manager left to read: use its figure, do not
+        # reprice it in a viewer that may lack the credentials or the memo.
+        cost = getattr(job, "direct_cost", None)
+        lower_bound = knowledge in {CostKnowledge.PARTIAL, CostKnowledge.FLOOR}
+    elif isinstance(job, JobState) and job.usage is None and not job.descendant_usage:
+        # Durable comms-only / unpriced ``JobState`` rows carry no live manager
+        # and no usage receipts, so ``job_subtree_cost`` always answers
+        # ``(None, False)``; skip the subtree walk.
+        return existing
+    else:
+        cost, lower_bound = job_subtree_cost(job, default_model_label=default_model_label)
+    return carry_floor(existing, cost, lower_bound)
+
+
 def _carry_child_cost(child_costs: dict[str, float], job: Any, *, default_model_label: str) -> None:
     """Record one root row's whole-subtree spend in the compatibility ``child_costs`` map.
 
@@ -12307,17 +12798,9 @@ def _carry_child_cost(child_costs: dict[str, float], job: Any, *, default_model_
     figure already shown (:func:`carry_floor`) — the same retain-the-prior rule
     the legacy harvest applied.
     """
-    knowledge = getattr(job, "direct_cost_knowledge", None)
-    if knowledge is not None:
-        # The runtime already priced this row's subtree when it built the row
-        # (``JobState.from_job``, on the loop that owns the live managers), and a
-        # frozen row has no live manager left to read: use its figure, do not
-        # reprice it in a viewer that may lack the credentials or the memo.
-        cost = getattr(job, "direct_cost", None)
-        lower_bound = knowledge in {CostKnowledge.PARTIAL, CostKnowledge.FLOOR}
-    else:
-        cost, lower_bound = job_subtree_cost(job, default_model_label=default_model_label)
-    stored = carry_floor(child_costs.get(job.id), cost, lower_bound)
+    stored = _carry_child_cost_value(
+        child_costs.get(job.id), job, default_model_label=default_model_label
+    )
     if stored is not None:
         child_costs[job.id] = stored
 
@@ -12379,6 +12862,46 @@ def _validate_state_field(key: str, value: Any) -> Any:
             raise ValueError(f"frontend state field has no annotation: {key}")
         adapter = _STATE_FIELD_ADAPTERS[key] = TypeAdapter(annotation)
     return adapter.validate_python(value)
+
+
+def _field_unchanged_fast(value: Any, current: Any) -> bool:
+    """Return True when ``value`` and ``current`` are provably JSON-equal.
+
+    Avoids double ``_json_value()`` deep-conversions on unchanged scalar, Enum,
+    flat scalar-dict, empty-list, and ``FrontendSpendChannels`` fields during
+    ``mutate()``. Conservative on mixed types and models with custom/private
+    serializers (e.g. ``Usage``) so any ambiguous case falls back to
+    ``_json_value()``.
+    """
+    if value is current:
+        return True
+    val_type = type(value)
+    if val_type is not type(current):
+        return False
+    if val_type in _IMMUTABLE_JOB_SCALARS or isinstance(value, Enum):
+        return bool(value == current)
+    if val_type is dict:
+        if len(value) != len(current):
+            return False
+        for key, item in value.items():
+            if key not in current:
+                return False
+            cur_item = current[key]
+            if item is cur_item:
+                continue
+            item_type = type(item)
+            if (
+                item_type is not type(cur_item)
+                or item_type not in _IMMUTABLE_JOB_SCALARS
+                or item != cur_item
+            ):
+                return False
+        return True
+    if val_type is list:
+        return len(value) == 0 and len(current) == 0
+    if val_type is FrontendSpendChannels:
+        return bool(value == current)
+    return False
 
 
 def _json_value(value: Any) -> Any:

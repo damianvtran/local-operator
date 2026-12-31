@@ -6472,13 +6472,19 @@ _PAINT_RELEASED: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, asyncio.
 _DEFERRED: set[tuple[str, str]] = set()
 
 
-def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
+def hold_paint(
+    config_dir: str | Path, session_id: str, *, note_activity: bool = True
+) -> Callable[[], None]:
     """Take a paint hold on one session; returns its idempotent release.
 
     Call from the event loop. The returned function may be called any number of
     times from any exit path (snapshot written, error, disconnect, generator
     close) and releases exactly once, which is what lets the route call it from
     every one of those paths without counting.
+
+    ``note_activity=False`` keeps the hold's scan-pausing effect without
+    stamping the interactive-open activity window: for a worker's background
+    retry steps, which are no longer the user's click (``hold_pick``).
     """
     key = _key(config_dir, session_id)
     loop = asyncio.get_running_loop()
@@ -6488,6 +6494,14 @@ def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
     entry = _PAINT_RELEASED.get(key)
     if entry is None or entry[0] is not loop or entry[1].is_set():
         _PAINT_RELEASED[key] = (loop, asyncio.Event())
+    # An interactive open is starting (or continuing): stamp the process-wide
+    # activity window so GIL-heavy background builders that no first frame
+    # waits on defer (``defer_to_interactive_open``). The session id is kept
+    # so this conversation's own facade build is exempt; the hold key lets a
+    # hold that goes STALE (older than ``_YIELD_HOLD_STALE_S``) stop counting
+    # as interactive activity, exactly as it stops being yielded to.
+    if note_activity:
+        note_interactive_open(session_id, hold_key=key)
     released = False
 
     def release() -> None:
@@ -6500,15 +6514,28 @@ def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
             _PAINT_HOLDS[key] = remaining
             return
         _PAINT_HOLDS.pop(key, None)
-        _PAINT_HOLD_SINCE.pop(key, None)
+        since = _PAINT_HOLD_SINCE.pop(key, None)
         current = _PAINT_RELEASED.pop(key, None)
         if current is not None:
             current[1].set()
+        # The first frame is written: keep the trailing quiet window so the
+        # renderer's immediate follow-up reads get the interpreter too -- but
+        # a hold already past the staleness cap was not a first frame, so it
+        # stamps nothing and its own take stamp is cleared if it is still the
+        # one on record (a stale hold is not interactive activity, before or
+        # after its release).
+        still_a_first_frame = since is None or time.monotonic() - since <= _YIELD_HOLD_STALE_S
+        if note_activity and still_a_first_frame:
+            note_interactive_open(session_id)
+        elif note_activity and _INTERACTIVE_KEY == key:
+            _clear_interactive_open()
 
     return release
 
 
-def hold_pick(config_dir: str | Path, session_id: str) -> Callable[[], None]:
+def hold_pick(
+    config_dir: str | Path, session_id: str, *, note_activity: bool = True
+) -> Callable[[], None]:
     """Make background scans give way to a settings pick; returns the release.
 
     Under a key of its own (no session id contains a colon), not the session's: a
@@ -6518,8 +6545,13 @@ def hold_pick(config_dir: str | Path, session_id: str) -> Callable[[], None]:
     another conversation's open: at most :data:`_YIELD_BUDGET_S` before it starts and
     the same while it runs, and nothing at all once the hold is
     :data:`_YIELD_HOLD_STALE_S` old.
+
+    ``note_activity=False`` (a settings-intent worker's RETRY steps) pauses
+    scans without re-arming the interactive-open activity window: only the
+    POST itself, or the worker's first step, is the user's action; a retry
+    1-30 s later must not keep deferring unrelated background builders.
     """
-    return hold_paint(config_dir, f"pick:{session_id}")
+    return hold_paint(config_dir, f"pick:{session_id}", note_activity=note_activity)
 
 
 # ---------------------------------------------------------------------------
@@ -6611,6 +6643,164 @@ _YIELD_BUDGET_S = 2.0
 #: priority, and background refreshes compete with it for the GIL exactly as
 #: they did before #3026 (#3026 review N1).
 _YIELD_HOLD_STALE_S = 5.0
+
+
+# ---------------------------------------------------------------------------
+# Interactive open activity window: a process-wide "an interactive open just
+# happened" signal that GIL-heavy background builders defer to.
+# ---------------------------------------------------------------------------
+#
+# WHY THIS EXISTS (GIL convoy, 2026-12-31). Live ``desktop-interactions`` rows
+# show the warm-switch history stage spending 10-30x its own CPU in WALL time
+# (``history_select_ms`` 169/742/515 against ``history_select_cpu_ms``
+# 10/70/42), and an injected spike proved the same condensed read is 10-30 ms
+# in a quiet ``lop serve`` and 350-2 000 ms beside six same-process JSON-burning
+# threads. The threads are the snapshot/desktop-snapshot pools, wire-state
+# builds, cold facade loads, read-model builders and index scans: all other
+# work in the same interpreter. The paint-hold rules above only pause index
+# SCANS (and read-model builds) while a per-session hold is live.
+#
+# THE RULE. Any interactive open (``hold_paint`` for an ``/events`` open, or
+# ``hold_pick`` for a settings/model pick) stamps ONE process-wide monotonic
+# timestamp. GIL-heavy background work that NO first frame is waiting on calls
+# :func:`defer_to_interactive_open` (or its async twin) and sleeps in short
+# GIL-releasing slices while the stamp is fresher than
+# :data:`_INTERACTIVE_WINDOW_S`, so the open's own loop work and history
+# worker get the interpreter to themselves.
+#
+# NOT PER-SESSION, AND BOUNDED. The stamp is one float (plus the session id of
+# the open it belongs to, so only that conversation's own facade build is
+# exempt -- see :func:`defer_to_interactive_open_async`). It is not a hold
+# table and cannot leak: no release is owed. The window is short and one
+# deferral never sleeps past ``budget_s``, so nonstop clicking delays
+# background work by at most that and never starves it.
+
+#: Trailing window after interactive open activity during which GIL-heavy
+#: background builders defer.
+_INTERACTIVE_WINDOW_S = 0.3
+#: Ceiling on one deferral, so a burst of clicks never starves background work.
+_INTERACTIVE_DEFER_BUDGET_S = 1.0
+#: Monotonic time of the last interactive open activity (0.0 = none yet). A
+#: single float, so reads from worker threads need no lock.
+_INTERACTIVE_AT = 0.0
+#: Session id of the open that made the last stamp (``None`` for a settings
+#: pick, which exempts nobody). Read-only companion of ``_INTERACTIVE_AT``.
+_INTERACTIVE_SESSION: str | None = None
+#: The paint-hold key that made the last stamp, when it came from a hold
+#: (``None`` once released, or for a direct stamp). A hold older than
+#: :data:`_YIELD_HOLD_STALE_S` is not a first frame still being painted -- the
+#: same rule :func:`_young_hold_besides` applies -- so its stamp stops counting
+#: too: a stale hold must not keep background builders deferred.
+_INTERACTIVE_KEY: tuple[str, str] | None = None
+
+
+def note_interactive_open(
+    session_id: str | None = None, *, hold_key: tuple[str, str] | None = None
+) -> None:
+    """Stamp interactive open activity (see :func:`defer_to_interactive_open`)."""
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
+    _INTERACTIVE_AT = time.monotonic()
+    _INTERACTIVE_SESSION = session_id
+    _INTERACTIVE_KEY = hold_key
+
+
+def _clear_interactive_open() -> None:
+    """Drop the interactive-open stamp (a stale hold's stamp must not outlive it)."""
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
+    _INTERACTIVE_AT = 0.0
+    _INTERACTIVE_SESSION = None
+    _INTERACTIVE_KEY = None
+
+
+def interactive_open_remaining(window_s: float | None = None) -> float:
+    """Seconds left in the trailing interactive-open window (0.0 when clear).
+
+    A stamp made by a paint hold that is already older than
+    :data:`_YIELD_HOLD_STALE_S` reads as clear: it is not an interactive open
+    still being painted (same staleness rule as :func:`_young_hold_besides`).
+    ``_PAINT_HOLD_SINCE.get`` is one C-level read, safe from worker threads
+    like the other hold-table reads.
+    """
+    at = _INTERACTIVE_AT
+    if at <= 0.0:
+        return 0.0
+    key = _INTERACTIVE_KEY
+    if key is not None:
+        since = _PAINT_HOLD_SINCE.get(key)
+        if since is not None and time.monotonic() - since > _YIELD_HOLD_STALE_S:
+            return 0.0
+    if window_s is None:
+        window_s = _INTERACTIVE_WINDOW_S
+    remaining = at + window_s - time.monotonic()
+    return remaining if remaining > 0.0 else 0.0
+
+
+def interactive_open_recent(window_s: float | None = None) -> bool:
+    """Whether an interactive open happened within the trailing window."""
+    return interactive_open_remaining(window_s) > 0.0
+
+
+def defer_to_interactive_open(
+    *,
+    budget_s: float | None = None,
+    window_s: float | None = None,
+) -> float:
+    """Wait in GIL-releasing slices while interactive open activity is recent.
+
+    Synchronous sender: safe from worker threads (the scan, read-model and
+    wire-state callers run on pool threads). Returns the seconds spent waiting.
+    Never waits past ``budget_s`` (default :data:`_INTERACTIVE_DEFER_BUDGET_S`),
+    and returns at once (one float compare) when no open is recent -- the
+    common case in every non-desktop process.
+    """
+    if budget_s is None:
+        budget_s = _INTERACTIVE_DEFER_BUDGET_S
+    spent = 0.0
+    deadline = time.monotonic() + budget_s
+    while True:
+        now = time.monotonic()
+        # Staleness-aware: a stamp made by a hold past the staleness cap reads
+        # as clear (``interactive_open_remaining``).
+        remaining = interactive_open_remaining(window_s)
+        if remaining <= 0.0:
+            return spent
+        budget_left = deadline - now
+        if budget_left <= 0.0:
+            return spent
+        time.sleep(min(_YIELD_SLICE_S, remaining, budget_left))
+        spent += time.monotonic() - now
+
+
+async def defer_to_interactive_open_async(
+    session_id: str | None = None,
+    *,
+    budget_s: float | None = None,
+    window_s: float | None = None,
+) -> float:
+    """Async twin of :func:`defer_to_interactive_open` (never blocks the loop).
+
+    ``session_id`` names the conversation this caller works for. When the
+    latest interactive open is THAT conversation the deferral is skipped: a
+    click's own cold facade build IS its first frame and must not wait out the
+    window its own request started. Any other conversation (or a settings
+    pick, which exempts nobody) defers.
+    """
+    if budget_s is None:
+        budget_s = _INTERACTIVE_DEFER_BUDGET_S
+    spent = 0.0
+    deadline = time.monotonic() + budget_s
+    while True:
+        now = time.monotonic()
+        if session_id is not None and _INTERACTIVE_SESSION == session_id:
+            return spent
+        remaining = interactive_open_remaining(window_s)
+        if remaining <= 0.0:
+            return spent
+        budget_left = deadline - now
+        if budget_left <= 0.0:
+            return spent
+        await asyncio.sleep(min(_YIELD_SLICE_S, remaining, budget_left))
+        spent += time.monotonic() - now
 
 
 #: The pause callable the CURRENT background refresh honours; ``None`` (every
@@ -6705,7 +6895,11 @@ def _yield_to_other_opens(
 
     def pause() -> None:
         nonlocal spent
-        while spent < _YIELD_BUDGET_S and an_open_is_young() and may_yield():
+        while (
+            spent < _YIELD_BUDGET_S
+            and (an_open_is_young() or interactive_open_recent())
+            and may_yield()
+        ):
             # Measured, not counted: on a loaded host a 2 ms sleep can overrun
             # several-fold, and the budget is a wall-clock promise.
             started = time.monotonic()
@@ -6751,7 +6945,7 @@ def yield_to_any_open() -> Callable[[], None]:
 
     def pause() -> None:
         nonlocal spent
-        while spent < _YIELD_BUDGET_S and _young_hold_besides(None):
+        while spent < _YIELD_BUDGET_S and (_young_hold_besides(None) or interactive_open_recent()):
             started = time.monotonic()
             time.sleep(_YIELD_SLICE_S)
             spent += time.monotonic() - started
@@ -7968,8 +8162,12 @@ def _reset_for_tests() -> None:
     able to start clean.
     """
     global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
     _IN_FLIGHT.clear()
     _JOINED.clear()
+    _INTERACTIVE_AT = 0.0
+    _INTERACTIVE_SESSION = None
+    _INTERACTIVE_KEY = None
     with _PARSED_LOCK:
         _RESIDENT.clear()
         _RESIDENT_SIZES.clear()

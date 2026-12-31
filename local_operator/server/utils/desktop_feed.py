@@ -239,6 +239,14 @@ HEARTBEAT_INTERVAL_S = 15.0
 #: ``sessions.list`` poll this replaces and keeps the feed's own I/O profile
 #: where the design bounds it (four stats per tick).
 CATALOGUE_PROBE_INTERVAL_S = 1.0
+#: Relaxed cadence for non-urgent probes (authoring, avatar, code_requests,
+#: voice) when desktop presence explicitly reports active claims and none of
+#: them has a focused window. Falls back to :data:`CATALOGUE_PROBE_INTERVAL_S`
+#: whenever any window is focused or when no presence claims have been reported.
+UNFOCUSED_PROBE_INTERVAL_S = 5.0
+
+_UNSET: Any = object()
+_PROBE_FAILED: Any = object()
 
 #: The derived code-request index's directory name, under the config root
 #: (``code_requests/ledger.py``'s ``INDEX_DIRNAME``, spelled here because this module
@@ -724,6 +732,7 @@ class DesktopFeed:
         #: them.
         self._catalogue_emitted_tick = -1
         self._tick_index = 0
+        self._tick_had_change = False
 
         # -- the authoring channel (profiles and teams) -------------------------
         #: The two registries a session can AUTHOR into: ``agents/<id>/agent.yml``
@@ -1223,6 +1232,7 @@ class DesktopFeed:
         of the comparison are the durable completion sequence (R3).
         """
         frame = PreEncodedFrame(self._frame(frame_type, payload, session_id=session_id))
+        self._tick_had_change = True
         size = frame.byte_len
         for subscription in list(self.subscribers.values()):
             # ``only`` scopes a frame to the subscriptions that advertised the
@@ -1499,6 +1509,86 @@ class DesktopFeed:
                 # would cost a connecting client one invalidation per row.
                 self._position_seen[session_id] = position
 
+    def _non_urgent_probe_interval_s(self) -> float:
+        """Cadence for non-urgent probes (authoring, avatar, code_requests, voice).
+
+        Backs off to :data:`UNFOCUSED_PROBE_INTERVAL_S` only when desktop
+        presence has active claims and none of them has a focused window. Keeps
+        full :data:`CATALOGUE_PROBE_INTERVAL_S` cadence whenever any window is
+        focused or when no presence claims have been reported yet.
+        """
+        claims = self.presence.claims_snapshot()
+        if not claims:
+            return CATALOGUE_PROBE_INTERVAL_S
+        if any(claim.focused for _sub_id, claim in claims):
+            return CATALOGUE_PROBE_INTERVAL_S
+        return UNFOCUSED_PROBE_INTERVAL_S
+
+    def _run_periodic_probes(
+        self,
+        due: frozenset[str],
+    ) -> tuple[dict[str, Any], dict[str, BaseException]]:
+        """Execute all due periodic read probes in ONE worker hop with isolation.
+
+        Each probe runs inside its own ``try/except`` so one transient failure
+        cannot prevent unrelated channels in the same tick from updating, while
+        collapsing up to a dozen thread-pool hops per second into one.
+        """
+        results: dict[str, Any] = {}
+        errors: dict[str, BaseException] = {}
+        if "catalogue" in due:
+            try:
+                results["catalogue"] = self._catalogue_probe()
+            except Exception as exc:  # noqa: BLE001
+                errors["catalogue"] = exc
+        if "status" in due:
+            try:
+                results["status"] = self._probe_status_bundle()
+            except Exception as exc:  # noqa: BLE001
+                errors["status"] = exc
+        if "authoring" in due:
+            try:
+                results["authoring"] = self._authoring_probe()
+            except Exception as exc:  # noqa: BLE001
+                errors["authoring"] = exc
+        if "avatar" in due:
+            try:
+                results["avatar"] = self._avatar_probe()
+            except Exception as exc:  # noqa: BLE001
+                errors["avatar"] = exc
+        if "code_requests" in due:
+            try:
+                results["code_requests"] = self._code_requests_probe()
+            except Exception as exc:  # noqa: BLE001
+                errors["code_requests"] = exc
+        if "asks" in due:
+            try:
+                results["asks"] = self._asks_probe()
+            except Exception as exc:  # noqa: BLE001
+                errors["asks"] = exc
+        if "approvals" in due:
+            try:
+                token, pending, expiry = self._approval_snapshot()
+                pair_request = self._approvals_pair_request_seen
+                pairing = self._approvals_pairing_seen
+                try:
+                    crossing: tuple[tuple[int, int, int] | None, list[str]] | None = (
+                        self._crossing_hint_snapshot()
+                    )
+                except Exception:  # noqa: BLE001 — optional hint never fails the feed
+                    crossing = None
+                results["approvals"] = (token, pending, expiry, pair_request, pairing, crossing)
+            except Exception as exc:  # noqa: BLE001
+                errors["approvals"] = exc
+        if "voice" in due:
+            try:
+                token = voice_slot.slot_token(self.root)
+                slot = voice_slot.read_slot(self.root) if token != self._voice_token else None
+                results["voice"] = (token, slot)
+            except Exception as exc:  # noqa: BLE001
+                errors["voice"] = exc
+        return results, errors
+
     def _poll_doorbells(
         self,
     ) -> tuple[
@@ -1596,14 +1686,22 @@ class DesktopFeed:
                     self._executors, self._reread_moved_records
                 )
                 if moved:
-                    self._tick_had_change = True
+                    seq_before = self.sequence
+                    inv_before = self._catalogue_invalidated
                     await self._publish_status_changes(moved)
+                    if self.sequence != seq_before or self._catalogue_invalidated != inv_before:
+                        self._tick_had_change = True
                 if needs_probe:
                     # A first publication or a lost representative cannot be
                     # resolved from one PID file. Reuse the rate-limited probe
                     # even if other known sessions changed on this same tick.
-                    self._tick_had_change = True
+                    # Only wake doorbell cadence if an actual frame or catalogue
+                    # invalidation occurred (ignore heartbeat-only dir touches).
+                    seq_before = self.sequence
+                    inv_before = self._catalogue_invalidated
                     await self._maybe_probe_unattributed()
+                    if self.sequence != seq_before or self._catalogue_invalidated != inv_before:
+                        self._tick_had_change = True
             except Exception:
                 self._record_pending = True
                 raise
@@ -1683,58 +1781,86 @@ class DesktopFeed:
             self._proposals_fingerprint = proposals_fingerprint
             self._tick_had_change = True
             self.publish_profile_proposals_changed()
-        # 3. THE CATALOGUE HAS ITS OWN SCHEDULE (R2). Deliberately outside the
-        # doorbell branch above: it was reached only when the attention database
-        # had moved, so on a quiet store — which is the common case — session
-        # directory create/remove never ran the one-second probe at all, and the
-        # sidebar fell back to its 30 s safety poll for membership changes the
-        # design promises in about a second.
-        await self._maybe_emit_catalogue()
-        # 4. THE STATUS CLOCK (``STATUS_PROBE_INTERVAL_S``). Outside the doorbell
-        # branch for the SAME reason as step 3, and it is load-bearing here: the
-        # two transitions this exists for — ``live -> wedged`` (an age crossing)
-        # and a wake being armed or stopped (the index lives outside
-        # ``run/mobile``) — never move the record directory at all, so a quiet
-        # store is exactly the case the doorbell cannot cover.
-        await self._maybe_probe_status()
-        # 5. THE INVALIDATION THE STATUS CHANNEL OWES (finding 8). The probe above
-        # is a second source of status edges — the ones no write announces — and a
-        # status edge can also move its row between sections, which only a LIST
-        # read carries. Publishing the invalidation HERE and not only in step 3 is
-        # what keeps a section move inside the same tick as the frame that caused
-        # it; the once-per-tick guard inside ``_maybe_emit_catalogue`` keeps a
-        # burst of simultaneous transitions at one refetch.
-        await self._maybe_emit_catalogue()
-        # 6. THE AUTHORING INVALIDATION. Outside the doorbell branch, like steps 3
-        # and 4, because neither registry lives under a directory the doorbell
-        # stats at all — a profile an agent authored from a session, or a team
-        # created from the app, moves nothing this tick already looks at. The rows
-        # are FILES rather than a directory listing, so this probe is O(rows) in
-        # stats: the number is stated in the module docstring and in the budget
-        # test rather than left to be read as a regression of the five-stat tick
-        # above — it runs on the 1 s cadence, not on the tick.
-        await self._maybe_emit_authoring()
+        # 3–10. BATCHED PERIODIC READ PROBES.
+        # Determine which periodic read probes are due on this tick and execute
+        # ALL of them in ONE ``run_background`` worker hop (with per-probe
+        # ``try/except`` isolation), then apply state updates and publish frames
+        # on the event loop in the exact original order below.
+        probe_now = time.monotonic()
+        non_urgent_interval = self._non_urgent_probe_interval_s()
+        due: set[str] = set()
+        if probe_now - self._catalogue_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
+            due.add("catalogue")
+            self._catalogue_probed_at = probe_now
+        if probe_now - self._status_probed_at >= STATUS_PROBE_INTERVAL_S:
+            due.add("status")
+            self._status_probed_at = probe_now
+        if probe_now - self._authoring_probed_at >= non_urgent_interval:
+            due.add("authoring")
+            self._authoring_probed_at = probe_now
+        if probe_now - self._avatar_probed_at >= non_urgent_interval:
+            due.add("avatar")
+            self._avatar_probed_at = probe_now
+        if probe_now - self._code_requests_probed_at >= non_urgent_interval:
+            due.add("code_requests")
+            self._code_requests_probed_at = probe_now
+        if probe_now - self._asks_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
+            due.add("asks")
+            self._asks_probed_at = probe_now
+        if probe_now - self._approvals_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
+            due.add("approvals")
+            self._approvals_probed_at = probe_now
+        if probe_now - self._voice_probed_at >= non_urgent_interval:
+            due.add("voice")
+            self._voice_probed_at = probe_now
+
+        probe_results: dict[str, Any] = {}
+        probe_errors: dict[str, BaseException] = {}
+        if due:
+            probe_results, probe_errors = await run_background(
+                self._executors, self._run_periodic_probes, frozenset(due)
+            )
+            for name, exc in probe_errors.items():
+                if name != "approvals":
+                    logger.debug(
+                        "desktop feed periodic probe %s failed",
+                        name,
+                        exc_info=exc,
+                    )
+
+        def _prefetched(name: str) -> Any:
+            if name in probe_results:
+                return probe_results[name]
+            if name in probe_errors:
+                return _PROBE_FAILED
+            return _UNSET
+
+        # 3. THE CATALOGUE HAS ITS OWN SCHEDULE (R2).
+        await self._maybe_emit_catalogue(prefetched=_prefetched("catalogue"))
+        # 4. THE STATUS CLOCK (``STATUS_PROBE_INTERVAL_S``).
+        await self._maybe_probe_status(prefetched=_prefetched("status"))
+        # 5. THE INVALIDATION THE STATUS CHANNEL OWES (finding 8).
+        # Flush-only: step 3 already ran the due catalogue probe in the batch,
+        # so do not re-probe if the batched worker hop took >= 1.0 s.
+        await self._maybe_emit_catalogue(allow_probe=False)
+        # 6. THE AUTHORING INVALIDATION.
+        await self._maybe_emit_authoring(prefetched=_prefetched("authoring"))
         # 6b. THE AVATAR CHANGE SIGNAL (``agent.avatar.changed``).
-        await self._maybe_emit_avatar_changes()
-        # 7. THE CODE-REQUEST INVALIDATION, per session. Outside the doorbell branch for
-        # the authoring channel's reason and one of its own: the index lives under the
-        # CONFIG root, which this tick's five-stat doorbell never looks at, and it is
-        # written by a scan that may be running in a different process entirely (the
-        # desktop backend and a session runtime share the config root).
-        await self._maybe_emit_code_requests()
+        await self._maybe_emit_avatar_changes(prefetched=_prefetched("avatar"))
+        # 7. THE CODE-REQUEST INVALIDATION, per session.
+        await self._maybe_emit_code_requests(prefetched=_prefetched("code_requests"))
         # 8. THE INBOX INVALIDATION (docs/design/notifications-inbox.md §5.3):
-        # three stats per tick on ``notifications.db`` and its two sidecars —
-        # the documented eight-stat tick — and the asks index on the 1 s probe.
-        await self._maybe_emit_notifications(fingerprint=notifications_fingerprint)
-        await self._maybe_emit_approvals()
+        await self._maybe_emit_notifications(
+            fingerprint=notifications_fingerprint,
+            prefetched_asks=_prefetched("asks"),
+        )
+        await self._maybe_emit_approvals(prefetched=_prefetched("approvals"))
         # 9. THE ITEM BANNER LEG (docs/design/notifications-inbox.md §5.3/rung 2):
         # only while a live desktop lease advertises the `update` kind, and only
         # for revisions nothing has claimed yet.
         await self._emit_item_notifications()
-        # 10. THE VOICE SLOT. Outside the doorbell branch for the authoring
-        # channel's reason: the slot lives under the config root, which the
-        # five-stat doorbell never looks at.
-        await self._maybe_emit_voice()
+        # 10. THE VOICE SLOT.
+        await self._maybe_emit_voice(prefetched=_prefetched("voice"))
 
     # -- the item banner leg (contract §3.5, rung 2) -------------------------
 
@@ -1977,23 +2103,31 @@ class DesktopFeed:
             "dedupe_key": "item:digest:" + ";".join(str(row.get("id") or "") for row in rows),
         }
 
-    async def _maybe_emit_voice(self) -> None:
+    async def _maybe_emit_voice(self, *, prefetched: Any = _UNSET) -> None:
         """Publish ``type: "voice"`` with ``{active}`` when the slot moved.
 
         A LEVEL, not an edge: the payload is the slot as it now is, so a burst of
         switches that lands inside one probe is one frame carrying the latest
         holder. That is all a renderer needs, since it shows only who holds the
-        slot now. ``CATALOGUE_PROBE_INTERVAL_S``, the module's one list cadence.
+        slot now. Uses :meth:`_non_urgent_probe_interval_s`.
         """
-        now = time.monotonic()
-        if now - self._voice_probed_at < CATALOGUE_PROBE_INTERVAL_S:
+        if prefetched is _PROBE_FAILED:
             return
-        self._voice_probed_at = now
-        token = await run_background(self._executors, voice_slot.slot_token, self.root)
-        if token == self._voice_token:
-            return
-        self._voice_token = token
-        slot = await run_background(self._executors, voice_slot.read_slot, self.root)
+        if prefetched is _UNSET:
+            now = time.monotonic()
+            if now - self._voice_probed_at < self._non_urgent_probe_interval_s():
+                return
+            self._voice_probed_at = now
+            token = await run_background(self._executors, voice_slot.slot_token, self.root)
+            if token == self._voice_token:
+                return
+            self._voice_token = token
+            slot = await run_background(self._executors, voice_slot.read_slot, self.root)
+        else:
+            token, slot = prefetched
+            if token == self._voice_token:
+                return
+            self._voice_token = token
         self._publish("voice", {"active": slot.public() if slot is not None else None})
 
     async def _maybe_probe_unattributed(self) -> None:
@@ -2384,7 +2518,9 @@ class DesktopFeed:
 
     # -- catalogue ---------------------------------------------------------
 
-    async def _maybe_emit_catalogue(self) -> None:
+    async def _maybe_emit_catalogue(
+        self, *, prefetched: Any = _UNSET, allow_probe: bool = True
+    ) -> None:
         """The catalogue invalidation: the row SET moved, or a row's ORDER KEY did.
 
         TWO CAUSES, ONE COUNTER (finding 8). The membership token says the row
@@ -2402,14 +2538,23 @@ class DesktopFeed:
         fleet starting, a batch finishing — costs one refetch, not N. The flag
         stays up and the next tick carries it, i.e. ~100 ms later.
         """
-        now = time.monotonic()
-        if now - self._catalogue_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
-            self._catalogue_probed_at = now
-            token, names = await run_background(self._executors, self._catalogue_probe)
-            if token != self._catalogue_token:
-                self._catalogue_token = token
-                self._catalogue_names = names
-                self._catalogue_invalidated = True
+        if prefetched is not _PROBE_FAILED:
+            if prefetched is _UNSET:
+                if allow_probe:
+                    now = time.monotonic()
+                    if now - self._catalogue_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
+                        self._catalogue_probed_at = now
+                        token, names = await run_background(self._executors, self._catalogue_probe)
+                        if token != self._catalogue_token:
+                            self._catalogue_token = token
+                            self._catalogue_names = names
+                            self._catalogue_invalidated = True
+            else:
+                token, names = prefetched
+                if token != self._catalogue_token:
+                    self._catalogue_token = token
+                    self._catalogue_names = names
+                    self._catalogue_invalidated = True
         if not self._catalogue_invalidated:
             return
         if self._catalogue_emitted_tick == self._tick_index:
@@ -2624,7 +2769,7 @@ class DesktopFeed:
 
     # -- authoring (profiles and teams) --------------------------------------
 
-    async def _maybe_emit_authoring(self) -> None:
+    async def _maybe_emit_authoring(self, *, prefetched: Any = _UNSET) -> None:
         """The authoring invalidation: a profile or a team was authored, or removed.
 
         THE THIRD COPY OF THE ``catalogue`` SHAPE, deliberately rather than a
@@ -2642,18 +2787,23 @@ class DesktopFeed:
         second read per frame to build a diff would put back exactly the cost
         this channel removed.
 
-        ``CATALOGUE_PROBE_INTERVAL_S``, not a constant of its own: both probes are
-        invalidations of a sidebar list, the catalogue's own comment already argues
-        one second as the cadence a person cannot distinguish from live, and a
-        second interval would be a second clock to keep in step for no gain.
+        Uses :meth:`_non_urgent_probe_interval_s` (1 s when focused or claims
+        unreported; relaxed when all desktop presence claims are unfocused).
         """
-        now = time.monotonic()
-        if now - self._authoring_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
-            self._authoring_probed_at = now
-            token = await run_background(self._executors, self._authoring_probe)
-            if token != self._authoring_token:
-                self._authoring_token = token
-                self._authoring_invalidated = True
+        if prefetched is not _PROBE_FAILED:
+            if prefetched is _UNSET:
+                now = time.monotonic()
+                if now - self._authoring_probed_at >= self._non_urgent_probe_interval_s():
+                    self._authoring_probed_at = now
+                    token = await run_background(self._executors, self._authoring_probe)
+                    if token != self._authoring_token:
+                        self._authoring_token = token
+                        self._authoring_invalidated = True
+            else:
+                token = prefetched
+                if token != self._authoring_token:
+                    self._authoring_token = token
+                    self._authoring_invalidated = True
         if not self._authoring_invalidated:
             return
         if self._authoring_emitted_tick == self._tick_index:
@@ -2790,7 +2940,7 @@ class DesktopFeed:
             for identity in agent_index(self.root).values()
         }
 
-    async def _maybe_emit_avatar_changes(self) -> None:
+    async def _maybe_emit_avatar_changes(self, *, prefetched: Any = _UNSET) -> None:
         """Publish ``agent.avatar.changed {agent_id, sha256|null}`` per changed agent.
 
         One frame per agent whose sha moved (set, replaced or removed) -- unlike
@@ -2798,11 +2948,16 @@ class DesktopFeed:
         swaps exactly one ``<img>`` URL and refetches nothing else. A deleted
         agent is not announced: its rows disappear through the catalogue channel.
         """
-        now = time.monotonic()
-        if now - self._avatar_probed_at < CATALOGUE_PROBE_INTERVAL_S:
+        if prefetched is _PROBE_FAILED:
             return
-        self._avatar_probed_at = now
-        shas = await run_background(self._executors, self._avatar_probe)
+        if prefetched is _UNSET:
+            now = time.monotonic()
+            if now - self._avatar_probed_at < self._non_urgent_probe_interval_s():
+                return
+            self._avatar_probed_at = now
+            shas = await run_background(self._executors, self._avatar_probe)
+        else:
+            shas = prefetched
         previous = self._avatar_shas
         self._avatar_shas = shas
         if previous is None:
@@ -2814,7 +2969,7 @@ class DesktopFeed:
                 continue
             self._publish("agent.avatar.changed", {"agent_id": agent_id, "sha256": sha})
 
-    async def _maybe_emit_code_requests(self) -> None:
+    async def _maybe_emit_code_requests(self, *, prefetched: Any = _UNSET) -> None:
         """The per-session code-request invalidation: a conversation's PR list moved.
 
         WHY A FRAME AT ALL, when the list is local and small. The list changes WITHOUT the
@@ -2830,14 +2985,19 @@ class DesktopFeed:
         per session per probe, and the once-per-tick guard applies to the channel as a
         whole, so a scan that writes several sessions at once costs one refetch each.
 
-        ``CATALOGUE_PROBE_INTERVAL_S``, the module's one cadence for list invalidations:
-        a person cannot distinguish one second from live, and a second clock would be a
-        second number to keep in step for no gain (the authoring probe's own argument).
+        Uses :meth:`_non_urgent_probe_interval_s`.
         """
-        now = time.monotonic()
-        if now - self._code_requests_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
-            self._code_requests_probed_at = now
-            tokens = await run_background(self._executors, self._code_requests_probe)
+        tokens: dict[str, tuple[int, int]] | None = None
+        if prefetched is _PROBE_FAILED:
+            tokens = None
+        elif prefetched is _UNSET:
+            now = time.monotonic()
+            if now - self._code_requests_probed_at >= self._non_urgent_probe_interval_s():
+                self._code_requests_probed_at = now
+                tokens = await run_background(self._executors, self._code_requests_probe)
+        else:
+            tokens = prefetched
+        if tokens is not None:
             for session_id, token in tokens.items():
                 if self._code_requests_tokens.get(session_id) != token:
                     self._code_requests_invalidated.add(session_id)
@@ -2871,6 +3031,7 @@ class DesktopFeed:
         self,
         *,
         fingerprint: tuple[tuple[int, int, int] | None, ...] | None = None,
+        prefetched_asks: Any = _UNSET,
     ) -> None:
         """The inbox invalidation: the item list or the open-ask set moved.
 
@@ -2897,10 +3058,19 @@ class DesktopFeed:
         # its dirty bit through a failed read; clearing it would lose the only
         # invalidation for a same-cardinality replacement.
         asks_moved = getattr(self, "_asks_pending", False)
-        now = time.monotonic()
-        if now - self._asks_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
-            self._asks_probed_at = now
-            token = await run_background(self._executors, self._asks_probe)
+        if prefetched_asks is _PROBE_FAILED:
+            pass
+        elif prefetched_asks is _UNSET:
+            now = time.monotonic()
+            if now - self._asks_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
+                self._asks_probed_at = now
+                token = await run_background(self._executors, self._asks_probe)
+                if token != self._asks_token:
+                    self._asks_token = token
+                    self._asks_pending = asks_moved = True
+                    moved = True
+        else:
+            token = prefetched_asks
             if token != self._asks_token:
                 self._asks_token = token
                 self._asks_pending = asks_moved = True
@@ -2977,19 +3147,29 @@ class DesktopFeed:
         except Exception:  # noqa: BLE001 — optional: a card read never kills the feed
             return None
 
-    async def _maybe_emit_approvals(self) -> None:
+    async def _maybe_emit_approvals(self, *, prefetched: Any = _UNSET) -> None:
         # Optional authority reads and failures share the existing 1 s probe
-        # budget. Quiet 100 ms ticks retain their existing eight-stat contract.
-        now = time.monotonic()
-        if now - self._approvals_probed_at < CATALOGUE_PROBE_INTERVAL_S:
+        # budget. Quiet 100 ms ticks retain their existing nine-stat contract.
+        if prefetched is _PROBE_FAILED:
             return
-        self._approvals_probed_at = now
-        try:
-            token, pending, expiry = await run_background(self._executors, self._approval_snapshot)
-        except Exception:  # noqa: BLE001 — optional authority failure is unknown, not empty
-            return
-        pair_request = self._approvals_pair_request_seen
-        pairing = self._approvals_pairing_seen
+        if prefetched is _UNSET:
+            now = time.monotonic()
+            if now - self._approvals_probed_at < CATALOGUE_PROBE_INTERVAL_S:
+                return
+            self._approvals_probed_at = now
+            try:
+                token, pending, expiry = await run_background(
+                    self._executors, self._approval_snapshot
+                )
+            except Exception:  # noqa: BLE001 — optional authority failure is unknown, not empty
+                return
+            pair_request = self._approvals_pair_request_seen
+            pairing = self._approvals_pairing_seen
+            crossing: tuple[tuple[int, int, int] | None, list[str]] | None = None
+            has_crossing = False
+        else:
+            token, pending, expiry, pair_request, pairing, crossing = prefetched
+            has_crossing = True
         # ``pair_request`` (design v2 §2.3): the one live phone pairing's approval id, so a
         # renderer can raise the pairing card on ANY route within one probe tick. Same
         # frame, same 1 s probe, no new poller; an old UI ignores the extra key.
@@ -3014,12 +3194,14 @@ class DesktopFeed:
         self._approvals_pair_request = pair_request
         self._approvals_pairing = pairing
         # Piggyback Crossing refresh doorbell on the same 1 s approvals clock.
-        try:
-            crossing_token, crossing_events = await run_background(
-                self._executors, self._crossing_hint_snapshot
-            )
-        except Exception:  # noqa: BLE001 — optional hint never fails the feed
+        if not has_crossing:
+            try:
+                crossing = await run_background(self._executors, self._crossing_hint_snapshot)
+            except Exception:  # noqa: BLE001 — optional hint never fails the feed
+                return
+        if crossing is None:
             return
+        crossing_token, crossing_events = crossing
         if not self._crossing_hint_primed:
             self._crossing_hint_primed = True
             self._crossing_hint_token = crossing_token
@@ -3502,12 +3684,17 @@ class DesktopFeed:
         # publication from a new owner. Heartbeat-only rewrites do not.
         return moved, needs_probe or not saw_file_move
 
-    async def _maybe_probe_status(self) -> None:
+    async def _maybe_probe_status(self, *, prefetched: Any = _UNSET) -> None:
         """The one-second gate in front of :meth:`_probe_status`."""
-        now = time.monotonic()
-        if now - self._status_probed_at < STATUS_PROBE_INTERVAL_S:
+        if prefetched is _PROBE_FAILED:
             return
-        await self._probe_status()
+        if prefetched is _UNSET:
+            now = time.monotonic()
+            if now - self._status_probed_at < STATUS_PROBE_INTERVAL_S:
+                return
+            await self._probe_status()
+            return
+        await self._probe_status(prefetched=prefetched)
 
     def _display_records(
         self,
@@ -3563,7 +3750,33 @@ class DesktopFeed:
         """
         self._catalogue_invalidated = True
 
-    async def _probe_status(self) -> None:
+    def _probe_status_bundle(
+        self,
+    ) -> tuple[
+        dict[str, tuple[Any, str]],
+        dict[str, Path],
+        dict[str, tuple[int, int, int] | None],
+        dict[str, tuple[int, int] | None],
+        dict[str, dict[str, Any]],
+        dict[str, dict[str, Any]],
+        str | None,
+    ]:
+        """Run all authoritative status-probe reads in ONE worker hop."""
+        records, paths, fingerprints, title_stamps = self._scan_registry_off_loop()
+        wake_index = read_index(self.root)
+        monitor_index = read_monitor_index(self.root)
+        has_candidates = bool(
+            records
+            or wake_index
+            or monitor_index
+            or self._records
+            or self._wake_index
+            or self._monitor_index
+        )
+        batch_locale = catalog._label_locale() if has_candidates else None
+        return records, paths, fingerprints, title_stamps, wake_index, monitor_index, batch_locale
+
+    async def _probe_status(self, *, prefetched: Any = _UNSET) -> None:
         """The authoritative status read: the transitions no write announces.
 
         ``registry.scan(..., reap=False)`` is the very call ``decorate_rows``
@@ -3593,9 +3806,10 @@ class DesktopFeed:
         previous index is already in memory, so the term is a set difference and
         costs no I/O.
 
-        Runs in worker threads, both reads at once. The clock is stamped HERE
-        rather than by the caller so the doorbell's unattributed-move fallback
-        consumes the same one-second slot: an early probe is a probe.
+        Runs in one worker hop (or consumes the batched periodic probe result).
+        The clock is stamped HERE rather than by the caller so the doorbell's
+        unattributed-move fallback consumes the same one-second slot: an early
+        probe is a probe.
 
         A MACHINE THAT HAS NEVER RUN A SESSION KEEPS IT THAT WAY (review round
         1, MAJOR 1 / QA Q2). ``registry.scan`` resolves without creating and
@@ -3607,14 +3821,27 @@ class DesktopFeed:
         wake armed for a session with no record at all is exactly the cold-row
         case this clock exists for.
         """
-        self._status_probed_at = time.monotonic()
-        (records, paths, fingerprints, title_stamps), wake_index, monitor_index = (
-            await asyncio.gather(
-                run_background(self._executors, self._scan_registry_off_loop),
-                run_background(self._executors, read_index, self.root),
-                run_background(self._executors, read_monitor_index, self.root),
-            )
-        )
+        if prefetched is _UNSET:
+            self._status_probed_at = time.monotonic()
+            (
+                records,
+                paths,
+                fingerprints,
+                title_stamps,
+                wake_index,
+                monitor_index,
+                batch_locale,
+            ) = await run_background(self._executors, self._probe_status_bundle)
+        else:
+            (
+                records,
+                paths,
+                fingerprints,
+                title_stamps,
+                wake_index,
+                monitor_index,
+                batch_locale,
+            ) = prefetched
         vanished = [session_id for session_id in self._records if session_id not in records]
         disarmed = [session_id for session_id in self._wake_index if session_id not in wake_index]
         disarmed_monitors = [
@@ -3634,7 +3861,7 @@ class DesktopFeed:
             *disarmed_monitors,
         ]
         if candidates:
-            await self._publish_status_changes(candidates)
+            await self._publish_status_changes(candidates, batch_locale=batch_locale)
         # COMMIT LAST, stamps and flag together. Only the very FIRST pass is a
         # pure baseline (no connect/restart stampede). Once primed, a title
         # stamp change on a known id — OR a newly appearing live id that
@@ -3661,7 +3888,11 @@ class DesktopFeed:
             self._catalogue_invalidated = True
 
     async def _publish_status_changes(
-        self, session_ids: list[str], states: dict[str, dict[str, Any]] | None = None
+        self,
+        session_ids: list[str],
+        states: dict[str, dict[str, Any]] | None = None,
+        *,
+        batch_locale: str | None = None,
     ) -> None:
         """Publish one ``session_status`` frame per session whose PAIR changed.
 
@@ -3709,35 +3940,34 @@ class DesktopFeed:
         missing = [session_id for session_id in ids if session_id not in self._attention]
         uncached_users = [session_id for session_id in ids if session_id not in self._user_cache]
 
-        def _preload_locale_and_users() -> tuple[str, dict[str, bool]]:
-            locale = catalog._label_locale()
-            loaded = {sid: self._is_user_session(sid) for sid in uncached_users}
-            return locale, loaded
+        if missing or uncached_users or batch_locale is None:
 
-        if missing:
-            fetched, (batch_locale, preloaded_users) = await asyncio.gather(
-                run_background(
-                    self._executors,
-                    self.store.state_many,
-                    [f"session/{session_id}" for session_id in missing],
-                ),
-                run_background(self._executors, _preload_locale_and_users),
+            def _preload_status_inputs() -> tuple[dict[str, Any], str, dict[str, bool]]:
+                fetched_states = (
+                    self.store.state_many([f"session/{session_id}" for session_id in missing])
+                    if missing
+                    else {}
+                )
+                locale = batch_locale if batch_locale is not None else catalog._label_locale()
+                loaded = {sid: self._is_user_session(sid) for sid in uncached_users}
+                return fetched_states, locale, loaded
+
+            fetched, resolved_locale, preloaded_users = await run_background(
+                self._executors, _preload_status_inputs
             )
             for session_id in missing:
                 state = fetched.get(f"session/{session_id}")
                 if state is not None:
                     self._attention[session_id] = state
+            if preloaded_users:
+                self._user_cache.update(preloaded_users)
         else:
-            batch_locale, preloaded_users = await run_background(
-                self._executors, _preload_locale_and_users
-            )
-        if preloaded_users:
-            self._user_cache.update(preloaded_users)
+            resolved_locale = batch_locale
         pending: list[tuple[str, tuple[str, str], int, SessionRow]] = []
         published_keys: dict[str, catalog.StatusKey] = {}
         moved_positions: dict[str, tuple[int, int, float, str]] = {}
         revisions = dict(self._status_revision)
-        with catalog.batch_label_locale(batch_locale):
+        with catalog.batch_label_locale(resolved_locale):
             for session_id in ids:
                 row = self._row_for(session_id)
                 if row is None:

@@ -2599,3 +2599,147 @@ async def test_archive_only_condensed_flight_key_carries_its_source_witness(
     assert keys[2][0] == "condensed-raw"
     assert keys[2][2] is not None and keys[2][2][3] == bumped
     assert keys[2] != keys[0], "a replaced archive witness must not coalesce with the old one"
+
+
+@pytest.mark.asyncio
+async def test_stale_publication_read_reuses_the_cached_page_as_its_append_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A moved journal finds the page built for its stale publication as an append base.
+
+    ``header(..., prefix_ok=True)`` states the stale publication; the miss asks
+    ``append_candidate`` for the cached page and the reader reuses its older
+    runs behind the anchor witness -- only the appended run is re-decoded, and
+    the stale page is never counted as a hit or served as the answer.
+    """
+    from local_operator.session import condensed_page_cache as condensed_cache
+    from local_operator.session import condensed_reader
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000e001"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert first["condensed_state"] == "indexed"
+    assert "ans-9" not in [row["id"] for row in first["entries"]]
+
+    appended_rows = _append_dense_turn(tmp_path, sid, 9, tools_per_turn=2)
+    assert index_read_model.header(tmp_path, sid, prefix_ok=True).state == "stale"
+    calls: list[int] = []
+    real_partition = condensed_reader._partition_entries_into_runs
+
+    def spy_partition(entries: Any, **kwargs: Any) -> Any:
+        calls.append(len(entries))
+        return real_partition(entries, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_partition_entries_into_runs", spy_partition)
+    second = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert calls == [appended_rows], calls  # only the appended run was partitioned
+    ids = [row["id"] for row in second["entries"]]
+    assert "ans-9" in ids and "ans-3" in ids
+    # The stale publication's page was a base, never a cache hit answer.
+    assert condensed_cache.condensed_page_cache().hits == 0
+
+
+@pytest.mark.asyncio
+async def test_a_ready_miss_consults_append_candidate_and_never_serves_the_page_directly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ready-head miss: append_candidate is asked, and the cached page is only a base.
+
+    Republishing the same companion for an unchanged journal moves the cache
+    witness (the companion file identity) while ``head.state`` stays "ready".
+    The miss consults ``append_candidate`` (was stale-only) but a ready head
+    never returns the cached page directly (review n2): its journal-order facts
+    can predate the companion, so the reader gets only the anchor base and the
+    ready companion answers the frame.
+    """
+    import dataclasses
+
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.session import condensed_page_cache as condensed_cache
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000e002"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert first["condensed_state"] == "indexed"
+    assert index_read_model.header(tmp_path, sid).state == "ready"
+
+    # White-box: make the cached page carry a stale journal-order fact (the
+    # "building" state a page can latch before the companion published).
+    cache = condensed_cache.condensed_page_cache()
+    key = next(iter(cache._entries))
+    value, size = cache._entries[key]
+    cache._entries[key] = (
+        dataclasses.replace(value, journal_order_state="building", needs_index_refresh=True),
+        size,
+    )
+
+    companion = index_read_model.header(tmp_path, sid).value
+    assert companion is not None
+    companion_path = companion.path
+    st = companion_path.stat()
+    # Bump the companion's mtime only: contents, head and journal unchanged, so
+    # the head stays "ready" but the companion-identity witness key changes.
+    os.utime(companion_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert index_read_model.header(tmp_path, sid).state == "ready"
+
+    candidates: list[Any] = []
+    real_candidate = type(cache).append_candidate
+
+    def spy_candidate(self: Any, request_key: Any) -> Any:
+        found = real_candidate(self, request_key)
+        candidates.append(found)
+        return found
+
+    monkeypatch.setattr(type(cache), "append_candidate", spy_candidate)
+    reader_kwargs: list[dict[str, Any]] = []
+    real_read = module.read_condensed_page
+
+    def spy_read(*args: Any, **kwargs: Any) -> Any:
+        reader_kwargs.append(kwargs)
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy_read)
+    second = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert candidates and candidates[0] is not None, "append_candidate was not consulted"
+    assert len(reader_kwargs) == 1
+    assert reader_kwargs[0].get("append_base") is not None, "the cached anchor was not offered"
+    assert (
+        reader_kwargs[0].get("append_previous") is None
+    ), "a ready head returned the cached page directly (stale journal-order facts)"
+    assert second["journal_order_state"] == "ready"
+    assert second["entries"] == first["entries"]
+    assert second["condensed_state"] == "indexed"
+    assert condensed_cache.condensed_page_cache().hits == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_publication_never_serves_the_moved_journals_old_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cached page of a stale publication is never served for a moved journal."""
+    from local_operator.session import condensed_page_cache as condensed_cache
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000e003"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert "ans-3" in [row["id"] for row in first["entries"]]
+
+    _append_dense_turn(tmp_path, sid, 9, tools_per_turn=2)
+    second = await bridge.history(condensed=True, limit=12, journal_order=True)
+    ids = [row["id"] for row in second["entries"]]
+    assert "ans-9" in ids, "the stale publication's cached page was served without the append"
+    assert condensed_cache.condensed_page_cache().hits == 0
+
+    # A repeat open of the same stale witness stays correct too (append slot).
+    third = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert "ans-9" in [row["id"] for row in third["entries"]]
+    assert third["entries"] == second["entries"]

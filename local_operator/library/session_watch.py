@@ -150,11 +150,19 @@ def supported() -> bool:
 #: Maximum hot session directories watched simultaneously via macOS ``kqueue``
 #: ``EVFILT_VNODE`` (at most ``1 + 2 * 64 = 129`` ``O_EVTONLY`` FDs total).
 MAC_MAX_HOT_SESSIONS: Final = 64
-#: Cold-session shallow stat sweep interval while recent activity occurred.
+#: Cold-session shallow stat sweep interval while recent cold/root activity occurred.
 MAC_SWEEP_ACTIVE_S: Final = 15.0
-#: Cold-session shallow stat sweep interval when idle.
+#: Cold-session shallow stat sweep interval when cold sessions are idle.
 MAC_SWEEP_IDLE_S: Final = 60.0
 _MAC_ACTIVE_WINDOW_S: Final = 120.0
+#: Cold sessions untouched for longer than this age (in seconds) are treated as
+#: dormant and have their existing ``transcript.jsonl`` statted on a slower
+#: tiered cadence (:data:`_MAC_DORMANT_TRANSCRIPT_EVERY`) while their directory
+#: metadata is unchanged.
+_MAC_DORMANT_AGE_S: Final = 24.0 * 3600.0
+#: Check existing ``transcript.jsonl`` files of dormant cold sessions once every
+#: N cold sweeps (~300 s at :data:`MAC_SWEEP_IDLE_S`).
+_MAC_DORMANT_TRANSCRIPT_EVERY: Final = 5
 #: Shallow filenames statted per session root on macOS (never descends into
 #: ``scratchpad/`` or any nested subtree).
 _MAC_INDEXED_FILENAMES: Final = (
@@ -530,6 +538,8 @@ class _HotSession:
 
 
 _StatTuple = tuple[int, int, int]
+_DirStamp = tuple[int, int, int]
+_AuxStamp = tuple[_StatTuple | None, ...]
 _SessionStamp = tuple[_StatTuple | None, ...]
 
 
@@ -539,6 +549,14 @@ def _stat_file_tuple(path: Path) -> _StatTuple | None:
     except OSError:
         return None
     return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _stat_dir_tuple(path: Path) -> _DirStamp | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_ino))
 
 
 class MacSessionWatch:
@@ -601,8 +619,15 @@ class MacSessionWatch:
         self._kill_token: int = 0
         self._root_token: int = 0
         self._hot_stamps: dict[str, _SessionStamp] = {}
-        self._cold_stamps: dict[str, _SessionStamp] = {}
+        self._cold_dir_stamps: dict[str, _DirStamp] = {}
+        self._cold_tx_stamps: dict[str, _StatTuple | None] = {}
+        self._cold_aux_stamps: dict[str, _AuxStamp] = {}
         self._last_event_at = time.monotonic()
+        # Track cold/root activity separately from hot-session kqueue traffic so
+        # continuous writes inside the 64 hot sessions do not pin cold sweeps at
+        # ``MAC_SWEEP_ACTIVE_S`` (15 s) forever.
+        self._last_cold_event_at = float("-inf")
+        self._cold_sweep_count = 0
         self._failed = False
 
         # Resolve kqueue/vnode constants once via getattr for cross-platform safety.
@@ -679,18 +704,20 @@ class MacSessionWatch:
             )
 
             # Seed top-level session directories ordered by mtime (newest hot).
-            dirs = self._list_session_dirs_with_mtime()
-            self._known_dirs = {name for name, _mtime in dirs}
-            dirs.sort(key=lambda pair: pair[1], reverse=True)
+            dirs = self._list_session_dirs_with_stat()
+            self._known_dirs = {name for name, _mtime, _dir_stamp in dirs}
+            dirs.sort(key=lambda item: item[1], reverse=True)
             hot_seed = dirs[: self._max_hot_sessions]
             cold_seed = dirs[self._max_hot_sessions :]
             # Insert oldest-first so the newest session sits at the LRU tail.
-            for name, _mtime in reversed(hot_seed):
+            for name, _mtime, _dir_stamp in reversed(hot_seed):
                 self._add_hot_session(name)
-            for name, _mtime in cold_seed:
-                self._cold_stamps[name] = self._shallow_stat(name)
+            for name, _mtime, dir_stamp in cold_seed:
+                self._cold_dir_stamps[name] = dir_stamp
+                self._cold_tx_stamps[name] = _stat_file_tuple(self.root / name / "transcript.jsonl")
 
             self._last_event_at = time.monotonic()
+            self._last_cold_event_at = float("-inf")
             self._thread = threading.Thread(target=self._run, name="library-watch", daemon=True)
             self._thread.start()
         except BaseException:
@@ -783,22 +810,32 @@ class MacSessionWatch:
                 raise
             return False
 
-    def _list_session_dirs_with_mtime(self) -> list[tuple[str, float]]:
-        out: list[tuple[str, float]] = []
+    def _list_session_dirs_with_stat(self) -> list[tuple[str, float, _DirStamp]]:
+        out: list[tuple[str, float, _DirStamp]] = []
         with os.scandir(self.root) as entries:
             for entry in entries:
                 try:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    mtime = float(entry.stat(follow_symlinks=False).st_mtime)
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                out.append((entry.name, mtime))
+                out.append(
+                    (
+                        entry.name,
+                        float(st.st_mtime),
+                        (int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_ino)),
+                    )
+                )
         return out
 
     def _shallow_stat(self, session_id: str) -> _SessionStamp:
         session_dir = self.root / session_id
         return tuple(_stat_file_tuple(session_dir / name) for name in _MAC_INDEXED_FILENAMES)
+
+    def _shallow_aux_stat(self, session_id: str) -> _AuxStamp:
+        session_dir = self.root / session_id
+        return tuple(_stat_file_tuple(session_dir / name) for name in _MAC_INDEXED_FILENAMES[1:])
 
     def _attach_transcript_fd(self, session_id: str, entry: _HotSession) -> None:
         with self._lock:
@@ -906,7 +943,9 @@ class MacSessionWatch:
             else:
                 self._hot[session_id] = entry
                 self._fd_map[dir_fd] = (dir_token, session_id, "dir")
-                self._cold_stamps.pop(session_id, None)
+                self._cold_dir_stamps.pop(session_id, None)
+                self._cold_tx_stamps.pop(session_id, None)
+                self._cold_aux_stamps.pop(session_id, None)
         if discard_fd is not None:
             try:
                 os.close(discard_fd)
@@ -939,11 +978,18 @@ class MacSessionWatch:
                         self._fd_map.pop(tx_fd, None)
             stamp = self._hot_stamps.pop(session_id, None)
         if keep_cold_stamp:
-            self._cold_stamps[session_id] = (
-                stamp if stamp is not None else self._shallow_stat(session_id)
-            )
+            dir_stamp = _stat_dir_tuple(self.root / session_id)
+            if dir_stamp is not None:
+                self._cold_dir_stamps[session_id] = dir_stamp
+            else:
+                self._cold_dir_stamps.pop(session_id, None)
+            full_stamp = stamp if stamp is not None else self._shallow_stat(session_id)
+            self._cold_tx_stamps[session_id] = full_stamp[0]
+            self._cold_aux_stamps[session_id] = full_stamp[1:]
         else:
-            self._cold_stamps.pop(session_id, None)
+            self._cold_dir_stamps.pop(session_id, None)
+            self._cold_tx_stamps.pop(session_id, None)
+            self._cold_aux_stamps.pop(session_id, None)
         for fd in (tx_fd, dir_fd):
             if fd is not None:
                 try:
@@ -967,7 +1013,9 @@ class MacSessionWatch:
             self._hot.clear()
             self._fd_map.clear()
             self._hot_stamps.clear()
-            self._cold_stamps.clear()
+            self._cold_dir_stamps.clear()
+            self._cold_tx_stamps.clear()
+            self._cold_aux_stamps.clear()
             if self._kill_r is not None:
                 fds_to_close.append(self._kill_r)
                 self._kill_r = None
@@ -1005,20 +1053,16 @@ class MacSessionWatch:
     def _sweep_timeout(self) -> float:
         if self._sweep_interval_s is not None:
             return max(0.01, float(self._sweep_interval_s))
-        if time.monotonic() - self._last_event_at < _MAC_ACTIVE_WINDOW_S:
+        if time.monotonic() - self._last_cold_event_at < _MAC_ACTIVE_WINDOW_S:
             return MAC_SWEEP_ACTIVE_S
         return MAC_SWEEP_IDLE_S
 
-    def _handle_root_change(self) -> None:
-        try:
-            with os.scandir(self.root) as entries:
-                current = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
-        except OSError as exc:
-            self._fail(exc)
-            return
+    def _reconcile_root_dirs(self, current: set[str]) -> None:
         added = current - self._known_dirs
         removed = self._known_dirs - current
         self._known_dirs = current
+        if added or removed:
+            self._last_cold_event_at = time.monotonic()
         for sid in sorted(removed):
             self._unwatch_session(sid, keep_cold_stamp=False)
             self._on_session(sid)
@@ -1030,21 +1074,91 @@ class MacSessionWatch:
                 return
             self._on_session(sid)
 
+    def _handle_root_change(self) -> None:
+        try:
+            with os.scandir(self.root) as entries:
+                current = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
+        except OSError as exc:
+            self._fail(exc)
+            return
+        self._reconcile_root_dirs(current)
+
     def _shallow_sweep(self) -> None:
-        """Shallow stat pass over cold sessions outside the 64-FD hot LRU."""
-        self._handle_root_change()
+        """Shallow stat pass over cold sessions outside the 64-FD hot LRU.
+
+        Performs ONE ``os.scandir(self.root)`` with ``entry.stat(follow_symlinks=False)``
+        to both reconcile top-level session additions/removals and check each cold
+        session directory's ``(st_mtime_ns, st_ctime_ns, st_ino)``. Auxiliary
+        files (roster, title, archives, origin, desktop) are only statted when
+        the directory stamp itself changed. Existing ``transcript.jsonl`` files
+        (which append in-place without always bumping directory mtime) are
+        statted on every sweep when recently active (< 24 h) and on a tiered
+        cadence (every 5th sweep) when dormant (> 24 h); directories with no
+        ``transcript.jsonl`` skip it completely while their dir stamp holds.
+        """
+        self._cold_sweep_count += 1
+        current_dirs: dict[str, _DirStamp] = {}
+        try:
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    current_dirs[entry.name] = (
+                        int(st.st_mtime_ns),
+                        int(st.st_ctime_ns),
+                        int(st.st_ino),
+                    )
+        except OSError as exc:
+            self._fail(exc)
+            return
+        self._reconcile_root_dirs(set(current_dirs))
         if self._stop.is_set() or self._failed:
             return
         with self._lock:
             hot_ids = set(self._hot)
-        cold_ids = sorted(self._known_dirs - hot_ids)
-        for sid in cold_ids:
+        check_dormant = (self._cold_sweep_count % _MAC_DORMANT_TRANSCRIPT_EVERY) == 0
+        dormant_cutoff_ns = time.time_ns() - int(_MAC_DORMANT_AGE_S * 1_000_000_000)
+        for sid, dir_stamp in current_dirs.items():
             if self._stop.is_set():
                 return
-            stamp = self._shallow_stat(sid)
-            if stamp != self._cold_stamps.get(sid):
-                self._cold_stamps[sid] = stamp
-                self._last_event_at = time.monotonic()
+            if sid in hot_ids:
+                continue
+            prev_dir = self._cold_dir_stamps.get(sid)
+            dir_changed = prev_dir is None or prev_dir != dir_stamp
+            has_tx = sid in self._cold_tx_stamps
+            prev_tx = self._cold_tx_stamps.get(sid)
+            tx_changed = False
+            aux_changed = False
+            if dir_changed:
+                new_aux = self._shallow_aux_stat(sid)
+                if sid in self._cold_aux_stamps:
+                    aux_changed = new_aux != self._cold_aux_stamps[sid]
+                elif prev_dir is not None:
+                    # Directory metadata moved for a cold-seeded session whose
+                    # aux files had not been statted yet; surface the change.
+                    aux_changed = True
+                self._cold_aux_stamps[sid] = new_aux
+                new_tx = _stat_file_tuple(self.root / sid / "transcript.jsonl")
+                tx_changed = has_tx and new_tx != prev_tx
+                self._cold_tx_stamps[sid] = new_tx
+                self._cold_dir_stamps[sid] = dir_stamp
+            elif not has_tx:
+                self._cold_tx_stamps[sid] = _stat_file_tuple(self.root / sid / "transcript.jsonl")
+            elif prev_tx is not None:
+                latest_ns = max(dir_stamp[0], prev_tx[2])
+                if latest_ns >= dormant_cutoff_ns or check_dormant:
+                    new_tx = _stat_file_tuple(self.root / sid / "transcript.jsonl")
+                    if new_tx != prev_tx:
+                        self._cold_tx_stamps[sid] = new_tx
+                        tx_changed = True
+            if tx_changed or aux_changed:
+                now = time.monotonic()
+                self._last_cold_event_at = now
+                self._last_event_at = now
                 try:
                     self._add_hot_session(sid)
                 except OSError as exc:
