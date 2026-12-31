@@ -8,6 +8,8 @@ request/response shapes (including the refusal codes carried through) are the
 interface local-operator-ui's ``RadientOperation`` union must match.
 """
 
+import json
+
 import pytest
 
 from local_operator.server.routes.desktop_radient import (
@@ -36,6 +38,23 @@ def test_the_org_operations_are_exactly_the_documented_set() -> None:
             # the same membership vocabulary as its siblings.
             "org_skills.list",
             "org_skill.get",
+            # The org history/archive family (revisions/rollback/archive/
+            # restore/delete for all three kinds).
+            "org_agents.revisions",
+            "org_agents.rollback",
+            "org_agents.archive",
+            "org_agents.restore",
+            "org_agents.delete",
+            "org_teams.revisions",
+            "org_teams.rollback",
+            "org_teams.archive",
+            "org_teams.restore",
+            "org_teams.delete",
+            "org_skills.revisions",
+            "org_skills.rollback",
+            "org_skills.archive",
+            "org_skills.restore",
+            "org_skills.delete",
             # The Team trial ops (design §9 Lane E).
             "team_trial.eligibility",
             "team_trial.start",
@@ -89,7 +108,7 @@ def test_org_operations_need_their_own_identifier() -> None:
     with pytest.raises(ValueError, match="organization"):
         RadientRequest.model_validate({"operation": "org_skills.list"})
     with pytest.raises(ValueError, match="organization"):
-        RadientRequest.model_validate({"operation": "org_skill.get", "skill_id": "sk-1"})
+        RadientRequest.model_validate({"operation": "org_skill.get", "skill_id": "skill-1"})
     with pytest.raises(ValueError, match="skill"):
         RadientRequest.model_validate({"operation": "org_skill.get", "tenant_id": "org-1"})
     # The skill id becomes an upstream path segment: characters outside the
@@ -124,8 +143,8 @@ def test_endpoint_maps_the_org_family() -> None:
         "/tenants/org-1/skills",
     )
     assert endpoint(
-        RadientRequest(operation="org_skill.get", tenant_id="org-1", skill_id="sk-1")
-    ) == ("GET", "/tenants/org-1/skills/sk-1")
+        RadientRequest(operation="org_skill.get", tenant_id="org-1", skill_id="skill-1")
+    ) == ("GET", "/tenants/org-1/skills/skill-1")
 
 
 @pytest.mark.parametrize("operation", ["org_team_subscription.get", "org_team_subscription.set"])
@@ -331,8 +350,356 @@ def test_team_trial_refusal_codes_are_carried(
 
 def test_every_carried_code_has_a_desktop_sentence() -> None:
     from local_operator.server.routes.desktop_radient import (
+        _HISTORY_REFUSAL_CODES,
+        _HISTORY_REFUSAL_MESSAGES,
         _ORG_REFUSAL_CODES,
         _TEAM_TRIAL_REFUSAL_CODES,
     )
 
     assert set(_ORG_REFUSAL_MESSAGES) == _ORG_REFUSAL_CODES | _TEAM_TRIAL_REFUSAL_CODES
+    assert set(_HISTORY_REFUSAL_MESSAGES) == _HISTORY_REFUSAL_CODES
+
+
+# --- hub version history / archive lifecycle ---------------------------------
+
+
+def _request(operation: str, **extra) -> dict:
+    body = {"operation": operation, **extra}
+    action = operation.rsplit(".", 1)[-1]
+    if action not in {"revisions", "list"}:
+        body.setdefault("request_id", RID)
+    if action == "delete":
+        body.setdefault("confirmed", True)
+    return body
+
+
+@pytest.mark.parametrize(
+    ("operation", "extra", "expected"),
+    [
+        ("teams.list", {}, ("GET", "/teams")),
+        ("skills.list", {}, ("GET", "/skills")),
+        ("agents.revisions", {"agent_id": "ag-1"}, ("GET", "/agents/ag-1/revisions")),
+        ("agents.rollback", {"agent_id": "ag-1"}, ("POST", "/agents/ag-1/rollback")),
+        ("agents.archive", {"agent_id": "ag-1"}, ("POST", "/agents/ag-1/archive")),
+        ("agents.restore", {"agent_id": "ag-1"}, ("POST", "/agents/ag-1/restore")),
+        ("teams.revisions", {"team_id": "tm-1"}, ("GET", "/teams/tm-1/revisions")),
+        ("teams.rollback", {"team_id": "tm-1"}, ("POST", "/teams/tm-1/rollback")),
+        ("teams.archive", {"team_id": "tm-1"}, ("POST", "/teams/tm-1/archive")),
+        ("teams.restore", {"team_id": "tm-1"}, ("POST", "/teams/tm-1/restore")),
+        ("teams.delete", {"team_id": "tm-1"}, ("DELETE", "/teams/tm-1")),
+        ("skills.revisions", {"skill_id": "skill-1"}, ("GET", "/skills/skill-1/revisions")),
+        ("skills.rollback", {"skill_id": "skill-1"}, ("POST", "/skills/skill-1/rollback")),
+        ("skills.archive", {"skill_id": "skill-1"}, ("POST", "/skills/skill-1/archive")),
+        ("skills.restore", {"skill_id": "skill-1"}, ("POST", "/skills/skill-1/restore")),
+        ("skills.delete", {"skill_id": "skill-1"}, ("DELETE", "/skills/skill-1")),
+        (
+            "org_agents.revisions",
+            {"tenant_id": "t-1", "agent_id": "ag-1"},
+            ("GET", "/tenants/t-1/agents/ag-1/revisions"),
+        ),
+        (
+            "org_agents.rollback",
+            {"tenant_id": "t-1", "agent_id": "ag-1"},
+            ("POST", "/tenants/t-1/agents/ag-1/rollback"),
+        ),
+        (
+            "org_agents.archive",
+            {"tenant_id": "t-1", "agent_id": "ag-1"},
+            ("POST", "/tenants/t-1/agents/ag-1/archive"),
+        ),
+        (
+            "org_agents.restore",
+            {"tenant_id": "t-1", "agent_id": "ag-1"},
+            ("POST", "/tenants/t-1/agents/ag-1/restore"),
+        ),
+        (
+            "org_agents.delete",
+            {"tenant_id": "t-1", "agent_id": "ag-1"},
+            ("DELETE", "/tenants/t-1/agents/ag-1"),
+        ),
+        (
+            "org_teams.revisions",
+            {"tenant_id": "t-1", "team_id": "tm-1"},
+            ("GET", "/tenants/t-1/teams/tm-1/revisions"),
+        ),
+        (
+            "org_teams.rollback",
+            {"tenant_id": "t-1", "team_id": "tm-1"},
+            ("POST", "/tenants/t-1/teams/tm-1/rollback"),
+        ),
+        (
+            "org_teams.archive",
+            {"tenant_id": "t-1", "team_id": "tm-1"},
+            ("POST", "/tenants/t-1/teams/tm-1/archive"),
+        ),
+        (
+            "org_teams.restore",
+            {"tenant_id": "t-1", "team_id": "tm-1"},
+            ("POST", "/tenants/t-1/teams/tm-1/restore"),
+        ),
+        (
+            "org_teams.delete",
+            {"tenant_id": "t-1", "team_id": "tm-1"},
+            ("DELETE", "/tenants/t-1/teams/tm-1"),
+        ),
+        (
+            "org_skills.revisions",
+            {"tenant_id": "t-1", "skill_id": "skill-1"},
+            ("GET", "/tenants/t-1/skills/skill-1/revisions"),
+        ),
+        (
+            "org_skills.rollback",
+            {"tenant_id": "t-1", "skill_id": "skill-1"},
+            ("POST", "/tenants/t-1/skills/skill-1/rollback"),
+        ),
+        (
+            "org_skills.archive",
+            {"tenant_id": "t-1", "skill_id": "skill-1"},
+            ("POST", "/tenants/t-1/skills/skill-1/archive"),
+        ),
+        (
+            "org_skills.restore",
+            {"tenant_id": "t-1", "skill_id": "skill-1"},
+            ("POST", "/tenants/t-1/skills/skill-1/restore"),
+        ),
+        (
+            "org_skills.delete",
+            {"tenant_id": "t-1", "skill_id": "skill-1"},
+            ("DELETE", "/tenants/t-1/skills/skill-1"),
+        ),
+    ],
+)
+def test_history_endpoint_maps_every_public_and_org_operation(
+    operation: str, extra: dict, expected: tuple[str, str]
+) -> None:
+    payload = {"operation": operation, **extra}
+    method, _ = expected
+    if method != "GET":
+        payload["request_id"] = RID
+    if method == "DELETE":
+        payload["confirmed"] = True
+    if operation.endswith(".rollback"):
+        payload["payload"] = {"content_revision": 1, "if_match": '"r"'}
+    assert endpoint(RadientRequest.model_validate(payload)) == expected
+
+
+def test_history_endpoints_require_tenant_and_item_ids() -> None:
+    # Tenant + id are both required, refused at validation.
+    with pytest.raises(ValueError, match="organization"):
+        RadientRequest(operation="org_skills.archive", skill_id="skill-1", request_id=RID)
+    with pytest.raises(ValueError, match="skill"):
+        RadientRequest(operation="org_skills.archive", tenant_id="t-1", request_id=RID)
+    with pytest.raises(ValueError, match="team"):
+        RadientRequest(operation="teams.revisions")
+
+
+def test_history_rollback_payload_requires_revision_and_if_match() -> None:
+    body = RadientRequest.model_validate(
+        _request(
+            "agents.rollback",
+            agent_id="ag-1",
+            payload={"content_revision": 3, "if_match": '"revision-v1-abc"'},
+        )
+    )
+    assert _operation_payload(body) == {"content_revision": 3}
+    from local_operator.server.routes.desktop_radient import _operation_headers
+
+    assert _operation_headers(body) == {"If-Match": '"revision-v1-abc"'}
+    org = RadientRequest.model_validate(
+        _request(
+            "org_skills.rollback",
+            tenant_id="t-1",
+            skill_id="skill-1",
+            payload={"content_revision": 1, "if_match": '"r0"'},
+        )
+    )
+    assert _operation_headers(org) == {"If-Match": '"r0"'}
+    for payload in (
+        {"if_match": '"r"'},
+        {"content_revision": 0, "if_match": '"r"'},
+        {"content_revision": -1, "if_match": '"r"'},
+        {"content_revision": "3", "if_match": '"r"'},
+        {"content_revision": True, "if_match": '"r"'},
+        {"content_revision": 3},
+        {"content_revision": 3, "if_match": "  "},
+        {"content_revision": 3, "if_match": 7},
+        {"content_revision": 3, "if_match": '"r"', "body": "x"},
+    ):
+        with pytest.raises(ValueError):
+            RadientRequest.model_validate(
+                _request("agents.rollback", agent_id="ag-1", payload=payload)
+            )
+
+
+def test_history_archive_restore_payload_and_if_match_header() -> None:
+    from local_operator.server.routes.desktop_radient import _operation_headers
+
+    bare = RadientRequest.model_validate(_request("agents.archive", agent_id="ag-1"))
+    assert _operation_payload(bare) == {}
+    assert _operation_headers(bare) == {}
+
+    if_match = RadientRequest.model_validate(
+        _request("teams.restore", team_id="tm-1", payload={"if_match": '"r2"'}),
+    )
+    assert _operation_payload(if_match) == {}
+    assert _operation_headers(if_match) == {"If-Match": '"r2"'}
+
+    blank = RadientRequest.model_validate(
+        _request("skills.archive", skill_id="skill-1", payload={"if_match": "  "})
+    )
+    assert _operation_headers(blank) == {}
+
+    with pytest.raises(ValueError, match="Unsupported payload fields"):
+        RadientRequest.model_validate(
+            _request("agents.restore", agent_id="ag-1", payload={"content_revision": 1})
+        )
+    with pytest.raises(ValueError):
+        RadientRequest.model_validate(
+            _request("agents.archive", agent_id="ag-1", payload={"if_match": 1})
+        )
+
+
+def test_history_mutations_require_request_id_and_delete_requires_confirmation() -> None:
+    with pytest.raises(ValueError, match="request identifier"):
+        RadientRequest.model_validate({"operation": "agents.archive", "agent_id": "ag-1"})
+    with pytest.raises(ValueError, match="request identifier"):
+        RadientRequest.model_validate(
+            {
+                "operation": "agents.rollback",
+                "agent_id": "ag-1",
+                "payload": {"content_revision": 1, "if_match": '"r"'},
+            }
+        )
+    with pytest.raises(ValueError, match="Confirm this removal"):
+        RadientRequest.model_validate(
+            {"operation": "teams.delete", "team_id": "tm-1", "request_id": RID}
+        )
+    with pytest.raises(ValueError, match="Confirm this removal"):
+        RadientRequest.model_validate(
+            {
+                "operation": "org_skills.delete",
+                "tenant_id": "t-1",
+                "skill_id": "skill-1",
+                "request_id": RID,
+            }
+        )
+
+
+def test_history_and_list_query_vocabulary() -> None:
+    # Archived list filters are allowed on public agents + org lists + teams/skills lists.
+    for operation, extra in (
+        ("agents.list", {}),
+        ("org_agents.list", {"tenant_id": "t-1"}),
+        ("org_teams.list", {"tenant_id": "t-1"}),
+        ("org_skills.list", {"tenant_id": "t-1"}),
+        ("teams.list", {}),
+        ("skills.list", {}),
+    ):
+        body = RadientRequest.model_validate(
+            {"operation": operation, **extra, "query": {"archived": "true"}}
+        )
+        assert body.query["archived"] == "true"
+    # teams/skills public lists paginate; revisions lists paginate; org skills refuse page.
+    assert RadientRequest.model_validate(
+        {"operation": "teams.list", "query": {"page": 2, "per_page": 5, "archived": "false"}}
+    ).query["page"] == 2
+    assert RadientRequest.model_validate(
+        {"operation": "agents.revisions", "agent_id": "ag-1", "query": {"page": 1, "per_page": 10}}
+    ).query["per_page"] == 10
+    with pytest.raises(ValueError, match="Unsupported query fields"):
+        RadientRequest.model_validate(
+            {"operation": "org_skills.list", "tenant_id": "t-1", "query": {"page": 1}}
+        )
+    with pytest.raises(ValueError, match="Unsupported query fields"):
+        RadientRequest.model_validate(
+            {"operation": "agents.revisions", "agent_id": "ag-1", "query": {"archived": "true"}}
+        )
+    with pytest.raises(ValueError, match="Invalid archived filter"):
+        RadientRequest.model_validate(
+            {"operation": "agents.list", "query": {"archived": "yes"}}
+        )
+    # `visibility` stays uncaller-supplied for the org agent list.
+    with pytest.raises(ValueError, match="Unsupported query fields"):
+        RadientRequest.model_validate(
+            {"operation": "org_agents.list", "tenant_id": "t-1", "query": {"visibility": "org"}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("operation", "envelope", "expected"),
+    [
+        ("agents.archive", {"code": "archive_required"}, "archive_required"),
+        ("agents.rollback", {"code": "item_archived"}, "item_archived"),
+        ("agents.rollback", {"code": "already_current_revision"}, "already_current_revision"),
+        ("agents.rollback", {"code": "precondition_required"}, "precondition_required"),
+        ("agents.rollback", {"code": "remote-revision-changed"}, "remote-revision-changed"),
+        ("agents.rollback", {"code": "unsupported-precondition"}, "unsupported-precondition"),
+        ("agents.revisions", {"code": "revision_not_found"}, "revision_not_found"),
+        ("skills.rollback", {"code": "revision_bundle_unavailable"}, "revision_bundle_unavailable"),
+        ("teams.rollback", {"code": "not_owner"}, "not_owner"),
+        ("teams.rollback", {"code": "name_taken"}, "name_taken"),
+        ("skills.restore", {"code": "name_reserved_builtin"}, "name_reserved_builtin"),
+        ("agents.delete", {"code": "archive_required"}, "archive_required"),
+        # Org history ops carry history codes AND the membership vocabulary.
+        ("org_agents.delete", {"code": "archive_required"}, "archive_required"),
+        ("org_skills.rollback", {"code": "item_archived"}, "item_archived"),
+        ("org_skills.rollback", {"code": "insufficient_role"}, "insufficient_role"),
+        ("org_skills.revisions", {"code": "not_a_member"}, "not_a_member"),
+        # Non-history ops never claim the history codes.
+        ("agents.like", {"code": "item_archived"}, None),
+        ("agents.list", {"code": "archive_required"}, None),
+        ("org_agents.list", {"code": "archive_required"}, None),
+    ],
+)
+def test_history_refusal_codes_are_carried(
+    operation: str, envelope: object, expected: str | None
+) -> None:
+    assert _org_refusal_code(operation, envelope) == expected
+
+
+@pytest.mark.asyncio
+async def test_history_refusal_keeps_status_code_and_details() -> None:
+    class Response:
+        status_code = 412
+
+        async def aiter_bytes(self):
+            yield json.dumps(
+                {
+                    "error": "stale revision",
+                    "code": "remote-revision-changed",
+                    "details": {"current_revision": 4},
+                }
+            ).encode()
+
+    failure = await _upstream_refusal_for("agents.rollback", Response(), "token")
+    assert failure.status_code == 412
+    detail = failure.detail
+    assert detail["code"] == "remote-revision-changed"
+    assert detail["text"] == "This item changed elsewhere; refresh and try again"
+    assert detail["details"]["current_revision"] == 4
+    assert detail["details"]["upstream_status"] == 412
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "status", "code"),
+    [
+        ("agents.archive", 409, "item_archived"),
+        ("org_agents.delete", 409, "archive_required"),
+        ("skills.revisions", 404, "revision_not_found"),
+        ("org_skills.rollback", 403, "not_owner"),
+    ],
+)
+async def test_history_refusals_are_not_credential_refusals(
+    operation: str, status: int, code: str
+) -> None:
+    class Response:
+        status_code = status
+
+        async def aiter_bytes(self):
+            yield json.dumps({"error": "refused", "code": code}).encode()
+
+    failure = await _upstream_refusal_for(operation, Response(), "token")
+    assert failure.status_code == status
+    assert _code(failure) == code
+    assert _code(failure) != "radient_credential_refused"

@@ -768,6 +768,18 @@ def build_cli_parser() -> LocalizedArgumentParser:
         default=None,
         help=_ag.delete_org().envelope(locale=help_locale)["text"],
     )
+    delete_parser.add_argument(
+        "--permanent",
+        action="store_true",
+        # i18n: ignore hub history CLI copy pending translation
+        help="Permanently delete the archived hub agent (the default archives it)",
+    )
+    delete_parser.add_argument("--if-match", default=None)
+    delete_parser.add_argument("--json", action="store_true")
+    # Hub version history / rollback / archive / restore verbs.
+    from local_operator import hub_history_cli
+
+    hub_history_cli.add_agent_parsers(agents_subparsers, parent_parser=parent_parser)
     # Push command
     push_parser = agents_subparsers.add_parser(
         "push",
@@ -902,9 +914,32 @@ def build_cli_parser() -> LocalizedArgumentParser:
     teams_delete.add_argument(
         "--name",
         type=str,
-        required=True,
+        default=None,
         help=_th.delete_name().envelope(locale=help_locale)["text"],
     )
+    teams_delete.add_argument(
+        "hub_id",
+        nargs="?",
+        default=None,
+        # i18n: ignore hub history CLI copy pending translation
+        help="Hub team id: archives it (or deletes it with --permanent)",
+    )
+    teams_delete.add_argument(
+        "--org",
+        type=str,
+        default=None,
+        # i18n: ignore hub history CLI copy pending translation
+        help="Organization tenant id (default: public hub)",
+    )
+    teams_delete.add_argument(
+        "--permanent",
+        action="store_true",
+        # i18n: ignore hub history CLI copy pending translation
+        help="Permanently delete an archived hub team",
+    )
+    teams_delete.add_argument("--if-match", default=None)
+    teams_delete.add_argument("--json", action="store_true")
+    hub_history_cli.add_team_parsers(teams_subparsers, parent_parser=parent_parser)
     teams_push = teams_subparsers.add_parser(
         "push",
         help=_th.push().envelope(locale=help_locale)["text"],
@@ -1005,6 +1040,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
     )
     teams_search.add_argument(
         "--json", action="store_true", help=_th.search_json().envelope(locale=help_locale)["text"]
+    )
+    teams_search.add_argument(
+        "--archived",
+        action="store_true",
+        # i18n: ignore hub history CLI copy pending translation
+        help="List archived public teams instead of active ones",
     )
 
     hub_parser = subparsers.add_parser(
@@ -1313,6 +1354,8 @@ def build_cli_parser() -> LocalizedArgumentParser:
         action="store_true",
         help="Print the machine-readable JSON snapshot",
     )
+    # Hub version history / rollback / archive / restore verbs for skills.
+    hub_history_cli.add_skill_parsers(skills_subparsers, parent_parser=parent_parser)
 
     _add_serve_parser(subparsers, parent_parser, help_locale)
 
@@ -14875,6 +14918,10 @@ def skills_command(args: argparse.Namespace, base_dir: Path) -> int:
         return _skills_sync(args, base_dir)
     if command == "status":
         return _skills_status(args, base_dir)
+    if command in {"revisions", "rollback", "archive", "restore", "delete"}:
+        from local_operator import hub_history_cli
+
+        return hub_history_cli.command("skill", command, args, base_dir)
     print(
         f"error: unknown skills command: {command}",
         # i18n: ignore skills CLI copy tranche pending (cli.skills_help extraction)
@@ -18170,7 +18217,9 @@ def _looks_like_hub_id(value: str) -> bool:
     return bool(_HUB_UUID_RE.match(value) or _HUB_OBJECTID_RE.match(value))
 
 
-def _scan_public_teams(client: Any, matches: Any) -> "Optional[tuple[list[dict[str, Any]], bool]]":
+def _scan_public_teams(
+    client: Any, matches: Any, *, archived: bool = False
+) -> "Optional[tuple[list[dict[str, Any]], bool]]":
     """Walk the public listing page by page; the rows ``matches(row)`` accepts.
 
     The hub has no server-side search on this route, so the walk IS the search;
@@ -18187,7 +18236,7 @@ def _scan_public_teams(client: Any, matches: Any) -> "Optional[tuple[list[dict[s
     reached_end = False
     while page <= _PUBLIC_TEAM_SEARCH_MAX_PAGES:
         try:
-            envelope = client.list_public_teams(page=page, per_page=100)
+            envelope = client.list_public_teams(page=page, per_page=100, archived=archived)
         except Exception as exc:  # noqa: BLE001 — the hub's refusal is the report
             print(f"\n\033[1;31mError searching the public hub: {_hub_cause(exc)}\033[0m")
             return None
@@ -18320,6 +18369,7 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
     client = RadientClient(api_key=None, base_url=_radient_hub_base_url(ConfigManager(base_dir)))
     query = str(getattr(args, "query", None) or "").strip()
     as_json = bool(getattr(args, "json", False))
+    archived = bool(getattr(args, "archived", False))
     # ORG ROWS, eligible accounts only. ``org_team_rows`` answers [] with no
     # network for a signed-out or no-team account, and every branch below
     # prints EXACTLY what it printed before when it is empty (operator
@@ -18336,6 +18386,7 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
             client,
             lambda record: needle
             in f"{record.get('name', '')} {record.get('description', '')}".casefold(),
+            archived=archived,
         )
         if scan is None:
             return 1
@@ -18368,6 +18419,7 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
         envelope = client.list_public_teams(
             page=max(1, int(getattr(args, "page", 1) or 1)),
             per_page=max(1, int(getattr(args, "perpage", 20) or 20)),
+            archived=archived,
         )
     except Exception as exc:  # noqa: BLE001 — the hub's refusal is the report
         print(f"\n\033[1;31mError searching the public hub: {_hub_cause(exc)}\033[0m")
@@ -18444,41 +18496,12 @@ def agents_delete_command(
         print(f"\n\033[1;32mSuccessfully deleted agent: {name}\033[0m")
         return 0
     elif getattr(args, "agent_id", None):
-        # Delete from Radient by ID
-        from local_operator.clients.radient import RadientClient
-        from local_operator.providers.radient_credentials import (
-            resolve_radient_credential_sync,
-        )
+        from local_operator import hub_history_cli
 
-        config_manager = ConfigManager(config_dir)
-        base_url = _radient_hub_base_url(config_manager)
-        api_key = resolve_radient_credential_sync(config_manager.config_dir, base_url)
-        if not api_key:
-            print("\n\033[1;31mError: RADIENT_API_KEY is required to delete from Radient\033[0m")
-            return 1
-        radient_client = RadientClient(api_key=api_key, base_url=base_url)
-        org = getattr(args, "org", None)
-        try:
-            if org:
-                # An org-scoped row answers 404 on the public surface (it does
-                # not know it); the server's org-sharing API documents
-                # DELETE /v1/tenants/:tenantid/agents/:agentid (admin+). The
-                # public route stays the default when no org is named.
-                radient_client.delete_tenant_agent(org, args.agent_id)
-                print(
-                    f"\n\033[1;32mSuccessfully deleted agent with ID: {args.agent_id} "
-                    f"from organization '{org}'\033[0m"
-                )
-            else:
-                radient_client.delete_agent_from_marketplace(args.agent_id)
-                print(
-                    f"\n\033[1;32mSuccessfully deleted agent with ID: {args.agent_id} "
-                    "from Radient\033[0m"
-                )
-            return 0
-        except Exception as e:
-            print(f"\n\033[1;31mError deleting agent from Radient: {e}\033[0m")
-            return 1
+        # Archive-first (hub-history-archive): the default archives the hub row;
+        # `--permanent` deletes an archived row (the hub answers 409
+        # archive_required otherwise, rendered with its own hint).
+        return hub_history_cli.agents_delete(args, config_dir)
     else:
         print("\n\033[1;31mError: Must provide --name or --id for delete\033[0m")
         return 1
@@ -20796,6 +20819,10 @@ def main() -> int:
                 return agents_create_command(args.name, agent_registry)
             elif args.agents_command == "delete":
                 return agents_delete_command(args, agent_registry, base_dir)
+            elif args.agents_command in {"revisions", "rollback", "archive", "restore"}:
+                from local_operator import hub_history_cli
+
+                return hub_history_cli.command("agent", args.agents_command, args, base_dir)
             elif args.agents_command == "picture":
                 from local_operator import cli_agent_picture
 
@@ -20982,7 +21009,27 @@ def main() -> int:
                 elif args.teams_command == "show":
                     return teams_show_command(args.name, team_registry)
                 elif args.teams_command == "delete":
+                    if getattr(args, "hub_id", None) and getattr(args, "name", None):
+                        print(
+                            "\n\033[1;31mError: pass --name for a local team, "
+                            "or a hub team id, not both\033[0m"
+                        )
+                        return 1
+                    if getattr(args, "hub_id", None):
+                        from local_operator import hub_history_cli
+
+                        return hub_history_cli.command("team", "delete", args, base_dir)
+                    if not getattr(args, "name", None):
+                        print(
+                            "\n\033[1;31mError: pass --name for a local team, "
+                            "or a hub team id\033[0m"
+                        )
+                        return 1
                     return teams_delete_command(args.name, team_registry)
+                elif args.teams_command in {"revisions", "rollback", "archive", "restore"}:
+                    from local_operator import hub_history_cli
+
+                    return hub_history_cli.command("team", args.teams_command, args, base_dir)
                 elif args.teams_command == "push":
                     with _JsonStdoutGuard(bool(getattr(args, "json", False))):
                         return teams_push_command(args, team_registry, base_dir)

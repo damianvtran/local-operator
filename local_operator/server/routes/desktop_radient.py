@@ -248,6 +248,32 @@ _ORG_PREFERENCES = {
     "org_auto_sync.set",
 }
 
+#: The hub's item id field per route stem, for the history/archive family.
+_HUB_FAMILY_IDS = {"agents": "agent_id", "teams": "team_id", "skills": "skill_id"}
+#: The history/archive route tail per action (design §2, all three families).
+_HISTORY_ACTIONS = {
+    "revisions": ("GET", "/revisions"),
+    "rollback": ("POST", "/rollback"),
+    "archive": ("POST", "/archive"),
+    "restore": ("POST", "/restore"),
+    "delete": ("DELETE", ""),
+}
+PUBLIC_HISTORY_OPERATIONS = frozenset(
+    f"{stem}.{action}" for stem in _HUB_FAMILY_IDS for action in _HISTORY_ACTIONS
+)
+ORG_HISTORY_OPERATIONS = frozenset(
+    f"org_{stem}.{action}" for stem in _HUB_FAMILY_IDS for action in _HISTORY_ACTIONS
+)
+#: Operations whose upstream refusal vocabulary is the history/archive set
+#: (`agents.delete` included: the pre-existing delete now answers
+#: `archive_required` until the row is archived).
+HISTORY_OPERATIONS = PUBLIC_HISTORY_OPERATIONS | ORG_HISTORY_OPERATIONS | {"agents.delete"}
+_ROLLBACK_OPERATIONS = frozenset(op for op in HISTORY_OPERATIONS if op.endswith(".rollback"))
+_ARCHIVE_RESTORE_OPERATIONS = frozenset(
+    op for op in HISTORY_OPERATIONS if op.endswith((".archive", ".restore"))
+)
+_IF_MATCH_OPERATIONS = _ROLLBACK_OPERATIONS | _ARCHIVE_RESTORE_OPERATIONS
+
 
 class RadientRequest(Input):
     operation: Literal[
@@ -262,6 +288,35 @@ class RadientRequest(Input):
         "agents.create",
         "agents.update",
         "agents.delete",
+        # Hub version history and archive lifecycle (public families): revision
+        # listing, rollback (If-Match REQUIRED), archive/restore and archive-first
+        # permanent delete. ADDITIVE like the org ops -- an older server refuses
+        # an unknown operation at validation. This is a three-way contract with
+        # local-operator-ui's `RadientOperation` union and `desktop-contract.ts`:
+        #   agents.revisions {agent_id}                  -> GET  /agents/{id}/revisions
+        #   agents.rollback  {agent_id, payload}         -> POST /agents/{id}/rollback
+        #                    (payload: content_revision, if_match is the If-Match header)
+        #   agents.archive|restore {agent_id, payload?}  -> POST /agents/{id}/archive|restore
+        #   teams.list  {query?: page/per_page/archived} -> GET  /teams
+        #   teams.revisions|rollback|archive|restore|delete {team_id}
+        #   skills.list {query?: page/per_page/archived} -> GET  /skills
+        #   skills.revisions|rollback|archive|restore|delete {skill_id}
+        "agents.revisions",
+        "agents.rollback",
+        "agents.archive",
+        "agents.restore",
+        "teams.list",
+        "teams.revisions",
+        "teams.rollback",
+        "teams.archive",
+        "teams.restore",
+        "teams.delete",
+        "skills.list",
+        "skills.revisions",
+        "skills.rollback",
+        "skills.archive",
+        "skills.restore",
+        "skills.delete",
         "agents.like",
         "agents.unlike",
         "agents.liked",
@@ -322,6 +377,25 @@ class RadientRequest(Input):
         # never retry as a public catalogue read (the org family's rule).
         "org_skills.list",
         "org_skill.get",
+        # The org-scoped history/archive family: tenant_id + the family item id,
+        # addressed through /tenants/{tenant_id}/{family}/{id}/... with the same
+        # payload shapes as the public ops above (revisions/rollback/archive/
+        # restore/delete for agents, teams and skills).
+        "org_agents.revisions",
+        "org_agents.rollback",
+        "org_agents.archive",
+        "org_agents.restore",
+        "org_agents.delete",
+        "org_teams.revisions",
+        "org_teams.rollback",
+        "org_teams.archive",
+        "org_teams.restore",
+        "org_teams.delete",
+        "org_skills.revisions",
+        "org_skills.rollback",
+        "org_skills.archive",
+        "org_skills.restore",
+        "org_skills.delete",
         # A local subscription to new Team publications, not a tenant or link mutation.
         "org_team_subscription.get",
         "org_team_subscription.set",
@@ -384,7 +458,22 @@ class RadientRequest(Input):
             raise ValueError("Mutations require a request identifier")
         if method == "DELETE" and not self.confirmed:
             raise ValueError("Confirm this removal")
-        if self.operation in {"agents.list", "account.agents"}:
+        if self.operation == "agents.list":
+            query_fields = {
+                "page",
+                "per_page",
+                "categories",
+                "tags",
+                "account_id",
+                "tenant_id",
+                "name",
+                "description",
+                "sort",
+                "order",
+                # Opt-in archived listing (`?archived=true` = archived rows only).
+                "archived",
+            }
+        elif self.operation == "account.agents":
             query_fields = {
                 "page",
                 "per_page",
@@ -412,7 +501,14 @@ class RadientRequest(Input):
                 "description",
                 "sort",
                 "order",
+                "archived",
             }
+        elif self.operation in {"teams.list", "skills.list"}:
+            query_fields = {"page", "per_page", "archived"}
+        elif self.operation in {"org_teams.list", "org_skills.list"}:
+            query_fields = {"archived"}
+        elif self.operation in HISTORY_OPERATIONS and self.operation.endswith(".revisions"):
+            query_fields = {"page", "per_page"}
         elif self.operation == "agents.statuses":
             query_fields = {"agent_ids"}
         elif self.operation == "comments.list":
@@ -438,6 +534,11 @@ class RadientRequest(Input):
                 100 if key == "per_page" else 10000
             ):
                 raise ValueError("Invalid pagination")
+        if "archived" in self.query and str(self.query["archived"]).lower() not in {
+            "true",
+            "false",
+        }:
+            raise ValueError("Invalid archived filter")
         if self.operation == "usage" and self.query.get("rollup") not in {
             "daily",
             "monthly",
@@ -489,6 +590,12 @@ class RadientRequest(Input):
             # desktop app by construction, so `_operation_payload` pins it, the
             # same way `visibility=org` is pinned for the org list.
             allowed = {"terms_version", "terms_accepted", "org_name"}
+        elif self.operation in _ROLLBACK_OPERATIONS:
+            # `if_match` travels as the If-Match HEADER, never in the body: the
+            # hub's rollback decoder is strict JSON (`{"content_revision": N}`).
+            allowed = {"content_revision", "if_match"}
+        elif self.operation in _ARCHIVE_RESTORE_OPERATIONS:
+            allowed = {"if_match"}
         elif self.operation == "org_auto_sync.set":
             from local_operator.hub_org.settings import AUTO_SYNC_FIELDS
 
@@ -510,6 +617,17 @@ class RadientRequest(Input):
                 raise ValueError("The subscription requires a boolean enabled value")
         if self.payload.keys() - allowed:
             raise ValueError("Unsupported payload fields")
+        if self.operation in _ROLLBACK_OPERATIONS:
+            revision = self.payload.get("content_revision")
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+                raise ValueError("Choose a revision to roll back to")
+            if_match = self.payload.get("if_match")
+            if not isinstance(if_match, str) or not if_match.strip():
+                raise ValueError("Rolling back requires the current revision")
+        elif self.operation in _ARCHIVE_RESTORE_OPERATIONS:
+            token = self.payload.get("if_match")
+            if token is not None and not isinstance(token, str):
+                raise ValueError("Unsupported payload fields")
         if self.operation == "team_trial.start":
             _validate_team_trial_start(self.payload)
         required = (
@@ -644,6 +762,24 @@ def endpoint(body: RadientRequest) -> tuple[str, str]:
         # membership the account does not hold is answered 404 upstream, and the
         # refusal reader carries that answer through undisclosed.
         return "GET", f"/tenants/{body.tenant_id}/skills/{body.skill_id}"
+    if op in {"teams.list", "skills.list"}:
+        return "GET", "/teams" if op == "teams.list" else "/skills"
+    if op in ORG_HISTORY_OPERATIONS:
+        stem, _, action = op[len("org_") :].partition(".")
+        if not body.tenant_id:
+            raise ValueError("Choose an organization")
+        ident = getattr(body, _HUB_FAMILY_IDS[stem])
+        if not ident:
+            raise ValueError(f"Choose a {stem[:-1]}")
+        method, tail = _HISTORY_ACTIONS[action]
+        return method, f"/tenants/{body.tenant_id}/{stem}/{ident}{tail}"
+    if op in PUBLIC_HISTORY_OPERATIONS:
+        stem, _, action = op.partition(".")
+        ident = getattr(body, _HUB_FAMILY_IDS[stem])
+        if not ident:
+            raise ValueError(f"Choose a {stem[:-1]}")
+        method, tail = _HISTORY_ACTIONS[action]
+        return method, f"/{stem}/{ident}{tail}"
     if op in {"agents.list", "agents.create"}:
         return ("GET" if op == "agents.list" else "POST"), "/agents"
     if not body.agent_id:
@@ -703,9 +839,30 @@ def _operation_payload(body: RadientRequest) -> dict[str, Any]:
     with the trial, design §2.1) is a fact about THIS plane rather than a
     caller choice, so it is pinned here and never accepted from the renderer.
     """
+    if body.operation in _ROLLBACK_OPERATIONS:
+        # Strict decoder upstream: ONLY the target revision travels in the body.
+        return {"content_revision": body.payload["content_revision"]}
+    if body.operation in _ARCHIVE_RESTORE_OPERATIONS:
+        # No body fields: `if_match` travels as the If-Match header.
+        return {}
     if body.operation == "team_trial.start":
         return {**body.payload, "source": "lop"}
     return body.payload
+
+
+def _operation_headers(body: RadientRequest) -> dict[str, str]:
+    """The non-auth upstream headers one operation carries.
+
+    Rollback/archive/restore carry the caller's strong ETag as ``If-Match``
+    (never in the JSON body: the hub's decoders refuse unknown fields). An
+    absent or blank ``if_match`` omits the header entirely, so the server's own
+    428 ``precondition_required`` is the refusal instead of an empty validator.
+    """
+    if body.operation in _IF_MATCH_OPERATIONS:
+        token = body.payload.get("if_match")
+        if isinstance(token, str) and token.strip():
+            return {"If-Match": token.strip()}
+    return {}
 
 
 def base_url() -> str:
@@ -802,6 +959,23 @@ ORG_OPERATIONS = frozenset(
         "org_team.get",
         "org_skills.list",
         "org_skill.get",
+        # The org-scoped history/archive family: membership refusals AND the
+        # history codes (archive_required/item_archived/revision CAS) must carry.
+        "org_agents.revisions",
+        "org_agents.rollback",
+        "org_agents.archive",
+        "org_agents.restore",
+        "org_agents.delete",
+        "org_teams.revisions",
+        "org_teams.rollback",
+        "org_teams.archive",
+        "org_teams.restore",
+        "org_teams.delete",
+        "org_skills.revisions",
+        "org_skills.rollback",
+        "org_skills.archive",
+        "org_skills.restore",
+        "org_skills.delete",
         # The Team trial ops (design §3/§9 Lane E): their refusals are the
         # hub's designed envelope too -- a non-owner or a member of no
         # organization reads the same membership codes, and the trial's own
@@ -845,6 +1019,46 @@ _TEAM_TRIAL_OPERATIONS = frozenset(
 )
 _TEAM_TRIAL_REFUSAL_CODES = frozenset({"terms_required", "rate_limited", "team_trial_unavailable"})
 
+#: The hub's history/archive refusal vocabulary (design §6), carried verbatim for
+#: ``HISTORY_OPERATIONS`` (public and org): archive-first delete
+#: (``archive_required``), the archived freeze (``item_archived``), rollback CAS
+#: (``precondition_required``, ``unsupported-precondition``,
+#: ``remote-revision-changed``) and revision lookups
+#: (``revision_not_found``, ``already_current_revision``,
+#: ``revision_bundle_unavailable``), plus the rollback ownership/name refusals
+#: (``not_owner``, ``name_taken``, ``name_reserved_builtin``).
+_HISTORY_REFUSAL_CODES = frozenset(
+    {
+        "archive_required",
+        "item_archived",
+        "already_current_revision",
+        "revision_not_found",
+        "revision_bundle_unavailable",
+        "precondition_required",
+        "remote-revision-changed",
+        "unsupported-precondition",
+        "not_owner",
+        "name_taken",
+        "name_reserved_builtin",
+    }
+)
+
+#: The desktop-plane sentence for each history refusal code; the code and the
+#: hub's ``details`` travel unchanged, only the prose is restated here.
+_HISTORY_REFUSAL_MESSAGES = {
+    "archive_required": "Archive this item before deleting it",
+    "item_archived": "This item is archived; restore it first",
+    "already_current_revision": "That revision is already the current revision",
+    "revision_not_found": "That revision is no longer available",
+    "revision_bundle_unavailable": "That revision's skill bundle is no longer available",
+    "precondition_required": "This change requires the current revision",
+    "remote-revision-changed": "This item changed elsewhere; refresh and try again",
+    "unsupported-precondition": "The supplied revision precondition is not supported",
+    "not_owner": "Only the publisher can do this",
+    "name_taken": "That name is already in use",
+    "name_reserved_builtin": "That name is reserved",
+}
+
 #: The sentence each carried code gets on THIS plane. The codes and their
 #: `details` travel as the hub sent them; only the prose is restated here, in
 #: the desktop vocabulary.
@@ -862,11 +1076,15 @@ _ORG_REFUSAL_MESSAGES = {
 
 
 def _org_refusal_code(operation: str, envelope: Any) -> str | None:
-    """The frozen org code a designed envelope carries, or ``None`` to fall back."""
-    if operation not in ORG_OPERATIONS or not isinstance(envelope, dict):
+    """The frozen org/history code a designed envelope carries, or ``None``."""
+    if not isinstance(envelope, dict):
         return None
     code = envelope.get("code")
     if not isinstance(code, str):
+        return None
+    if operation in HISTORY_OPERATIONS and code in _HISTORY_REFUSAL_CODES:
+        return code
+    if operation not in ORG_OPERATIONS:
         return None
     if code in _ORG_REFUSAL_CODES:
         return code
@@ -915,7 +1133,11 @@ async def _upstream_refusal_for(operation: str, response: Any, token: str | None
         # upstream body (prose the renderer never shows) is not read.
         return _failure(response.status_code, code, message, upstream_status=response.status_code)
 
-    if operation not in ORG_OPERATIONS and response.status_code != 403:
+    if (
+        operation not in ORG_OPERATIONS
+        and operation not in HISTORY_OPERATIONS
+        and response.status_code != 403
+    ):
         return _upstream_refusal(response.status_code, upstream_status=response.status_code)
 
     aiter_bytes = getattr(response, "aiter_bytes", None)
@@ -959,7 +1181,7 @@ async def _upstream_refusal_for(operation: str, response: Any, token: str | None
                 **extra,
             )
 
-    if operation not in ORG_OPERATIONS:
+    if operation not in ORG_OPERATIONS and operation not in HISTORY_OPERATIONS:
         return _upstream_refusal(response.status_code, upstream_status=response.status_code)
 
     code = _org_refusal_code(operation, envelope)
@@ -968,10 +1190,11 @@ async def _upstream_refusal_for(operation: str, response: Any, token: str | None
 
     details = envelope.get("details") if isinstance(envelope, dict) else None
     carried = public_data(details, [token] if token else []) if isinstance(details, dict) else {}
+    message = _ORG_REFUSAL_MESSAGES.get(code) or _HISTORY_REFUSAL_MESSAGES[code]
     return _failure(
         response.status_code,
         code,
-        _ORG_REFUSAL_MESSAGES[code],
+        message,
         **{**carried, "upstream_status": response.status_code},
     )
 
@@ -1767,7 +1990,10 @@ async def radient(
                     hub + path,
                     params=_operation_params(body),
                     json=_operation_payload(body) if method in {"POST", "PATCH"} else None,
-                    headers={"Authorization": "Bearer " + token} if token else {},
+                    headers={
+                        **({"Authorization": "Bearer " + token} if token else {}),
+                        **_operation_headers(body),
+                    },
                 ) as response:
                     if response.is_redirect:
                         raise _failure(

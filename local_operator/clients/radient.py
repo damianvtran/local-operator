@@ -613,6 +613,81 @@ def resolve_preview_timeout_seconds() -> float:
     return max(seconds, PREVIEW_TIMEOUT_FLOOR_SECONDS)
 
 
+#: The conditional-write validator a hub history write carries (RFC 9110 §13.1.1).
+#: Rollback REQUIRES it -- a missing header is the server's 428
+#: ``precondition_required`` -- while archive/restore accept it optionally. The
+#: value is the opaque strong ETag the caller holds, quotes included, verbatim.
+IF_MATCH_HEADER = "If-Match"
+#: The hub's route stems for the three hub families (agents/teams/skills) the
+#: history, archive and delete surface is addressed through.
+HUB_FAMILY_ROUTES = {"agent": "agents", "team": "teams", "skill": "skills"}
+
+
+def if_match_headers(if_match: Optional[str]) -> Dict[str, str]:
+    """The ``If-Match`` header for one hub conditional write, or an EMPTY dict.
+
+    A ``None``/blank value omits the header entirely rather than sending an
+    empty validator: an unconditional write must be refused by the server's own
+    precondition check (428 ``precondition_required``), never look conditional.
+    The token travels byte-identical -- quotes included -- because it is the
+    opaque ETag the server issued, not a value this client parses.
+    """
+    token = str(if_match).strip() if if_match is not None else ""
+    return {IF_MATCH_HEADER: token} if token else {}
+
+
+def sync_contract_from(result: Any) -> Dict[str, Any]:
+    """The ``sync_contract`` a hub list/detail/revisions result advertises, or ``{}``.
+
+    Every hub read that speaks the revision contract carries the server's own
+    contract mapping beside the payload; a server that predates a capability (or
+    any non-mapping answer) is honestly empty, never an inferred guess.
+    """
+    if not isinstance(result, Mapping):
+        return {}
+    contract = result.get("sync_contract")
+    return dict(contract) if isinstance(contract, Mapping) else {}
+
+
+def hub_item_path(
+    family: str,
+    item_id: str,
+    *,
+    visibility: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> str:
+    """The path prefix for ONE hub item in its public or org namespace.
+
+    The scope rule is the family's existing publish rule (``org_target_params``
+    for agents/skills, ``team_target_params`` for teams), so a malformed target
+    is refused locally instead of on the wire. An org target is addressed
+    through the documented tenant path (``/tenants/:t/{family}/:id``) with no
+    scope query; a public target uses ``/{family}/:id`` exactly as before.
+    """
+    if family not in HUB_FAMILY_ROUTES:
+        raise ValueError(f"unknown hub family: {family!r}")
+    params = (
+        team_target_params(visibility, tenant_id)
+        if family == "team"
+        else org_target_params(visibility, tenant_id)
+    )
+    ident = str(item_id or "").strip()
+    if not ident or ident in (".", "..") or "/" in ident or any(c.isspace() for c in ident):
+        raise ValueError(f"invalid {family} id")
+    stem = HUB_FAMILY_ROUTES[family]
+    tenant = params.get("tenant_id")
+    if tenant:
+        return f"/tenants/{tenant}/{stem}/{ident}"
+    return f"/{stem}/{ident}"
+
+
+def _positive_revision(value: Any) -> int:
+    """One ``content_revision`` as a positive integer (bool is NOT an integer here)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("content_revision must be a positive integer")
+    return value
+
+
 def preview_timeout_error(budget: float) -> APIError:
     """The error a preview that exhausted its budget raises.
 
@@ -2153,7 +2228,7 @@ class RadientClient:
         return body if isinstance(body, dict) else {}
 
     def list_org_agents(
-        self, tenant_id: str, *, page: int = 1, per_page: int = 20
+        self, tenant_id: str, *, page: int = 1, per_page: int = 20, archived: bool = False
     ) -> Dict[str, Any]:
         """List an organization's shared agents (``GET /tenants/:tenantid/agents``).
 
@@ -2174,11 +2249,15 @@ class RadientClient:
         """
         url = f"{self.base_url}/tenants/{tenant_id}/agents"
         headers = self._get_headers(content_type="application/json")
+        params: Dict[str, Any] = {"visibility": "org", "page": page, "per_page": per_page}
+        if archived:
+            # Opt-in only: absent means the active rows, exactly as before.
+            params["archived"] = "true"
         try:
             response = requests.get(
                 url,
                 headers=headers,
-                params={"visibility": "org", "page": page, "per_page": per_page},
+                params=params,
                 allow_redirects=False,
                 timeout=30,
             )
@@ -2192,12 +2271,13 @@ class RadientClient:
             ) from e
         return self._publication_result(response, action="list the organization's shared agents")
 
-    def list_org_teams(self, tenant_id: str) -> List[Dict[str, Any]]:
+    def list_org_teams(self, tenant_id: str, *, archived: bool = False) -> List[Dict[str, Any]]:
         """List an organization's shared teams (``GET /tenants/:tenantid/teams``).
 
         Member+ with an active plan, like the org agent list (§4.5). List rows
         omit the team brief (``instructions``); :meth:`get_team` is the pull
-        path that carries it.
+        path that carries it. ``archived=True`` asks for the archived-only page
+        (``?archived=true``); the default stays the active-only list.
 
         Returns:
             The ``teams`` array; no teams is an empty list, not an error.
@@ -2207,8 +2287,11 @@ class RadientClient:
         """
         url = f"{self.base_url}/tenants/{tenant_id}/teams"
         headers = self._get_headers(content_type="application/json")
+        extra: Dict[str, Any] = {"params": {"archived": "true"}} if archived else {}
         try:
-            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
+            response = requests.get(
+                url, headers=headers, allow_redirects=False, timeout=30, **extra
+            )
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
@@ -2221,7 +2304,7 @@ class RadientClient:
         teams = result.get("teams")
         return list(teams) if isinstance(teams, list) else []
 
-    def list_org_skills(self, tenant_id: str) -> List[Dict[str, Any]]:
+    def list_org_skills(self, tenant_id: str, *, archived: bool = False) -> List[Dict[str, Any]]:
         """List an organization's shared skills (``GET /tenants/:tenantid/skills``).
 
         The skill sibling of :meth:`list_org_teams`, and the read the org
@@ -2242,10 +2325,13 @@ class RadientClient:
         """
         url = f"{self.base_url}/tenants/{tenant_id}/skills"
         headers = self._get_headers(content_type="application/json")
+        extra: Dict[str, Any] = {"params": {"archived": "true"}} if archived else {}
         try:
             # This list now shares the private discovery worker and lock with
             # teams and agents. Use the same request budget as those lists.
-            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
+            response = requests.get(
+                url, headers=headers, allow_redirects=False, timeout=30, **extra
+            )
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
@@ -2431,8 +2517,42 @@ class RadientClient:
             APIError: When the hub refuses or the response is not the hub's JSON.
         """
 
+        return self.probe_hub_capabilities("skill", params=params, timeout=timeout)
+
+    def probe_hub_capabilities(
+        self,
+        family: str = "skill",
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Observe the hub's advertised ``sync_contract`` from a family list read.
+
+        The general form of :meth:`probe_skill_capabilities`: one cheap list GET
+        (``GET /{agents|teams|skills}?per_page=1``) carrying the response's
+        ``sync_contract`` -- the server's own answer, ready for
+        ``record_server_capabilities``. An older server that carries no contract
+        answers ``{}``; a refusal/timeout raises so the caller leaves its store
+        unchanged. No redirect is ever followed, and a client without a key
+        still reads the public list anonymously.
+
+        Args:
+            family: ``"agent"``, ``"team"`` or ``"skill"`` (or the plural stem).
+            params: Query parameters; defaults to ``{"per_page": 1}``.
+            timeout: Request timeout in seconds; the caller's budget bounds it.
+
+        Returns:
+            The observed ``sync_contract`` mapping, or ``{}`` when none was sent.
+
+        Raises:
+            APIError: When the hub refuses or the response is not the hub's JSON.
+            ValueError: When ``family`` is not one of the three hub families.
+        """
+        stem = HUB_FAMILY_ROUTES.get(family.removesuffix("s"))
+        if stem is None:
+            raise ValueError(f"unknown hub family: {family!r}")
         query: Dict[str, Any] = dict(params) if params is not None else {"per_page": 1}
-        url = f"{self.base_url}/skills"
+        url = f"{self.base_url}/{stem}"
         # Same posture as ``get_skill``: the bearer rides when the client has
         # one (a public list is readable without it), and a missing key is never
         # an error for a read. No redirect may be followed -- a 3xx is refused
@@ -2468,12 +2588,12 @@ class RadientClient:
                 status_code=response.status_code,
             )
         result = body.get("result")
-        contract = result.get("sync_contract") if isinstance(result, Mapping) else None
-        if not isinstance(contract, Mapping):
+        contract = sync_contract_from(result)
+        if not contract:
             # Tolerate a top-level placement too: the contract is additive and
             # older/newer envelopes may put it beside ``result``.
-            contract = body.get("sync_contract")
-        return dict(contract) if isinstance(contract, Mapping) else {}
+            contract = sync_contract_from(body)
+        return contract
 
     def publish_skill_document(
         self,
@@ -2831,7 +2951,9 @@ class RadientClient:
             ) from e
         return self._publication_result(response, action="update the team")
 
-    def list_public_teams(self, *, page: int = 1, per_page: int = 20) -> Dict[str, Any]:
+    def list_public_teams(
+        self, *, page: int = 1, per_page: int = 20, archived: bool = False
+    ) -> Dict[str, Any]:
         """List the public hub's teams (``GET /teams``; anonymous).
 
         The public listing the teams-search surface reads: newest first, briefs
@@ -2849,11 +2971,14 @@ class RadientClient:
         """
         url = f"{self.base_url}/teams"
         headers = self._get_headers(content_type="application/json", require_api_key=False)
+        params: Dict[str, Any] = {"page": page, "per_page": per_page}
+        if archived:
+            params["archived"] = "true"
         try:
             response = requests.get(
                 url,
                 headers=headers,
-                params={"page": page, "per_page": per_page},
+                params=params,
                 # No credential can ride this call, but the redirect refusal is
                 # provenance, not just secrecy: following a 3xx would render (or
                 # import) another origin's rows as "the public hub" (review
@@ -2869,6 +2994,461 @@ class RadientClient:
                 secrets=self._credential_values(),
             ) from e
         return self._publication_result(response, action="list the public teams")
+
+    # ------------------------------------------------------------------
+    # Hub version history, rollback and archive lifecycle (design: agent-server
+    # hub-history-archive §2/§7). Every family (agent/team/skill) in both
+    # scopes answers the same route shapes, so one private core serves them
+    # all and the public per-family methods stay thin and named.
+    # ------------------------------------------------------------------
+
+    def _hub_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        payload: Optional[Mapping[str, Any]] = None,
+        if_match: Optional[str] = None,
+        action: str,
+        fallback_message: str,
+    ) -> Dict[str, Any]:
+        """One envelope-shaped hub call (GET/POST) with optional ``If-Match``.
+
+        No redirect is ever followed (a 3xx could re-send the bearer), and an
+        upstream refusal keeps its status/code/details through
+        :func:`api_error_from_response` so callers can branch on
+        ``archive_required`` / ``revision_not_found`` / ``precondition_required``.
+        """
+        url = f"{self.base_url}{path}"
+        headers = self._get_headers(content_type="application/json")
+        headers.update(if_match_headers(if_match))
+        kwargs: Dict[str, Any] = {"headers": headers, "allow_redirects": False}
+        if params:
+            kwargs["params"] = dict(params)
+        if payload is not None:
+            kwargs["json"] = dict(payload)
+        send = getattr(requests, method.lower())
+        try:
+            response = send(url, **kwargs)
+            response.raise_for_status()
+            self._refuse_redirect(response)
+        except requests.exceptions.RequestException as e:
+            raise api_error_from_response(
+                e.response,
+                fallback_message=fallback_message,
+                secrets=self._credential_values(),
+            ) from e
+        return self._publication_result(response, action=action)
+
+    def _hub_delete(self, path: str, *, fallback_message: str) -> None:
+        """One hub DELETE (archive-first permanent delete), 204 on success."""
+        url = f"{self.base_url}{path}"
+        headers = self._get_headers(content_type=None)
+        try:
+            response = requests.delete(url, headers=headers, allow_redirects=False)
+            response.raise_for_status()
+            self._refuse_redirect(response)
+        except requests.exceptions.RequestException as e:
+            raise api_error_from_response(
+                e.response,
+                fallback_message=fallback_message,
+                secrets=self._credential_values(),
+            ) from e
+        return None
+
+    def _list_revisions(
+        self,
+        family: str,
+        item_id: str,
+        *,
+        visibility: Optional[str],
+        tenant_id: Optional[str],
+        page: Optional[int],
+        per_page: Optional[int],
+    ) -> Dict[str, Any]:
+        base = hub_item_path(family, item_id, visibility=visibility, tenant_id=tenant_id)
+        query: Dict[str, Any] = {}
+        if page is not None:
+            query["page"] = page
+        if per_page is not None:
+            query["per_page"] = per_page
+        return self._hub_request(
+            "GET",
+            f"{base}/revisions",
+            params=query,
+            action=f"list the {family}'s revisions",
+            fallback_message=f"Could not list the {family}'s revisions",
+        )
+
+    def _get_revision(
+        self,
+        family: str,
+        item_id: str,
+        revision: int,
+        *,
+        visibility: Optional[str],
+        tenant_id: Optional[str],
+    ) -> Dict[str, Any]:
+        base = hub_item_path(family, item_id, visibility=visibility, tenant_id=tenant_id)
+        return self._hub_request(
+            "GET",
+            f"{base}/revisions/{_positive_revision(revision)}",
+            action=f"read the {family} revision",
+            fallback_message=f"Could not read the {family} revision",
+        )
+
+    def _rollback(
+        self,
+        family: str,
+        item_id: str,
+        *,
+        content_revision: int,
+        visibility: Optional[str],
+        tenant_id: Optional[str],
+        if_match: Optional[str],
+    ) -> Dict[str, Any]:
+        base = hub_item_path(family, item_id, visibility=visibility, tenant_id=tenant_id)
+        return self._hub_request(
+            "POST",
+            f"{base}/rollback",
+            payload={"content_revision": _positive_revision(content_revision)},
+            if_match=if_match,
+            action=f"roll back the {family}",
+            fallback_message=f"Could not roll back the {family}",
+        )
+
+    def _set_archived(
+        self,
+        family: str,
+        item_id: str,
+        verb: str,
+        *,
+        visibility: Optional[str],
+        tenant_id: Optional[str],
+        if_match: Optional[str],
+    ) -> Dict[str, Any]:
+        base = hub_item_path(family, item_id, visibility=visibility, tenant_id=tenant_id)
+        return self._hub_request(
+            "POST",
+            f"{base}/{verb}",
+            if_match=if_match,
+            action=f"{verb} the {family}",
+            fallback_message=f"Could not {verb} the {family}",
+        )
+
+    # -- agents ---------------------------------------------------------
+
+    def list_agent_revisions(
+        self,
+        agent_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        page: Optional[int] = None,
+        per_page: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """List an agent's retained definition revisions (newest first).
+
+        Returns the hub result: ``family``, ``item_id``, ``content_revision``,
+        ``revision`` (current ETag), ``max_retained_revisions``, ``revisions``
+        and optional ``archived_at``/``archived_by`` + ``sync_contract``.
+        """
+        return self._list_revisions(
+            "agent",
+            agent_id,
+            visibility=visibility,
+            tenant_id=tenant_id,
+            page=page,
+            per_page=per_page,
+        )
+
+    def get_agent_revision(
+        self,
+        agent_id: str,
+        revision: int,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read one retained agent revision, its summary fields and document."""
+        return self._get_revision(
+            "agent", agent_id, revision, visibility=visibility, tenant_id=tenant_id
+        )
+
+    def rollback_agent(
+        self,
+        agent_id: str,
+        *,
+        content_revision: int,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Roll an agent back to ``content_revision`` (``POST .../rollback``).
+
+        ``if_match`` is the REQUIRED current strong ETag; the server answers 428
+        ``precondition_required`` when it is absent and 412
+        ``remote-revision-changed`` when stale. Returns ``content_revision``,
+        ``revision``, ``rolled_back_to`` and ``sync_contract``.
+        """
+        return self._rollback(
+            "agent",
+            agent_id,
+            content_revision=content_revision,
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def archive_agent(
+        self,
+        agent_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Archive an agent (hidden from lists, frozen against writes)."""
+        return self._set_archived(
+            "agent",
+            agent_id,
+            "archive",
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def restore_agent(
+        self,
+        agent_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Restore an archived agent to the active list."""
+        return self._set_archived(
+            "agent",
+            agent_id,
+            "restore",
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def delete_agent(
+        self,
+        agent_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> None:
+        """Permanently delete an agent (it must be archived first, else 409
+        ``archive_required``). Existing delete methods stay for compatibility.
+        """
+        base = hub_item_path("agent", agent_id, visibility=visibility, tenant_id=tenant_id)
+        return self._hub_delete(base, fallback_message="Could not delete the agent")
+
+    # -- teams ----------------------------------------------------------
+
+    def list_team_revisions(
+        self,
+        team_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        page: Optional[int] = None,
+        per_page: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """List a team's retained definition revisions (newest first)."""
+        return self._list_revisions(
+            "team",
+            team_id,
+            visibility=visibility,
+            tenant_id=tenant_id,
+            page=page,
+            per_page=per_page,
+        )
+
+    def get_team_revision(
+        self,
+        team_id: str,
+        revision: int,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read one retained team revision, its summary fields and document."""
+        return self._get_revision(
+            "team", team_id, revision, visibility=visibility, tenant_id=tenant_id
+        )
+
+    def rollback_team(
+        self,
+        team_id: str,
+        *,
+        content_revision: int,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Roll a team back to ``content_revision`` (``If-Match`` required)."""
+        return self._rollback(
+            "team",
+            team_id,
+            content_revision=content_revision,
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def archive_team(
+        self,
+        team_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Archive a team."""
+        return self._set_archived(
+            "team",
+            team_id,
+            "archive",
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def restore_team(
+        self,
+        team_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Restore an archived team."""
+        return self._set_archived(
+            "team",
+            team_id,
+            "restore",
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def delete_team(
+        self,
+        team_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> None:
+        """Permanently delete an archived team (409 ``archive_required`` otherwise)."""
+        base = hub_item_path("team", team_id, visibility=visibility, tenant_id=tenant_id)
+        return self._hub_delete(base, fallback_message="Could not delete the team")
+
+    # -- skills ---------------------------------------------------------
+
+    def list_skill_revisions(
+        self,
+        skill_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        page: Optional[int] = None,
+        per_page: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """List a skill's retained definition revisions (newest first)."""
+        return self._list_revisions(
+            "skill",
+            skill_id,
+            visibility=visibility,
+            tenant_id=tenant_id,
+            page=page,
+            per_page=per_page,
+        )
+
+    def get_skill_revision(
+        self,
+        skill_id: str,
+        revision: int,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read one retained skill revision, its summary fields and document."""
+        return self._get_revision(
+            "skill", skill_id, revision, visibility=visibility, tenant_id=tenant_id
+        )
+
+    def rollback_skill(
+        self,
+        skill_id: str,
+        *,
+        content_revision: int,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Roll a skill back to ``content_revision`` (``If-Match`` required)."""
+        return self._rollback(
+            "skill",
+            skill_id,
+            content_revision=content_revision,
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def archive_skill(
+        self,
+        skill_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Archive a skill."""
+        return self._set_archived(
+            "skill",
+            skill_id,
+            "archive",
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def restore_skill(
+        self,
+        skill_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        if_match: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Restore an archived skill."""
+        return self._set_archived(
+            "skill",
+            skill_id,
+            "restore",
+            visibility=visibility,
+            tenant_id=tenant_id,
+            if_match=if_match,
+        )
+
+    def delete_skill(
+        self,
+        skill_id: str,
+        *,
+        visibility: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> None:
+        """Permanently delete an archived skill (409 ``archive_required`` otherwise)."""
+        base = hub_item_path("skill", skill_id, visibility=visibility, tenant_id=tenant_id)
+        return self._hub_delete(base, fallback_message="Could not delete the skill")
 
     def list_models(self) -> RadientListModelsResponse:
         """Lists all available models on Radient along with their pricing.

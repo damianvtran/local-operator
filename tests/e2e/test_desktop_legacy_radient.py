@@ -58,6 +58,19 @@ async def test_legacy_radient_readers_use_central_store(headless_tui_env, monkey
                     self.respond(400, json.dumps({"error": key}).encode())
                 else:
                     self.respond(200, b"fixture-audio", "audio/mpeg")
+            elif self.path.endswith("/archive"):
+                self.respond(
+                    200,
+                    json.dumps(
+                        {
+                            "msg": "ok",
+                            "result": {
+                                "id": "remote-fixture",
+                                "archived_at": "2026-12-31T00:00:00Z",
+                            },
+                        }
+                    ).encode(),
+                )
             else:
                 assert b"application/zip" in body
                 self.respond(200, b'{"id": "remote-fixture"}')
@@ -100,6 +113,19 @@ async def test_legacy_radient_readers_use_central_store(headless_tui_env, monkey
             app.state.desktop_auth.store.upsert_credential(
                 "radient", {"type": "api_key", "source": "login", "key": key}
             )
+            # Hub history/archive writes authenticate as the signed-in PERSON
+            # (OAuth row), so the archive-first CLI delete needs one stored.
+            import time as _time
+
+            app.state.desktop_auth.store.upsert_credential(
+                "radient",
+                {
+                    "type": "oauth",
+                    "access": key,
+                    "refresh": "refresh-fixture",
+                    "expires": int(_time.time() * 1000) + 3_600_000,
+                },
+            )
             # The one-time plaintext view of this key is gone (PR2b deleted
             # the class that exposed it); what must still hold is that no
             # plaintext file is created or consulted on this path.
@@ -130,7 +156,9 @@ async def test_legacy_radient_readers_use_central_store(headless_tui_env, monkey
                 root,
             )
             assert result == 0
-            assert any(method == "DELETE" for method, _ in calls)
+            # Hub-history-archive: `agents delete --id` is archive-first now (the
+            # irreversible DELETE requires the row archived and `--permanent`).
+            assert ("POST", "/v1/agents/remote-fixture/archive") in calls
             failure = await client.post("/v1/tools/speech", json={**speech_body, "input": "fail"})
             safe_error = key not in failure.text
             assert safe_error

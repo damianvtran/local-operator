@@ -2565,3 +2565,73 @@ def test_status_snapshot_agrees_with_links_about_a_stale_no_credential(env) -> N
     signed_in = status_item()
     assert signed_in is None or signed_in["error_class"] is None
     assert _pull_status(ctx, row.id)["error_class"] is None
+
+
+# --- hub history / archive capability folding ---------------------------------
+
+
+def test_history_and_archive_capabilities_fold_only_from_history_aware_responses() -> None:
+    """An ordinary detail/check response omits ``history``/``archive`` by design.
+
+    Its absence is NOT a downgrade (a normal agent/team/skill check response
+    carries the plain contract), so those keys are folded only from a response
+    that actually carried them; a history-aware downgrade still clears them.
+    """
+    source = "https://hub.test/v1"
+    doc: dict[str, Any] = {}
+    svc._fold_capability(doc, {"revision_cas": 1}, source, kind="agent")
+    entry = doc["server"]["sources"][source]
+    assert entry["history"] == 0 and entry["archive"] == 0
+
+    svc._fold_capability(
+        doc, {"revision_cas": 1, "history": 1, "archive": 1}, source, kind="agent"
+    )
+    assert entry["history"] == 1 and entry["archive"] == 1
+    # An ordinary skill/team observation does not clear the history attestation.
+    svc._fold_capability(doc, {"revision_cas": 1, "skills": 1}, source, kind="skill")
+    assert entry["history"] == 1 and entry["archive"] == 1
+    # A history-aware response that no longer advertises them clears both.
+    svc._fold_capability(doc, {"revision_cas": 1, "history": 0, "archive": 0}, source)
+    assert entry["history"] == 0 and entry["archive"] == 0
+
+
+def test_capability_readers_are_per_source_facts() -> None:
+    from local_operator.hub_sync.identity import LinkIdentity
+
+    identity = LinkIdentity("agent", "a1", "https://hub.test/v1", "org", "t1", "h1")
+    doc: dict[str, Any] = {}
+    svc._fold_capability(
+        doc,
+        {"revision_cas": 1, "history": 1, "archive": 1},
+        identity.hub_source,
+        kind="agent",
+    )
+    assert svc._capability_history(doc, identity) is True
+    assert svc._capability_archive(doc, identity) is True
+    other = LinkIdentity("agent", "a1", "https://other.test/v1", "org", "t1", "h1")
+    assert svc._capability_history(doc, other) is False
+    assert svc._capability_archive(doc, other) is False
+
+
+def test_an_archived_check_refuses_push_eligibility(env) -> None:
+    ctx, _hub, _agents, _t, root = env
+    _identity, _record = _org_record(root)
+    svc.record_checks(
+        ctx,
+        [
+            chk.ItemCheck(
+                "agent",
+                "a1",
+                "a",
+                "h1",
+                "t1",
+                "unavailable",
+                reason="archived",
+                detail="this agent is archived on the hub; restore it before syncing",
+            )
+        ],
+    )
+    assert svc.push_eligibility(ctx, prov.read_baseline(root, "agent", "a1")) == {
+        "can_auto_push": False,
+        "reason": "item-archived",
+    }

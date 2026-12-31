@@ -236,6 +236,19 @@ def static_feature_flags() -> dict[str, Any]:
         # the pin in tests/unit/server/test_desktop_hub_skill_publish.py fails if
         # one is removed without also removing this key.
         "hub_skills": 1,
+        # HUB VERSION HISTORY + ROLLBACK: the desktop `agents|teams|skills.
+        # revisions|rollback` relay operations (`GET/POST .../revisions`,
+        # `POST .../rollback` with If-Match) and the CLI verbs. Its OWN key
+        # rather than a bump of `hub_skills`/`hub_links`: a renderer that does
+        # not see it keeps its current Hub screens while old cores refuse the
+        # unknown relay operation at validation. Read-only history: archive is
+        # the separate key below.
+        "hub_revisions": 1,
+        # HUB ARCHIVE LIFECYCLE: `agents|teams|skills.archive|restore|delete`,
+        # the org-scoped twins, the `archived` list filter and the archive-first
+        # delete. Its OWN key so a renderer never offers an archive control on a
+        # backend that lacks the routes (a 404 after a click is a broken control).
+        "hub_archive": 1,
         # THE SKILL LIBRARY ROWS: `GET /v1/desktop/skills` rows carry the
         # additive `source`/`link_id`/`editable`/`installed`/`fingerprint`/`form`
         # fields, the list also lists a subscribed-but-not-installed link, and the

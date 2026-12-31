@@ -88,88 +88,94 @@ def test_resolution_prefers_config_then_environment_then_the_default(
     assert resolve_radient_api_base_url(None) == DEFAULT_RADIENT_API_BASE_URL
 
 
-def test_agents_delete_addresses_the_versioned_hub_path(
-    isolated_config_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The reported defect, at the seam the CLI actually builds.
+class _FakeHistoryClient:
+    """Records the history/archive calls the CLI makes, with the target each sent."""
 
-    ``lop agents delete --id <hub id>`` used to send ``DELETE /agents/{id}`` —
-    the hub answers that with ``{"error": "Not Found"}`` — because the config
-    key had no value and the call site's own default had no version segment.
-    """
-    agent_id = "8f14e45f-ceea-467a-9c1c-1f0e2f0a1234"
-    monkeypatch.setattr(
-        radient_credentials,
-        "resolve_radient_credential_sync",
-        lambda *args, **kwargs: SecretStr("test-key"),
-    )
-    response = MagicMock()
-    response.status_code = 204
-    response.text = ""
-    with patch("requests.delete", return_value=response) as mock_delete:
-        result = agents_delete_command(
-            Namespace(name=None, agent_id=agent_id), MagicMock(), isolated_config_dir
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def archive_agent(self, agent_id: str, **kwargs):
+        from local_operator.clients.radient import hub_item_path
+
+        hub_item_path(
+            "agent",
+            agent_id,
+            visibility=kwargs.get("visibility"),
+            tenant_id=kwargs.get("tenant_id"),
         )
-    assert result == 0
-    assert mock_delete.call_args[0][0] == f"{DEFAULT_RADIENT_API_BASE_URL}/agents/{agent_id}"
+        self.calls.append((("archive_agent", agent_id), kwargs))
+        return {"id": agent_id, "archived_at": "2026-12-31T00:00:00Z"}
 
+    def delete_agent(self, agent_id: str, **kwargs):
+        from local_operator.clients.radient import hub_item_path
 
-def test_agents_delete_an_org_target_uses_the_tenant_route(
-    isolated_config_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F3: ``--org`` routes the delete through the documented tenant path.
-
-    The public route answers 404 for an org-scoped agent (observed on the
-    acceptance pass: the product method 404'd, the documented tenant route
-    answered 204). The public default is untouched -- the test above pins it.
-    """
-    agent_id = "8f14e45f-ceea-467a-9c1c-1f0e2f0a1234"
-    monkeypatch.setattr(
-        radient_credentials,
-        "resolve_radient_credential_sync",
-        lambda *args, **kwargs: SecretStr("test-key"),
-    )
-    response = MagicMock()
-    response.status_code = 204
-    response.text = ""
-    with patch("requests.delete", return_value=response) as mock_delete:
-        result = agents_delete_command(
-            Namespace(name=None, agent_id=agent_id, org="3f8c2d1e-4b5a-4c6d-8e9f-0a1b2c3d4e5f"),
-            MagicMock(),
-            isolated_config_dir,
+        hub_item_path(
+            "agent",
+            agent_id,
+            visibility=kwargs.get("visibility"),
+            tenant_id=kwargs.get("tenant_id"),
         )
-    expected = (
-        f"{DEFAULT_RADIENT_API_BASE_URL}/tenants/"
-        "3f8c2d1e-4b5a-4c6d-8e9f-0a1b2c3d4e5f"
-        f"/agents/{agent_id}"
+        self.calls.append((("delete_agent", agent_id), kwargs))
+        return None
+
+
+def _run_delete(
+    monkeypatch: pytest.MonkeyPatch, args: Namespace, client=None
+) -> tuple[int, _FakeHistoryClient]:
+    from local_operator import hub_history_cli
+
+    fake = client or _FakeHistoryClient()
+    monkeypatch.setattr(hub_history_cli, "_client", lambda _base: fake)
+    return agents_delete_command(args, MagicMock(), Path(".")), fake
+
+
+def test_agents_delete_archives_by_default(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """Hub-history-archive: `agents delete --id` archives first (reversible)."""
+    agent_id = "8f14e45f-ceea-467a-9c1c-1f0e2f0a1234"
+    result, fake = _run_delete(
+        monkeypatch,
+        Namespace(name=None, agent_id=agent_id, org=None, permanent=False, if_match=None),
     )
     assert result == 0
-    assert mock_delete.call_args[0][0] == expected
+    assert fake.calls[0][0] == ("archive_agent", agent_id)
+    assert fake.calls[0][1]["visibility"] == "public"
+    assert "Archived agent" in capsys.readouterr().out
+
+
+def test_agents_delete_permanent_uses_the_unified_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--permanent` calls the unified delete; an org target travels in the path."""
+    agent_id = "8f14e45f-ceea-467a-9c1c-1f0e2f0a1234"
+    tenant = "3f8c2d1e-4b5a-4c6d-8e9f-0a1b2c3d4e5f"
+    result, fake = _run_delete(
+        monkeypatch,
+        Namespace(name=None, agent_id=agent_id, org=tenant, permanent=True, if_match=None),
+    )
+    assert result == 0
+    assert fake.calls[0][0] == ("delete_agent", agent_id)
+    assert fake.calls[0][1] == {"visibility": "org", "tenant_id": tenant}
 
 
 def test_agents_delete_refuses_a_traversal_id_before_any_request(
-    isolated_config_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    """R3: a dot-dot id must ERROR, never send a DELETE toward the tenant root."""
-
-    monkeypatch.setattr(
-        radient_credentials,
-        "resolve_radient_credential_sync",
-        lambda *args, **kwargs: SecretStr("test-key"),
+    """R3: a dot-dot id must ERROR, never address the tenant root."""
+    result, fake = _run_delete(
+        monkeypatch,
+        Namespace(
+            name=None,
+            agent_id="..",
+            org="3f8c2d1e-4b5a-4c6d-8e9f-0a1b2c3d4e5f",
+            permanent=False,
+            if_match=None,
+        ),
     )
-    with patch("requests.delete") as mock_delete:
-        result = agents_delete_command(
-            Namespace(
-                name=None,
-                agent_id="..",
-                org="3f8c2d1e-4b5a-4c6d-8e9f-0a1b2c3d4e5f",
-            ),
-            MagicMock(),
-            isolated_config_dir,
-        )
     assert result == 1
-    mock_delete.assert_not_called()
-    assert "Error deleting agent from Radient" in capsys.readouterr().out
+    assert fake.calls == []
+    assert "Error: could not" in capsys.readouterr().out
 
 
 def test_the_environment_tier_is_completed_where_it_is_produced(

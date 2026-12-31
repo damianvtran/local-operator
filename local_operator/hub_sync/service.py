@@ -3046,6 +3046,34 @@ def _capability_auto_push(doc: Mapping[str, Any], identity: LinkIdentity) -> boo
     return True
 
 
+def _capability_history(doc: Mapping[str, Any], identity: LinkIdentity) -> bool:
+    """Whether THIS source advertised the additive ``history:1`` contract.
+
+    A probe-observed fact per SOURCE (``sync_contract.history`` carried by
+    history-aware responses such as a revisions list or rollback result), never
+    inferred: an absent attestation is honestly False, and a link re-pointed at
+    another origin cannot inherit one observed elsewhere.
+    """
+
+    server = doc.get("server", {}) if isinstance(doc, Mapping) else {}
+    sources = server.get("sources", {}) if isinstance(server, Mapping) else {}
+    attest = sources.get(identity.hub_source) if isinstance(sources, Mapping) else None
+    if not isinstance(attest, Mapping):
+        return False
+    return bool(_attested(attest.get("history")))
+
+
+def _capability_archive(doc: Mapping[str, Any], identity: LinkIdentity) -> bool:
+    """Whether THIS source advertised the additive ``archive:1`` lifecycle contract."""
+
+    server = doc.get("server", {}) if isinstance(doc, Mapping) else {}
+    sources = server.get("sources", {}) if isinstance(server, Mapping) else {}
+    attest = sources.get(identity.hub_source) if isinstance(sources, Mapping) else None
+    if not isinstance(attest, Mapping):
+        return False
+    return bool(_attested(attest.get("archive")))
+
+
 def _fold_capability(
     doc: dict[str, Any],
     capabilities: Mapping[str, Any],
@@ -3077,12 +3105,28 @@ def _fold_capability(
     # simply omits the key, which records 0 and refuses bundle uploads/pushes by
     # name instead of failing mid-publish (design §9.3).
     skill_bundles = _attested(capabilities.get("skill_bundles"))
+    # History/archive carriers (hub-history-archive §7): additive keys the
+    # server sets ONLY on history-aware responses (revisions, rollback,
+    # archived lists, archive/restore). An ordinary detail/check response omits
+    # them by design, so its absence is NOT a downgrade -- these two fields are
+    # folded only from an observation that actually carried them, and seeded 0
+    # for a NEW source entry (exactly the family scoping the skill attestation
+    # got in ENG-4410).
+    history = _attested(capabilities.get("history"))
+    archive = _attested(capabilities.get("archive"))
+    carries_history = "history" in capabilities or "archive" in capabilities
     server = doc.setdefault("server", {})
     server["revision_cas"] = bool(revision_cas)
     server["attested_at"] = prov.now_iso()
     entries = server.setdefault("sources", {})
     entry = entries.setdefault(str(source), {})
     entry["revision_cas"] = revision_cas
+    if carries_history:
+        entry["history"] = history
+        entry["archive"] = archive
+    else:
+        entry.setdefault("history", 0)
+        entry.setdefault("archive", 0)
     if kind is None or kind == "skill":
         entry["skills"] = skills
         entry["skill_bundles"] = skill_bundles
@@ -3211,6 +3255,18 @@ def _eligibility(
     # make a link with no bytes publishable.
     if getattr(record, "content_state", "present") == "absent":
         return {"can_auto_push": False, "reason": "content-absent"}
+    # AN ARCHIVED HUB ROW IS FROZEN: the server refuses every definition write
+    # with 409 ``item_archived`` until it is restored, so a push would only fail
+    # mid-flight. The last check records the archived class on the item; the
+    # refusal names it as its own reason.
+    items = doc.get("items") if isinstance(doc, Mapping) else None
+    item = (
+        items.get(st.item_key(record.kind, record.local_id))
+        if isinstance(items, Mapping)
+        else None
+    )
+    if isinstance(item, Mapping) and item.get("error_class") == "archived":
+        return {"can_auto_push": False, "reason": "item-archived"}
     if not _capability_auto_push(doc, identity):
         return {"can_auto_push": False, "reason": "unsupported-precondition"}
     if "bundle" in (getattr(record, "fields", None) or {}) and not _capability_bundle(
