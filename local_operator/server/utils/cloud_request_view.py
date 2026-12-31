@@ -7,7 +7,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from local_operator.remote_compute import cloud_request_wire as wire
-from local_operator.session.frontend_state import FrontendSessionState, FrontendStateStore
+from local_operator.session.frontend_state import (
+    FrontendSessionState,
+    FrontendStateStore,
+)
 
 
 @dataclass(frozen=True)

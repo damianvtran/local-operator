@@ -990,7 +990,9 @@ def restore_session_transcript_archive(
         staged_sess = children[0]
         if session_activity(staged_sess) is None:
             return False
-        from local_operator.remote_compute.cloud_authority_restore import restore_verdict
+        from local_operator.remote_compute.cloud_authority_restore import (
+            restore_verdict,
+        )
 
         # No protected settlement ledger or rebound grant provider in this
         # deployment. Never infer either from the signed archive or roster.
@@ -4187,7 +4189,10 @@ class RunnerControlClient:
         if 200 <= status < 300 and endpoint == "requests/commit":
             # This receipt is one authorization to settle. Unlike bootstrap,
             # never accept a nested envelope, duplicate keys or a clipped body.
-            from local_operator.remote_compute.runner_request_wire import MAX_COMMIT, decode
+            from local_operator.remote_compute.runner_request_wire import (
+                MAX_COMMIT,
+                decode,
+            )
 
             try:
                 return status, decode(resp.content, MAX_COMMIT), None

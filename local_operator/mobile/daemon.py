@@ -18243,7 +18243,9 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         for route in routes
     ]
     if cloud_runner:
-        from local_operator.remote_compute.runner_requests import register_cloud_request_routes
+        from local_operator.remote_compute.runner_requests import (
+            register_cloud_request_routes,
+        )
 
         register_cloud_request_routes(routes, daemon, gate)
     if _DIST_DIR.exists():

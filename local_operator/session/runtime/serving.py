@@ -2291,7 +2291,9 @@ class ServingSessionHandle(SessionHandle):
                 # id — AskUserFn's contract answers ``question.id -> choices``.
                 self._pending_question_ids[request_id] = getattr(question, "id", "") or ""
                 if self._cloud_requests is not None:
-                    from local_operator.session.runtime.cloud_requests import protected_questions
+                    from local_operator.session.runtime.cloud_requests import (
+                        protected_questions,
+                    )
 
                     # The one-question projection loses the other questions'
                     # secret/decision flags; enforce the whole request's class.

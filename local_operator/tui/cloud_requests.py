@@ -5,9 +5,17 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from local_operator.i18n.keys import relay_asks, tui_library, tui_small, wire_tool_rows_bridge
+from local_operator.i18n.keys import (
+    relay_asks,
+    tui_library,
+    tui_small,
+    wire_tool_rows_bridge,
+)
 from local_operator.i18n.text import tr
-from local_operator.remote_compute.cloud_tiers import CLOUD_BRAND, cloud_refusal_copy_text
+from local_operator.remote_compute.cloud_tiers import (
+    CLOUD_BRAND,
+    cloud_refusal_copy_text,
+)
 from local_operator.tui.widgets.ask_queue import AskRow, ask_rows
 
 if TYPE_CHECKING:

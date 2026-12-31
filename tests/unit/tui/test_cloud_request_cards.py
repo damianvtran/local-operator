@@ -15,7 +15,13 @@ from local_operator.tui import ask_open_policy
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.cloud_requests import terminal_rows
 from local_operator.tui.widgets.ask_queue import AskBar
-from tests.unit.server.test_cloud_owner_requests import SID, approval_item, ask_item, page, receipt
+from tests.unit.server.test_cloud_owner_requests import (
+    SID,
+    approval_item,
+    ask_item,
+    page,
+    receipt,
+)
 from tests.unit.tui.conftest import await_booted
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 

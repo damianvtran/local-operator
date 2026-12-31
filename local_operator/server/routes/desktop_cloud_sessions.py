@@ -676,7 +676,10 @@ async def cloud_session_stream(session_id: str) -> Any:
         return _refusal(exc)
 
     async def _gen():
-        from local_operator.remote_compute.cloud_client import CloudStreamEvent, StreamEpochTracker
+        from local_operator.remote_compute.cloud_client import (
+            CloudStreamEvent,
+            StreamEpochTracker,
+        )
 
         tracker = StreamEpochTracker()
         last_view = None

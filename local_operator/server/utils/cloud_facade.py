@@ -48,24 +48,27 @@ from local_operator.harness.types import (
     TurnEndEvent,
     TurnStartEvent,
 )
+from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_BRAND,
     CLOUD_HOST_KIND,
     CLOUD_ID_PREFIX,
     CLOUD_LOCALITY,
 )
-from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.remote_compute.errors import RemoteComputeError
 from local_operator.tunnels.errors import LoginRequired
 
 if TYPE_CHECKING:
-    from local_operator.session.frontend_state import FrontendSessionState, FrontendSubscription
     # Type-only: `cloud_client` imports `httpx` at module scope, and `lop serve`
     # imports every router (and this facade) at boot. Runtime call sites import
     # the client types lazily so pure row projections stay HTTP-stack free.
     from local_operator.remote_compute.cloud_client import (
         CloudComputeClient,
         CloudSessionSummary,
+    )
+    from local_operator.session.frontend_state import (
+        FrontendSessionState,
+        FrontendSubscription,
     )
 
 logger = logging.getLogger(__name__)
