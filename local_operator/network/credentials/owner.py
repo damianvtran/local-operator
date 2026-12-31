@@ -1497,6 +1497,66 @@ class MeshCredentialBroker:
                 owner_device_name=self.self_device_name,
                 message=f"nothing is signed in to {url!r} on this device",
             )
+        # Redirect custody (S-6, design §4.6.2): while Radient Cloud holds a
+        # refresh_custody lease for this MCP key, serve the access token the
+        # lease service's single refresher returns (/bearer) instead of the
+        # stale local row.
+        from local_operator.remote_compute.credential_lease_custody import (
+            CustodyRegistryUnavailable,
+            custody_entry_for_key,
+        )
+
+        try:
+            custody_entry = custody_entry_for_key(key, self.root)
+        except CustodyRegistryUnavailable:
+            return BrokerError(
+                code="unavailable",
+                key=key,
+                owner_device=self.self_device,
+                owner_device_name=self.self_device_name,
+                message=(
+                    "the credential custody registry on this device is unreadable; "
+                    "refusing to serve an MCP token"
+                ),
+            )
+        except Exception:  # noqa: BLE001 — no custody module => local path
+            custody_entry = None
+        if custody_entry is not None and custody_entry.state == "active":
+            from local_operator.remote_compute.credential_lease_custody import (
+                resolve_custody_bearer,
+            )
+
+            try:
+                custody_bearer = await resolve_custody_bearer(key, config_dir=self.root)
+            except Exception as exc:  # noqa: BLE001 — class only, never the bearer
+                logger.warning("mcp custody bearer failed: %s", type(exc).__name__)
+                return BrokerError(
+                    code="refresh_failed",
+                    retry_after_ms=30_000,
+                    message=(
+                        "the Radient Cloud credential lease service could not resolve an "
+                        "MCP access token"
+                    ),
+                    key=key,
+                    owner_device=self.self_device,
+                    owner_device_name=self.self_device_name,
+                )
+            from local_operator.remote_compute.credential_lease_custody import parse_iso_epoch
+
+            custody_expiry = parse_iso_epoch(custody_bearer.expires_at)
+            return self._mint_checked(
+                by=by,
+                key=key,
+                provider=provider,
+                token=custody_bearer.access_token,
+                credential_id=row_id,
+                kind="mcp-oauth",
+                token_exp_ms=int(custody_expiry * 1000) if custody_expiry else 0,
+                refreshed=True,
+                holder_scope=holder_scope,
+                for_session=for_session,
+                identity={},
+            )
         # ``refreshed`` IS OBSERVED, NOT ASSUMED (audit Q5 #8). The provider path
         # watches the row's ``updated_at`` move across the resolve, and MCP rows are
         # written through the same ``upsert_credential``; this call was a hard-coded
@@ -2025,15 +2085,48 @@ class MeshCredentialBroker:
 
         Single-refresher arm (design §4.6.2/§4.6.5): the server holds the App
         PEM and mints the 1 h installation token; this device must not mint
-        locally. The token is granted under the same ceiling/hold arithmetic as
-        the local App arm and registered with the lender so revoke still kills
-        it. Never logs the token.
+        locally. The local repository designation is still computed and enforced
+        as the grant's narrowing (MAJOR 5) — the cloud-minted installation token
+        cannot be narrowed server-side, so the borrower-side helper receives the
+        same explicit allow-list the local App arm would have minted to. The token
+        is granted under the same ceiling/hold arithmetic and registered with the
+        lender so revoke still kills it. Never logs the token.
         """
         from local_operator.remote_compute.credential_lease_custody import (
             CustodyError,
             resolve_custody_bearer,
         )
 
+        try:
+            app = github_app.read_app_key(self.root)
+        except github_app.GithubAppKeyError as exc:
+            if exc.kind == "absent":
+                return BrokerError(
+                    code="no_local_credential",
+                    message=github_app.no_source_message(),
+                    **common,
+                )
+            return BrokerError(code=github_app.CODE_APP_UNUSABLE, message=str(exc), **common)
+        lender = self._lender()
+        designated = await asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(
+                github_app.designation,
+                self.root,
+                source=github_app.SOURCE_APP,
+                app=app,
+                minter=lender.minter,
+            ),
+        )
+        refusal = self._github_designation_refusal(
+            designated, limit=github_app.APP_MINT_MAX_REPOSITORIES, common=common
+        )
+        if refusal is not None:
+            return refusal
+        repositories = designated.repositories
+        scope_refusal = self._github_scope_refusal(key, by)
+        if scope_refusal is not None:
+            return scope_refusal
         try:
             bearer = await resolve_custody_bearer(github_app.GITHUB_KEY, config_dir=self.root)
         except CustodyError as exc:
@@ -2080,11 +2173,11 @@ class MeshCredentialBroker:
             refreshed=True,
             scope=GrantScope(kind="device", session_id=""),
             identity={},
-            narrowing={},
+            narrowing=_app_arm_narrowing(self.root, repositories),
             grant_id=f"g_{os.urandom(8).hex()}",
         )
         try:
-            self._lender().register(
+            lender.register(
                 key=key,
                 holder=by,
                 grant_id=grant.grant_id,
@@ -2117,13 +2210,25 @@ class MeshCredentialBroker:
         scope_refusal = self._github_scope_refusal(key, by)
         if scope_refusal is not None:
             return scope_refusal
-        try:
-            from local_operator.remote_compute.credential_lease_custody import (
-                custody_entry_for_key,
-            )
+        from local_operator.remote_compute.credential_lease_custody import (
+            CustodyRegistryUnavailable,
+            custody_entry_for_key,
+        )
 
+        try:
             custody = custody_entry_for_key(github_app.GITHUB_KEY, self.root)
-        except Exception:  # noqa: BLE001 — a custody read failure keeps the local path
+        except CustodyRegistryUnavailable:
+            # Fail closed (S-5): an unreadable registry is not "no custody".
+            return BrokerError(
+                code="refresh_failed",
+                retry_after_ms=30_000,
+                message=(
+                    "the credential custody registry on this device is unreadable; "
+                    "refusing to mint a GitHub App token"
+                ),
+                **common,
+            )
+        except Exception:  # noqa: BLE001 — no custody module => local path
             custody = None
         if custody is not None and custody.state == "active":
             return await self._serve_github_custody(

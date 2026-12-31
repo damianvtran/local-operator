@@ -1745,18 +1745,43 @@ class McpTokenStorage:
         if isinstance(client_map.get("secret"), str) and client_map["secret"].strip():
             client_info["client_secret"] = client_map["secret"].strip()
             changed_client = True
-        token_endpoint = client_map.get("token_endpoint")
-        if isinstance(token_endpoint, str) and token_endpoint.strip():
-            client_info["token_endpoint"] = token_endpoint.strip()
+
+        def _trusted_endpoint(value: Any, existing: Any) -> str | None:
+            """Only an https endpoint on this server's own origin (or the already
+            stored one) is adopted from handback material (S-7)."""
+            if not isinstance(value, str) or not value.strip():
+                return None
+            endpoint = value.strip()
+            if isinstance(existing, str) and existing and endpoint == existing:
+                return endpoint
+            try:
+                candidate = urlsplit(endpoint)
+                base = urlsplit(self.server_url)
+            except ValueError:
+                return None
+            if (
+                candidate.scheme == "https"
+                and base.scheme == "https"
+                and candidate.netloc
+                and candidate.netloc.lower() == base.netloc.lower()
+            ):
+                return endpoint
+            return None
+
+        endpoint = _trusted_endpoint(
+            client_map.get("token_endpoint"), client_info.get("token_endpoint")
+        )
+        if endpoint:
+            client_info["token_endpoint"] = endpoint
             changed_client = True
         if isinstance(client_map.get("scope"), str) and client_map["scope"].strip():
             client_info["scope"] = client_map["scope"].strip()
             changed_client = True
-        if (
-            isinstance(client_map.get("revocation_endpoint"), str)
-            and client_map["revocation_endpoint"].strip()
-        ):
-            client_info["revocation_endpoint"] = client_map["revocation_endpoint"].strip()
+        revocation = _trusted_endpoint(
+            client_map.get("revocation_endpoint"), client_info.get("revocation_endpoint")
+        )
+        if revocation:
+            client_info["revocation_endpoint"] = revocation
             changed_client = True
         if changed_client:
             creds["client_info"] = client_info
@@ -6395,6 +6420,22 @@ def _make_refresh_coordinating_provider(
             predicate = self._refresh_coord_leaving
             return bool(predicate()) if predicate is not None else False
 
+        def _custody_holds_refresh(self) -> bool:
+            """Whether Radient Cloud holds refresh custody for this MCP grant (S3).
+
+            The registry is written by a separate CLI process, so a provider built
+            before custody was activated must consult it on EVERY refresh path —
+            the lease service is the single refresher while custody is active.
+            """
+            try:
+                from local_operator.remote_compute.credential_lease_custody import (
+                    custody_active_for_key,
+                )
+
+                return custody_active_for_key(f"mcp:{self._refresh_coord_server_url}")
+            except Exception:  # noqa: BLE001 — a missing seam keeps the local path
+                return False
+
         async def _coordinate_inflight_refresh(self) -> None:
             """Refresh within the shared lead window, before sending the request.
 
@@ -6431,6 +6472,18 @@ def _make_refresh_coordinating_provider(
         async def _coordinate_refresh_attempt(self, previous_access: str | None) -> None:
             """Coordinate under the caller's early-validity budget, if any."""
             ctx = self.context
+            if self._custody_holds_refresh():
+                # Single refresher (design §4.6.2, S-2): Radient Cloud holds the
+                # refresh token, so this provider must not spend it. Stripping the
+                # in-memory refresh token is load-bearing — the SDK's own unlocked
+                # refresh would otherwise POST it.
+                logger.info(
+                    "MCP in-flight refresh suppressed for %s: Radient Cloud holds refresh "
+                    "custody [writer: custody gate]",
+                    self._refresh_coord_server_url,
+                )
+                self._strip_in_memory_refresh_token(ctx)
+                return
             if self._is_leaving():
                 # THE TEARDOWN GATE, and the reason the credential store can now
                 # outlive the MCP teardown. The SDK runs this same auth flow for
@@ -7048,6 +7101,16 @@ def _make_refresh_coordinating_provider(
             """
             from local_operator.mcp import auth as auth_mod
 
+            if self._custody_holds_refresh():
+                # Single refresher under custody (S-2): no local refresh from a
+                # 401 either; strip so the SDK cannot POST the refresh token.
+                logger.info(
+                    "MCP 401 refresh suppressed for %s: Radient Cloud holds refresh custody "
+                    "[writer: custody gate]",
+                    self._refresh_coord_server_url,
+                )
+                self._strip_in_memory_refresh_token(self.context)
+                return None
             if self._is_leaving():
                 # Same teardown gate as the coordination step, on the path that
                 # makes it complete rather than partial. The terminate DELETE

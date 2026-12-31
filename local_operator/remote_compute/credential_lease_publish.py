@@ -526,19 +526,19 @@ async def sync_credential_leases(
             )
             continue
         kind, material = resolved
-        if (
-            previous is not None
-            and previous.state == "active"
-            and kind != KIND_REFRESH_CUSTODY
-        ):
-            # Replacing a custody lease with a bearer/static lease would discard
-            # the server's rotated refresh token without a handback (design
-            # §4.6.4). The laptop must hand back first.
+        if previous is not None and previous.state == "active":
+            # BLOCKER 1 / S-1: while a custody lease is active the local row is
+            # stale by construction (the lease service is the single refresher and
+            # has been rotating the token). Any material-bearing PUT — including a
+            # renew with --custody — would overwrite the server's rotated refresh
+            # token with the spent pre-rotation one. The owner must hand back
+            # first: handback adopts the rotated material, then re-publish.
             raise InvalidRequest(
                 f"{candidate.key} is in Radient Cloud refresh custody "
-                f"(lease {previous.lease_id}); run "
-                f"`lop cloud credentials handback {candidate.key}` before publishing "
-                "it without --custody.",
+                f"(lease {previous.lease_id}); the local credential is stale while "
+                "custody is active. Run "
+                f"`lop cloud credentials handback {candidate.key}` to adopt the "
+                "rotated material, then publish again.",
                 code="custody_handback_required",
                 status=409,
             )

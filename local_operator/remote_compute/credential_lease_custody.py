@@ -39,8 +39,10 @@ agent-server), in ``cloud_client.py``:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
+import fcntl
 import json
 import logging
 import os
@@ -94,6 +96,23 @@ class CustodyHandbackError(CustodyError):
 
     def __init__(self, message: str, *, code: str = "custody_handback_failed") -> None:
         super().__init__(message, code=code, status=502)
+
+
+class CustodyRegistryUnavailable(CustodyError):
+    """The custody registry exists but cannot be read/parsed.
+
+    Fail CLOSED: an unreadable registry is NOT "no custody" — the single-refresher
+    gate must keep blocking local refresh rather than resuming it against tokens
+    the lease service may already be rotating.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the credential custody registry is unreadable; refusing to resume local refresh "
+            "(re-run `lop cloud credentials reconcile` or repair the registry file)",
+            code="custody_registry_unavailable",
+            status=503,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -197,23 +216,46 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def load_custody_registry(root: Path | None = None) -> dict[str, Any]:
-    """The registry document, or an empty one when absent/unreadable."""
+    """The registry document, or an empty one only when it is ABSENT.
+
+    An OSError or corrupt JSON raises :class:`CustodyRegistryUnavailable` instead
+    of yielding an empty registry: treating unreadable as "no custody" would
+    make the single-refresher gate fail open (S-5).
+    """
     path = custody_registry_path(root)
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {"version": CUSTODY_REGISTRY_VERSION, "leases": {}}
     except OSError:
-        logger.debug("custody registry unreadable", exc_info=True)
-        return {"version": CUSTODY_REGISTRY_VERSION, "leases": {}}
+        logger.warning("custody registry unreadable")
+        raise CustodyRegistryUnavailable() from None
     try:
         doc = json.loads(raw)
     except ValueError:
-        logger.warning("custody registry is not valid JSON; treating as empty")
-        return {"version": CUSTODY_REGISTRY_VERSION, "leases": {}}
+        logger.warning("custody registry is not valid JSON")
+        raise CustodyRegistryUnavailable() from None
     if not isinstance(doc, dict) or not isinstance(doc.get("leases"), dict):
-        return {"version": CUSTODY_REGISTRY_VERSION, "leases": {}}
+        logger.warning("custody registry has an unexpected shape")
+        raise CustodyRegistryUnavailable()
     return doc
+
+
+@contextlib.contextmanager
+def _registry_lock(root: Path | None = None):
+    """Cross-process lock for registry read-modify-write (S-9)."""
+    path = custody_registry_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _save_custody_registry(doc: dict[str, Any], root: Path | None = None) -> None:
@@ -270,9 +312,14 @@ def custody_active_for_key(key: str, root: Path | None = None) -> bool:
     whose ``expires_at`` passed while offline still blocks local refresh until
     the handback-read (``reconcile_custody_leases``) restores the rotated
     material — refreshing locally with the stale token is exactly what would
-    log the user out.
+    log the user out. A registry that is unreadable/corrupt also answers True
+    (fail closed: custody-unknown refuses local refresh).
     """
-    entry = custody_entry_for_key(key, root)
+    try:
+        entry = custody_entry_for_key(key, root)
+    except CustodyRegistryUnavailable:
+        logger.warning("credential custody registry unreadable; treating %s as in custody", key)
+        return True
     return entry is not None and entry.state == "active"
 
 
@@ -289,6 +336,28 @@ def record_custody_lease(
     """Record an active custody lease for ``key`` (metadata only)."""
     if not key or not lease_id:
         raise InvalidRequest("key and lease_id are required", code="invalid_request", status=400)
+    with _registry_lock(root):
+        return _record_custody_lease_locked(
+            key,
+            lease_id,
+            kind=kind,
+            label=label,
+            expires_at=expires_at,
+            material_version=material_version,
+            root=root,
+        )
+
+
+def _record_custody_lease_locked(
+    key: str,
+    lease_id: str,
+    *,
+    kind: str = "refresh_custody",
+    label: str = "",
+    expires_at: str | None = None,
+    material_version: Any = None,
+    root: Path | None = None,
+) -> CustodyEntry:
     doc = load_custody_registry(root)
     leases = doc.setdefault("leases", {})
     lease_record = {
@@ -318,20 +387,21 @@ def forget_custody_lease(
     *, key: str | None = None, lease_id: str | None = None, root: Path | None = None
 ) -> bool:
     """Drop the custody entry for ``key`` or ``lease_id``. Returns whether one was removed."""
-    doc = load_custody_registry(root)
-    leases = doc.get("leases", {})
-    removed = False
-    if key is not None and key in leases:
-        leases.pop(key, None)
-        removed = True
-    if lease_id is not None:
-        for stored_key, record in list(leases.items()):
-            if isinstance(record, Mapping) and str(record.get("lease_id") or "") == lease_id:
-                leases.pop(stored_key, None)
-                removed = True
-    if removed:
-        _save_custody_registry(doc, root)
-    return removed
+    with _registry_lock(root):
+        doc = load_custody_registry(root)
+        leases = doc.get("leases", {})
+        removed = False
+        if key is not None and key in leases:
+            leases.pop(key, None)
+            removed = True
+        if lease_id is not None:
+            for stored_key, record in list(leases.items()):
+                if isinstance(record, Mapping) and str(record.get("lease_id") or "") == lease_id:
+                    leases.pop(stored_key, None)
+                    removed = True
+        if removed:
+            _save_custody_registry(doc, root)
+        return removed
 
 
 def _update_custody_metadata(
@@ -342,18 +412,19 @@ def _update_custody_metadata(
     material_version: Any = None,
     root: Path | None = None,
 ) -> None:
-    doc = load_custody_registry(root)
-    leases = doc.get("leases", {})
-    record = leases.get(key)
-    if not isinstance(record, dict):
-        return
-    if state:
-        record["state"] = state
-    if expires_at:
-        record["expires_at"] = expires_at
-    if material_version is not None:
-        record["material_version"] = material_version
-    _save_custody_registry(doc, root)
+    with _registry_lock(root):
+        doc = load_custody_registry(root)
+        leases = doc.get("leases", {})
+        record = leases.get(key)
+        if not isinstance(record, dict):
+            return
+        if state:
+            record["state"] = state
+        if expires_at:
+            record["expires_at"] = expires_at
+        if material_version is not None:
+            record["material_version"] = material_version
+        _save_custody_registry(doc, root)
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +534,8 @@ def extract_handback_material(payload: Mapping[str, Any]) -> dict[str, Any] | No
                 "refresh_token",
                 "expires_at",
                 "scope",
+                "account_label",
+                "token_type",
                 "client",
                 "app",
             )
@@ -473,12 +546,22 @@ def extract_handback_material(payload: Mapping[str, Any]) -> dict[str, Any] | No
 
 
 def _response_state(payload: Mapping[str, Any]) -> str:
+    """Normalized custody state from server metadata or a handback response.
+
+    The server emits ``refresh_state`` ("active"|"returned") plus a nullable
+    ``revoked_at``; ``state``/``status`` are tolerated for mocks and older
+    shapes. A non-null ``revoked_at`` with no explicit state reads "revoked".
+    """
     lease = payload.get("lease")
-    for view in (payload, lease if isinstance(lease, Mapping) else {}):
-        for field in ("state", "status"):
+    lease_view: Mapping[str, Any] = lease if isinstance(lease, Mapping) else {}
+    for view in (payload, lease_view):
+        for field in ("refresh_state", "state", "status"):
             value = view.get(field)
             if isinstance(value, str) and value.strip():
                 return value.strip().lower()
+    for view in (payload, lease_view):
+        if view.get("revoked_at"):
+            return "revoked"
     return ""
 
 
@@ -534,6 +617,17 @@ def _apply_mcp_material(url: str, material: Mapping[str, Any], root: Path) -> di
     from local_operator.mcp.auth import MCP_OAUTH_PROVIDER, McpTokenStorage
     from local_operator.providers.auth_store import AuthStore
 
+    refresh = material.get("refresh_token")
+    if not isinstance(refresh, str) or not refresh.strip():
+        # A custody lease for mcp:<url> only exists when the published payload
+        # carried a refresh token, so the server provably holds one (S-3).
+        # Adopting an access-token-only handback would keep the stale local
+        # refresh token and drop custody.
+        raise CustodyHandbackError(
+            "handback material for an MCP custody lease carried no refresh_token; "
+            "keeping custody so the stale local refresh token is not resumed",
+            code="custody_handback_invalid_material",
+        )
     storage = McpTokenStorage(url, AuthStore(db_path=root / "auth.db", config_dir=root))
     if not storage.apply_handback_material(material):
         raise CustodyHandbackError(
@@ -683,10 +777,15 @@ async def handback_custody_lease(
     if not isinstance(payload, Mapping):
         raise CustodyHandbackError("handback returned an unreadable payload")
     state = _response_state(payload)
-    if state == "active":
+    if state not in _RETURNED_STATES:
+        # Fail closed (S-4): absent/unknown state (or still active) must not
+        # resume local refresh while the lease service may still hold custody.
         raise CustodyHandbackError(
-            "the lease service answered handback but custody is still active",
-            code="custody_handback_not_ended",
+            f"the lease service answered handback with state {state or 'missing'!r}, "
+            "not a terminal returned/revoked state; custody stays recorded",
+            code="custody_handback_not_ended"
+            if state == "active"
+            else "custody_handback_state_unknown",
         )
     material = extract_handback_material(payload)
     if material is None:
@@ -780,13 +879,27 @@ async def reconcile_custody_leases(
             by_key[row_key] = row
     results: list[dict[str, Any]] = []
     for entry in entries:
-        row = by_lease.get(entry.lease_id) or by_key.get(entry.key)
+        row = by_lease.get(entry.lease_id)
+        mismatched = False
+        if row is not None:
+            row_key = row.get("key")
+            if isinstance(row_key, str) and row_key and row_key != entry.key:
+                # S-8: never adopt a row that names a different credential key.
+                # Anomalous server answer: fail closed keeping the custody entry.
+                row = None
+                mismatched = True
+        if row is None and not mismatched:
+            row = by_key.get(entry.key)
         state = _response_state(row) if row is not None else ""
         expires_epoch = _parse_iso_epoch(row.get("expires_at")) if row is not None else None
+        revoked_at = bool(row.get("revoked_at")) if row is not None else False
+        # Only an explicitly active refresh_state with no revoked_at and an
+        # unexpired lease is active; unknown shapes are NOT classified active
+        # (MAJOR 3).
         server_active = (
             row is not None
-            and state not in _RETURNED_STATES
-            and state not in ("expired", "revoked")
+            and state == "active"
+            and not revoked_at
             and (expires_epoch is None or expires_epoch > current)
         )
         result: dict[str, Any] = {
@@ -821,11 +934,29 @@ async def reconcile_custody_leases(
             result["action"] = "restored"
             results.append(result)
             continue
-        # Ended without material, or gone past retention: purge so local
-        # refresh can resume (a re-auth may be required).
-        forget_custody_lease(key=entry.key, root=root)
-        _forget_cached_bearer(entry.lease_id)
-        result["action"] = "purged"
+        if mismatched:
+            result["action"] = "unknown"
+            results.append(result)
+            continue
+        if row is None:
+            # Gone from the server (past the retention window): nothing to
+            # restore; purge so local refresh can resume (a re-auth may be needed).
+            forget_custody_lease(key=entry.key, root=root)
+            _forget_cached_bearer(entry.lease_id)
+            result["action"] = "purged"
+            results.append(result)
+            continue
+        if state in _RETURNED_STATES or (
+            expires_epoch is not None and expires_epoch <= current
+        ):
+            forget_custody_lease(key=entry.key, root=root)
+            _forget_cached_bearer(entry.lease_id)
+            result["action"] = "purged"
+            results.append(result)
+            continue
+        # Ambiguous/unknown server state and no material: keep the entry so
+        # local refresh stays blocked (fail closed).
+        result["action"] = "unknown"
         results.append(result)
     return results
 

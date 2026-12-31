@@ -4281,10 +4281,13 @@ class McpManager:
                 custody_active_for_key,
             )
 
-            if custody_active_for_key(f"mcp:{url}"):
+            # Root the gate at the manager's auth-store config dir when it has
+            # one (tests/injected stores), not just the process default.
+            custody_root = getattr(self._effective_auth_store(), "_config_dir", None)
+            if custody_active_for_key(f"mcp:{url}", custody_root):
                 from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
 
-                return CustodyBearerAuth(key=f"mcp:{url}", url=url)
+                return CustodyBearerAuth(key=f"mcp:{url}", url=url, config_dir=custody_root)
         except Exception:  # noqa: BLE001 — a custody read failure keeps the local path
             logger.debug("credential custody check failed for %r", url, exc_info=True)
 
