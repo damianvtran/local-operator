@@ -471,6 +471,7 @@ _SUBMIT = {"kind": "key", "keys": ["enter"]}
     "command,title,steps",
     [
         ("Go to the general channel", "Home", [[_ROW_MISS]]),
+        ("Go to the general channel please", "Home", [[_ROW_MISS]]),
         ("Go to the general channel", "Home", [[]]),
         ("Go to the general channel", "Home - Workspace", [[_WAIT], []]),
         ("Go to the general channel", "Home - Workspace", [[_ROW_MISS]]),
@@ -505,6 +506,13 @@ async def test_null_plan_cannot_assume_a_typed_selection(
     [
         ("Open #general", "general (Direct Message) - Workspace", None),
         ("Go to the general channel, please", "general (DM) - Workspace", None),
+        ("Go to the general channel in Slack", "general (DM) - Workspace", None),
+        ("Open the general channel and confirm the header", "general (DM) - Workspace", None),
+        (
+            "Go to the general channel please",
+            "other (Channel) - Workspace",
+            "general (DM) - Workspace",
+        ),
         ("Open #general", "other (Channel) - Workspace", "general (DM) - Workspace"),
     ],
 )
@@ -532,6 +540,7 @@ async def test_view_type_survives_an_omitted_type_field(
         ("Click Save", None, ("Save",), [[_ROW_MISS, _WAIT]]),
         ("Click Allow and Save", None, ("Allow", "Save"), [[_ROW_MISS, _SECOND_ROW]]),
         ("Click Help", "AXLink", ("Help",), [[_ROW_MISS]]),
+        ("Click the channel header", "AXButton", ("Header", "the"), [[_ROW_MISS]]),
         ("Double-click Report", "AXRow", ("Report",), [[dict(_ROW_MISS, kind="double_click")]]),
         ("Close this window", "AXButton", ("",), [[_ROW_MISS]]),
         ("Save these changes", None, ("",), [[_ROW_MISS]]),
@@ -597,6 +606,24 @@ async def test_null_control_batch_keeps_each_intended_action(
                 assert (dispatched["u"], dispatched["v"]) == (requested["x"], requested["y"])
             if "text" in requested:
                 assert dispatched["text"] == requested["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    ["Go to the general channel in Slack", "Open the general channel and confirm the header"],
+)
+async def test_null_selection_keeps_the_view_type_before_a_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    reply = {"done": True, "destination": None, "actions": [_ROW_MISS]}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        hits = _install_list_window(monkeypatch, host)
+        res = await tool.execute(
+            "select", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert not res.is_error and hits == ["# general"]
+        assert res.details and res.details["steps"][0]["verified_by"] == "window_title"
 
 
 @pytest.mark.asyncio

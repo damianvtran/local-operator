@@ -182,9 +182,9 @@ def command_destination(
     text = " ".join(command.casefold().split())
     active, category, scope = _title_parts(title)
     marked = {s.rstrip(".") for s in re.findall(r"(?<![\w#])#([\w][\w.-]*)", text)}
-    # A typed label must end its phrase ("name (view type)"), or have a
-    # syntactically marked name. A type inside a longer control description
-    # does not identify a named item.
+    # The type must be a whole token, not the end of the instruction. Ignore
+    # bare articles in control descriptions ("the channel header"), while
+    # allowing a deliberately quoted or marked name such as #the.
     typed: set[str] = set()
     # A #identifier denotes a channel in a named-view selection, even when
     # the current view is a different type. Match the same type when spoken.
@@ -195,9 +195,9 @@ def command_destination(
             continue
         typed.update(
             re.findall(
-                r"""(?<![\w.-])["“'‘]?#?([\w][\w.-]*)["”'’]?\s+"""
+                r"""(?<![\w.-])(?!(?:an?|the)\s)["“'‘]?#?([\w][\w.-]*)["”'’]?\s+"""
                 + re.escape(view_type)
-                + r"(?=\s*[,.;!?]|$)",
+                + r"(?![\w-]|\.\w)",
                 text,
             )
         )
