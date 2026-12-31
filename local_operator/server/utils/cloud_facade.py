@@ -54,9 +54,12 @@ from local_operator.remote_compute.cloud_tiers import (
     CLOUD_ID_PREFIX,
     CLOUD_LOCALITY,
 )
+from local_operator.remote_compute import cloud_request_wire as wire
+from local_operator.remote_compute.errors import RemoteComputeError
 from local_operator.tunnels.errors import LoginRequired
 
 if TYPE_CHECKING:
+    from local_operator.session.frontend_state import FrontendSessionState, FrontendSubscription
     # Type-only: `cloud_client` imports `httpx` at module scope, and `lop serve`
     # imports every router (and this facade) at boot. Runtime call sites import
     # the client types lazily so pure row projections stay HTTP-stack free.
@@ -968,15 +971,6 @@ def cloud_history_to_messages(payload: Any) -> list[Message]:
 # -- `CloudSessionFacade` (SessionProtocol + AttachedSession viewer surface) ---
 
 
-@dataclasses.dataclass
-class CloudFrontendState:
-    """Minimal `frontend_state` shape TUI watcher reads (`jobs`, etc.)."""
-
-    jobs: tuple[Any, ...] = ()
-    context_tokens: int = 0
-    context_is_estimate: bool = True
-
-
 class CloudSessionFacade:
     """`SessionProtocol` implementation backed by `CloudComputeClient` `/cloud/*`.
 
@@ -1026,6 +1020,10 @@ class CloudSessionFacade:
         self._name_holder: Any = None
         # Optional `SessionInteraction` compatibility hook read by `app.py`.
         self._viewer_displaying: bool = False
+        from local_operator.server.utils.cloud_request_view import CloudRequestView
+
+        self.cloud_requests = CloudRequestView(self.cloud_session_id)
+        self._request_read: asyncio.Task[None] | None = None
 
     # -- lifecycle / client ------------------------------------------------
 
@@ -1035,6 +1033,11 @@ class CloudSessionFacade:
             return
         self._closed = True
         self._handlers.clear()
+        if self._request_read is not None and not self._request_read.done():
+            loop = self._request_read.get_loop()
+            if self._request_read is not asyncio.current_task(loop=loop):
+                loop.call_soon_threadsafe(self._request_read.cancel)
+        self.cloud_requests.clear()
         self._history.clear()
         self._history_entries.clear()
         self._queued.clear()
@@ -1093,6 +1096,11 @@ class CloudSessionFacade:
         """Detach viewer subscriptions and close owned client; never stops cloud VM."""
         self._closed = True
         self._handlers.clear()
+        if self._request_read is not None and not self._request_read.done():
+            loop = self._request_read.get_loop()
+            if self._request_read is not asyncio.current_task(loop=loop):
+                loop.call_soon_threadsafe(self._request_read.cancel)
+        self.cloud_requests.clear()
         if self._pump_task is not None:
             self._pump_task.cancel()
             try:
@@ -1203,12 +1211,127 @@ class CloudSessionFacade:
         return holder
 
     @property
-    def frontend_state(self) -> CloudFrontendState:
-        return CloudFrontendState()
+    def frontend_state(self) -> FrontendSessionState:
+        self._current()
+        return self.cloud_requests.store.state
 
     @property
-    def frontend_state_reference(self) -> tuple[None, CloudFrontendState]:
-        return None, CloudFrontendState()
+    def frontend_state_reference(self) -> tuple[None, FrontendSessionState]:
+        self._current()
+        return None, self.cloud_requests.store.state_reference()
+
+    def subscribe_frontend(self, handler: Callable[[Any], None]) -> FrontendSubscription:
+        self._check_login()
+        return self.cloud_requests.store.subscribe(handler)
+
+    async def refresh_requests(self) -> None:
+        """One no-wake read per attach/gap, not a poll per card or a wake."""
+        version = self.cloud_requests.version
+        try:
+            client = self._get_client()
+            if not hasattr(client, "list_requests"):
+                return
+            page = await self._checked(client.list_requests(self.cloud_session_id))
+            seen: set[str] = set()
+            while cursor := page.get("next_cursor"):
+                if cursor in seen or version != self.cloud_requests.version:
+                    return
+                seen.add(cursor)
+                part = await self._checked(
+                    client.list_requests(self.cloud_session_id, cursor=cursor)
+                )
+                if any(
+                    page[k] != part[k]
+                    for k in (
+                        "generation",
+                        "set_revision",
+                        "trust_revision",
+                        "availability",
+                        "capabilities",
+                    )
+                ):
+                    return
+                page = {**part, "items": [*page["items"], *part["items"]]}
+            if version == self.cloud_requests.version:
+                self.cloud_requests.apply(page)
+        except (LoginRequired, ValueError):
+            # Old servers have no GET /requests. Only their legacy projection
+            # describes pending work, and it is always read-only.
+            return
+
+    def _refresh_requests_soon(self) -> None:
+        if self._request_read is None or self._request_read.done():
+            self._request_read = asyncio.create_task(self.refresh_requests())
+
+    async def _answer_card(self, handle: str, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        from local_operator.tui.cloud_requests import request_outcome
+
+        try:
+            client = self._get_client()
+            card = self.cloud_requests.find(handle)
+            if not card:
+                raise wire.refusal(409)
+            rid = card.item["id"]
+            body = card.body(action, data)
+            self.cloud_requests.invalidate(card)
+            try:
+                receipt = await self._checked(
+                    client.answer_request(self.cloud_session_id, rid, body, offer=card.offer)
+                )
+            except RemoteComputeError as exc:
+                if exc.status != 504:
+                    raise
+                receipt = None
+            if not receipt or receipt["status"] != "settled":
+                # Only reconcile *this* attempt. Absence isn't success and a
+                # dropped acknowledgement never permits a second submission.
+                try:
+                    detail = await self._checked(
+                        client.get_request(
+                            self.cloud_session_id, rid, attempt_id=body["attempt_id"]
+                        )
+                    )
+                    receipt = detail.get("receipt")
+                    wire.check_receipt(receipt, rid, body["attempt_id"], body=body, status=200)
+                except RemoteComputeError:
+                    raise wire.refusal(504) from None
+            return request_outcome(receipt=receipt)
+        except (RemoteComputeError, LoginRequired) as exc:
+            return request_outcome(error=exc)
+        finally:
+            if not self._closed:
+                self._refresh_requests_soon()
+
+    async def respond_ask(
+        self, ask_id: str, answers: dict[str, list[str]], *, by: str = "unknown"
+    ) -> dict[str, Any]:
+        # `by` exists for the local picker protocol only. No caller provenance
+        # is serialized; the originating runtime records the actual assurance.
+        from local_operator.tui.cloud_requests import picker_action, request_outcome
+
+        self._current()
+        card = self.cloud_requests.find(ask_id)
+        if card is None:
+            return request_outcome(error=wire.refusal(409))
+        decision = picker_action(card, answers)
+        if decision is None:
+            return {"ok": True}
+        return await self._answer_card(ask_id, *decision)
+
+    async def revise_ask(
+        self, ask_id: str, answers: dict[str, list[str]], *, by: str = "unknown"
+    ) -> dict[str, Any]:
+        return await self._answer_card(ask_id, "ask_revise", {"answers": answers})
+
+    async def decline_ask(self, ask_id: str, *, by: str = "unknown") -> dict[str, Any]:
+        return await self._answer_card(ask_id, "ask_decline", {})
+
+    async def dismiss_ask(
+        self, ask_id: str, *, by: str = "unknown", reason: str | None = None
+    ) -> dict[str, Any]:
+        return await self._answer_card(
+            ask_id, "ask_dismiss", {} if reason is None else {"reason": reason}
+        )
 
     # -- history / hydrate -------------------------------------------------
 
@@ -1654,6 +1777,8 @@ class CloudSessionFacade:
             gap = False
             had_frame = False
             try:
+                if not self.is_sleeping or self._request_read is None:
+                    self._refresh_requests_soon()
                 if self.is_sleeping:
                     await self._poll_mirror_once()
                     if self._closed:
@@ -1730,6 +1855,9 @@ class CloudSessionFacade:
                 if isinstance(exc, LoginRequired) or getattr(exc, "status", None) in (401, 403):
                     self._expire()
                     return
+            finally:
+                if not self._closed and not self.is_sleeping:
+                    self.cloud_requests.invalidate()
             try:
                 if gap:
                     await self.hydrate()  # resync summary and history in place of the usual poll
@@ -1752,6 +1880,23 @@ class CloudSessionFacade:
         raw_kind = str(data.get("type") or ev.event or "").casefold()
         if raw_kind in ("heartbeat", "ping", "keepalive"):
             return
+        try:
+            if "requests_v1" in data:
+                page = data["requests_v1"]
+                if not isinstance(page, dict):
+                    raise wire.refusal(502)
+                self.cloud_requests.apply(page)
+                if page.get("next_cursor"):
+                    self._refresh_requests_soon()
+            elif raw_kind in ("projection", "projection_delta", "snapshot"):
+                projection = data.get("projection", data)
+                if isinstance(projection, dict):
+                    self.cloud_requests.legacy(projection)
+            elif raw_kind == "session_status" and data.get("status") in SLEEPING_CLOUD_STATUSES:
+                self.cloud_requests.invalidate()
+        except ValueError:
+            self.cloud_requests.invalidate()
+            self._refresh_requests_soon()
         if raw_kind == "snapshot" and isinstance(data.get("session"), Mapping):
             self._merge_summary_from_mapping(data["session"])
         # Projection / snapshot frames carry mirror messages — upsert by stable id.

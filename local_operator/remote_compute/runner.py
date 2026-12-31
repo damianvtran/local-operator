@@ -519,6 +519,7 @@ def safe_extract_archive(
     *,
     run_token: str = "",
     allow_top_level_dirs: bool = True,
+    reserved_dirs: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Safe streaming tar extract into `dest_dir` with pre-extract byte token scan.
 
@@ -544,6 +545,11 @@ def safe_extract_archive(
             if not parts:
                 continue
             rel_key = "/".join(parts)
+            # The workspace and session archives are separate trust domains.
+            # An older or forged workspace must not install config, session
+            # records, grants or an ask log ahead of the history-only restore.
+            if any(rel_key == d or rel_key.startswith(d + "/") for d in reserved_dirs):
+                raise UnsafeSnapshotError("Workspace archive contains runtime state.")
             if rel_key in seen:
                 raise UnsafeSnapshotError("Archive contains duplicate member path.")
             seen.add(rel_key)
@@ -667,6 +673,24 @@ def download_verified(
         return actual
 
 
+_CLOUD_HISTORY = ".cloud-history-v1"
+
+
+def _history_path(relative: str, checkpoint: str) -> str:
+    """Preserve checkpoints without importing their executable sidecars.
+
+    Only the conversation log and referenced media are ordinary history. An
+    allowlist keeps a new permissions store from accidentally becoming a grant
+    on restore. Quarantine at *write* too, so an older reader cannot replay an
+    ask or consume approvals.json after rollback. Never mutate the live log.
+    """
+    if relative in {"transcript.jsonl", "transcript.jsonl.gz", "transcript.jsonl.zst"}:
+        return relative
+    if relative.startswith(("attachments/", _CLOUD_HISTORY + "/")):
+        return relative
+    return f"{_CLOUD_HISTORY}/{checkpoint}/{relative}.archive"
+
+
 def _add_tree_to_tar(
     tf: tarfile.TarFile,
     src_root: Path,
@@ -683,6 +707,9 @@ def _add_tree_to_tar(
     if not src_root.is_dir():
         raise UnsafeSnapshotError(f"Snapshot source directory missing ({src_root.name}).")
 
+    # Keep consecutive generations' history separate, even when both wrote
+    # the same sidecar. Re-archiving a restored history must remain lossless.
+    checkpoint = secrets.token_hex(16) if exclude_session_locks else ""
     for current, dirnames, filenames in os.walk(src_root, followlinks=False):
         base = Path(current)
         rel_dir = base.relative_to(src_root)
@@ -726,6 +753,8 @@ def _add_tree_to_tar(
                 raise UnsafeSnapshotError("Snapshot member exceeds size limit.")
             _scan_file_for_needles(fpath, forbidden_needles)
             rel_file = fname if str(rel_dir) == "." else str(rel_dir / fname)
+            if exclude_session_locks:
+                rel_file = _history_path(rel_file, checkpoint)
             arc_name = (
                 str(PurePosixPath(arc_prefix) / PurePosixPath(rel_file))
                 if arc_prefix
@@ -904,17 +933,27 @@ def restore_session_transcript_archive(
         staged_sess = children[0]
         if session_activity(staged_sess) is None:
             return False
+        from local_operator.remote_compute.cloud_authority_restore import restore_verdict
+
+        # No protected settlement ledger or rebound grant provider in this
+        # deployment. Never infer either from the signed archive or roster.
+        verdict = restore_verdict()
+        if not verdict.history_read_only or verdict.grants or verdict.mode != "ask":
+            return False
         dest = Path(config_dir) / "sessions" / prior_daemon_session_id
+        if dest.exists() and (dest.is_symlink() or any(dest.iterdir())):
+            return False  # never merge a checkpoint into a live incarnation
         dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        checkpoint = secrets.token_hex(16)
         for cur, _dirs, files in os.walk(staged_sess):
-            rel = Path(cur).relative_to(staged_sess)
-            out_dir = dest / rel
-            out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             for fname in files:
                 src_f = Path(cur) / fname
                 if src_f.is_symlink() or not src_f.is_file():
                     continue
-                _shutil.copyfile(src_f, out_dir / fname)
+                target = dest / _history_path(src_f.relative_to(staged_sess).as_posix(), checkpoint)
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with src_f.open("rb") as source, target.open("xb") as output:
+                    _shutil.copyfileobj(source, output)
         return session_activity(dest) is not None
 
 
@@ -1983,6 +2022,7 @@ class CloudRunnerSupervisor:
                             archive,
                             self.workspace_root,
                             run_token=self._run_token,
+                            reserved_dirs=self._workspace_config_excludes(),
                         )
                         manifest_ok = verify_file_manifest(
                             self.workspace_root,
@@ -2144,6 +2184,30 @@ class CloudRunnerSupervisor:
         if gp == self.mobile_port:
             raise RunnerBootError("gateway_port collides with mobile daemon port.")
         self.gateway_port = gp
+        if getattr(self._daemon, "cloud_requests", None) is None and hasattr(
+            self._daemon, "cloud_requests"
+        ):
+            from local_operator.remote_compute.runner_requests import RunnerRequests
+
+            tunnel = connection["tunnel"]
+
+            def request_target() -> str | None:
+                # The successful ready CAS installs this same live-target
+                # predicate for team import. Never answer during drain/revoke.
+                owner = self._daemon.cloud_team_target and self._daemon.cloud_team_target()
+                return owner[0] if owner and self.gateway and not self.gateway.revoked else None
+
+            self._daemon.cloud_requests = RunnerRequests(
+                session_id=self.state.cloud_session_id,
+                generation=self.state.active_generation,
+                tunnel_version=tunnel["version"],
+                segment_run_id=str(self._env.get(ENV_SEGMENT_RUN_ID) or ""),
+                hosts=frozenset(
+                    h["hostname"] for h in tunnel.get("harnesses", ()) if h.get("enabled")
+                ),
+                target=request_target,
+                control=self.control,
+            )
         self._relay_connector_box: list[Any] = [self.state.relay_connector]
         st = self.state
 
@@ -3576,6 +3640,8 @@ class CloudRunnerSupervisor:
 
     async def _cleanup(self) -> None:
         self.state.supervisor_stopping = True
+        if requests := getattr(self._daemon, "cloud_requests", None):
+            requests.close()
         for server in self._uvicorn_servers:
             try:
                 server.should_exit = True
@@ -3933,6 +3999,15 @@ class RunnerControlClient:
         if ra_header and ra_header.strip().isdigit():
             retry_after = float(min(int(ra_header.strip()), 7200))
         payload: dict[str, Any] | None = None
+        if 200 <= status < 300 and endpoint == "requests/commit":
+            # This receipt is one authorization to settle. Unlike bootstrap,
+            # never accept a nested envelope, duplicate keys or a clipped body.
+            from local_operator.remote_compute.runner_request_wire import MAX_COMMIT, decode
+
+            try:
+                return status, decode(resp.content, MAX_COMMIT), None
+            except ValueError:
+                return status, None, None
         if 200 <= status < 300:
             try:
                 raw = resp.json()

@@ -14133,7 +14133,7 @@ class OperatorApp(App[None]):
             # is an empty placeholder, and remembering it would erase the facts
             # this memo exists to keep.
             session_id = str(getattr(state, "session_id", "") or "")
-            if session_id:
+            if session_id and not session_id.startswith("cloud:"):
                 self._last_known_states[session_id] = state
         # An attached pane paints the owner's decision, not this viewer's
         # machine default. This is a projection only: the attached card path
@@ -14328,11 +14328,24 @@ class OperatorApp(App[None]):
         # settle or expire an ask. The read is `getattr`-guarded because a
         # reduced facade in the tests carries no `asks` field at all, which is
         # also the flag-off shape.
-        self._sync_ask_surface(
-            ask_rows(getattr(state, "asks", None)),
-            open_count=getattr(state, "asks_open", None),
-            truncated=bool(getattr(state, "asks_truncated", False)),
-        )
+        cloud = getattr(session, "cloud_requests", None)
+        if cloud is not None:
+            from local_operator.tui.cloud_requests import terminal_rows
+
+            rows = terminal_rows(cloud)
+            self._sync_ask_surface(rows, truncated=bool(state.asks_truncated))
+            # Collapse stashes the outgoing draft. Sweep AFTER the fold so a
+            # just-closed picker cannot leave old-account material behind.
+            live = {row.ask_id for row in rows}
+            for handle in tuple(self._ask_drafts):
+                if handle.startswith("cloud-") and handle not in live:
+                    self._ask_drafts.pop(handle, None)
+        else:
+            self._sync_ask_surface(
+                ask_rows(getattr(state, "asks", None)),
+                open_count=getattr(state, "asks_open", None),
+                truncated=bool(getattr(state, "asks_truncated", False)),
+            )
 
     def _on_watched_session_stopped(self, source: SessionInteraction | None = None) -> None:
         """A viewer's session was ended deliberately by whoever owns it.
@@ -31759,13 +31772,13 @@ class OperatorApp(App[None]):
             exit_hint=("esc", "collapse"),
             caret=caret,
         )
-        if row.lapsed:
+        if row.lapsed or row.read_only:
             # Enter or a click on a lapsed list row opens it READ-ONLY (#2481 UX
             # U1): the explicit look at the whole question and its options, with
             # nothing to send (D10).
             card.set_read_only()
         draft = self._ask_drafts.pop(row.ask_id, None)
-        if row.lapsed:
+        if row.lapsed or row.read_only:
             # A draft is half an answer; restoring it would paint text into a card
             # that will never send it (UX U6).
             draft = None
@@ -31806,7 +31819,7 @@ class OperatorApp(App[None]):
         security prompt costs a line at 80x24 (design D3) — the approval gate's
         own rule. Every other ask keeps the row.
         """
-        return not _is_site_ask_row(row)
+        return row.allow_free_text and not _is_site_ask_row(row)
 
     @staticmethod
     def _ask_card_title(row: AskRow) -> str:
@@ -31826,6 +31839,8 @@ class OperatorApp(App[None]):
         """
         from local_operator.tui.widgets.ask_queue import ASK_MARKER
 
+        if getattr(row, "card_title", ""):
+            return row.card_title
         if _is_site_ask_row(row):
             # A headless node's per-site browser approval: not another member's
             # request (the bridge copy below would say so), and the answer is
@@ -32110,6 +32125,7 @@ class OperatorApp(App[None]):
         the same slot: an ask op that worked used to say nothing at all.
         """
         if outcome.get("ok"):
+            notice = outcome.get("notice") or notice
             if notice:
                 self._ask_gesture_notice(notice)
             return

@@ -6937,6 +6937,12 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # not cover.
     _install_sighup_ignore(asyncio.get_running_loop())
 
+    # A private, ordinary-answer channel from the Cloud supervisor, never a
+    # grant or spawn capability. Drop inheritance before any child can launch.
+    cloud_fd = os.environ.pop("LOP_CLOUD_REQUEST_FD", None)
+    if cloud_fd is not None:
+        os.set_inheritable(int(cloud_fd), False)
+
     # The runtime's event loop receives admission, answer and interrupt frames
     # while frontend-state and transcript work share its GIL; the shorter
     # interactive slice keeps those control frames from queueing a full 5 ms
@@ -7032,6 +7038,8 @@ async def amain(operator_cap: bytes | None = None) -> int:
         logger.debug("startup GC freeze unavailable", exc_info=True)
     try:
         goal_wake_kwargs = {"goal_wake_due": int(raw_goal_wake_due)} if raw_goal_wake_due else {}
+        if cloud_fd is not None:
+            goal_wake_kwargs["cloud_owner"] = True
         handle: ServingSessionHandle = await spawn_owned_session(
             loop,
             cwd=cwd,
@@ -7043,6 +7051,17 @@ async def amain(operator_cap: bytes | None = None) -> int:
             model_selection_override=os.environ.get("LOP_MODEL_SELECTION_OVERRIDE") == "1",
             **goal_wake_kwargs,
         )
+        if cloud_fd is not None:
+            import socket
+
+            from local_operator.session.runtime.cloud_requests import attach_owner
+
+            attach_owner(
+                handle,
+                socket.socket(fileno=int(cloud_fd)),
+                os.environ["LOP_CLOUD_SESSION_ID"],
+                int(os.environ["LOP_CLOUD_GENERATION"]),
+            )
     except SessionLeaseHeldError as exc:
         # LOSING THE LEASE IS NOT AN ERROR. Under ``engage_runtime`` every
         # contender is allowed to spawn a candidate and the lease decides which

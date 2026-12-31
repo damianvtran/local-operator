@@ -1933,6 +1933,9 @@ class SessionProjection:
     #: that statement means unbound; omission is unknown (durable/older owner).
     effective_identity: dict[str, str] | None = None
     location_prompt: dict[str, Any] | None = None
+    # Full live owner set (or its first revision-fenced page), not the
+    # single-card compatibility mirror. Absent on ordinary local sessions.
+    requests_v1: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         # Direct explicit dict literal rather than ``asdict(self)``: previously
@@ -1979,6 +1982,8 @@ class SessionProjection:
         data["subagents"] = [row.to_json() for row in self.subagents]
         data["pending"] = self.pending.to_json() if self.pending else None
         data["pending_count"] = self.pending_count
+        if self.requests_v1 is not None:
+            data["requests_v1"] = self.requests_v1
         # N2: absence is the capability proxy, so None fields are omitted.
         if self.asks is not None:
             data["asks"] = [row.to_json() for row in self.asks]

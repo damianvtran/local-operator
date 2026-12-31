@@ -1549,8 +1549,11 @@ class ServingSessionHandle(SessionHandle):
         install_ask_surface: bool = False,
         config_dir: Path | None = None,
         mcp_publication_gate: PublicationGate | None = None,
+        cloud_owner: bool = False,
     ) -> None:
         self._session = session
+        self._cloud_requests: Any = None
+        self._cloud_request_task: asyncio.Task[None] | None = None
         self._goal_loop: Any = None
         self._loop_command_id: str | None = None
         self._loop_reservation_generation: int | None = None
@@ -2059,7 +2062,10 @@ class ServingSessionHandle(SessionHandle):
         # park one card first and loosen after it. Must run after
         # ``_mcp_reload_tasks`` exists: a read warning is emitted as a notice
         # through the same fire-and-forget seam every other notice uses.
-        self._adopt_persisted_approval_override()
+        # A restored Cloud transcript is history, not a local operator's
+        # approval record. No session override crosses a segment boundary.
+        if not cloud_owner:
+            self._adopt_persisted_approval_override()
         # State the adopted mode and empty blocking-gate queue before any switch
         # or gate arrives: the desktop chip reads approval_mode and presence of
         # pending_gates advertises multi-gate queue support immediately.
@@ -2200,6 +2206,8 @@ class ServingSessionHandle(SessionHandle):
             self._active_gate_items[request_id] = "approval"
             timeout_s: float | None = None
             try:
+                if self._cloud_requests is not None:
+                    self._cloud_requests.check_reachable(request_id)
                 await self._raise_gate_item("approval", tool_name, description, request_id)
                 if proposal_ids or tool_name == ACCOUNT_PROFILE_GATE:
                     self._request_profile_reconcile_schedule(immediate=True)
@@ -2282,6 +2290,13 @@ class ServingSessionHandle(SessionHandle):
                 # The answer map is keyed by the QUESTION'S id, not our request
                 # id — AskUserFn's contract answers ``question.id -> choices``.
                 self._pending_question_ids[request_id] = getattr(question, "id", "") or ""
+                if self._cloud_requests is not None:
+                    from local_operator.session.runtime.cloud_requests import protected_questions
+
+                    # The one-question projection loses the other questions'
+                    # secret/decision flags; enforce the whole request's class.
+                    if protected_questions(questions):
+                        self._cloud_requests.protected_blocking.add(request_id)
                 # Built through the shared seam so this projection carries option
                 # descriptions (U3), the secret flag (D1/U2, never the value),
                 # and the "N of M" position (U1) identically to the TUI path.
@@ -2333,6 +2348,8 @@ class ServingSessionHandle(SessionHandle):
                 self._active_gate_items[request_id] = "ask"
                 timeout_s: float | None = None
                 try:
+                    if self._cloud_requests is not None:
+                        self._cloud_requests.check_reachable(request_id, question=True)
                     await self._raise_gate_item("ask", prose, announced, request_id)
                     # Read once per question, for the same reason as the approval
                     # gate: the deadline `wait_for` enforces is fixed right here.
@@ -2356,6 +2373,8 @@ class ServingSessionHandle(SessionHandle):
                 finally:
                     self._pending_futures.pop(request_id, None)
                     self._pending_question_ids.pop(request_id, None)
+                    if self._cloud_requests is not None:
+                        self._cloud_requests.protected_blocking.discard(request_id)
                     self._fold.pop_pending(request_id)
                     self._notify()
                     self._announce_settled()
@@ -2549,6 +2568,9 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 -- a repaint is never worth a turn
             logger.debug("ask: could not install the wire fold", exc_info=True)
         self._sync_queued_ask_pending(outstanding_count)
+        if self._cloud_requests is not None:
+            # A mutation beyond the legacy capped prefix still changes the set.
+            self._cloud_requests.publish(force=True)
         self._publish_pending_gate()
         if rows:
             self._request_profile_reconcile_schedule(immediate=False)
@@ -2993,6 +3015,10 @@ class ServingSessionHandle(SessionHandle):
         to ``self._session`` so the ordering (deny gates first) stays in one
         place and hosts cannot forget the claim release."""
         self._disposing = True
+        if self._cloud_request_task is not None:
+            self._cloud_request_task.cancel()
+            await asyncio.gather(self._cloud_request_task, return_exceptions=True)
+            self._cloud_request_task = None
         self._cancel_name_tasks()
         self._unsubscribe_name_events()
         self._raise_reader_rerun = False
@@ -4648,6 +4674,13 @@ class ServingSessionHandle(SessionHandle):
             self._record_settled_future(request_id, value)
             receipt.set_result(None)
 
+        if self._cloud_requests is not None and asyncio.get_running_loop() is self._loop:
+            # No event-loop hop between the final Cloud revision check and
+            # winning this exact future. A simultaneous local Stop still wins
+            # if it already removed that future.
+            settle()
+            receipt.result()
+            return
         self._loop.call_soon_threadsafe(settle)
         await asyncio.wrap_future(receipt)
 
@@ -5662,7 +5695,9 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         from local_operator.mobile.projection import bind_location_prompt
 
-        unsubscribe_location_prompt = bind_location_prompt(self._fold, self._session, on_projection)
+        unsubscribe_location_prompt = bind_location_prompt(
+            self._fold, self._session, self._notify if self._cloud_requests else on_projection
+        )
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
@@ -8497,6 +8532,8 @@ class ServingSessionHandle(SessionHandle):
         start a tool on a fresh verdict while the turn is being torn down.
         """
         self._check_loop_thread()
+        if self._cloud_requests is not None:
+            self._cloud_requests.invalidate()
         # The phone's stop button is the user's own act, so the verdict is
         # recorded before the turn is cut (see `_note_deliberate_stop`): the
         # turn ends aborted either way, and what this decides is whether that
@@ -15440,6 +15477,8 @@ class ServingSessionHandle(SessionHandle):
         # the full TUI's `pending_gate` in step and a future gate cannot
         # forget to publish one of the two (round 3, U8).
         self._publish_pending_gate()
+        if self._cloud_requests is not None:
+            self._cloud_requests.publish()
         if self._on_projection is not None:
             self._on_projection()
 
@@ -16036,6 +16075,7 @@ async def spawn_owned_session(
     resume: str | None = None,
     model_selection_override: bool = True,
     goal_wake_due: int | None = None,
+    cloud_owner: bool = False,
 ) -> ServingSessionHandle:
     """Build a session for the phone with the CLI's composition root.
 
@@ -16135,6 +16175,12 @@ async def spawn_owned_session(
     # has no stamp yet and stays on the boot value.
     if not auto_approve and resume:
         auto_approve = _carried_auto_authority(config_directory, resume)
+
+    if cloud_owner:
+        # Neither a restored machine default nor a mesh stamp is a current
+        # Cloud grant. The first dispatch must already be in Ask mode.
+        auto_approve = False
+        implicit_local_approval_id = None
 
     args = argparse.Namespace(
         hosting=provider,
@@ -16286,6 +16332,7 @@ async def spawn_owned_session(
         # site rather than defaulted: a handle without it leaves the deferred
         # wiring ungated (see ``create_session``).
         mcp_publication_gate=mcp_publication_gate,
+        cloud_owner=cloud_owner,
     )
     # Not in the handle constructor: one-shot exec --control shares that
     # transport, but cannot keep driving a loop after its command exits.

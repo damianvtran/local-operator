@@ -34,6 +34,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_COPY_EN,
     cloud_refusal_mapping,
@@ -48,6 +49,7 @@ from local_operator.server.utils.cloud_facade import (
     cloud_login,
     cloud_summary_to_desktop_row,
 )
+from local_operator.server.utils.cloud_request_offers import DisplayedRequests
 from local_operator.tunnels.errors import LoginRequired
 
 if TYPE_CHECKING:
@@ -556,6 +558,111 @@ async def cloud_session_history(
         return _refusal(exc, operation="history")
 
 
+_displayed = DisplayedRequests()
+
+
+def _request_refusal(exc: RemoteComputeError | LoginRequired) -> JSONResponse:
+    if isinstance(exc, LoginRequired) or exc.status == 401:
+        return _refusal(LoginRequired("radient_identity_changed"))
+    status = exc.status if exc.status in wire.REFUSALS else 502
+    safe = wire.refusal(status, exc.code)
+    return _local_input_refusal(
+        CLOUD_COPY_EN["refusal.generic"], code=safe.code or "cloud_request_failed", status=status
+    )
+
+
+def _request_path(request: Request, session_id: str, request_id: str | None = None) -> None:
+    # Accept canonical plain segments only, never encoded path aliases or
+    # `cloud:` viewer IDs. The daemon destination only exists on the server.
+    if b"%" in request.scope.get("raw_path", b""):
+        raise wire.refusal(400)
+    wire.segment(session_id)
+    if request_id is not None:
+        wire.segment(request_id)
+
+
+@router.get("/v1/desktop/cloud-sessions/{session_id}/requests")
+@router.get("/v1/desktop/cloud-sessions/{session_id}/requests/{request_id}")
+async def cloud_requests(
+    request: Request, session_id: str, request_id: str | None = None
+) -> JSONResponse:
+    try:
+        _request_path(request, session_id, request_id)
+        param = "attempt_id" if request_id else "cursor"
+        query = request.query_params.multi_items()
+        value = request.query_params.get(param)
+        if query and (len(query) != 1 or not value or not value.strip()):
+            raise wire.refusal(400)
+        login = await _require_login_offloop()
+        previous = _displayed.view(login, session_id)
+
+        async def read(client: CloudComputeClient) -> dict[str, Any]:
+            if request_id:
+                return await client.get_request(session_id, request_id, attempt_id=value)
+            return await client.list_requests(session_id, cursor=value)
+
+        page = await _with_client(read, sid=session_id, expected=login)
+        current = _displayed.view(login, session_id)
+        if previous is not current and (
+            not current
+            or current.revision
+            != (page["generation"], page["set_revision"], page["trust_revision"])
+        ):
+            raise wire.refusal(409)
+        return _ok(_displayed.display(login, page, continuation=bool(value and not request_id)))
+    except (RemoteComputeError, LoginRequired) as exc:
+        return _request_refusal(exc)
+
+
+async def _request_action(request: Request, sid: str, rid: str, *, challenge: bool) -> JSONResponse:
+    try:
+        _request_path(request, sid, rid)
+        if (
+            request.query_params
+            or request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            != "application/json"
+        ):
+            raise wire.refusal(400)
+        login = await _require_login_offloop()
+        # FastAPI's normal JSON path collapses duplicate keys before validation
+        # and can include the rejected input in its 422 response.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > wire.MAX_WRITE:
+                raise wire.refusal(413)
+            raw.extend(chunk)
+        body = wire.decode(bytes(raw))
+        wire.check_body(body, challenge=challenge)
+
+        async def submit(client: CloudComputeClient) -> dict[str, Any]:
+            offer = _displayed.lookup(login, sid, rid, body)
+            if challenge:
+                return await client.request_challenge(sid, rid, body, offer=offer)
+            # A second click, including after a lost acknowledgement, requires
+            # another owner read. Never cache or replay the attempted input.
+            offer.check(body, challenge=False)
+            _displayed.withdraw(login, sid, rid, body)
+            return await client.answer_request(sid, rid, body, offer=offer)
+
+        reply = await _with_client(submit, sid=sid, write=True, expected=login)
+        return _ok(reply, status_code=202 if reply.get("status") == "accepted" else 200)
+    except (RemoteComputeError, LoginRequired) as exc:
+        return _request_refusal(exc)
+
+
+@router.post("/v1/desktop/cloud-sessions/{session_id}/requests/{request_id}/challenge")
+async def cloud_request_challenge(
+    request: Request, session_id: str, request_id: str
+) -> JSONResponse:
+    return await _request_action(request, session_id, request_id, challenge=True)
+
+
+@router.post("/v1/desktop/cloud-sessions/{session_id}/requests/{request_id}/answer")
+async def cloud_request_answer(request: Request, session_id: str, request_id: str) -> JSONResponse:
+    return await _request_action(request, session_id, request_id, challenge=False)
+
+
+@router.get("/v1/desktop/cloud-sessions/{session_id}/stream")
 async def cloud_session_stream(session_id: str) -> Any:
     try:
         bare = bare_cloud_session_id(session_id)
@@ -569,6 +676,10 @@ async def cloud_session_stream(session_id: str) -> Any:
         return _refusal(exc)
 
     async def _gen():
+        from local_operator.remote_compute.cloud_client import CloudStreamEvent, StreamEpochTracker
+
+        tracker = StreamEpochTracker()
+        last_view = None
         client = await asyncio.to_thread(login.client)
         queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
         _DONE = object()
@@ -618,6 +729,22 @@ async def cloud_session_stream(session_id: str) -> Any:
                 ev_data = (
                     getattr(item, "data", None) if not isinstance(item, dict) else item.get("data")
                 )
+                if isinstance(ev_data, dict):
+                    if any(
+                        isinstance(part, Mapping) and part.get("session_id", bare) != bare
+                        for part in (ev_data, ev_data.get("projection"), ev_data.get("session"))
+                    ):
+                        continue
+                    if tracker.accept(CloudStreamEvent(ev_name, ev_data)) == "stale":
+                        continue
+                if isinstance(ev_data, dict) and "requests_v1" in ev_data:
+                    page = ev_data["requests_v1"]
+                    if not isinstance(page, dict):
+                        raise wire.refusal(502)
+                    wire.check_page(page, bare)
+                    ev_data = {**ev_data, "requests_v1": _displayed.display(login, page)}
+                    last_view = _displayed.view(login, bare)
+                    cloud_listing_cache().observe(login, [bare])
                 lines: list[str] = []
                 if ev_id:
                     lines.append(f"id: {ev_id}")
@@ -627,12 +754,17 @@ async def cloud_session_stream(session_id: str) -> Any:
                 lines.append("\n")
                 yield "\n".join(lines)
         except LoginRequired:
+            _displayed.forget(login, bare)
             cloud_listing_cache().invalidate(login)
             yield 'event: error\ndata: {"code": "login_required"}\n\n'
         except Exception:  # noqa: BLE001 — never leak bearer or raw upstream error on SSE stream
             err = json.dumps({"code": "stream_interrupted"}, sort_keys=True)
             yield f"event: error\ndata: {err}\n\n"
         finally:
+            # A closed stream cannot keep old actions live. A newer owner read
+            # or another viewer's projection supersedes this subscription.
+            if last_view is not None and _displayed.view(login, bare) is last_view:
+                _displayed.forget(login, bare)
             # Starlette cancels the response's task group on disconnect. Finish
             # closing the upstream even inside that cancelled scope, so reopening
             # or reattaching cannot keep one stream per previous view alive.
@@ -649,7 +781,7 @@ async def cloud_session_stream(session_id: str) -> Any:
         _gen(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache, no-transform",
+            "Cache-Control": "no-store, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             "X-Content-Type-Options": "nosniff",

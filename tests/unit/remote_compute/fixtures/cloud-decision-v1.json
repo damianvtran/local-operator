@@ -1,0 +1,321 @@
+{
+  "version": "lop-cloud-decision-v1",
+  "synthetic": true,
+  "operator_point": "04f9f25e668a011b2f67a658b836a4864361480b68d3d951aa4bd22f015f3fb104596cfb268595cb4f0ad2321e3b6a908b8db3b89af42c77ef0d2b68f325ffb319",
+  "device_point": "04067e896c9df9840efa933e7eab7e0fc1f695fc7f1aa8410b765812ed0da5c7c27530f3b330b8abfec9cf893be3555a33f5feadd27446b2152e40a3047fe7ae7e",
+  "minted_at_ms": 1800000000000,
+  "positive": [
+    {
+      "scope": {
+        "owner_binding": "owner_example_tenant_account",
+        "session_id": "11111111111111111111111111111111",
+        "segment_run_id": "22222222222222222222222222222222",
+        "daemon_session_id": "aaaaaaaaaaaa",
+        "generation": 3,
+        "tunnel_version": 4,
+        "interrupt_epoch": 2,
+        "incarnation": "runtime-1234",
+        "origin": "self",
+        "id": "r_gate2",
+        "request_id": "aaaabbbbccccdddd",
+        "kind": "approval",
+        "revision": "g8",
+        "internal_binding": "inner-r_gate2",
+        "turn_id": "turn-99",
+        "login_binding": "login_example_chain",
+        "public_binding": "b_gate2",
+        "trust_revision": "9"
+      },
+      "original": {
+        "request_id": "aaaabbbbccccdddd",
+        "kind": "approval",
+        "title": "bash",
+        "detail": "Show working directory",
+        "options": [],
+        "secret": false,
+        "question_index": 0,
+        "question_total": 1,
+        "recommended": null,
+        "persist": false,
+        "approval_mode": "",
+        "approval_provenance": "",
+        "approval_global_mode": "",
+        "taint_raised": false,
+        "bridge_latched": false,
+        "detail_review_required": true
+      },
+      "disclosure": {
+        "operation": "bash",
+        "target": "workspace",
+        "cwd": "/workspace",
+        "command": "pwd",
+        "scope": "once"
+      },
+      "statement": {
+        "actions": [
+          "approve_once",
+          "ask_decline",
+          "ask_respond",
+          "ask_revise"
+        ],
+        "revision": "p-3",
+        "taint_revision": "f-9"
+      },
+      "commitments": {
+        "request_digest": "77f7cdc34ef8c745ca5b3ce673c838c1addc119859d81154ff2d89beb3db72d0",
+        "disclosure_digest": "92a0b6309fbaefad808d7c5f09597b2994600c52a41cae4cc6c9207c0bbacf2d",
+        "policy_digest": "5d8272bfc58d8d3ca018c896c6debcd3f749c61f9e40dce7b454e77d7d759212",
+        "input_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      },
+      "challenge_request": {
+        "binding": "b_gate2",
+        "revision": "g8",
+        "action": "approve_once",
+        "input": {},
+        "attempt_id": "30000000-0000-4000-8000-000000000003"
+      },
+      "challenge_response": {
+        "id": "r_gate2",
+        "binding": "b_gate2",
+        "revision": "g8",
+        "action": "approve_once",
+        "attempt_id": "30000000-0000-4000-8000-000000000003",
+        "trust_revision": "9",
+        "purpose": "approve",
+        "challenge": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "context": "lop-cloud-decision-v1:1800000030000:3eddda2e9878c01dcaa8174a0e2f25bdea1125edb64d03f584482d1f273ba5af",
+        "expires_s": 30
+      },
+      "answer_request": {
+        "binding": "b_gate2",
+        "revision": "g8",
+        "action": "approve_once",
+        "input": {},
+        "attempt_id": "30000000-0000-4000-8000-000000000003",
+        "proof": {
+          "challenge": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "context": "lop-cloud-decision-v1:1800000030000:3eddda2e9878c01dcaa8174a0e2f25bdea1125edb64d03f584482d1f273ba5af",
+          "operator_key_id": "01b1d8bf35d8ae113157bdf931f1dbfb",
+          "operator_sig": "30450220485a1a61b7dae547b438f03eba4b642fb1596680444cfe30e8630e52a019fd220221009eee22aedffc6f11370c891efeb6e99301de039d5581511024d7afa0923c1348"
+        }
+      },
+      "message_hex": "6c6f702d636c6f75642d6465636973696f6e2d763100000000646c6f702d636c6f75642d6465636973696f6e2d76313a313830303030303033303030303a336564646461326539383738633031646361613831373461306532663235626465613131323565646236346430336635383434383264316632373362613561666c6f702d6f70657261746f722d76310000000007617070726f76650000000c61616161616161616161616100000010616161616262626263636363646464640000004061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    },
+    {
+      "scope": {
+        "owner_binding": "owner_example_tenant_account",
+        "session_id": "11111111111111111111111111111111",
+        "segment_run_id": "22222222222222222222222222222222",
+        "daemon_session_id": "aaaaaaaaaaaa",
+        "generation": 3,
+        "tunnel_version": 4,
+        "interrupt_epoch": 2,
+        "incarnation": "runtime-1234",
+        "origin": "self",
+        "id": "r_ask1",
+        "request_id": "a-1234",
+        "kind": "ask",
+        "revision": "q2",
+        "internal_binding": "inner-r_ask1",
+        "turn_id": "turn-99",
+        "login_binding": "login_example_chain",
+        "public_binding": "b_ask1",
+        "trust_revision": "9"
+      },
+      "original": {
+        "ask_id": "a-1234",
+        "created_at": 1800000000000,
+        "expires_at": 1800003600000,
+        "timeout_s": 3600,
+        "urgent": false,
+        "status": "open",
+        "delivered": false,
+        "questions": [
+          {
+            "id": "format",
+            "question": "Which format?",
+            "options": [
+              {
+                "label": "Table",
+                "description": "One row per item"
+              },
+              {
+                "label": "List",
+                "description": "One bullet per item"
+              }
+            ],
+            "multi": false,
+            "secret": false,
+            "persist": false,
+            "recommended": 0
+          }
+        ]
+      },
+      "disclosure": {
+        "scope": "answer",
+        "questions": [
+          {
+            "id": "format",
+            "question": "Which format?",
+            "options": [
+              {
+                "label": "Table",
+                "description": "One row per item"
+              },
+              {
+                "label": "List",
+                "description": "One bullet per item"
+              }
+            ],
+            "multi": false,
+            "secret": false,
+            "persist": false,
+            "recommended": 0
+          }
+        ]
+      },
+      "statement": {
+        "actions": [
+          "approve_once",
+          "ask_decline",
+          "ask_respond",
+          "ask_revise"
+        ],
+        "revision": "p-3",
+        "taint_revision": "f-9"
+      },
+      "commitments": {
+        "request_digest": "4866685d490c9e4c890bd445cfaaff44699e162612ab2e59ecd29fb35f9fefb2",
+        "disclosure_digest": "a3571cfa01b10b128820fc4225ec5f12f87c93ba042459339b5bc35c2540f9a3",
+        "policy_digest": "5d8272bfc58d8d3ca018c896c6debcd3f749c61f9e40dce7b454e77d7d759212",
+        "input_digest": "d6a563cd29610712c6cf7b3255a572a31faa3bf7f3ae1640a1ddaccac954bbd1"
+      },
+      "challenge_request": {
+        "binding": "b_ask1",
+        "revision": "q2",
+        "action": "ask_respond",
+        "input": {
+          "answers": {
+            "format": [
+              "Table"
+            ]
+          }
+        },
+        "attempt_id": "30000000-0000-4000-8000-000000000001"
+      },
+      "challenge_response": {
+        "id": "r_ask1",
+        "binding": "b_ask1",
+        "revision": "q2",
+        "action": "ask_respond",
+        "attempt_id": "30000000-0000-4000-8000-000000000001",
+        "trust_revision": "9",
+        "purpose": "answer",
+        "challenge": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "context": "lop-cloud-decision-v1:1800000030000:f54bf23d384b8829b64e0c4170e91ce89e88cedcfcb3cf46d4a1492dec19e701",
+        "expires_s": 30
+      },
+      "answer_request": {
+        "binding": "b_ask1",
+        "revision": "q2",
+        "action": "ask_respond",
+        "input": {
+          "answers": {
+            "format": [
+              "Table"
+            ]
+          }
+        },
+        "attempt_id": "30000000-0000-4000-8000-000000000001",
+        "proof": {
+          "challenge": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "context": "lop-cloud-decision-v1:1800000030000:f54bf23d384b8829b64e0c4170e91ce89e88cedcfcb3cf46d4a1492dec19e701",
+          "operator_key_id": "c23d1e1da1c4cf882b23e785bfc67e4b",
+          "operator_sig": "3046022100fe63e0767ccb2c30a93c966b614beeb3d8df9873bf7efe8bd6b7baf8e9ef1b75022100ab10c664491d1e9e5f505d4e5df96935a5ee8e6387421b83eafdfe7f62538faf",
+          "operator_cert": "bG9wLW9wZXJhdG9yLWRldmljZS12MQB7ImRldmljZV9pZCI6ImMyM2QxZTFkYTFjNGNmODgyYjIzZTc4NWJmYzY3ZTRiIiwiaXNzdWVkX2F0IjoxNzk5OTk5OTk5LCJsYWJlbCI6IlN5bnRoZXRpYyBkZXZpY2UiLCJub3RfYWZ0ZXIiOjE4MDAwMDA2MDAsInNwa2kiOiJCQVotaVd5ZC1ZUU8tcE0tZnF0LUQ4SDJsZnhfR3FoQkMzWllFdTBOcGNmQ2RURHpzekM0cV83Sno0azc0MVZhTV9YLXJkSjBScklWTGtDakJIX25ybjQiLCJ2IjoxfQ.MEQCIG45eUg8Fe1AbWbllyWtEItj8OoIAuji9T_0YssbQ2OaAiA3VDMjiQ0OJ4-MUPMaiL1RBZFR8jao3gBMvUl345x1bg"
+        }
+      },
+      "message_hex": "6c6f702d636c6f75642d6465636973696f6e2d763100000000646c6f702d636c6f75642d6465636973696f6e2d76313a313830303030303033303030303a663534626632336433383462383832396236346530633431373065393163653839653838636564636663623363663436643461313439326465633139653730316c6f702d61736b2d616e737765722d7631000000000c61616161616161616161616100000006612d3132333400000007726573706f6e640000004064333234336337343438356466303439393531333432366134643066393235383030343837373039323262323462636336313432366630303061326633666664000000403063396265346366613162633762646334383337323031613565626333316161346439373031373339313838333031353239336539326237633563636336643900000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262"
+    }
+  ],
+  "negative": [
+    {
+      "base": 0,
+      "replace": "scope.login_binding",
+      "value": "another-login",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "scope.generation",
+      "value": 4,
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "scope.trust_revision",
+      "value": "10",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "scope.internal_binding",
+      "value": "foreign",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "scope.public_binding",
+      "value": "rebound",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "scope.turn_id",
+      "value": "another-turn",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "disclosure.command",
+      "value": "pwd -P",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "statement.taint_revision",
+      "value": "changed",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "answer_request.action",
+      "value": "deny",
+      "expect": "reject"
+    },
+    {
+      "base": 0,
+      "replace": "answer_request.proof.operator_sig",
+      "value": "3044022028a9cb3c3004a210d7f1f651257a9628ab41b27282b8b09b2a5d3f1b47d2677e02205b67d39860079c18b8cc854246aeb7d0a76d3baf8263b73f9f0fa7eceec752cd",
+      "expect": "reject"
+    },
+    {
+      "base": 1,
+      "replace": "original.questions.0.question",
+      "value": "Really?",
+      "expect": "reject"
+    },
+    {
+      "base": 1,
+      "replace": "answer_request.input.answers.format.0",
+      "value": "List",
+      "expect": "reject"
+    },
+    {
+      "base": 1,
+      "replace": "answer_request.proof.operator_key_id",
+      "value": "01b1d8bf35d8ae113157bdf931f1dbfb",
+      "expect": "reject"
+    }
+  ]
+}

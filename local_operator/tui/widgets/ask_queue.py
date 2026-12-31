@@ -419,6 +419,13 @@ class AskRow:
     #: "no reply was sent" sentence rather than inventing a reason.
     dismissed_at: int | None = None
     dismissed_reason: str | None = None
+    # Remote rows may be visible without supporting every local gesture.
+    # Never turn viewing a permission into declining an ordinary question.
+    can_decline: bool = True
+    can_dismiss: bool = True
+    allow_free_text: bool = True
+    read_only: bool = False
+    card_title: str = ""
 
     @property
     def question_count(self) -> int:
@@ -1585,7 +1592,7 @@ class AskQueueList(Widget):
             # user was in the middle of putting away, which is irreversible.
             return
         row = self.current()
-        if row is not None and row.answerable and row.ask_id not in self._in_flight:
+        if row and row.can_decline and row.answerable and row.ask_id not in self._in_flight:
             self.post_message(self.Decline(row.ask_id))
 
     def action_dismiss(self) -> None:
@@ -1601,7 +1608,7 @@ class AskQueueList(Widget):
         if self.choosing:
             return
         row = self.current()
-        if row is None or row.ask_id in self._in_flight:
+        if row is None or not row.can_dismiss or row.ask_id in self._in_flight:
             return
         if row.lapsed:
             self.post_message(self.Dismiss(row.ask_id))
@@ -1945,9 +1952,13 @@ class AskQueueList(Widget):
             live.add(COPY_HINT)
         if row is not None and row.ask_id not in self._in_flight:
             if row.answerable:
-                live |= {"enter answer", "d decline", "x dismiss"}
+                live.add("enter view" if row.read_only else "enter answer")
+                if row.can_decline:
+                    live.add("d decline")
             elif row.lapsed:
-                live |= {"enter view", "x dismiss"}
+                live.add("enter view")
+            if row.can_dismiss and (row.answerable or row.lapsed):
+                live.add("x dismiss")
         return tuple(hint for hint in self.HEADER_HINTS if hint in live)
 
     def header_atoms(self, width: int) -> list[HeaderAtom]:
