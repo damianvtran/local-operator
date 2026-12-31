@@ -4348,6 +4348,49 @@ def test_openai_responses_nests_the_same_value() -> None:
     assert body["reasoning"] == {"effort": "xhigh"}
 
 
+@pytest.mark.parametrize(
+    ("provider", "model_id", "level"),
+    [
+        # `none` is a real rung only on grok-4.3 (it disables reasoning there),
+        # and it must reach the body verbatim rather than being suppressed.
+        ("xai-oauth", "grok-4.3", "none"),
+        ("xai", "grok-4.3", "low"),
+        ("xai-oauth", "grok-4.7", "xhigh"),
+        ("xai-oauth", "grok-4.5", "high"),
+        # Beta grok-5's top rung is `max`, passed through unchanged.
+        ("xai", "grok-5-beta", "max"),
+    ],
+)
+def test_xai_grok_effort_reaches_the_chat_body(
+    provider: str, model_id: str, level: str
+) -> None:
+    from local_operator.model.registry import ModelInfo
+
+    spec = build_model_spec(
+        provider, model_id, ModelInfo(id=model_id, name=model_id, description="")
+    ).model_copy(update={"reasoning_effort": level})
+    body = OpenAICompatClient("https://api.x.ai/v1")._build_body(
+        ChatRequest(model=spec, messages=[Message.user("hi")])
+    )
+    assert body["reasoning_effort"] == level
+
+
+def test_xai_grok_boots_sending_its_documented_default() -> None:
+    """No `/effort` typed: the seeded rung the preview shows is the one the
+    first turn puts on the wire (grok-4.7 documents `high` as its default)."""
+    from local_operator.model.registry import ModelInfo
+
+    spec = build_model_spec(
+        "xai-oauth",
+        "grok-4.7",
+        ModelInfo(id="grok-4.7", name="Grok 4.7", description=""),
+    )
+    body = OpenAICompatClient("https://api.x.ai/v1")._build_body(
+        ChatRequest(model=spec, messages=[Message.user("hi")])
+    )
+    assert body["reasoning_effort"] == "high"
+
+
 @pytest.mark.parametrize("model_id", ["gpt-4.1", "gpt-4o"])
 def test_a_model_without_a_ladder_gets_no_key_at_all(model_id: str) -> None:
     """Omitted, never sent empty or null: a provider that rejects the key
