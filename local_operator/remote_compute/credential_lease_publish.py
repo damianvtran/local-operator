@@ -561,9 +561,9 @@ async def sync_credential_leases(
                 str(row["lease_id"]),
                 kind=KIND_REFRESH_CUSTODY,
                 label=candidate.label,
-                expires_at=row.get("expires_at")
-                if isinstance(row.get("expires_at"), str)
-                else None,
+                expires_at=(
+                    row.get("expires_at") if isinstance(row.get("expires_at"), str) else None
+                ),
                 material_version=row.get("material_version"),
                 root=root,
             )
@@ -723,11 +723,15 @@ def cloud_credentials_command(args: Any) -> int:
                 material_version = (
                     bearer.material_version if bearer.material_version is not None else ""
                 )
-                return 0, [
-                    f"key={target} action=bearer lease_id={bearer.lease_id} "
-                    f"expires_at={bearer.expires_at or ''} "
-                    f"material_version={material_version}",
-                ], []
+                return (
+                    0,
+                    [
+                        f"key={target} action=bearer lease_id={bearer.lease_id} "
+                        f"expires_at={bearer.expires_at or ''} "
+                        f"material_version={material_version}",
+                    ],
+                    [],
+                )
             rows = await reconcile_custody_leases(client)
             lines = [format_lease_row(row) for row in rows]
             return 0, lines, []

@@ -22,7 +22,10 @@ from typing import Any
 import httpx
 import pytest
 
-from local_operator.remote_compute.cloud_client import CLOUD_BASE_PATH, CloudComputeClient
+from local_operator.remote_compute.cloud_client import (
+    CLOUD_BASE_PATH,
+    CloudComputeClient,
+)
 from local_operator.remote_compute.credential_lease_custody import (
     CUSTODY_REGISTRY_NAME,
     CustodyHandbackError,
@@ -130,9 +133,7 @@ def test_put_credential_lease_409_maps_to_custody_handback_required():
         return httpx.Response(409, json={"error": {"code": "custody_handback_required"}})
 
     with pytest.raises(RemoteComputeError) as excinfo:
-        asyncio.run(
-            _client(handler).put_credential_lease(key="github", kind="bearer", material={})
-        )
+        asyncio.run(_client(handler).put_credential_lease(key="github", kind="bearer", material={}))
     assert getattr(excinfo.value, "code", "") == "custody_handback_required"
     assert getattr(excinfo.value, "status", None) == 409
 
@@ -158,8 +159,12 @@ def test_list_credential_leases_include_returned_custody_query():
 
 def test_registry_records_metadata_only_atomic_0600(tmp_path: Path):
     entry = record_custody_lease(
-        "mcp:https://a/mcp", "cl_a", label="A", expires_at="2099-01-01T00:00:00Z",
-        material_version=2, root=tmp_path,
+        "mcp:https://a/mcp",
+        "cl_a",
+        label="A",
+        expires_at="2099-01-01T00:00:00Z",
+        material_version=2,
+        root=tmp_path,
     )
     assert entry.lease_id == "cl_a"
     path = custody_registry_path(tmp_path)
@@ -375,9 +380,7 @@ def test_handback_still_active_is_refused(tmp_path: Path):
 
 def test_handback_missing_state_fails_closed(tmp_path: Path):
     record_custody_lease("github", "cl_g", root=tmp_path)
-    fake = FakeLeaseClient(
-        handback={"lease_id": "cl_g", "access_token": "t", "refresh_token": "r"}
-    )
+    fake = FakeLeaseClient(handback={"lease_id": "cl_g", "access_token": "t", "refresh_token": "r"})
     with pytest.raises(CustodyHandbackError) as excinfo:
         asyncio.run(handback_custody_lease(key="github", config_dir=tmp_path, client=fake))
     assert getattr(excinfo.value, "code", "") == "custody_handback_state_unknown"
@@ -551,8 +554,12 @@ def test_reconcile_unknown_state_keeps_entry(tmp_path: Path):
     fake = FakeLeaseClient(
         leases={
             "leases": [
-                {"lease_id": "cl_u", "key": "github", "expires_at": "2099-01-01T00:00:00Z",
-                 "refresh_state": ""}
+                {
+                    "lease_id": "cl_u",
+                    "key": "github",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "refresh_state": "",
+                }
             ]
         }
     )
@@ -679,9 +686,7 @@ def test_mcp_provider_custody_gate_strips_refresh_token(tmp_path: Path, monkeypa
     provider = mcp_auth.build_oauth_provider(
         url, MCPHttpServerConfig(url=url), store=EmptyStore(), interactive=False  # type: ignore
     )
-    provider.context.current_tokens = SimpleNamespace(
-        refresh_token="ref-keep", access_token="acc"
-    )
+    provider.context.current_tokens = SimpleNamespace(refresh_token="ref-keep", access_token="acc")
     calls = {"n": 0}
 
     async def must_not_exchange(*a, **k):
@@ -771,9 +776,7 @@ def test_serve_github_custody_applies_designation_and_narrowing(tmp_path: Path, 
 
     open_store(tmp_path, create=True).set(
         "GITHUB_APP",
-        json.dumps(
-            {"app_id": "1", "installation_id": "2", "private_key": fake_pem}
-        ).encode(),
+        json.dumps({"app_id": "1", "installation_id": "2", "private_key": fake_pem}).encode(),
     )
 
     class FakeLender:
@@ -906,9 +909,7 @@ def test_no_material_in_logs_during_bearer_and_handback(tmp_path: Path, caplog):
     clear_custody_bearer_cache()
     fake = FakeLeaseClient(
         bearer={"access_token": "value-b1", "expires_at": "2099-01-01T00:00:00Z"},
-        handback=_server_handback(
-            key, access_token="value-a2", refresh_token="value-r2"
-        ),
+        handback=_server_handback(key, access_token="value-a2", refresh_token="value-r2"),
     )
     asyncio.run(resolve_custody_bearer(key, config_dir=tmp_path, client=fake))
     asyncio.run(handback_custody_lease(key=key, config_dir=tmp_path, client=fake))
@@ -937,9 +938,7 @@ def test_module_imports_and_gate_works_without_fcntl(tmp_path: Path, monkeypatch
 
     # Load a FRESH module instance (not importlib.reload, which would replace the
     # live module's class objects under the rest of this test file).
-    spec = importlib.util.spec_from_file_location(
-        "_custody_fcntl_free_probe", custody_mod.__file__
-    )
+    spec = importlib.util.spec_from_file_location("_custody_fcntl_free_probe", custody_mod.__file__)
     assert spec is not None and spec.loader is not None
     probe = importlib.util.module_from_spec(spec)
     # dataclasses resolve the defining module through sys.modules during exec.
@@ -991,9 +990,7 @@ def test_registry_lock_windows_bootstraps_nonzero_lock_file(tmp_path: Path, monk
     assert state["locked"] == 1 and state["unlocked"] == 1
     # The bootstrap byte was written BEFORE the first locking attempt.
     assert state["sizes"][0] == (1, 1)
-    lock_file = custody_registry_path(tmp_path).with_name(
-        CUSTODY_REGISTRY_NAME + ".lock"
-    )
+    lock_file = custody_registry_path(tmp_path).with_name(CUSTODY_REGISTRY_NAME + ".lock")
     assert lock_file.stat().st_size == 1
 
 

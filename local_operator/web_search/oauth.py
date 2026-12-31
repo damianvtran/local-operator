@@ -157,7 +157,9 @@ def _build_search_auth(
     built (its in-flow refresh would spend the token locally): return
     CustodyBearerAuth instead, which resolves from the lease service's /bearer.
     """
-    from local_operator.remote_compute.credential_lease_custody import custody_active_for_key
+    from local_operator.remote_compute.credential_lease_custody import (
+        custody_active_for_key,
+    )
 
     if custody_active is None:
         custody_active = custody_active_for_key(f"mcp:{url}", base)
@@ -169,9 +171,7 @@ def _build_search_auth(
         return CustodyBearerAuth(key=f"mcp:{url}", url=url, config_dir=base), True
     from local_operator.mcp.auth import build_oauth_provider
 
-    provider = build_oauth_provider(
-        url, cfg, store, interactive=interactive, endpoints=endpoints
-    )
+    provider = build_oauth_provider(url, cfg, store, interactive=interactive, endpoints=endpoints)
     return provider, False
 
 
@@ -207,7 +207,9 @@ async def _exchange(
     cfg = MCPHttpServerConfig(
         url=url, auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": endpoint.scope})
     )
-    from local_operator.remote_compute.credential_lease_custody import custody_active_for_key
+    from local_operator.remote_compute.credential_lease_custody import (
+        custody_active_for_key,
+    )
 
     custody_active = custody_active_for_key(f"mcp:{url}", base)
     if custody_active:

@@ -46,8 +46,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import functools
 import datetime
+import functools
 import ipaddress
 import json
 import logging
@@ -5862,7 +5862,9 @@ async def ensure_mcp_oauth_fresh(
     # refresh_custody lease exists for this server, the lease service is the ONE
     # refresher. The local refresh path must not spend the refresh token here;
     # `_build_oauth_auth` wires a custody bearer instead (the /bearer route).
-    from local_operator.remote_compute.credential_lease_custody import custody_active_for_key
+    from local_operator.remote_compute.credential_lease_custody import (
+        custody_active_for_key,
+    )
 
     if custody_active_for_key(f"mcp:{server_url}"):
         return endpoints

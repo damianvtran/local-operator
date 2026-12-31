@@ -159,6 +159,7 @@ class LeaseBearer:
 # ---------------------------------------------------------------------------
 # Time helpers
 
+
 def _parse_iso_epoch(value: Any) -> float | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -194,6 +195,7 @@ def _resolve_root(config_dir: Path | None) -> Path:
 
 # ---------------------------------------------------------------------------
 # Registry (metadata only, atomic, 0600)
+
 
 def custody_registry_path(root: Path | None = None) -> Path:
     return _resolve_root(root) / CUSTODY_REGISTRY_NAME
@@ -503,6 +505,7 @@ def _forget_cached_bearer(lease_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Payload parsing (tolerant across the documented response shapes)
 
+
 def _mapping_views(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     views: list[Mapping[str, Any]] = [payload]
     for field in ("bearer", "lease", "material", "credential"):
@@ -605,6 +608,7 @@ def _response_state(payload: Mapping[str, Any]) -> str:
 
 # ---------------------------------------------------------------------------
 # Local rewrite adapters (handback → local store, atomic)
+
 
 def _set_local_secret(name: str, value: bytes, root: Path) -> None:
     """Create or update one secret in the local encrypted store."""
@@ -725,6 +729,7 @@ def apply_handback_material(
 # ---------------------------------------------------------------------------
 # Network operations (bearer, handback, expired-while-offline reconcile)
 
+
 def _make_client() -> Any:
     from local_operator.remote_compute.cloud_client import CloudComputeClient
 
@@ -769,9 +774,7 @@ async def resolve_custody_bearer(
     bearer = _extract_bearer(payload if isinstance(payload, Mapping) else {}, entry.lease_id, key)
     _store_bearer(bearer)
     if bearer.material_version is not None and bearer.material_version != entry.material_version:
-        _update_custody_metadata(
-            key, material_version=bearer.material_version, root=root
-        )
+        _update_custody_metadata(key, material_version=bearer.material_version, root=root)
     return bearer
 
 
@@ -821,9 +824,11 @@ async def handback_custody_lease(
         raise CustodyHandbackError(
             f"the lease service answered handback with state {state or 'missing'!r}, "
             "not a terminal returned/revoked state; custody stays recorded",
-            code="custody_handback_not_ended"
-            if state == "active"
-            else "custody_handback_state_unknown",
+            code=(
+                "custody_handback_not_ended"
+                if state == "active"
+                else "custody_handback_state_unknown"
+            ),
         )
     material = extract_handback_material(payload)
     if material is None:
@@ -907,9 +912,7 @@ async def reconcile_custody_leases(
     server_rows = (
         [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
     )
-    by_lease = {
-        str(row.get("lease_id") or ""): row for row in server_rows if row.get("lease_id")
-    }
+    by_lease = {str(row.get("lease_id") or ""): row for row in server_rows if row.get("lease_id")}
     by_key: dict[str, Mapping[str, Any]] = {}
     for row in server_rows:
         row_key = row.get("key")
@@ -988,9 +991,7 @@ async def reconcile_custody_leases(
             result["action"] = "purged"
             results.append(result)
             continue
-        if state in _RETURNED_STATES or (
-            expires_epoch is not None and expires_epoch <= current
-        ):
+        if state in _RETURNED_STATES or (expires_epoch is not None and expires_epoch <= current):
             forget_custody_lease(key=entry.key, root=root)
             _forget_cached_bearer(entry.lease_id)
             result["action"] = "purged"

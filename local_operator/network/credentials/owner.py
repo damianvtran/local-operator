@@ -1541,7 +1541,9 @@ class MeshCredentialBroker:
                     owner_device=self.self_device,
                     owner_device_name=self.self_device_name,
                 )
-            from local_operator.remote_compute.credential_lease_custody import parse_iso_epoch
+            from local_operator.remote_compute.credential_lease_custody import (
+                parse_iso_epoch,
+            )
 
             if github_app.is_github_mcp_url(url):
                 # Same GitHub-hosted-MCP limited-token confirmation the local
@@ -2165,7 +2167,9 @@ class MeshCredentialBroker:
                 **common,
             )
         try:
-            from local_operator.remote_compute.credential_lease_custody import parse_iso_epoch
+            from local_operator.remote_compute.credential_lease_custody import (
+                parse_iso_epoch,
+            )
 
             expires_epoch = parse_iso_epoch(bearer.expires_at)
         except Exception:  # noqa: BLE001

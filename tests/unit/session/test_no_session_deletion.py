@@ -87,6 +87,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "runner config_dir on atomic-replace failure; os.unlink rejects directories.",
     ),
     (
+        "local_operator/remote_compute/credential_lease_custody.py::_atomic_write_json",
+        "os.replace",
+        "Atomically publishes the custody registry file <config_dir>/cloud_credential_custody.json "
+        "from its O_EXCL sibling temp file; the path is fixed at the config root (never under "
+        "sessions/) and os.replace refuses a directory target.",
+    ),
+    (
+        "local_operator/remote_compute/credential_lease_custody.py::_atomic_write_json",
+        "os.unlink",
+        "Removes only the O_EXCL mkstemp temp regular file created for the custody registry in "
+        "the config root on atomic-replace failure; os.unlink rejects directories and the path "
+        "is never under sessions/.",
+    ),
+    (
         "local_operator/session/search_store_index.py::_unlink_sidecar_files",
         "<path>.unlink",
         "Unlinks only the derived FTS cache DB cache/chat-search/store-index-v1.sqlite3 "

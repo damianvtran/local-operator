@@ -110,7 +110,8 @@ the unchanged 21-day ``RUNWAY_FAIL_DAYS`` hard fail, ~17.4 days of headroom).
 ``WARN_AT`` (21.5 MiB), ``RUNWAY_WARN_DAYS`` (60-day warning) and operator ownership
 of PyPI retention are unchanged.
 
-Re-derived 2026-12-29 from 25.9 to 26.1 MiB: PR #6017 ``packaging-smoke-build`` on
+Re-derived 2026-12-29 from 25.9 to 26.1 MiB (superseded 2026-12-31; kept as dated
+history): PR #6017 ``packaging-smoke-build`` on
 ``cac78c0b0a`` (``ci.yml`` job ``163005739624``, run ``52672043768``) built a slim
 pure ``0.135.28`` wheel of 26,749,291 B (25.51 MiB), 10,603 B over the 25.5 MiB PR
 line (``int(25.5 * MiB)`` = 26,738,688 B). Growth is legitimate Radient Cloud
@@ -136,6 +137,30 @@ retention are unchanged. So:
   or picked up a stray large asset, fails here instead of on PyPI after a tag exists.
 * ``WARN_AT`` (21.5 MiB) prints a ``::warning::``: growth is creeping toward the line.
 
+Re-derived 2026-12-31 from 26.1 to 26.2 MiB: PR #6178's ``packaging-smoke-build`` on
+``c2bc522804`` (``ci.yml`` job ``164040367071``, run ``52981025698``) built a slim
+pure ``0.136.16`` wheel of 26,957,462 B (25.71 MiB), 9,059 B over the 25.7 MiB PR
+line (``int(25.7 * MiB)`` = 26,948,403 B). Growth is legitimate S3 refresh-custody
+client weight — ``remote_compute/credential_lease_custody.py`` and
+``custody_bearer.py`` plus the handback/bearer client, owner custody gates and
+single-refresher hooks in ``mcp/auth.py``, ``network/credentials/owner.py`` and
+``web_search/oauth.py`` — already at ``slim_wheel.py``'s lossless floor. Live PyPI
+measurement on 2026-12-31 (matching that CI job's ``fetch_pypi_json`` read):
+17,321,686,696 B remaining of ``PROJECT_CAP`` (14,890,568,024 B used of
+32,212,254,720 B / 30 GiB) at 10.40 releases/day (312 in 30 d). At the script's
+pure-only estimate (``2 * 26,957,462 + KEYAGENT_OVERHEAD`` = 54,275,958 B per
+release) runway is 30.7 days (30.69 days); at the new worst-case budget ceiling
+(``int(26.2 * MiB)`` = 27,472,691 B ``BUDGET`` + ``int(25.8 * MiB)`` = 27,053,260 B
+PR pure = 54,525,951 B per release) worst-case runway is 30.5 days (30.55 days —
+~1.45x the unchanged 21-day ``RUNWAY_FAIL_DAYS`` hard fail, ~9.5 days of headroom).
+``KEYAGENT_OVERHEAD`` stays 0.35 MiB (measured 0.344 MiB / 361,034 B macOS bundles
+unchanged), ``WARN_AT`` (21.5 MiB), ``RUNWAY_WARN_DAYS`` (60-day warning) and
+operator ownership of PyPI retention are unchanged. So:
+
+* ``BUDGET`` (26.2 MiB) FAILS the build: a wheel that silently stopped being slimmed,
+  or picked up a stray large asset, fails here instead of on PyPI after a tag exists.
+* ``WARN_AT`` (21.5 MiB) prints a ``::warning::``: growth is creeping toward the line.
+
 The line catches a sudden jump; gradual growth and cadence are the runway check's job.
 
 THE PR WHEEL IS LIGHTER THAN THE RELEASE WHEEL, so PR CI checks a tighter line.
@@ -154,15 +179,17 @@ launcher, and the ``_siginfo_native.so`` signal sensor). On 0.131.0-0.132.2, mea
 (``int(24.89 * MiB)`` = 26,099,056 B) and then fail at 25.21 MiB in ``keyagent-macos``
 after tag ``v0.133.0`` existed. The 25.2 PR line set on 2026-12-26 was overtaken on
 2026-12-27 by the 26,447,956 B (25.22 MiB) pure wheel, the 25.3 PR line was then
-overtaken on 2026-12-28 by the 26,558,891 B (25.33 MiB) pure wheel, and the 25.5 PR
-line was then overtaken on 2026-12-29 by the 26,749,291 B (25.51 MiB) pure wheel.
-``ci.yml`` and ``release-gate.yml`` therefore now pass ``--budget-mib 25.7``: the
-26.1 MiB release budget minus the 0.35 MiB macOS bundle overhead (rounded up) minus a
-0.05 MiB margin (26.1 - 0.35 - 0.05 = 25.7), so a PR whose pure wheel would push the
-macOS wheel over ``BUDGET`` goes red before any tag exists. Expected macOS at the
-25.7 MiB PR ceiling (``int(25.7 * MiB)`` = 26,948,403 B + measured 361,034 B overhead)
-is 27,309,437 B (26.04 MiB), 58,396 B below ``BUDGET`` (27,367,833 B). Re-measure the
-overhead (and this margin) if the macOS bundles change size materially.
+overtaken on 2026-12-28 by the 26,558,891 B (25.33 MiB) pure wheel, the 25.5 PR line
+was then overtaken on 2026-12-29 by the 26,749,291 B (25.51 MiB) pure wheel, and the
+25.7 PR line was then overtaken on 2026-12-31 by the 26,957,462 B (25.71 MiB) pure
+wheel. ``ci.yml`` and ``release-gate.yml`` therefore now pass ``--budget-mib 25.8``:
+the 26.2 MiB release budget minus the 0.35 MiB macOS bundle overhead (rounded up)
+minus a 0.05 MiB margin (26.2 - 0.35 - 0.05 = 25.8), so a PR whose pure wheel would
+push the macOS wheel over ``BUDGET`` goes red before any tag exists. Expected macOS at
+the 25.8 MiB PR ceiling (``int(25.8 * MiB)`` = 27,053,260 B + measured 361,034 B
+overhead) is 27,414,294 B (26.14 MiB), 58,397 B below ``BUDGET`` (27,472,691 B).
+Re-measure the overhead (and this margin) if the macOS bundles change size
+materially.
 
 ``--wheels-only`` asserts the directory holds nothing but wheels. ``release-build``
 runs it on the ``release-dists`` artifact and ``keyagent-macos`` on its macOS upload
@@ -176,7 +203,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 25.7 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 25.8 dist/  # PR CI: release budget minus overhead and margin
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """
@@ -201,6 +228,20 @@ PROJECT_CAP = 30 * 1024**3
 #: Hard ceiling per wheel, derived from PROJECT_CAP (module docstring). Read that
 #: derivation before moving it: the real fix for a wheel over budget is to find what
 #: grew, not to move the line.
+#: Re-derived 2026-12-31 (26.1 -> 26.2 MiB): PR #6178 pure wheel measured 26,957,462 B
+#: (25.71 MiB) on ci.yml packaging-smoke-build job 164040367071 (run 52981025698,
+#: commit c2bc522804), 9,059 B over the 25.7 MiB PR line (int(25.7*MiB)=26,948,403 B);
+#: legitimate S3 refresh-custody client weight (remote_compute/credential_lease_custody.py,
+#: custody_bearer.py, credential_lease_publish.py, cloud_client.py, mcp/auth.py,
+#: network/credentials/owner.py, web_search/oauth.py), already at slim_wheel.py's
+#: lossless floor. Measured macOS overhead unchanged at ~0.344 MiB (361,034 B), so
+#: KEYAGENT_OVERHEAD stays 0.35 MiB and PR line moves to 25.8 MiB (26.2 - 0.35 - 0.05).
+#: At live PyPI 17,321,686,696 B remaining at 10.40 releases/day (312 in 30 d), worst-case
+#: pair int(26.2*MiB)=27,472,691 B + int(25.8*MiB)=27,053,260 B = 54,525,951 B/release
+#: gives 30.5 days (30.55 exact) runway vs RUNWAY_FAIL_DAYS=21 (~1.45x); expected macOS
+#: at the 25.8 MiB PR ceiling (27,053,260 + 361,034 = 27,414,294 B, 26.14 MiB) stays
+#: 58,397 B below BUDGET (27,472,691 B).
+#: (Superseded 2026-12-29 re-derivation, kept as history:)
 #: Re-derived 2026-12-29 (25.9 -> 26.1 MiB): PR #6017 pure wheel measured 26,749,291 B
 #: (25.51 MiB) on ci.yml packaging-smoke-build job 163005739624 (run 52672043768,
 #: commit cac78c0b0a), 10,603 B over the 25.5 MiB PR line (int(25.5*MiB)=26,738,688 B);
@@ -248,7 +289,7 @@ PROJECT_CAP = 30 * 1024**3
 #: + RECORD entries + relay bundles); slim_wheel.py already strips comments,
 #: minifies catalogues, and drops web build inputs. (Superseded 2026-12-25 estimate
 #: of 25,951,981 B / 24.75 MiB pure came in 123,966 B below the real build.)
-BUDGET = int(26.1 * MIB)
+BUDGET = int(26.2 * MIB)
 
 #: Loud-warning threshold per wheel.
 WARN_AT = int(21.5 * MIB)

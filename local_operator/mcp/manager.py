@@ -145,8 +145,8 @@ if TYPE_CHECKING:
 
     from local_operator.mcp.auth import ManagedAuthStore
     from local_operator.network.credentials.mcp_bearer import BrokeredBearerAuth
-    from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
     from local_operator.plugins.store import PluginStore
+    from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
 
 logger = logging.getLogger(__name__)
 
@@ -4285,7 +4285,9 @@ class McpManager:
             # one (tests/injected stores), not just the process default.
             custody_root = getattr(self._effective_auth_store(), "_config_dir", None)
             if custody_active_for_key(f"mcp:{url}", custody_root):
-                from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
+                from local_operator.remote_compute.custody_bearer import (
+                    CustodyBearerAuth,
+                )
 
                 return CustodyBearerAuth(key=f"mcp:{url}", url=url, config_dir=custody_root)
         except Exception:  # noqa: BLE001 — a custody read failure keeps the local path
