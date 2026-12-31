@@ -446,9 +446,11 @@ def _run_child() -> None:
     ANY caller, including a future one and a test.
     """
     try:
-        from local_operator.server.serve_qos import prioritize_worker_thread
-
-        prioritize_worker_thread()
+        # Read sys.modules rather than importing server.serve_qos on non-serve paths.
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
     except Exception:  # noqa: BLE001 — QoS is strictly best-effort
         pass
     if not sys.pycache_prefix:

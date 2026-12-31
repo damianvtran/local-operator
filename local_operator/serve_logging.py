@@ -96,9 +96,10 @@ class ServeLogHandler(logging.Handler):
             data = data[os.write(self._fd, data) :]
 
     def _consume(self) -> None:
-        from local_operator.server.serve_qos import prioritize_worker_thread
-
-        prioritize_worker_thread()
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         reported = 0
         try:
             while True:

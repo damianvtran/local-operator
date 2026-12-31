@@ -422,6 +422,15 @@ async def test_every_lop_or_serve_thread_spawned_during_lifespan_invokes_priorit
         session_cleanup.stop_temporary_sweeper()
 
 
+def test_open_io_worker_initializer_does_not_cold_import_serve_qos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling ``_prioritize_open_io_worker`` without ``serve_qos`` loaded must not import it."""
+    monkeypatch.delitem(sys.modules, "local_operator.server.serve_qos", raising=False)
+    open_io._prioritize_open_io_worker()
+    assert "local_operator.server.serve_qos" not in sys.modules
+
+
 # ---------------------------------------------------------------------------
 # 2. MainThread SSL context elimination (CloudComputeClient, app.py, BFF)
 # ---------------------------------------------------------------------------

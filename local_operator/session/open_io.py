@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import sys
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Hashable, Iterator
@@ -53,10 +54,16 @@ _lane = threading.local()
 
 
 def _prioritize_open_io_worker() -> None:
-    """Promote ``lop-io-open`` / ``lop-io-block`` workers inside ``lop serve`` (no-op elsewhere)."""
-    from local_operator.server.serve_qos import prioritize_worker_thread
+    """Promote ``lop-io-open`` / ``lop-io-block`` workers inside ``lop serve`` (no-op elsewhere).
 
-    prioritize_worker_thread()
+    Reads ``sys.modules`` instead of importing ``local_operator.server.serve_qos``
+    so non-serve cold opens (CLI/TUI) never pull ``local_operator.server`` and
+    ``ctypes`` into memory when ``_SERVE_QOS_ACTIVE`` cannot be ``True``.
+    """
+    serve_qos = sys.modules.get("local_operator.server.serve_qos")
+    promote = getattr(serve_qos, "prioritize_worker_thread", None)
+    if callable(promote):
+        promote()
 
 
 def _fallback_pool() -> ThreadPoolExecutor:

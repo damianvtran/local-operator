@@ -35,6 +35,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import weakref
@@ -715,9 +716,10 @@ class LibraryIndexer:
     # -- thread body --------------------------------------------------------
 
     def _run(self) -> None:
-        from local_operator.server.serve_qos import prioritize_worker_thread
-
-        prioritize_worker_thread()
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         try:
             self.store.ensure_schema()
         except Exception:  # noqa: BLE001 - an unavailable index must not kill the app
@@ -1577,9 +1579,10 @@ class LibraryIndexer:
             return None
 
     def _run_thumbnails(self) -> None:
-        from local_operator.server.serve_qos import prioritize_worker_thread
-
-        prioritize_worker_thread()
+        serve_qos = sys.modules.get("local_operator.server.serve_qos")
+        promote = getattr(serve_qos, "prioritize_worker_thread", None)
+        if callable(promote):
+            promote()
         # The startup sweep covers the CARD width only, kept images first: a
         # migration run must not spend its first minutes decoding the whole
         # image catalog before drawing anything. Any other width is generated on

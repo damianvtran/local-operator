@@ -1133,10 +1133,14 @@ _SELECTION_LANE_LOCK = threading.Lock()
 
 
 def _prioritize_auth_worker() -> None:
-    """Promote ``lop-auth-read`` to user-initiated QoS inside ``lop serve`` (no-op elsewhere)."""
-    from local_operator.server.serve_qos import prioritize_worker_thread
+    """Promote ``lop-auth-read`` to user-initiated QoS inside ``lop serve`` (no-op elsewhere).
 
-    prioritize_worker_thread()
+    Uses ``sys.modules`` so non-serve callers never cold-import ``server.serve_qos``.
+    """
+    serve_qos = sys.modules.get("local_operator.server.serve_qos")
+    promote = getattr(serve_qos, "prioritize_worker_thread", None)
+    if callable(promote):
+        promote()
 
 
 def _selection_lane() -> ThreadPoolExecutor:
