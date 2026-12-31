@@ -4059,9 +4059,32 @@ class Store:
     # than summarised as "zero writes": the side files ARE filesystem changes,
     # and a claim a hash can contradict is worse than a narrower true one.
 
+    _reader: sqlite3.Connection | None = None
+
+    @classmethod
+    @contextmanager
+    def read_session(cls, config_dir: Path) -> Iterator["Store"]:
+        """Share one read-only handle across a synchronous series of lookups.
+
+        Always construct a private Store: no connection crosses requests or
+        threads. No BEGIN: each completed SELECT still sees new commits on the
+        next read, and no read lock is held while waiting for a signature.
+        """
+        store = cls(config_dir)
+        with store._connect_readonly() as conn:
+            store._reader = conn
+            try:
+                yield store
+            finally:
+                store._reader = None
+
     @contextmanager
     def _connect_readonly(self) -> Iterator[sqlite3.Connection | None]:
         """A read-only connection to an EXISTING store, or ``None`` when absent."""
+
+        if self._reader is not None:
+            yield self._reader
+            return
 
         if not self._path.exists():
             # ``yield None``, not a bare ``return``: a contextmanager generator
@@ -12727,34 +12750,49 @@ class Store:
         the same ``hold_code``. Live-owner fenced.
         """
 
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_hold_parked_column(conn)
+            return self._make_message_hold_due_in_tx(
+                conn,
+                _owner_key(owner),
+                message_id,
+                conversation_id,
+                time.time() if now is None else float(now),
+            )
+
+    def _make_message_hold_due_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        key: str,
+        message_id: str,
+        conversation_id: str | None,
+        when: float,
+    ) -> int:
+        """Target only this message's aliases inside an already fenced write."""
         from local_operator.team_bridge.types import (
             CONVERSATION_FEED_KIND,
             CONVERSATION_FEED_TYPE,
             parse_conversation_ref_value,
         )
 
-        when = time.time() if now is None else float(now)
         prefix = f"{CONVERSATION_FEED_TYPE}:{CONVERSATION_FEED_KIND}="
-        with self._connect() as conn:
-            self._init(conn)
-            self._begin_write(conn)
-            self._require_live(conn, owner)
-            self._ensure_hold_parked_column(conn)
-            key = _owner_key(owner)
-            keys = self._matching_hold_keys(conn, key, message_id)
-            updated = 0
-            for stored in keys:
-                if conversation_id and stored.startswith(prefix):
-                    ref = parse_conversation_ref_value(stored[len(prefix) :])
-                    if ref is not None and ref.conversation_id != conversation_id:
-                        continue
-                cur = conn.execute(
-                    "UPDATE screening_holds SET parked = 0, retry_at = ? "
-                    "WHERE owner_key = ? AND message_id = ?",
-                    (when, key, stored),
-                )
-                updated += int(cur.rowcount or 0)
-            return updated
+        keys = self._matching_hold_keys(conn, key, message_id)
+        updated = 0
+        for stored in keys:
+            if conversation_id and stored.startswith(prefix):
+                ref = parse_conversation_ref_value(stored[len(prefix) :])
+                if ref is not None and ref.conversation_id != conversation_id:
+                    continue
+            cur = conn.execute(
+                "UPDATE screening_holds SET parked = 0, retry_at = ? "
+                "WHERE owner_key = ? AND message_id = ?",
+                (when, key, stored),
+            )
+            updated += int(cur.rowcount or 0)
+        return updated
 
     def delete_holds_for_message(self, owner: OwnerSnapshot, message_id: str) -> int:
         """Terminal clear: delete hold rows for ``message_id`` (bare + composite).
@@ -14936,6 +14974,7 @@ class Store:
                         batch_window_cert,
                     ),
                 )
+                self._ensure_hold_parked_column(conn)
                 written: list[dict[str, Any]] = []
                 for row, snapshot, _stored_key, _held_at, local_reason in ordered:
                     outcome = OWNER_RELEASE_LOCAL_TERMINAL if local_reason else "pending"
@@ -14959,8 +14998,15 @@ class Store:
                             now=float(row["decided_at"]),
                         )
                         self._park_holds_for_message_in_tx(conn, key, str(row["message_id"]))
-                    elif row["word"] == "deliver":
-                        self._rearm_write_once_conflict(conn, key, str(row["message_id"]))
+                    else:
+                        if row["word"] == "deliver":
+                            self._rearm_write_once_conflict(conn, key, str(row["message_id"]))
+                        # Publish the receipt and its targeted wake together. A separate
+                        # transaction per member both stalls the response and races a
+                        # connector that has already consumed and re-parked the hold.
+                        self._make_message_hold_due_in_tx(
+                            conn, key, str(row["message_id"]), str(row["conversation_id"]), now
+                        )
                 return written
         except sqlite3.Error as error:
             # The `with self._connect()` block has already rolled back the whole
