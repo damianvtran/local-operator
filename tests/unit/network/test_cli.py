@@ -3427,10 +3427,16 @@ def _fake_cloud_client(
 
     from local_operator.remote_compute import cloud_client as cloud_client_mod
     from local_operator.remote_compute.cloud_client import CloudSessionSummary
+    from local_operator.server.utils import cloud_facade
 
     calls: list[tuple[str, dict[str, Any]]] = []
+    login = cloud_facade.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(cloud_facade, "cloud_login", lambda: login)
 
     class FakeCloudClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.binding = kwargs
+
         async def list_sessions(self, **kwargs: Any) -> Any:
             calls.append(("list_sessions", kwargs))
             if list_error is not None:
@@ -3446,6 +3452,8 @@ def _fake_cloud_client(
             return SimpleNamespace(sessions=[summary], next_cursor=None)
 
         async def create_session(self, **kwargs: Any) -> dict[str, Any]:
+            current = cloud_facade.cloud_login()
+            assert current is not None and self.binding["expected_owner"] == current.owner
             calls.append(("create_session", kwargs))
             if create_error is not None:
                 raise create_error
@@ -3476,6 +3484,55 @@ def test_network_cloud_bare_lists_sessions_without_mesh(
     assert net_cli.main(parsed) == 0
     assert [name for name, _ in calls] == ["list_sessions", "aclose"]
     assert "cloud:cs-1" in capsys.readouterr().out
+
+
+def test_network_cloud_remembers_only_successful_explicit_choices(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.server.utils import cloud_facade
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    calls = _fake_cloud_client(monkeypatch)
+    parser = _parser()
+
+    def launch(*args: str) -> str:
+        assert net_cli.main(parser.parse_args(["network", "cloud", "new", *args])) == 0
+        return capsys.readouterr().out
+
+    assert "(Faster)" in launch()
+    assert not (tmp_path / "cloud-speed").exists()
+    assert "(Cheaper)" in launch("Cheaper")
+    assert json.loads(launch("--json"))["compute_mode"] == "cheap"
+    assert [kw["compute_mode"] for name, kw in calls if name == "create_session"] == [
+        "fast",
+        "cheap",
+        "cheap",
+    ]
+    _fake_cloud_client(monkeypatch, create_error=RemoteComputeError("refused"))
+    assert net_cli.main(parser.parse_args(["network", "cloud", "new", "fast"])) == 1
+    _fake_cloud_client(monkeypatch)
+    assert "(Cheaper)" in launch()
+    # An id can be reused for a different account. A fresh login incarnation
+    # of the original owner must still see their choice, even across updates.
+    origin = "https://api.radienthq.com"
+    login = cloud_facade.CloudLogin(1, "other", "generation", origin)
+    monkeypatch.setattr(cloud_facade, "cloud_login", lambda: login)
+    assert "(Faster)" in launch()
+    login = cloud_facade.CloudLogin(2, "fixture", "new", origin)
+    assert "(Cheaper)" in launch()
+    assert "(Faster)" in launch("Faster")
+    assert "(Faster)" in launch()
+
+
+def test_network_cloud_creation_needs_an_unambiguous_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator.server.utils import cloud_facade
+
+    calls = _fake_cloud_client(monkeypatch)
+    monkeypatch.setattr(cloud_facade, "cloud_login", lambda: None)
+    args = _parser().parse_args(["network", "cloud", "new", "cheap"])
+    assert net_cli.main(args) == 2
+    assert not calls
 
 
 def test_network_cloud_new_passes_mode_and_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
