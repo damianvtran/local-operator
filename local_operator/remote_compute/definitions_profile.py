@@ -30,10 +30,17 @@ locally (:func:`assert_references_only`) and never sends a row the route would
 refuse whole.
 
 A ref's NAME is both the store name and the binding key on the runner: the
-runner writes ``headers`` entry ``ref:Authorization`` as header
-``Authorization: ${Authorization}`` (and ``env`` entry ``ref:FOO`` as env
-``FOO=${FOO}``), so the value resolves from the lease-backed store under
-exactly the name the ref carries.
+runner writes a ``headers`` entry ``ref:Authorization`` as header
+``Authorization: ${Authorization}`` so the value resolves from the lease-backed
+store under exactly the name the ref carries. Only ``env``/``headers`` entries
+are ref-classified: a token embedded in an MCP server URL's query or path is
+carried VERBATIM in the row's ``url`` — move it to a header reference instead.
+The URL itself must still be a clean https URL with no userinfo or fragment.
+
+Ref names are constrained to the RUNNER RESOLVER's own grammar
+(``^[A-Za-z_][A-Za-z0-9_]*$``, ≤64 chars — ``mcp/secret_refs.py``'s
+``_NAME_RE`` + the server's name bound), narrower than the server's:
+a name the resolver cannot substitute can never resolve, so it is refused here.
 """
 
 from __future__ import annotations
@@ -60,12 +67,17 @@ MAX_SKILLS = 200
 MAX_AGENTS = 200
 MAX_NAME_CHARS = 64
 MAX_URL_BYTES = 2048
-MAX_SKILL_CHARS = 128
 MAX_PROFILE_BYTES = 64 << 10
 
 #: ``[A-Za-z0-9][A-Za-z0-9._-]*`` — the server's plain-identifier rule for a
 #: server name, a ref name and a skill/agent name.
 _PLAIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+#: The runner resolver's own ref-name grammar (``mcp/secret_refs.py``
+#: ``_NAME_RE``): a ref outside it lands in ``mcp.json`` as ``${NAME}`` that
+#: the daemon never substitutes. Narrower on purpose than the server's
+#: plain-identifier rule.
+_REF_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,11 +124,18 @@ def _plain_name(value: str, *, limit: int = MAX_NAME_CHARS) -> bool:
 
 
 def _ref_name(state: str) -> str | None:
-    """``NAME`` from a ``ref:NAME`` state, when NAME is a server-legal ref."""
+    """``NAME`` from a ``ref:NAME`` state, when NAME is a RESOLVABLE ref.
+
+    Constrained to the runner resolver's grammar (``secret_refs._NAME_RE``) and
+    the server's 64-char name bound: a name outside it would be accepted by the
+    server yet could never be substituted into ``${NAME}`` on the runner.
+    """
     if not isinstance(state, str) or not state.startswith(REF_PREFIX):
         return None
     name = state[len(REF_PREFIX) :]
-    return name if _plain_name(name) else None
+    if not name or len(name) > MAX_NAME_CHARS or _REF_NAME_RE.fullmatch(name) is None:
+        return None
+    return name
 
 
 def _valid_url(raw: str) -> bool:
@@ -193,8 +212,8 @@ def _name_list(
     seen: set[str] = set()
     for raw in names:
         name = str(raw).strip()
-        if not _plain_name(name, limit=MAX_SKILL_CHARS):
-            skipped.append({"kind": kind, "name": name[:MAX_SKILL_CHARS], "reason": "invalid_name"})
+        if not _plain_name(name):
+            skipped.append({"kind": kind, "name": name[:MAX_NAME_CHARS], "reason": "invalid_name"})
             continue
         if name in seen:
             continue
@@ -279,7 +298,7 @@ def assert_references_only(profile: Mapping[str, Any]) -> None:
         )
     for field in ("skills", "agents"):
         for item in profile[field]:
-            if not isinstance(item, str) or not _plain_name(item, limit=MAX_SKILL_CHARS):
+            if not isinstance(item, str) or not _plain_name(item):
                 raise InvalidRequest(
                     f"profile.{field} names must be plain identifiers.",
                     code="invalid_request",
@@ -474,17 +493,18 @@ def materialise_mcp_json(config_dir: Path, profile: Mapping[str, Any]) -> list[s
     later from the lease-backed encrypted store, never here.
 
     Every URL server is written as a streamable-HTTP entry ``{type: "http",
-    url, headers, auth?}``. Fail closed on shape, never on value: a name or url
-    the daemon would reject, a ref that is not a legal ``ref:NAME``, or a
-    transport-owned header is skipped (never rewritten as a literal). Merges
-    into any existing ``mcp.json`` through the one MCP config write discipline
-    (atomic, mode 0600). Returns the server names written.
+    url, headers, auth?}``. Only ``headers`` refs are materialised: a URL-based
+    server has no env binding in ``mcp.json``, and the builder emits ``env: []``
+    for every row (a profile row that carries env refs still has them
+    validated on the wire, but they are not written into the entry). Fail
+    closed on shape, never on value: a name or url the server would refuse
+    (``_plain_name`` / ``_valid_url`` re-applied here, defence in depth), a ref
+    that is not a resolvable ``ref:NAME``, or a transport-owned header is
+    skipped (never rewritten as a literal). Merges into any existing
+    ``mcp.json`` through the one MCP config write discipline (atomic, mode
+    0600). Returns the server names written.
     """
-    from local_operator.mcp.config import (
-        SERVER_NAME_RE,
-        TRANSPORT_OWNED_HEADERS,
-        _write_json_atomic,
-    )
+    from local_operator.mcp.config import TRANSPORT_OWNED_HEADERS, _write_json_atomic
 
     rows = profile.get("mcp") if isinstance(profile, Mapping) else None
     if not isinstance(rows, list):
@@ -495,7 +515,7 @@ def materialise_mcp_json(config_dir: Path, profile: Mapping[str, Any]) -> list[s
             continue
         name = str(row.get("name") or "")
         url = row.get("url")
-        if not SERVER_NAME_RE.fullmatch(name) or not isinstance(url, str) or not url:
+        if not _plain_name(name) or not isinstance(url, str) or not _valid_url(url):
             continue
         headers: dict[str, str] = {}
         raw_headers = row.get("headers")
@@ -551,6 +571,11 @@ def cloud_definitions_command(args: Any) -> int:
         print(_summary_line(built.profile))
         for row in built.profile.get("mcp", []):
             print(f"server={row.get('name', '')} url={row.get('url', '')}")
+        for server, keys in sorted(built.dropped.items()):
+            print(
+                f"server={server} state=missing_source reason=literal not adopted: "
+                f"{', '.join(keys)}"
+            )
         for item in built.skipped:
             print(
                 f"skipped={item.get('name', '')} kind={item.get('kind', '')} "

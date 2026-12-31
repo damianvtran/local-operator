@@ -27,9 +27,12 @@ armed. ``copy_trigger`` records why the copy was made (the laptop was offline
 or the user asked) — no double-fire is that usage rule, not an effect of this
 code.
 
-There is no secret in the snapshot: the token scan the runner applies to its
-own snapshots runs here at build time too, so a session whose transcript holds
-a run token or a JWT-shaped bearer is refused rather than uploaded.
+SNAPSHOT CONTENT: NOT A GENERIC SECRET SCANNER. The build applies the same
+token scan the runner applies to its own snapshots: it refuses a snapshot whose
+members hold a ``LOP_RUN_TOKEN=`` literal or a JWT-shaped (``eyJ…``) bearer.
+Other secrets (a pasted provider key ``sk-…``, a GitHub ``ghp_`` PAT, an AWS
+key) are NOT detected — the transcript is the user's own session content and is
+carried as-is.
 """
 
 from __future__ import annotations
@@ -55,6 +58,10 @@ COPY_TRIGGERS = ("laptop_offline", "user_requested")
 #: Server bounds for the carried wake/monitor rows.
 MAX_CARRIED_ROWS = 100
 ROW_ID_MAX = 64
+
+#: The server's title bound (runes); a longer laptop title is trimmed so the
+#: seed request is not refused whole with a 400.
+TITLE_MAX_RUNES = 200
 
 #: ``copy_set`` entries must be plain basenames (the server refuses anything else).
 _COPY_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -323,6 +330,10 @@ async def seed_cloud_session(
     wakes = read_wake_rows(root, session_id)
     monitors = read_monitor_rows(root, session_id)
     resolved_title = title if title is not None else _read_title(root, session_id)
+    if isinstance(resolved_title, str):
+        # The server caps titles at 200 runes and 400s the whole seed on
+        # overflow: trim client-side the same way.
+        resolved_title = resolved_title.strip()[:TITLE_MAX_RUNES].strip() or None
 
     with tempfile.TemporaryDirectory(prefix="cloud-seed-") as tmp:
         built = build_session_seed_archive(root, session_id, Path(tmp))
@@ -416,6 +427,7 @@ def cloud_seed_command(args: Any) -> int:
                 allow_on_demand_fallback=(
                     True if getattr(args, "allow_on_demand_fallback", False) else None
                 ),
+                idempotency_key=getattr(args, "idempotency_key", None),
             )
         finally:
             await client.aclose()

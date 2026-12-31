@@ -2004,6 +2004,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help="Why the copy is made: the laptop is offline or the user asked",
     )  # i18n: ignore CLI flag help
     cloud_seed_p.add_argument(
+        "--idempotency-key",
+        dest="idempotency_key",
+        default=None,
+        help="Reuse on retry so the same seed request replays instead of creating a second session",
+    )  # i18n: ignore CLI flag help
+    cloud_seed_p.add_argument(
         "--title",
         default=None,
         help="Title for the seeded cloud session",

@@ -1349,9 +1349,12 @@ class CloudComputeClient:
             body["wakes"] = wakes
         if monitors:
             body["monitors"] = monitors
-        payload = await self._request(
-            "POST", "/sessions/seed", body=body, idempotency_key=key, timeout=30.0
-        )
+        try:
+            payload = await self._request(
+                "POST", "/sessions/seed", body=body, idempotency_key=key, timeout=30.0
+            )
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
         if not isinstance(payload, dict) or not isinstance(payload.get("session_id"), str):
             raise RemoteComputeError("Radient returned a cloud seed response without session_id.")
         return payload
@@ -1372,12 +1375,15 @@ class CloudComputeClient:
         body: dict[str, Any] = {"snapshot_id": snapshot_id.strip(), "sha256": sha256}
         if size_bytes is not None:
             body["size_bytes"] = size_bytes
-        payload = await self._request(
-            "POST",
-            f"/sessions{_session_path(session_id)}/seed/complete",
-            body=body,
-            timeout=60.0,
-        )
+        try:
+            payload = await self._request(
+                "POST",
+                f"/sessions{_session_path(session_id)}/seed/complete",
+                body=body,
+                timeout=60.0,
+            )
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
         return payload if isinstance(payload, dict) else {}
 
     # -- SSE stream ---------------------------------------------------------

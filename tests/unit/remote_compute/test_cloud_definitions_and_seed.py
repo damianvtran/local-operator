@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tarfile
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -349,6 +350,67 @@ def test_materialise_mcp_json_rejects_a_non_list_profile(tmp_path: Path) -> None
         materialise_mcp_json(tmp_path, {"mcp": "nope"})
 
 
+def test_ref_names_outside_the_resolver_grammar_are_refused() -> None:
+    # ``secret_refs._NAME_RE`` is [A-Za-z_][A-Za-z0-9_]*: a name like
+    # ``my-token`` would be stored by the server yet never substituted into
+    # ${NAME} on the runner.
+    profile = {
+        "mcp": [
+            {
+                "name": "slack",
+                "url": "https://mcp.slack.example/mcp",
+                "env": [],
+                "headers": ["ref:my-token"],
+                "oauth": False,
+            }
+        ],
+        "skills": [],
+        "agents": [],
+    }
+    with pytest.raises(InvalidRequest):
+        assert_references_only(profile)
+
+
+def test_materialise_rejects_a_bad_url_and_an_unresolvable_ref(tmp_path: Path) -> None:
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    profile = {
+        "mcp": [
+            {
+                "name": "insecure",
+                "url": "http://insecure.example/mcp",
+                "env": [],
+                "headers": [],
+                "oauth": False,
+            },
+            {
+                "name": "tokenref",
+                "url": "https://ok.example/mcp",
+                "env": [],
+                "headers": ["ref:my-token"],
+                "oauth": False,
+            },
+            {
+                "name": "good",
+                "url": "https://good.example/mcp",
+                "env": [],
+                "headers": ["ref:MCP_GOOD_AUTHORIZATION"],
+                "oauth": False,
+            },
+        ],
+        "skills": [],
+        "agents": [],
+    }
+    assert materialise_mcp_json(cfg, profile) == ["good", "tokenref"]
+    doc = json.loads((cfg / "mcp.json").read_text())
+    assert set(doc["mcpServers"]) == {"good", "tokenref"}
+    assert doc["mcpServers"]["good"]["headers"] == {
+        "MCP_GOOD_AUTHORIZATION": "${MCP_GOOD_AUTHORIZATION}"
+    }
+    # An unresolvable ref is skipped, never written out as a literal ${NAME}.
+    assert doc["mcpServers"]["tokenref"]["headers"] == {}
+
+
 def _supervisor(tmp_path: Path) -> Any:
     from local_operator.remote_compute import runner as runner_mod
 
@@ -447,6 +509,33 @@ def test_runner_writes_carried_seed_rows_when_no_index_exists(tmp_path: Path) ->
     assert monitors_entry["monitors"] == [{"id": "m1", "every_ms": 60000}]
 
 
+def test_runner_translates_carried_seed_cwd_off_the_laptop_path(tmp_path: Path) -> None:
+    sup = _supervisor(tmp_path)
+    sup.state.restore_state = "fresh"
+    session_dir = sup.config_dir / "sessions" / SESSION_ID
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "desktop.json").write_text(
+        json.dumps({"cwd": "/Users/someone/work/proj"}), encoding="utf-8"
+    )
+    bootstrap = {
+        "session_config": {
+            "prior_daemon_session_id": SESSION_ID,
+            "seed": {
+                "source_daemon_session_id": SESSION_ID,
+                "copy_trigger": "user_requested",
+                "wakes": [{"id": "w1", "kind": "wake", "next_due_at": 1893456000000}],
+                "monitors": [{"id": "m1", "every_ms": 60000}],
+            },
+        }
+    }
+    sup._apply_seed_indexes(bootstrap)
+    wakes_entry = json.loads((sup.config_dir / "wakes" / f"{SESSION_ID}.json").read_text())
+    monitors_entry = json.loads((sup.config_dir / "monitors" / f"{SESSION_ID}.json").read_text())
+    for entry in (wakes_entry, monitors_entry):
+        assert entry["cwd"] != "/Users/someone/work/proj"
+        assert entry["cwd"] == os.path.expanduser("~")
+
+
 # ---------------------------------------------------------------------------
 # Laptop→cloud session seed
 # ---------------------------------------------------------------------------
@@ -497,10 +586,18 @@ def _laptop_root(tmp_path: Path) -> Path:
 
 
 def test_build_session_seed_archive_carries_the_mesh_copy_set(tmp_path: Path) -> None:
+    from local_operator.remote_compute.runner import _open_tar_stream
+
     root = _laptop_root(tmp_path)
     built = session_seed.build_session_seed_archive(root, SESSION_ID, tmp_path / "out")
-    with tarfile.open(built.path, "r:*") as archive:
+    # The archive is real zstd (backports.zstd on 3.12/3.13, where tarfile has
+    # no zstd support): read it through the runner's own stream opener.
+    archive, closer = _open_tar_stream(built.path)
+    try:
         names = sorted(archive.getnames())
+    finally:
+        for item in closer:
+            item.close()
     assert f"{SESSION_ID}/transcript.jsonl" in names
     assert f"{SESSION_ID}/title.json" in names
     assert f"{SESSION_ID}/origin.json" in names
@@ -532,6 +629,34 @@ def test_build_session_seed_archive_refuses_a_transcript_with_a_bearer(tmp_path:
     )
     with pytest.raises(UnsafeSnapshotError):
         session_seed.build_session_seed_archive(root, SESSION_ID, tmp_path / "out")
+
+
+def test_seed_restore_hoists_attachments_into_the_daemon_store(tmp_path: Path) -> None:
+    from local_operator.remote_compute.runner import restore_session_transcript_archive
+    from local_operator.session.attachments import store_for_transcript_dir
+
+    root = _laptop_root(tmp_path)
+    built = session_seed.build_session_seed_archive(root, SESSION_ID, tmp_path / "out")
+    cloud_cfg = tmp_path / "cloud"
+    cloud_cfg.mkdir()
+    assert restore_session_transcript_archive(built.path, cloud_cfg, SESSION_ID, run_token="tok")
+    # The daemon resolves attachments at <config>/attachments, never under
+    # sessions/<id> — the restored blob must be readable through its own store.
+    store = store_for_transcript_dir(cloud_cfg / "sessions" / SESSION_ID)
+    assert store.root == cloud_cfg / "attachments"
+    assert store.has(ATTACHMENT_REF)
+    blob = cloud_cfg / "attachments" / f"{ATTACHMENT_REF}.bin"
+    assert blob.read_bytes() == b"blob-bytes"
+    assert stat.S_IMODE(blob.stat().st_mode) == 0o600
+
+    # A blob already in the store is never clobbered by a later restore.
+    other_cfg = tmp_path / "cloud2"
+    (other_cfg / "attachments").mkdir(parents=True)
+    existing = other_cfg / "attachments" / f"{ATTACHMENT_REF}.bin"
+    existing.write_bytes(b"existing-bytes")
+    (other_cfg / "attachments" / f"{ATTACHMENT_REF}.json").write_text("{}", encoding="utf-8")
+    assert restore_session_transcript_archive(built.path, other_cfg, SESSION_ID, run_token="tok")
+    assert existing.read_bytes() == b"existing-bytes"
 
 
 def test_seed_flow_create_upload_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -694,3 +819,83 @@ def test_seed_client_validation_rejects_a_bad_trigger_and_prior(tmp_path: Path) 
                 copy_trigger="user_requested",
             )
         )
+
+
+def test_seed_trims_a_long_title_and_replays_the_given_idempotency_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _laptop_root(tmp_path)
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen.append(
+            {
+                "path": request.url.path,
+                "body": body,
+                "key": request.headers.get("Idempotency-Key"),
+            }
+        )
+        if request.url.path == f"{CLOUD_BASE_PATH}/sessions/seed":
+            return httpx.Response(
+                202,
+                json={
+                    "session_id": "cloud-session-2",
+                    "seed": {
+                        "state": "pending",
+                        "snapshot_id": SNAPSHOT_ID,
+                        "upload_url": "https://uploads.example/put/x",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "session_id": "cloud-session-2",
+                "seed": {"state": "complete", "snapshot_id": SNAPSHOT_ID},
+            },
+        )
+
+    async def fake_put(upload_url: str, path: Path, size_bytes: int) -> bool:
+        return True
+
+    monkeypatch.setattr(session_seed, "_put_seed_archive", fake_put)
+    client = _client(handler)
+    result = asyncio.run(
+        session_seed.seed_cloud_session(
+            client,
+            SESSION_ID,
+            copy_trigger="user_requested",
+            config_dir=root,
+            title="x" * 250,
+            idempotency_key="seed-retry-1",
+        )
+    )
+    assert result["session_id"] == "cloud-session-2"
+    assert seen[0]["key"] == "seed-retry-1"
+    assert seen[0]["body"]["client_request_id"] == "seed-retry-1"
+    assert len(seen[0]["body"]["title"]) == 200
+
+
+def test_seed_routes_map_the_lease_disabled_404() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"code": "credential_lease_unavailable"})
+
+    client = _client(handler)
+    with pytest.raises(RemoteComputeError) as excinfo:
+        asyncio.run(
+            client.seed_session(
+                prior_daemon_session_id=SESSION_ID,
+                session_sha256="0" * 64,
+                session_size_bytes=10,
+                copy_trigger="user_requested",
+            )
+        )
+    assert "credential leases are not enabled" in str(excinfo.value)
+    with pytest.raises(RemoteComputeError) as excinfo2:
+        asyncio.run(
+            client.complete_session_seed(
+                "cloud-session-1", snapshot_id=SNAPSHOT_ID, sha256="0" * 64
+            )
+        )
+    assert "credential leases are not enabled" in str(excinfo2.value)

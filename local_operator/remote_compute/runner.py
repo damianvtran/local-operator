@@ -867,6 +867,63 @@ def build_session_archive(
     )
 
 
+def _hoist_restored_attachments(session_dir: Path) -> int:
+    """Copy restored ``attachments/`` blobs into the daemon's attachment store.
+
+    A seeded laptop→cloud archive carries the transcript-referenced blobs as
+    ``<sid>/attachments/<digest>.bin`` (+ ``<digest>.json`` sidecar) INSIDE the
+    session archive (the mesh copy set). :func:`restore_session_transcript_archive`
+    writes them under ``sessions/<sid>/attachments/`` — a path no reader resolves:
+    the daemon's store is ``<config_dir>/attachments`` (``attachments.py``'s
+    ``store_for_transcript_dir`` is ``<cfg>/attachments`` by construction and
+    "NEVER root this at the session directory itself"). Hoist the two flat store
+    file shapes there — regular files only, 32-hex digest names only, mode 0600,
+    and never clobber a blob that is already in the store. Returns the count.
+    """
+    from local_operator.session.attachments import store_for_transcript_dir
+
+    source = Path(session_dir) / "attachments"
+    if source.is_symlink() or not source.is_dir():
+        return 0
+    store_root = store_for_transcript_dir(Path(session_dir)).root
+    hoisted = 0
+    for child in sorted(source.iterdir()):
+        name = child.name
+        stem, dot, suffix = name.partition(".")
+        if (
+            dot != "."
+            or suffix not in ("bin", "json")
+            or len(stem) != 32
+            or any(ch not in "0123456789abcdef" for ch in stem)
+        ):
+            continue
+        if child.is_symlink() or not child.is_file():
+            continue
+        try:
+            store_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(
+                store_root / name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except FileExistsError:
+            continue  # an existing blob is never clobbered
+        except OSError as exc:
+            logger.warning("attachment hoist refused: %s", type(exc).__name__)
+            continue
+        try:
+            with os.fdopen(fd, "wb") as dst, open(child, "rb") as src:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+            hoisted += 1
+        except OSError as exc:
+            logger.warning("attachment hoist write failed: %s", type(exc).__name__)
+    return hoisted
+
+
 def restore_session_transcript_archive(
     archive_path: Path | str,
     config_dir: Path | str,
@@ -915,6 +972,7 @@ def restore_session_transcript_archive(
                 if src_f.is_symlink() or not src_f.is_file():
                     continue
                 _shutil.copyfile(src_f, out_dir / fname)
+        _hoist_restored_attachments(dest)
         return session_activity(dest) is not None
 
 
@@ -2077,8 +2135,26 @@ class CloudRunnerSupervisor:
             return
         if self.state.restore_state == "restored":
             try:
+                import os as _os
+
                 from local_operator.network import carry
 
+                # The copy's desktop marker / cwd.json name the LAPTOP's paths;
+                # remap them onto this host first (the mesh move-promote order:
+                # rewrite_host_cwd -> remap_cwd_record -> rebuild_indexes) so
+                # the rebuilt indexes and the carried rows never pin a foreign
+                # absolute cwd on the runner.
+                session_dir = self.config_dir / "sessions" / prior
+                carry.rewrite_host_cwd(session_dir, prior, config_dir=self.config_dir)
+                try:
+                    carry.remap_cwd_record(
+                        session_dir,
+                        prior,
+                        home=_os.path.expanduser("~"),
+                        config_root=self.config_dir,
+                    )
+                except carry.CwdRecordUntrusted as exc:
+                    logger.warning("restored cwd record left untrusted: %s", type(exc).__name__)
                 report = carry.rebuild_indexes(self.config_dir, prior)
                 logger.info(
                     "restored session indexes rebuilt: wakes=%s monitors=%s",
@@ -2091,11 +2167,14 @@ class CloudRunnerSupervisor:
 
     def _apply_carried_seed_rows(self, prior: str, seed: Mapping[str, Any]) -> None:
         """Write the seed's carried wake/monitor rows when no index entry exists."""
+        import os as _os
+
         from local_operator.monitors import store as monitor_store
-        from local_operator.network.carry import resolve_cwd
+        from local_operator.network.carry import resolve_cwd, translate_host_path
         from local_operator.wakes import store as wake_store
 
         session_dir = self.config_dir / "sessions" / prior
+        home = _os.path.expanduser("~")
         for kind, store in (("wakes", wake_store), ("monitors", monitor_store)):
             rows = seed.get(kind)
             if not isinstance(rows, list):
@@ -2110,7 +2189,12 @@ class CloudRunnerSupervisor:
             if not clean or store.read_entry(self.config_dir, prior) is not None:
                 continue
             try:
-                cwd = resolve_cwd(session_dir, None)
+                # A carried row names the laptop's cwd; map it onto this host
+                # (translate_host_path) and fall back to this home when the
+                # path does not exist here — the same always-succeeding home
+                # fallback carry.rewrite_host_cwd applies to the marker.
+                recorded = resolve_cwd(session_dir, None)
+                cwd = translate_host_path(recorded, home=home) or home
                 if kind == "wakes":
                     store.write_entry(self.config_dir, prior, cwd=cwd, schedules=clean)
                 else:
