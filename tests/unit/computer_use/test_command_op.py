@@ -1081,7 +1081,21 @@ def _sparse_window_tree() -> dict[str, Any]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
-    ["shortcut", "toolbar", "split", "separate", "ambiguous", "stale", "not_a_list", "wrong_title"],
+    [
+        "shortcut",
+        "toolbar",
+        "split",
+        "separate",
+        "ambiguous",
+        "stale",
+        "not_a_list",
+        "wrong_title",
+        "inside_toolbar",
+        "changed_after",
+        "app_root",
+        "app_root_toolbar",
+        "pinned",
+    ],
 )
 async def test_command_sparse_window_navigation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -1089,7 +1103,7 @@ async def test_command_sparse_window_navigation(
     shortcut = {"kind": "key", "keys": ["meta", "k"]}
     query = [{"kind": "type", "text": "project"}, {"kind": "key", "keys": ["enter"]}]
     replies = [{"done": True, "destination": "project", "actions": [shortcut, *query]}]
-    if scenario == "toolbar":
+    if scenario in {"toolbar", "inside_toolbar", "app_root_toolbar"}:
         # The raw point is in the toolbar, not on the requested row.
         replies[0]["actions"] = [{"kind": "click", "x": 0.5, "y": 0.02}]
     if scenario == "split":
@@ -1119,24 +1133,37 @@ async def test_command_sparse_window_navigation(
             monkeypatch,
             host,
             labels=labels,
-            row_tops=(170, 440, 456) if scenario == "separate" else None,
+            row_tops={"separate": (170, 440, 456), "inside_toolbar": (45, 29, 3)}.get(scenario),
             start_title="updates (Channel) - Workspace",
             post_title="project (Channel) - Workspace",
             stale=scenario == "stale",
             stuck=scenario == "wrong_title",
         )
         dispatch = host._dispatch
+        snapshots = 0
 
         def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal snapshots
             status, body = dispatch(path, env)
             if path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
-                body["result"]["tree"] = _sparse_window_tree()
+                tree = _sparse_window_tree()
+                snapshots += 1
+                if scenario in {"app_root", "app_root_toolbar"} and snapshots == 1:
+                    tree["nodes"][0].update(role="AXApplication", ref="e99")
+                if scenario in {"changed_after", "pinned"} and hits:
+                    tree["nodes"][0]["ref"] = "e999"
+                body["result"]["tree"] = tree
             return status, body
 
         monkeypatch.setattr(host, "_dispatch", serve)
         res = await tool.execute(
             "sparse",
-            {"op": "command", "command": "Go to the project channel", "app_id": APP_A},
+            {
+                "op": "command",
+                "command": "Go to the project channel",
+                "app_id": APP_A,
+                "window_id": "w1" if scenario == "pinned" else None,
+            },
             None,
             None,
             ctx,
@@ -1146,10 +1173,18 @@ async def test_command_sparse_window_navigation(
             for req in _wire_paths(host, "/batch")
             for action in req["envelope"]["params"]["actions"]
         ]
-        clicked = scenario in {"shortcut", "toolbar", "split", "separate", "wrong_title"}
+        clicked = scenario in {
+            "shortcut",
+            "toolbar",
+            "split",
+            "separate",
+            "wrong_title",
+            "changed_after",
+            "pinned",
+        }
         assert actions == (["click"] if clicked else []), res.text
         assert hits == (["#project"] if clicked else [])
-        if clicked and scenario != "wrong_title":
+        if clicked and scenario not in {"wrong_title", "changed_after"}:
             assert not res.is_error and res.details and res.details["stop_reason"] == "done"
             assert res.details["steps"][0]["verified_by"] == "window_title"
             assert len(calls) == len(replies)
@@ -1159,9 +1194,87 @@ async def test_command_sparse_window_navigation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "scenario", ["marker", "before_wait", "after_wait", "view", "workspace", "root", "mixed"]
+)
+async def test_split_picker_never_replays_query_into_composer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """The composer gains focus after a successful switch, before the next decision."""
+    query = {"kind": "type", "text": "#project"}
+    wait = {"kind": "wait", "duration_ms": 1}
+    tail = {
+        "before_wait": [query, wait],
+        "after_wait": [wait, query],
+        "mixed": [query, {"kind": "key", "keys": ["meta", "s"]}],
+    }.get(scenario, [query])
+    replies = [
+        {
+            "done": False,
+            "destination": "project",
+            "actions": [{"kind": "key", "keys": ["meta", "k"]}],
+        },
+        {"done": True, "destination": None, "actions": tail},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("#updates", "#news", "#project"),
+            start_title="updates (Channel) - Workspace",
+            post_title="project (Channel) - Workspace",
+        )
+        dispatch = host._dispatch
+        verified = False
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal verified
+            status, body = dispatch(path, env)
+            if status == 200 and path == "/observe":
+                obs = body["result"]
+                if verified and scenario == "view":
+                    obs["window_title"] = "project (DM) - Workspace"
+                if verified and scenario == "workspace":
+                    obs["window_title"] = "project (Channel) - Other"
+                if env["params"]["mode"] == "ax":
+                    tree = _sparse_window_tree()
+                    if verified:
+                        tree["nodes"].append({"ref": "e300", "role": "AXTextArea", "focused": True})
+                        if scenario == "root":
+                            tree["nodes"][0]["ref"] = "e999"
+                    obs["tree"] = tree
+                    verified = bool(hits)
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        command = "Open #project" if scenario == "marker" else "Go to the project channel"
+        result = await tool.execute(
+            "tail", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert len(calls) == 2 and hits == ["#project"], result.text
+        assert len(_wire_paths(host, "/batch")) == 1, result.text
+        if scenario in {"marker", "before_wait", "after_wait"}:
+            assert not result.is_error and result.details
+            assert result.details["steps"][-1]["verified_by"] == "window_title"
+        else:
+            assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "scenario,expected",
     [
         ("visible", ["press"]),
+        ("toolbar_buttons", []),
+        ("toolbar_list", []),
+        ("toolbar_geometry", []),
+        ("plain_group", []),
         ("picker", ["key", "set_value", "press"]),
         ("shortcut_only", ["key", "set_value", "press"]),
         ("web", ["key", "set_value", "press"]),
@@ -1258,8 +1371,20 @@ async def test_command_quick_picker(
                 node("e2", "AXList", "e1"),
                 node("e3", "AXRow", "e2", "#updates"),
             ]
-            if scenario == "visible":
+            if scenario in {"visible", "toolbar_geometry"}:
                 nodes.append(node("e7", "AXRow", "e2", "#project"))
+                if scenario == "toolbar_geometry":
+                    nodes.append(node("e20", "AXToolbar", "e1"))
+                    nodes[-1]["bounds"] = nodes[-2]["bounds"]
+            if scenario in {"toolbar_buttons", "toolbar_list", "plain_group"}:
+                nodes.append(node("e7", "AXRow", "e2", "#project"))
+                if scenario != "plain_group":
+                    nodes.append(node("e20", "AXToolbar", "e1"))
+                    nodes[1]["parent"] = "e20"
+                if scenario != "toolbar_list":
+                    nodes[1].update(role="AXGroup", name="Shortcuts")
+                    for n in nodes[2:4]:
+                        n.update(role="AXButton", name=n["name"].lstrip("#"))
             if not executed and scenario in {"web", "draft", "already_focused"}:
                 role = "AXSearchField" if scenario == "already_focused" else "AXTextArea"
                 composer = node("e9", role, "e1", "Message")

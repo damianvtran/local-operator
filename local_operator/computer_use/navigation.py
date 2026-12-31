@@ -204,6 +204,36 @@ def _check_picker(actions: Sequence[Mapping[str, Any]], destination: Destination
     raise TargetingError("A picker requires a named view and an exact selection.")
 
 
+def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
+    """Identify an already executed query without consulting the newly focused editor.
+
+    Split plans can propose the query and submit separately, with passive
+    waits. Neither the active title nor the next model reply may rebind the
+    original selection. Do not replay a tail mixed with unrelated actions.
+    """
+    steps = [a for a in plan.actions if a.get("kind") != "wait"]
+    if (
+        steps
+        and not _submits(steps)
+        and not any(
+            a.get("kind") in {"type", "paste_text"} and _label(str(a.get("text"))) == selected.name
+            for a in steps
+        )
+    ):
+        return False
+    if (
+        (plan.destination and _label(plan.destination) != selected.name)
+        or (plan.destination_type and _label(plan.destination_type) != selected.category)
+        or (
+            steps
+            and not _picker_query(steps, selected.name)
+            and not (len(steps) == 1 and _submits(steps) and len(steps[0]["keys"]) == 1)
+        )
+    ):
+        raise TargetingError("The remaining actions conflict with the completed selection.")
+    return True
+
+
 def command_destination(
     command: str,
     title: str | None,
@@ -252,16 +282,6 @@ def command_destination(
     if marked and not typed:
         kind = "channel"
 
-    # A split plan can still propose the query or submit after a switch.
-    # Only consume that tail as a no-op after independently proving the view.
-    repeat = (
-        previously_verified
-        and not input_label
-        and (
-            _picker_query(actions, active)
-            or (len(actions) == 1 and _submits(actions) and len(actions[0].get("keys", [])) == 1)
-        )
-    )
     if plan.destination:
         name = _label(plan.destination)
         if (
@@ -288,7 +308,7 @@ def command_destination(
         # A split plan can propose just the opening chord first. A spoken
         # name/type can prove a *visible row* below, never keyboard permission.
         picker = any(_picker_shortcut(a) for a in actions)
-        if not clicks and actions and not (typed and (picker or repeat)):
+        if not clicks and actions and not (typed and picker):
             if candidates and picker:
                 raise TargetingError("A picker requires an explicit destination.")
             if _submits(actions) and (candidates or input_label):
@@ -349,8 +369,6 @@ def command_destination(
         raise TargetingError("The destination requires a verifiable window title.")
     if active == selection.name and not selection.matches(title):
         raise TargetingError("The active item has a different view type.")
-    if repeat and selection.matches(title):
-        return selection
     if actions and (
         actions[0].get("kind") != "click"
         or actions[0].get("modifiers")
@@ -486,17 +504,31 @@ def picker_row(
     if len(matches) != 1:
         raise TargetingError("Multiple rows match the requested destination.")
     row = matches[0]
-    parent = next((n for n in tree.nodes if n.ref == row.parent), None)
+    nodes = {n.ref: n for n in tree.nodes}
+    parent = nodes.get(row.parent or "")
     target = ax_target_for_ref(tree, row.ref)
     if (
         target is None
         or not target.press_op
+        or _in_toolbar(tree, target.center)
         or not parent
         or not parent.enabled
         or is_hard_denied_node(parent)
-        or parent.role not in {"AXList", "AXTable", "AXOutline", "AXMenu", "AXGroup"}
+        or parent.role not in {"AXList", "AXTable", "AXOutline", "AXMenu"}
     ):
         raise TargetingError("The requested row cannot be activated safely.")
+    # A toolbar can contain lists and buttons resembling a view selector.
+    # Require the complete parent chain, including its containing window.
+    ancestor = parent
+    seen: set[str] = set()
+    while ancestor.role != "AXWindow":
+        owner = nodes.get(ancestor.parent or "")
+        if ancestor.role == "AXToolbar" or ancestor.ref in seen or owner is None:
+            raise TargetingError("The proposed list has no safe window context.")
+        seen.add(ancestor.ref)
+        ancestor = owner
+    if ancestor.parent or ancestor.ref != tree.nodes[0].ref:
+        raise TargetingError("The proposed list belongs to a different window.")
     if field is None:
         if category != destination.category or not any(
             n.parent == row.parent
@@ -506,10 +538,8 @@ def picker_row(
             for n in rows
         ):
             raise TargetingError("The requested row is not in the active list.")
-    elif (
-        parent.role == "AXGroup"
-        or parent.parent not in {field.ref, field.parent}
-        or (destination.category == "channel" and not (row.name or "").startswith("#"))
+    elif parent.parent not in {field.ref, field.parent} or (
+        destination.category == "channel" and not (row.name or "").startswith("#")
     ):
         raise TargetingError("The requested row is not a scoped picker result.")
     return row.ref
@@ -565,6 +595,16 @@ def _same_ax_list(tree: Tree | None, active: str, source: AxTarget, target: AxTa
     )
 
 
+def _in_toolbar(tree: Tree, point: tuple[float, float]) -> bool:
+    return any(
+        n.role == "AXToolbar"
+        and n.bounds
+        and n.bounds.x <= point[0] <= n.bounds.x + n.bounds.width
+        and n.bounds.y <= point[1] <= n.bounds.y + n.bounds.height
+        for n in tree.nodes
+    )
+
+
 def destination_click(
     action: Mapping[str, Any],
     destination: Destination,
@@ -598,17 +638,7 @@ def destination_click(
         width, height = geometry.model_visible.width, geometry.model_visible.height
         # A point in a sparse shell's toolbar is not a selection. The same
         # stronger list proof as a keyboard proposal may replace it.
-        if (
-            tree
-            and tree.truncated
-            and any(
-                n.role == "AXToolbar"
-                and n.bounds
-                and n.bounds.x <= point[0] <= n.bounds.x + n.bounds.width
-                and n.bounds.y <= point[1] <= n.bounds.y + n.bounds.height
-                for n in tree.nodes
-            )
-        ):
+        if tree and tree.truncated and _in_toolbar(tree, point):
             row = picker_ocr_row(destination, title, blocks)
             if row is None:
                 raise TargetingError("The toolbar does not identify a destination.")
@@ -668,6 +698,10 @@ def destination_click(
         landing = center
         result.update(u=u, v=v, x=pixels[0], y=pixels[1])
 
+    # Toolbar points can propose a search. A redirected selection must
+    # actually leave the toolbar, including an OCR-only landing.
+    if tree and _in_toolbar(tree, landing):
+        raise TargetingError("The destination lies in the toolbar.")
     _check_landing(tree, landing, ax)
     return result
 
