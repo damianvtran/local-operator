@@ -1249,12 +1249,17 @@ _PRUNE_LINE_NEEDLE = b'"type":"prune"'
 #: == b"\n"``; inode replacement, truncation, same-size rewrite, or boundary
 #: mismatch cleanly reset to a full BOF scan.
 _PRUNE_CACHE_MAX = 8
+#: Number of trailing prefix bytes verified ending at ``prev.offset`` before
+#: resuming an incremental scan on the same inode. Always ends with ``b"\n"``
+#: when ``offset > 0`` so same-inode prefix rewrites are rejected cleanly.
+_PRUNE_PREFIX_WITNESS_BYTES = 64
 
 
 @dataclass(frozen=True)
 class _PruneCacheEntry:
     source: tuple[int, int, int, int, int]
     offset: int
+    tail_witness: bytes
     prunes: dict[str, _JournalPrune]
 
 
@@ -1361,24 +1366,32 @@ def _read_journal_prunes(
     complete_prunes: dict[str, _JournalPrune] = prunes
     start_offset = 0
     complete_offset = 0
+    tail_witness = b""
     with path.open("rb") as handle:
         observed = source_stamp(os.fstat(handle.fileno()))
         target_size = observed[2]
-        # Incremental scan only on same (st_dev, st_ino) append past a verified
-        # newline boundary; same-size mtime/ctime rewrites, truncations, and
-        # inode rotations fall back cleanly to a full BOF scan.
+        # Incremental scan ONLY on strict same-(st_dev, st_ino) growth past the
+        # previous observed file size (``target_size > prev.source[2]``) AND an
+        # exact prefix-tail byte witness match ending at ``prev.offset``.
+        # Post-partial-tail truncations (``prev.offset < target_size < prev.source[2]``),
+        # same-size rewrites, same-inode prefix rewrites, and inode rotations
+        # all reset cleanly to a full BOF scan.
         if (
             prev is not None
             and prev.source[:2] == observed[:2]
-            and 0 < prev.offset < target_size
-            and prev.source[2] != target_size
+            and 0 < prev.offset <= prev.source[2] < target_size
+            and prev.tail_witness
+            and prev.tail_witness.endswith(b"\n")
+            and prev.offset >= len(prev.tail_witness)
         ):
-            handle.seek(prev.offset - 1)
-            if handle.read(1) == b"\n":
+            wlen = len(prev.tail_witness)
+            handle.seek(prev.offset - wlen)
+            if handle.read(wlen) == prev.tail_witness:
                 start_offset = prev.offset
                 complete_offset = prev.offset
                 prunes = dict(prev.prunes)
                 complete_prunes = prunes
+                tail_witness = prev.tail_witness
             else:
                 handle.seek(0)
         pos = start_offset
@@ -1407,25 +1420,37 @@ def _read_journal_prunes(
             if is_complete:
                 complete_offset = pos
                 complete_prunes = prunes
+        if complete_offset > 0:
+            wlen = min(complete_offset, _PRUNE_PREFIX_WITNESS_BYTES)
+            handle.seek(complete_offset - wlen)
+            tail_witness = handle.read(wlen)
         after = source_stamp(os.fstat(handle.fileno()))
         stable = observed == source == after
 
     if not stable:
-        # Even if the journal appended further during the scan, retain the
-        # verified complete-line prefix for this inode so the next read scans
-        # only the newly appended delta instead of re-scanning from byte 0.
-        if after[:2] == observed[:2] and after[2] >= complete_offset and complete_offset > 0:
+        # Verified scans never publish unverified bytes into ``_PRUNE_CACHE``:
+        # fail closed immediately on any concurrent modification.
+        if verify:
+            raise OSError("journal changed while reading prunes")
+        # For best-effort legacy cursor scans (``verify=False``), retain the
+        # verified complete-line prefix only on strict same-inode append growth
+        # so the next scan resumes from ``complete_offset`` instead of byte 0.
+        if (
+            after[:2] == observed[:2]
+            and after[2] >= target_size
+            and complete_offset > 0
+            and tail_witness.endswith(b"\n")
+        ):
             _store_prune_cache_entry(
                 cache_key,
                 _PruneCacheEntry(
                     source=observed,
                     offset=complete_offset,
+                    tail_witness=tail_witness,
                     prunes=complete_prunes,
                 ),
                 only_if_advances=True,
             )
-        if verify:
-            raise OSError("journal changed while reading prunes")
         return prunes  # Don't cache the raced tail beyond complete_offset.
 
     _store_prune_cache_entry(
@@ -1433,6 +1458,7 @@ def _read_journal_prunes(
         _PruneCacheEntry(
             source=source,
             offset=complete_offset,
+            tail_witness=tail_witness,
             prunes=complete_prunes,
         ),
     )

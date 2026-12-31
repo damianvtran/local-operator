@@ -1905,7 +1905,9 @@ class BridgeDriver:
 
         # Fast path on the interactive lane when a resident cold bridge already
         # carries a stat-validated ``_deferred_history.selection`` reading:
-        # avoids both snapshot-lane queueing and backward transcript scans.
+        # avoids both snapshot-lane queueing and backward transcript scans
+        # while still flowing through the ``live_reading`` settings_result merge.
+        current: Current | None = None
         if bridge is not None and getattr(bridge, "remote_row", None) is None:
             remote = getattr(bridge, "remote", None)
             if getattr(getattr(remote, "_deferred_history", None), "selection", None) is not None:
@@ -1919,21 +1921,23 @@ class BridgeDriver:
                     marker = read_desktop_marker(directory) or {}
                     return _current_from_selection(selection, marker)
 
-                cached_current = await run_interactive(self._executors, read_cached_bridge)
-                if cached_current is not None:
-                    return cached_current
+                current = await run_interactive(self._executors, read_cached_bridge)
 
-        def read() -> Current:
-            marker = read_desktop_marker(directory) or {}
-            hit, cached_selection = self._validated_cold_selection_reading(
-                root, session_id, directory, bridge, allow_disk_metadata=True
-            )
-            selection = cached_selection if hit else read_model_selection(directory, read_only=True)
-            return _current_from_selection(selection, marker)
+        if current is None:
 
-        # A stale tail anchor can turn a cold selection into a full journal
-        # walk. Isolate it from both bulk work and live marker reads.
-        current = await run_snapshot(self._executors, read)
+            def read() -> Current:
+                marker = read_desktop_marker(directory) or {}
+                hit, cached_selection = self._validated_cold_selection_reading(
+                    root, session_id, directory, bridge, allow_disk_metadata=True
+                )
+                selection = (
+                    cached_selection if hit else read_model_selection(directory, read_only=True)
+                )
+                return _current_from_selection(selection, marker)
+
+            # A stale tail anchor can turn a cold selection into a full journal
+            # walk. Isolate it from both bulk work and live marker reads.
+            current = await run_snapshot(self._executors, read)
         if live_reading is not None and (
             live_reading.get("settings_result") is not None
             or live_reading.get("settings_results") is not None

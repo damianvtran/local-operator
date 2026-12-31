@@ -193,7 +193,7 @@ def _provider_catalogue_fingerprint(provider: str) -> tuple[Any, ...]:
     cache_root = default_cache_dir()
     cfg_root = config_dir()
     storage_id = credential_provider_id(provider)
-    prefixes = {provider, storage_id, "models_dev", "models.dev"}
+    prefixes = {provider, storage_id, "models-dev", "models_dev", "models.dev"}
     dir_stat = _stat_tuple(cache_root)
     files: list[tuple[str, int, int, int]] = []
     if dir_stat is not None:
@@ -284,7 +284,15 @@ async def _validate_model(
                 422, _wd.desktop_refusal(error=provider_model).envelope(code="model_unknown")
             )
         fingerprint = _provider_catalogue_fingerprint(provider)
-        cache_key = (provider, fingerprint, offered_model_ids, cached_available_models)
+        cache_key = (
+            provider,
+            fingerprint,
+            offered_model_ids,
+            cached_available_models,
+            resolve_model_info_paint,
+            build_model_spec,
+            with_router_sentinels,
+        )
         now = time.monotonic()
         entry: _ProviderValidationCacheEntry | None = None
         with _MODEL_VALIDATION_CACHE_LOCK:

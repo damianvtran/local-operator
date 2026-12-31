@@ -1040,3 +1040,173 @@ async def test_setup_knowledge_skips_remote_embedder_when_backed_off(
     assert isinstance(hooks.index.backend, LocalEmbedder)
     assert not [w for w in warnings if "embedding backend failed" in w.lower()]
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 1 review regressions: TUI /project hydration, project_sync count, origin_stat_key
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tui_projects_payload_hydrates_lite_rows_with_updates_and_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from textual.app import App
+
+    from local_operator.tui.app import OperatorApp
+    from local_operator.tui.widgets.projects_detail import (
+        DetailAttachmentRow,
+        DetailSentenceRow,
+        DetailUpdateBodyRow,
+        ProjectDetailPage,
+    )
+
+    root = tmp_path / "cfg"
+    root.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+
+    artifact = tmp_path / "report.txt"
+    artifact.write_text("evidence payload", encoding="utf-8")
+
+    writer = ProjectRegistry(root)
+    proj = writer.create_project(ProjectEdit(name="tui-proj", description="TUI detail check"))
+    writer.update_project(
+        proj.id, ProjectEdit(progress="first milestone done"), reporter="operator"
+    )
+    writer.update_project(
+        proj.id,
+        ProjectEdit(progress="attached report"),
+        reporter="operator",
+        attachments=[artifact],
+    )
+
+    lite_reg = ProjectRegistry(root, lazy=True, lite=True)
+    listed = lite_reg.list_projects()
+    assert len(listed) == 1
+    assert listed[0]._updates_omitted is True
+    assert listed[0].updates == []
+
+    app_stub = OperatorApp.__new__(OperatorApp)
+    monkeypatch.setattr(app_stub, "_project_registry", lambda: lite_reg)
+    monkeypatch.setattr(app_stub, "_projects_live_overlay", lambda: None)
+
+    views, hidden = OperatorApp._projects_payload(app_stub)
+    assert hidden == 0
+    assert len(views) == 1
+    project_dict = views[0]["project"]
+    updates = project_dict["updates"]
+    assert len(updates) == 2
+    assert updates[0]["text"] == "first milestone done"
+    assert updates[1]["text"] == "attached report"
+    assert len(updates[1]["attachments"]) == 1
+    assert updates[1]["attachments"][0]["missing"] is False
+
+    # Detail widget renders real updates and attachment rows (not the empty placeholder).
+    from rich.style import Style
+
+    class _DetailHarness(App[None]):
+        pass
+
+    async with _DetailHarness().run_test():
+        detail_page = ProjectDetailPage(lambda *_a: None, lambda _k: Style())
+        detail_rows = detail_page._update_rows(project_dict)
+    assert not any(isinstance(r, DetailSentenceRow) for r in detail_rows)
+    assert any(isinstance(r, DetailUpdateBodyRow) for r in detail_rows)
+    assert any(isinstance(r, DetailAttachmentRow) for r in detail_rows)
+
+    # Concurrent deletion between list_projects() and get_project() falls back safely.
+    def _gone(_pid: str) -> Any:
+        raise KeyError("deleted concurrently")
+
+    monkeypatch.setattr(lite_reg, "get_project", _gone)
+    fallback_views, _ = OperatorApp._projects_payload(app_stub)
+    assert len(fallback_views) == 1
+
+
+def test_project_sync_build_sync_prompt_reports_exact_update_count_on_lite_rows(
+    tmp_path: Path,
+) -> None:
+    from local_operator.session.project_sync import build_sync_prompt
+
+    writer = ProjectRegistry(tmp_path)
+    proj = writer.create_project(ProjectEdit(name="sync-proj", description="Sync count check"))
+    for step in ("step one", "step two", "step three"):
+        writer.update_project(proj.id, ProjectEdit(progress=step), reporter="operator")
+
+    full_proj = writer.get_project(proj.id)
+    assert len(full_proj.updates) == 3
+
+    lite_reg = ProjectRegistry(tmp_path, lazy=True, lite=True)
+    lite_proj = lite_reg.list_projects()[0]
+    assert lite_proj._updates_omitted is True
+    assert lite_proj.updates == []
+    assert lite_proj._updates_count == 3
+
+    lite_prompt = build_sync_prompt([lite_proj])
+    full_prompt = build_sync_prompt([full_proj])
+    assert "updates=3" in lite_prompt
+    assert "updates=0" not in lite_prompt
+    assert lite_prompt == full_prompt
+
+
+@pytest.mark.asyncio
+async def test_origin_stat_key_invalidates_on_origin_json_and_sessions_parent_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, work, directory, transcript, provenance, _owner = _make_provenance_rig(
+        tmp_path, monkeypatch
+    )
+    try:
+        target = work / "tracked.txt"
+        target.write_text("data", encoding="utf-8")
+        first_msg = Message.user(str(target))
+        provenance.bind(first_msg.id, provenance.capture("user", F.text_candidates(str(target))))
+        await transcript.append_messages([first_msg], _file_captures=provenance.take([first_msg]))
+
+        origin_calls = 0
+        orig_capture_origin = F._capture_origin
+
+        def counting_origin(tr: Any, cfg: Path) -> F.FrozenOrigin:
+            nonlocal origin_calls
+            origin_calls += 1
+            return orig_capture_origin(tr, cfg)
+
+        monkeypatch.setattr(F, "_capture_origin", counting_origin)
+
+        # Populate cache, then verify consecutive hit.
+        t1 = provenance.capture("user", [F.Candidate(str(target), "literal")])
+        t2 = provenance.capture("user", [F.Candidate(str(target), "literal")])
+        assert len(t1.files) == 1 and len(t2.files) == 1
+        assert origin_calls == 1
+        key_before = provenance._origin_stat_key()
+        assert key_before is not None
+
+        # Creating/editing origin.json invalidates the cached FrozenOrigin.
+        origin_file = directory / "origin.json"
+        origin_file.write_text(json.dumps({"origin": "tui"}), encoding="utf-8")
+        key_after_origin = provenance._origin_stat_key()
+        assert key_after_origin is not None and key_after_origin != key_before
+        t3 = provenance.capture("user", [F.Candidate(str(target), "literal")])
+        assert len(t3.files) == 1
+        assert origin_calls == 2
+
+        # A symlinked origin.json refuses cache reuse altogether.
+        other = work / "other-origin.json"
+        other.write_text("{}", encoding="utf-8")
+        origin_file.unlink()
+        origin_file.symlink_to(other)
+        assert provenance._origin_stat_key() is None
+        origin_file.unlink()
+
+        # Replacing sessions/ (directory.parent) with a symlink refuses cache reuse.
+        sessions_dir = directory.parent
+        moved = root / "sessions-moved"
+        sessions_dir.rename(moved)
+        sessions_dir.symlink_to(moved, target_is_directory=True)
+        try:
+            assert provenance._origin_stat_key() is None
+        finally:
+            sessions_dir.unlink()
+            moved.rename(sessions_dir)
+    finally:
+        transcript.close()

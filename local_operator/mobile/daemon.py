@@ -10134,10 +10134,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
     # One per app: the memo holds the model sheet's last build for THIS daemon,
     # and a fresh app (every test's) starts cold.
-    models_memo = _ModelsMemo(
-        _models_payload,
-        lambda: _models_fingerprint(wal_grace_s=_CREDENTIAL_DIGEST_WAL_GRACE_S),
-    )
+    models_memo = _ModelsMemo(_models_payload, _models_fingerprint)
     # A finished background peer read rings the list, so an open stream repaints
     # with the fresh remote rows instead of waiting for an unrelated ring.
     peer_rows_refresher = _PeerRowsRefresher(daemon.table.notify_list_changed)
@@ -19934,47 +19931,33 @@ def _file_stat(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-#: ``(config root, auth.db stat, wal stat, checked_at, credential digest)`` for
-#: the last read, so an untouched database answers from a stat. One entry: there
-#: is one config root per daemon. Written from worker threads; a whole-tuple
-#: assignment is atomic, and the worst race is one extra read-only query.
-_CREDENTIAL_DIGEST_MEMO: tuple[str, Any, Any, float, Any] | None = None
-#: Avoid churning read-only SQLite opens more than once per 2 s when only
-#: ``auth.db-wal`` moves (refresh leases / blocks from sibling sessions).
-#: Main ``auth.db`` changes and explicit invalidations still bypass immediately.
-_CREDENTIAL_DIGEST_WAL_GRACE_S = 2.0
+#: ``(config root, auth.db stats) -> credential digest`` for the last read, so
+#: an untouched database answers from a stat. One entry: there is one config
+#: root per daemon. Written from worker threads; a whole-tuple assignment is
+#: atomic, and the worst race is one extra read-only query.
+_CREDENTIAL_DIGEST_MEMO: tuple[Any, Any] | None = None
 
 
-def _invalidate_credential_digest() -> None:
-    """Clear the cached credential digest after an explicit credential update."""
-    global _CREDENTIAL_DIGEST_MEMO
-    _CREDENTIAL_DIGEST_MEMO = None
-
-
-def _credential_digest(root: Path, *, wal_grace_s: float = 0.0) -> tuple[Any, ...] | None:
+def _credential_digest(root: Path) -> tuple[Any, ...] | None:
     """:meth:`AuthStore.credential_identity_digest` over a read-only open.
 
-    The stat pre-check skips the query when both ``auth.db`` and
-    ``auth.db-wal`` are untouched. When ``wal_grace_s > 0`` and only
-    ``auth.db-wal`` moved within the grace window (while main ``auth.db`` did
-    not), reuse the recent digest to avoid churning SQLite opens on lease/block
-    writes; any main ``auth.db`` change or ``_invalidate_credential_digest()``
-    re-reads immediately.
+    The stat pre-check skips the query whenever both ``auth.db`` and
+    ``auth.db-wal`` are untouched (and answers ``()`` immediately when
+    ``auth.db`` is absent without constructing ``AuthStore``). When
+    ``auth.db-wal`` moves, re-read immediately (< 1 ms) so out-of-process
+    logins, logouts, and disables are visible on the very next request while
+    non-credential writes (leases/blocks) produce the same digest and keep
+    ``_ModelsMemo`` warm.
     """
     global _CREDENTIAL_DIGEST_MEMO
-    root_str = str(root)
     db = root / "auth.db"
     db_stat = _file_stat(db)
-    wal_stat = _file_stat(root / "auth.db-wal")
-    now = time.monotonic()
+    stats = (str(root), db_stat, _file_stat(root / "auth.db-wal"))
     memo = _CREDENTIAL_DIGEST_MEMO
-    if memo is not None and memo[0] == root_str and memo[1] == db_stat:
-        if memo[2] == wal_stat:
-            return memo[4]
-        if wal_grace_s > 0.0 and (now - memo[3]) < wal_grace_s:
-            return memo[4]
+    if memo is not None and memo[0] == stats:
+        return memo[1]
     if db_stat is None:
-        _CREDENTIAL_DIGEST_MEMO = (root_str, db_stat, wal_stat, now, ())
+        _CREDENTIAL_DIGEST_MEMO = (stats, ())
         return ()
     from local_operator.providers.auth_store import AuthStore
 
@@ -19990,11 +19973,11 @@ def _credential_digest(root: Path, *, wal_grace_s: float = 0.0) -> tuple[Any, ..
     finally:
         store.close()
     if digest is not None:
-        _CREDENTIAL_DIGEST_MEMO = (root_str, db_stat, wal_stat, now, digest)
+        _CREDENTIAL_DIGEST_MEMO = (stats, digest)
     return digest
 
 
-def _models_fingerprint(*, wal_grace_s: float = 0.0) -> tuple[Any, ...]:
+def _models_fingerprint() -> tuple[Any, ...]:
     """What, having changed, makes a memoised model sheet WRONG rather than old."""
     # What, having changed, makes a memoised model sheet WRONG rather than old.
     # The listing is authorized by the persisted credentials and its default
@@ -20011,7 +19994,7 @@ def _models_fingerprint(*, wal_grace_s: float = 0.0) -> tuple[Any, ...]:
 
     root = config_dir()
     config = _file_stat(root / "config.yml")
-    digest = _credential_digest(root, wal_grace_s=wal_grace_s)
+    digest = _credential_digest(root)
     if digest is None:
         auth = (_file_stat(root / "auth.db"), _file_stat(root / "auth.db-wal"))
         return (str(root), "stat", auth, config)

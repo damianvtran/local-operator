@@ -388,16 +388,20 @@ class OwnerProvenance:
         if identity_stat is None:
             return None
         created_stat = _stat_token(directory / CREATED_AT_NAME)
+        origin_stat = _stat_token(directory / "origin.json")
         store_dir_stat = _stat_token(directory / DIRECTORY)
         dir_stat = _stat_token(directory)
+        sessions_dir_stat = _stat_token(directory.parent)
         config_stat = _stat_token(self.config_root)
         for token in (
             meta_stat,
             sentinel_stat,
             identity_stat,
             created_stat,
+            origin_stat,
             store_dir_stat,
             dir_stat,
+            sessions_dir_stat,
             config_stat,
         ):
             if token is not None and stat_mod.S_ISLNK(token[5]):
@@ -409,8 +413,10 @@ class OwnerProvenance:
             sentinel_stat,
             identity_stat,
             created_stat,
+            origin_stat,
             store_dir_stat,
             dir_stat,
+            sessions_dir_stat,
             config_stat,
             receipt_id,
         )
