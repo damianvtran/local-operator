@@ -1860,21 +1860,30 @@ def _cold_record_or_tail_proof(
 
 def _apply_cold_goal_and_prepare_install(
     session: "AttachedSession", state: FrontendSessionState
-) -> tuple[FrontendSessionState, Any]:
-    """Run ``_cold_goal`` and ``_prepare_cold_install`` in one worker hop."""
+) -> FrontendSessionState:
+    """Run ``_cold_goal`` and ``_prepare_cold_install`` in one worker hop.
+
+    Returns ONLY ``frozen`` (never ``(updated, frozen)``) so the finished
+    executor ``Future`` does not pin an extra unfrozen ``FrontendSessionState``
+    and duplicate ``JobState`` instances in memory.
+    """
     updated = session._cold_goal(state)
     frozen, _ = _prepare_cold_install(updated)
-    return updated, frozen
+    return frozen
 
 
 def _restore_goal_and_prepare_cold_install(
     session: "AttachedSession", state: FrontendSessionState
-) -> tuple[FrontendSessionState, Any]:
-    """Coalesce checkpoint restore, attachment slots, goal, and freeze into one hop."""
+) -> FrontendSessionState:
+    """Coalesce checkpoint restore, attachment slots, goal, and freeze into one hop.
+
+    Returns ONLY ``frozen`` so the finished executor ``Future`` cannot retain
+    unfrozen pre-freeze ``JobState`` copies.
+    """
     restored = session._restore_cold_details_sync(state)
     updated = session._cold_goal(restored)
     frozen, _ = _prepare_cold_install(updated)
-    return updated, frozen
+    return frozen
 
 
 class _DeferredHistory:
@@ -3147,16 +3156,17 @@ class AttachedSession:
                 with trace.phase("restore") if trace else contextlib.nullcontext():
                     self._cold_painted_ids = set(self._history_ids)
                     if trace is None:
-                        state, frozen = await open_io.offload(
+                        frozen = await open_io.offload(
                             _restore_goal_and_prepare_cold_install, self, state
                         )
                     else:
-                        state, frozen = await trace.worker(
+                        frozen = await trace.worker(
                             open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
                             _restore_goal_and_prepare_cold_install,
                             self,
                             state,
                         )
+                    state = frozen
                 with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                     pass
             else:
@@ -3166,9 +3176,10 @@ class AttachedSession:
                     # row. Absence of that file must not hide independently durable spend.
                     state = await self._restore_cold_details(state)
                 with trace.phase("install_prepare") if trace else contextlib.nullcontext():
-                    state, frozen = await open_io.offload(
+                    frozen = await open_io.offload(
                         _apply_cold_goal_and_prepare_install, self, state
                     )
+                    state = frozen
             with trace.phase("install_finalize") if trace else contextlib.nullcontext():
                 # THE ONE INSTALL THAT IS A RESTORE. Everything in ``state`` here was
                 # read out of the durable checkpoint, so the MCP round it carries is
@@ -3184,7 +3195,7 @@ class AttachedSession:
                 # ``restored_spend`` for the exact micro-USD figure long after the cold
                 # open. Freeing it would trade nothing for a missing number.
                 self._cold_selection = None
-                self._install_frontend(state, restored=True, frozen=frozen)
+                self._install_frontend(frozen, restored=True, frozen=frozen)
                 self._finish_sync()
                 # Nothing is queued behind an owner that will never arrive: a cold
                 # viewer is READY, and it is _ensure_bound that supplies the runtime

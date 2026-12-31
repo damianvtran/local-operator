@@ -246,24 +246,63 @@ async def test_desktop_feed_unsubscribe_off_loop_and_csafeloader_config_read(
     feed = desktop_feed.DesktopFeed(tmp_path, executors=executors)
     try:
         sub = feed.subscribe(baseline_completion_sequence=0)
+        await feed.presence.update_off_loop(
+            sub.id,
+            can_notify=True,
+            can_notify_kinds=["complete"],
+            executors=executors,
+        )
+        record = delivery_record_path(feed.presence.instance_id, tmp_path)
+        assert record.exists()
+
         main_tid = threading.get_ident()
-        drop_tids: list[int] = []
-        real_drop = feed.presence.drop
+        write_tids: list[int] = []
+        real_write = feed.presence._write
 
-        def spy_drop(sub_id: str) -> None:
-            drop_tids.append(threading.get_ident())
-            real_drop(sub_id)
+        def spy_write(*, expected_gen: int | None = None, prune: bool = True) -> None:
+            write_tids.append(threading.get_ident())
+            real_write(expected_gen=expected_gen, prune=prune)
 
-        monkeypatch.setattr(feed.presence, "drop", spy_drop)
+        monkeypatch.setattr(feed.presence, "_write", spy_write)
         await feed.unsubscribe_off_loop(sub)
         assert sub.id not in feed.subscribers
-        assert drop_tids and drop_tids[0] != main_tid
+        assert not record.exists()
+        assert write_tids and write_tids[0] != main_tid
 
         # Legacy _unsubscribe_off_loop alias still delegates cleanly.
         sub2 = feed.subscribe(baseline_completion_sequence=0)
+        await feed.presence.update_off_loop(
+            sub2.id,
+            can_notify=True,
+            can_notify_kinds=["complete"],
+            executors=executors,
+        )
+        assert record.exists()
+        write_tids.clear()
         await feed._unsubscribe_off_loop(sub2)
         assert sub2.id not in feed.subscribers
-        assert len(drop_tids) == 2 and drop_tids[1] != main_tid
+        assert not record.exists()
+        assert write_tids and write_tids[0] != main_tid
+
+        # Starlette runs SSE disconnect cleanup inside an already-cancelled
+        # anyio.CancelScope; unsubscribe_off_loop MUST still revoke and unlink
+        # the on-disk delivery lease file immediately.
+        from anyio import CancelScope
+
+        sub3 = feed.subscribe(baseline_completion_sequence=0)
+        await feed.presence.update_off_loop(
+            sub3.id,
+            can_notify=True,
+            can_notify_kinds=["complete"],
+            executors=executors,
+        )
+        assert record.exists()
+        with CancelScope() as scope:
+            scope.cancel()
+            await feed.unsubscribe_off_loop(sub3)
+        assert sub3.id not in feed.subscribers
+        assert feed.presence.claims_snapshot() == ()
+        assert not record.exists(), "cancelled CancelScope left stale delivery lease on disk"
     finally:
         await feed.close()
         executors.shutdown(wait=True)

@@ -264,6 +264,32 @@ class DesktopDeliveryPublisher:
         else:
             await asyncio.to_thread(self._write, expected_gen=gen, prune=False)
 
+    def drop_claim_only(self, subscription_id: str) -> tuple[bool, int]:
+        """Revoke one subscription's in-memory claim with zero disk I/O.
+
+        Returns ``(changed, write_gen)`` so async disconnect paths can clear
+        in-memory state synchronously before persisting ``_write(expected_gen=gen,
+        prune=False)`` off-loop inside a shielded cancel scope. When the last
+        live claim is removed, cancels the background beat task safely too.
+        """
+        beat_task: asyncio.Task[None] | None = None
+        with self._lock:
+            if self.claims.pop(subscription_id, None) is None:
+                return False, self._write_gen
+            if not self.claims:
+                beat_task = self._beat_task
+                self._beat_task = None
+            if self._closed:
+                changed = False
+                gen = self._write_gen
+            else:
+                self._write_gen += 1
+                gen = self._write_gen
+                changed = True
+        if beat_task is not None:
+            self._cancel_task_threadsafe(beat_task)
+        return changed, gen
+
     def drop(self, subscription_id: str) -> None:
         """Revoke one subscription's claim, on its socket's disconnect.
 
@@ -274,14 +300,9 @@ class DesktopDeliveryPublisher:
         the liveness signal, so its teardown takes the claim with it — the same
         rule ``DesktopSubscription.overflow`` applies to a session stream.
         """
-        with self._lock:
-            if self.claims.pop(subscription_id, None) is None:
-                return
-            if self._closed:
-                return
-            self._write_gen += 1
-            gen = self._write_gen
-        self._write(expected_gen=gen, prune=False)
+        changed, gen = self.drop_claim_only(subscription_id)
+        if changed:
+            self._write(expected_gen=gen, prune=False)
 
     @staticmethod
     def _cancel_task_threadsafe(beat_task: asyncio.Task[None]) -> None:

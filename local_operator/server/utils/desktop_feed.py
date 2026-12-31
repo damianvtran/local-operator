@@ -139,6 +139,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, cast
 
 import yaml
+from anyio import CancelScope
 
 from local_operator.config import CONFIG_FILE_NAME
 from local_operator.i18n.boot import follow_language
@@ -1107,9 +1108,30 @@ class DesktopFeed:
         self.presence.drop(subscription.id)
 
     async def unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
-        """Async variant of :meth:`unsubscribe` that keeps ``presence.drop`` off the loop."""
+        """Async variant of :meth:`unsubscribe` that keeps presence I/O off the loop.
+
+        Starlette runs SSE generator ``finally`` teardown inside an already-cancelled
+        ``anyio.CancelScope`` on client disconnect. Mutating ``subscribers`` and
+        revoking the in-memory claim synchronously first, then shielding the
+        off-loop ``_write`` from both ``anyio`` cancel scopes and raw
+        ``asyncio.CancelledError``, guarantees the delivery lease file is unlinked
+        immediately instead of lingering until TTL expiry.
+        """
         self.subscribers.pop(subscription.id, None)
-        await run_interactive(self._executors, self.presence.drop, subscription.id)
+        changed, gen = self.presence.drop_claim_only(subscription.id)
+        if not changed:
+            return
+        write_task = asyncio.ensure_future(
+            run_interactive(self._executors, self.presence._write, expected_gen=gen, prune=False)
+        )
+        with CancelScope(shield=True):
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                write_task.add_done_callback(
+                    lambda done: None if done.cancelled() else done.exception()
+                )
+                raise
 
     async def _unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
         """Backward-compatible alias for :meth:`unsubscribe_off_loop`."""
