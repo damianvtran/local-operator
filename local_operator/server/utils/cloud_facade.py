@@ -1380,8 +1380,10 @@ class CloudSessionFacade:
         30s `asyncio.timeout`). Uses a 60s IDLE timeout per frame (P3 sends 15s
         heartbeats); on `CloudStreamGap` or socket drop, resyncs from Mongo mirror and
         reconnects with capped exponential backoff (1s -> 2s -> 4s -> 8s -> 15s).
+        A status-only connection becoming ready gets one immediate runner handoff.
         """
         from local_operator.remote_compute.cloud_client import (
+            CLOUD_SESSION_STATUSES,
             CloudStreamGap,
             StreamEpochTracker,
         )
@@ -1389,16 +1391,20 @@ class CloudSessionFacade:
         cursor: str | None = None
         backoff = 1.0
         tracker = StreamEpochTracker()
+        reattach = False
         while not self._closed and self._handlers:
+            # A replacement replaying the same transition must not hot-loop. Only
+            # a normal (backed-off) reconnect earns another immediate handoff.
+            replacement, reattach = reattach, False
+            opening_status: str | None = None
+            status_only = True
             had_frame = False
             try:
                 if self.is_sleeping:
                     await self._poll_mirror_once()
                     await asyncio.sleep(self._poll_interval_s)
                     continue
-                stream_iter = (
-                    self._get_client().stream(self.cloud_session_id, cursor=cursor).__aiter__()
-                )
+                stream_iter = self._get_client().stream(self.cloud_session_id, cursor=cursor)
                 while not self._closed and self._handlers:
                     try:
                         ev = await asyncio.wait_for(anext(stream_iter, None), timeout=60.0)
@@ -1407,6 +1413,16 @@ class CloudSessionFacade:
                         break
                     if ev is None:
                         break
+                    session = ev.data.get("session")
+                    projection = ev.data.get("projection")
+                    # A mismatched frame must neither consume the matching
+                    # version/cursor nor redirect readiness to another session.
+                    if any(
+                        isinstance(part, Mapping)
+                        and part.get("session_id", self.cloud_session_id) != self.cloud_session_id
+                        for part in (ev.data, session, projection)
+                    ):
+                        continue
                     had_frame = True
                     backoff = 1.0
                     if getattr(ev, "event_id", None):
@@ -1420,15 +1436,38 @@ class CloudSessionFacade:
                         break
                     if disposition == "stale":
                         continue
-                    if disposition == "snapshot":
-                        # Contract §3.2 item 3: apply frame `messages_tail`/`messages`
-                        # and `session` directly as ground truth rather than
-                        # discarding them for a mandatory HTTP refetch.
-                        self._handle_stream_event(ev)
-                        if not cloud_history_entries(ev.data if isinstance(ev.data, dict) else {}):
-                            await self._refresh_mirror_silent()
-                        continue
                     self._handle_stream_event(ev)
+                    if replacement:
+                        # The handoff preserves the hydrated mirror. Don't block
+                        # its first projection on another detail/history round trip.
+                        continue
+                    if disposition == "snapshot" and not cloud_history_entries(ev.data):
+                        await self._refresh_mirror_silent()
+
+                    # The server binds a runner only at stream open. Use accepted
+                    # frames on THIS socket, not cached detail (which may already
+                    # say running by the time hydrate returns).
+                    kind = ev.data.get("type") or ev.event
+                    if not status_only or kind in ("heartbeat", "ping", "keepalive"):
+                        continue
+                    if kind not in ("snapshot", "session_status") or isinstance(
+                        projection, Mapping
+                    ):
+                        status_only = False
+                        continue
+                    status = ev.data.get("status")
+                    if not status and isinstance(session, Mapping):
+                        status = session.get("status")
+                    if not isinstance(status, str) or status not in CLOUD_SESSION_STATUSES:
+                        continue
+                    if disposition == "snapshot" or opening_status is None:
+                        opening_status = status
+                    elif opening_status != "running" and status == "running":
+                        await stream_iter.aclose()
+                        reattach = True
+                        break
+                if reattach:
+                    continue
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 — stream unavailable/restarting: poll mirror and retry
@@ -1461,10 +1500,7 @@ class CloudSessionFacade:
         ):
             before_text = {str(e["id"]): str(e.get("text") or "") for e in self._history_entries}
             entries = cloud_history_entries(data)
-            added = self._apply_history_entries(
-                entries, replace=(raw_kind == "snapshot" and bool(entries))
-            )
-            added_ids = {str(e["id"]) for e in added}
+            self._apply_history_entries(entries, replace=(raw_kind == "snapshot" and bool(entries)))
             current_by_id = {str(e["id"]): e for e in self._history_entries}
             if raw_kind != "snapshot":
                 self._merge_summary_from_mapping(
@@ -1483,11 +1519,15 @@ class CloudSessionFacade:
                     continue
                 new_txt = str(e["text"])
                 old_txt = before_text.get(eid)
-                if eid in added_ids or old_txt is None:
+                # Snapshot replacement rebuilds every row, including those
+                # already delivered on the previous socket. Emit only changes.
+                if new_txt == old_txt:
+                    continue
+                if raw_kind == "snapshot" or old_txt is None:
                     self._emit_assistant_snapshot(
                         Message(role="assistant", content=[TextContent(text=new_txt)])
                     )
-                elif new_txt != old_txt:
+                else:
                     delta = new_txt[len(old_txt) :] if new_txt.startswith(old_txt) else new_txt
                     self._emit(
                         MessageUpdateEvent(
@@ -1583,6 +1623,14 @@ class CloudSessionFacade:
                 known[k] = patch[k]
         if known:
             try:
+                if "status" in known:
+                    # dataclasses.replace doesn't coerce wire strings. Losing
+                    # the enum breaks to_dict() in is_sleeping on every retry.
+                    from local_operator.remote_compute.cloud_client import (
+                        CloudSessionStatus,
+                    )
+
+                    known["status"] = CloudSessionStatus(known["status"])
                 self._summary = dataclasses.replace(self._summary, **known)
             except Exception:  # noqa: BLE001
                 pass
