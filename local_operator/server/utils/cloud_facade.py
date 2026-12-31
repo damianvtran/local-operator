@@ -1023,7 +1023,54 @@ class CloudSessionFacade:
         payload = await client.history(self.cloud_session_id, limit=200)
         # Only the initial history is replayed by the TUI. After subscription,
         # a resync can discover the reply before the next SSE frame does.
-        self._apply_history_entries(cloud_history_entries(payload), notify=bool(self._handlers))
+        self._apply_history_entries(
+            self._history_page_entries(payload), notify=bool(self._handlers)
+        )
+
+    def _history_page_entries(self, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Keep the page's ordering and text, not a legacy synthetic assistant role.
+
+        Older servers defaulted kind-only daemon rows to assistant in `messages`.
+        The page also carries the original mirror rows. Join only by explicit ID
+        in this session, never by position or text (a reply may echo a prompt).
+        """
+        entries = cloud_history_entries(payload)
+        # A normalized-only poll must not undo a known prompt's attribution.
+        roles = {e["id"]: e["role"] for e in self._history_entries if e["role"] != "assistant"}
+        events = payload.get("events")
+        for event in events if isinstance(events, list) else ():
+            if (
+                not isinstance(event, Mapping)
+                or event.get("type", "mirror_delta") != "mirror_delta"
+                or event.get("session_id", self.cloud_session_id) != self.cloud_session_id
+            ):
+                continue
+            data = event.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            for key in ("messages_tail", "events"):
+                rows = data.get(key)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, Mapping) or not isinstance(row.get("id"), str):
+                        continue
+                    inner = row.get("message")
+                    src = inner if isinstance(inner, Mapping) else row
+                    for field in ("role", "kind", "type"):
+                        token = src.get(field) or row.get(field)
+                        if isinstance(token, str) and token.strip():
+                            roles[row["id"].strip()] = token.strip().casefold()
+                            break
+        for entry in entries:
+            if entry["role"] != "assistant":  # only this label was synthesized
+                continue
+            token = roles.get(entry["id"])
+            if token in ("user", "human", "steer"):
+                entry["role"] = "user"
+            elif token in ("tool", "tool_result", "system"):
+                entry["role"] = "system" if token == "system" else "tool"
+        return entries
 
     def _apply_history_entries(self, entries: list[dict[str, Any]], *, notify: bool = True) -> None:
         """Merge and publish the same changes, whether seen first via HTTP or SSE.
@@ -1046,7 +1093,13 @@ class CloudSessionFacade:
                 merged.append(entry)
             else:
                 previous = str(merged[idx]["text"])
-                if previous.startswith(text):  # identical replay or stale shorter prefix
+                if previous == text:
+                    # A typed SSE replay can repair a legacy history row without
+                    # duplicating text the viewer already presented.
+                    if merged[idx]["role"] != entry["role"]:
+                        merged[idx] = entry
+                    continue
+                if previous.startswith(text):  # stale shorter prefix
                     continue
                 merged[idx] = entry
             if notify and entry["role"] == "assistant":
@@ -1534,7 +1587,7 @@ class CloudSessionFacade:
             payload = await self._get_client().history(self.cloud_session_id, limit=200)
         except Exception:  # noqa: BLE001
             return
-        self._apply_history_entries(cloud_history_entries(payload))
+        self._apply_history_entries(self._history_page_entries(payload))
 
     async def _refresh_mirror_best_effort(self) -> None:
         try:

@@ -14,6 +14,7 @@ from local_operator.harness.types import (
     MessageEndEvent,
     MessageUpdateEvent,
 )
+from local_operator.mobile.types import TranscriptEntry
 from local_operator.remote_compute.cloud_client import (
     CloudComputeClient,
     CloudStreamEvent,
@@ -293,6 +294,112 @@ async def test_gap_resync_delivers_new_reply_or_missing_suffix_once(
         facade._handle_stream_event(_projection(2, "next", "fresh-reply"))
         assert len(events) == count
         assert [_text(m) for m in facade.history()] == ["earlier", "prompt", "fresh-reply"]
+    finally:
+        await facade.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalized_role", ["assistant", "user"], ids=["legacy", "typed"])
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_gap_reconciles_daemon_roles_before_notifying(
+    normalized_role: str, handoff: bool
+) -> None:
+    # Equal text and a different event order: only stable IDs can join the two arrays.
+    prompt = TranscriptEntry("q", "user", "echo").to_json()
+    answer = TranscriptEntry("a", "assistant", "echo").to_json()
+    steer = TranscriptEntry("s", "steer", "more").to_json()
+
+    class _Mixed(_Streams):
+        async def history(self, sid: str, *, limit: int) -> dict[str, Any]:
+            self.waiting.set()
+            return {
+                "messages": [
+                    {"id": "q", "role": normalized_role, "text": "echo"},
+                    {"id": "a", "role": "assistant", "text": "echo"},
+                    {"id": "s", "role": normalized_role, "text": "more"},
+                ],
+                "events": [
+                    {
+                        "type": "mirror_delta",
+                        "session_id": sid,
+                        "data": {"messages_tail": [answer, steer, prompt]},
+                    },
+                    {
+                        "type": "mirror_delta",
+                        "session_id": "other",
+                        "data": {"messages_tail": [{**prompt, "id": "a"}]},
+                    },
+                ],
+            }
+
+    frames = [
+        _frame("snapshot", 1, "live", session={"status": "running"}),
+        _projection(3, "live", "gap"),
+    ]
+    streams = (
+        _Mixed([_snapshot("provisioning"), _frame("session_status", 2, status="running")], frames)
+        if handoff
+        else _Mixed(frames)
+    )
+    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    if handoff:
+        facade._handle_stream_event(_snapshot("provisioning"))
+    events: list[Any] = []
+    facade.subscribe(events.append)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        assert [m.role for m in facade.history() if isinstance(m, Message)][-3:] == [
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert [_text(e.message) for e in events if isinstance(e, MessageEndEvent)] == ["echo"]
+        count = len(events)
+        facade._handle_stream_event(
+            _frame("snapshot", 1, "next", messages_tail=[prompt, answer, steer])
+        )
+        assert len(events) == count
+    finally:
+        await facade.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["snapshot", "projection"])
+async def test_equal_text_replay_repairs_role_without_assistant_echo(kind: str) -> None:
+    prompt = TranscriptEntry("q", "user", "question").to_json()
+    streams = _Streams([_frame(kind, 1, messages_tail=[prompt])])
+    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    facade._handle_stream_event(
+        _frame("snapshot", 1, messages=[{"id": "q", "role": "assistant", "text": "question"}])
+    )
+    events: list[Any] = []
+    facade.subscribe(events.append)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        assert [m.role for m in facade.history() if isinstance(m, Message)] == ["user"]
+        assert not events
+    finally:
+        await facade.dispose()
+
+
+@pytest.mark.asyncio
+async def test_normalized_only_poll_cannot_turn_known_prompt_growth_into_an_answer() -> None:
+    class _Poll(_Streams):
+        async def history(self, sid: str, *, limit: int) -> dict[str, Any]:
+            return {"messages": [{"id": "q", "role": "assistant", "text": "question grows"}]}
+
+    prompt = TranscriptEntry("q", "user", "question").to_json()
+    streams = _Poll([_frame("snapshot", 1, messages_tail=[prompt])])
+    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    events: list[Any] = []
+    facade.subscribe(events.append)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        await facade._poll_mirror_once()
+        assert [(m.role, m.text) for m in facade.history() if isinstance(m, Message)] == [
+            ("user", "question grows")
+        ]
+        assert not events
     finally:
         await facade.dispose()
 
