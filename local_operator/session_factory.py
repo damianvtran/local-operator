@@ -2272,10 +2272,11 @@ DEFAULT_CLASSIFICATION_WAIT_MS = 50
 #: Team choice belongs to the primary model unless System 1 team routing is
 #: explicitly configured. Zero timeout is the legacy advisory-only opt-out.
 _DEFAULT_TEAM_GUIDANCE = (
-    "For substantial work, verify the target first (inspect attachments or investigate as needed). "
-    "Use team(op='list') only if needed. For a clear match, attach before implementation with "
-    "team(op='attach', name=...) and continue with it. Ask first if requested. Stay solo for "
-    "simple tasks, uncertainty or refusal."
+    "Stay solo for simple tasks or if requested. For substantial work, identify the target "
+    "from the request, attachments or a brief check. Once clear, immediately call "
+    "team(op='list') unless you know the team. Before deeper investigation or implementation, "
+    "team(op='attach', name=...) for a clear match and continue with it. Ask first if "
+    "requested; stay solo if uncertain."
 )
 
 #: ``values.classification.teamAutoAttachTimeoutMs`` — max pre-model-call wait for
@@ -3645,13 +3646,9 @@ def _build_classification_roster(hooks: _KnowledgeHooks) -> tuple[_Classificatio
             )
         )
     rows.extend(_project_roster_rows(hooks))
-    if hooks.classification_team_auto_attach is None:
-        # The primary already knows how to discover teams. Don't spend a
-        # recommendation slot on the deferred tool or anchor it to a roster.
-        rows.extend(row for row in hooks.tool_roster if row.name != "team")
-    else:
+    if hooks.classification_team_auto_attach is not None:
         rows.extend(_team_roster_rows(hooks))
-        rows.extend(hooks.tool_roster)
+    rows.extend(hooks.tool_roster)
     return tuple(rows)
 
 
@@ -4235,6 +4232,12 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
     length check and behaves exactly as it did before the shortlist existed.
     """
     roster = _classification_roster(hooks)
+    # The cached inventory must reflect every held tool. Exclude the team
+    # tool only from primary-led requests, before it can take a shortlist slot.
+    if hooks.classification_team_auto_attach is None and any(
+        row.name == "team" for row in hooks.tool_roster
+    ):
+        roster = tuple(row for row in roster if row.resource_url != "tool://team")
     # The shortlist arrives on the hooks from ``_attach_classification``, the one
     # place that has already imported the package: this function runs on the message
     # path, where the wiring's rule is that a session with the layer OFF never

@@ -954,6 +954,9 @@ async def test_primary_chooses_without_system_1_team_candidates(
         # A pure attachment has no classifier query, but still has a primary.
         assert len(classifier.requests) == (1 if query else 0)
         for request in classifier.requests:
+            assert any(
+                row.resource_url == "tool://team" for row in hooks.classification_roster or ()
+            )
             assert not any(
                 row.kind == "team" or row.resource_url == "tool://team"
                 for row in request.candidates
