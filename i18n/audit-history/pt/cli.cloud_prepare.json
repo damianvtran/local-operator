@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "pt",
   "namespace": "cli.cloud_prepare",
-  "history_sha256": "68c017f96d86d3642f4dd8129acc482c42c76e856dd7933d988874edd947324d",
+  "history_sha256": "94f4f6132f8fdd6cc8a4576f20e806c0e33ebdc488cb5c3cf2d5e5e25aa9c223",
   "entries": [
     {
       "locale": "pt",
@@ -79,6 +79,44 @@
       },
       "status": "passed",
       "note": "Safety audit 2 delta 91fac5324bc9; translator 90d264edd562. pt quote.idle: Timeout per pt.md:152–160; pull start, idle windows, stop caveat, yes and wake intact. Other 26 keys unchanged. Target SHA256 a91d453748847689c48c4687c14a216a2ca8cf96bfb45d504da7af2eba9dd971."
+    },
+    {
+      "locale": "pt",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "2d9a6e31a2c14293d836ae244a5ca7d8cecb65be7c11c1ae34a25e2e72d26ccf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Primary audit 0036d61a2ba4; translator 341b4e791700. quote.idle: repeated resets without action, billed until stop. result.send: fill empty quotes, retry unchanged. pt-BR, Timeout retained, aspas vazias. 25 unchanged. SHA256 5250d234446496de."
+    },
+    {
+      "locale": "pt",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "2d9a6e31a2c14293d836ae244a5ca7d8cecb65be7c11c1ae34a25e2e72d26ccf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Second safety audit 91fac5324bc9; translator 341b4e791700. quote.idle: resets without input, fees until stop. result.send: fill empty quotes, retry unchanged. 25 unchanged; ICU + renders. pt-BR, Timeout, você. SHA256 5250d234446496de."
     }
   ]
 }

@@ -572,6 +572,7 @@ class CloudComputeClient:
         client: httpx.AsyncClient | None = None,
         *,
         credential_id: int | None = None,
+        expected_owner: str | None = None,
         base_url: str | None = None,
     ) -> None:
         self._owns_client = client is None
@@ -580,7 +581,9 @@ class CloudComputeClient:
         self.api_url = _validate_base_url(base_url if base_url is not None else resolve_api_url())
         # Delegate bearer acquisition to RemoteComputeClient so the OAuth store
         # lookup, refresh, and error taxonomy are one implementation.
-        self._auth = RemoteComputeClient(self.client, credential_id=credential_id)
+        self._auth = RemoteComputeClient(
+            self.client, credential_id=credential_id, expected_owner=expected_owner
+        )
         self._auth.api_url = self.api_url
 
     async def __aenter__(self) -> "CloudComputeClient":

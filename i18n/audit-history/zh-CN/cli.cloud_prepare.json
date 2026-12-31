@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.cloud_prepare",
-  "history_sha256": "cae3d3a506e5680c800e756f912d39485a3db39e807ee9e92c01c53f8ac7cd1d",
+  "history_sha256": "f200733b6aeb787fa75cf3c694555cd65a48031d0e5acd91004ffac69e926786",
   "entries": [
     {
       "locale": "zh-CN",
@@ -41,6 +41,44 @@
       },
       "status": "passed",
       "note": "Safety audit 2: 91fac5324bc9; translator 90d264edd562. 27/27: rate, billing, hold, wake, consent, retry, queue; ICU, tokens, long renders. 提示词、审批码、冻结不等于扣费; full-width prose. SHA256 2f72c9551751…"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "2d9a6e31a2c14293d836ae244a5ca7d8cecb65be7c11c1ae34a25e2e72d26ccf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Primary audit 0036d61a2ba4; translator 341b4e791700. quote.idle: repeated resets without action, billed until stop. result.send: fill empty quotes, retry unchanged. 反复重置、持续计费、空引号、请-led instructions. 25 unchanged. SHA256 c454477ba9bca5b4."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "2d9a6e31a2c14293d836ae244a5ca7d8cecb65be7c11c1ae34a25e2e72d26ccf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Second safety audit 91fac5324bc9; translator 341b4e791700. quote.idle: resets without input, fees until stop. result.send: fill empty quotes, retry unchanged. 25 unchanged; ICU + renders. 你、提示词、空闲计时器. SHA256 c454477ba9bca5b4."
     }
   ]
 }

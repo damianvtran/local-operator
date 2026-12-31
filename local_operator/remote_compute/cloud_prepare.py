@@ -14,8 +14,10 @@ import hashlib
 import json
 import re
 import shutil
+import signal
 import sys
 import textwrap
+import threading
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
@@ -146,7 +148,9 @@ class _Quote:
             or type(idle) is not int
             or idle != MODE_IDLE_TIMEOUT_SECONDS[mode]
             or not isinstance(rate, str)
-            or not re.fullmatch(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,12})?", rate)
+            # v1 expands the shortest float64 decimal times 3/2 exactly:
+            # at most 309 integer digits or 324 decimal places plus one for /2.
+            or not re.fullmatch(r"(?:0|[1-9][0-9]{0,308})(?:\.[0-9]{1,325})?", rate)
             or Decimal(rate) <= 0
         ):
             return None
@@ -171,7 +175,34 @@ class _Quote:
             _disclose(line)
 
 
-async def _prepare(client: CloudComputeClient, owner: str, args: argparse.Namespace) -> int:
+@dataclass
+class _Attempt:
+    # Survives cancellation and the async client's teardown, even if the
+    # response never arrives. Uncertainty must never look like a refusal.
+    dispatched: bool = False
+
+
+def _confirm() -> bool:
+    # asyncio.run normally cancels a task on the first SIGINT. A synchronous
+    # terminal read cannot observe that cancellation until the user types again.
+    # Restore the default interrupt just for readline, then return it to asyncio.
+    main = threading.current_thread() is threading.main_thread()
+    previous = signal.getsignal(signal.SIGINT)
+    if main:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        print(_t(copy.quote_confirm()), end=" ", file=sys.stderr, flush=True)
+        return sys.stdin.readline() == "yes\n"
+    except EOFError:
+        return False
+    finally:
+        if main:
+            signal.signal(signal.SIGINT, previous)
+
+
+async def _prepare(
+    client: CloudComputeClient, owner: str, args: argparse.Namespace, attempt: _Attempt
+) -> int:
     model = _model(args.model)
     if not model or args.hosting not in (None, "radient"):
         return _refuse(copy.error_model(), 2)
@@ -202,13 +233,9 @@ async def _prepare(client: CloudComputeClient, owner: str, args: argparse.Namesp
     if args.accept is None:
         if not sys.stdin.isatty() or not sys.stderr.isatty():
             return _refuse(copy.quote_declined(), 2)
-        print(_t(copy.quote_confirm()), end=" ", file=sys.stderr, flush=True)
-        try:
-            answer = sys.stdin.readline()
-        except (KeyboardInterrupt, EOFError):
-            answer = ""
-        if answer != "yes\n":
+        if not _confirm():
             return _refuse(copy.quote_declined())
+    attempt.dispatched = True
     try:
         result = await client.prepare(
             compute_mode=quote.mode,
@@ -240,12 +267,16 @@ async def _prepare(client: CloudComputeClient, owner: str, args: argparse.Namesp
     receipt = _receipt(f"{request}.{generation}.{quote.mode}.{encoded}", client.api_url, owner, sid)
     session = f"cloud:{sid}"
     print(_t(copy.result_draft(session=session, state=state, mode=quote.mode, model=model)))
-    command = f'lop cloud resume {session} "…" --prepared {receipt}'
+    # A truncated first line must not be a runnable, wake-capable command.
+    # Empty quotes are inert; the option terminator preserves literal flags.
+    command = f"lop cloud resume --prepared {receipt} -- {session} ''"
     print(_t(copy.result_send(command=("\n" if sys.stdout.isatty() else "") + command)))
     return 0
 
 
-async def _send(client: CloudComputeClient, owner: str, args: argparse.Namespace) -> int:
+async def _send(
+    client: CloudComputeClient, owner: str, args: argparse.Namespace, attempt: _Attempt
+) -> int:
     sid = args.session_id.removeprefix("cloud:")
     text = args.prompt
     prefix = args.prepared.rpartition(".")[0]
@@ -273,6 +304,7 @@ async def _send(client: CloudComputeClient, owner: str, args: argparse.Namespace
     # Never publish the prepare UUID as the command's request ID. Derive a
     # distinct stable ID independent of the text so changed-text retries conflict.
     first_id = str(uuid.uuid5(uuid.UUID(request), sid))
+    attempt.dispatched = True
     try:
         result = await client.steer(
             sid,
@@ -305,7 +337,7 @@ async def _send(client: CloudComputeClient, owner: str, args: argparse.Namespace
     return 0
 
 
-async def _run(args: argparse.Namespace) -> int:
+async def _run(args: argparse.Namespace, attempt: _Attempt) -> int:
     # None would re-select a login between quote, consent and POST. The
     # canonical OAuth account and hub also bind retries across CLI processes.
     try:
@@ -317,16 +349,26 @@ async def _run(args: argparse.Namespace) -> int:
         owner = row.data.get("account_id")
         if not isinstance(owner, str) or not owner.strip():
             return _refuse(copy.error_login())
-        client = CloudComputeClient(credential_id=selected)
+        client = CloudComputeClient(credential_id=selected, expected_owner=owner)
     except Exception:
         return _refuse(copy.error_login())
     async with client:
         if row.data.get("api_endpoint") != client.api_url + "/v1":
             return _refuse(copy.error_login())
         if args.cloud_command == "prepare":
-            return await _prepare(client, owner, args)
-        return await _send(client, owner, args)
+            return await _prepare(client, owner, args, attempt)
+        return await _send(client, owner, args, attempt)
 
 
 def prepared_command(args: argparse.Namespace) -> int:
-    return asyncio.run(_run(args))
+    attempt = _Attempt()
+    try:
+        return asyncio.run(_run(args, attempt))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        if sys.stderr.isatty():
+            print(file=sys.stderr)  # Keep the warning separate from the terminal's ^C.
+        if attempt.dispatched:
+            return _refuse(copy.error_uncertain(), 130)
+        if args.cloud_command == "prepare":
+            return _refuse(copy.quote_declined(), 130)
+        return _refuse(copy.error_unavailable(), 130)

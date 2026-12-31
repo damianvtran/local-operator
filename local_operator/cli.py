@@ -1867,7 +1867,7 @@ def build_cli_parser() -> LocalizedArgumentParser:
     approval.add_argument(
         "--accept", metavar="CODE", help=_cp.help_accept().envelope(locale=help_locale)["text"]
     )
-    cloud_resume_p = cloud_sub.add_parser("resume", parents=[parent_parser])
+    cloud_resume_p = cloud_sub.add_parser("resume", parents=[parent_parser], allow_abbrev=False)
     cloud_resume_p.add_argument("session_id")
     cloud_resume_p.add_argument("prompt", nargs="?", default=None)
     cloud_resume_p.add_argument(
@@ -9639,6 +9639,14 @@ def cloud_command(args: argparse.Namespace) -> int:
         from local_operator.remote_compute.cloud_prepare import prepared_command
 
         return prepared_command(args)
+    # In `resume ID "$prompt" --prepared=CODE`, a literal "--" prompt
+    # terminates options. Never send the swallowed guard as an ordinary steer.
+    if (
+        action == "resume"
+        and (getattr(args, "prompt", None) or "").partition("=")[0] == "--prepared"
+    ):
+        print(_tr(_cp.error_input()), file=sys.stderr)
+        return 2
     if action == "credentials":
         from local_operator.remote_compute.credential_lease_publish import (
             cloud_credentials_command,

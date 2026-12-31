@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "cli.cloud_prepare",
-  "history_sha256": "10a577c2297b9d1b6ac8b49857cf47212b7c0644dc874dfbe384c321b65e0796",
+  "history_sha256": "1564c3801b3794f96c158944362bae197282dd49d8c9c53bcb662c47e8c87bcf",
   "entries": [
     {
       "locale": "ru",
@@ -41,6 +41,44 @@
       },
       "status": "passed",
       "note": "Safety audit 2: 91fac5324bc9; translator 90d264edd562. 27/27: rate, billing, hold, wake, consent, retry, queue; ICU, tokens, long renders. вы; промпт, одобрение vs подтверждение, блокировка vs списание. SHA256 5fdb1c8926b9…"
+    },
+    {
+      "locale": "ru",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "2d9a6e31a2c14293d836ae244a5ca7d8cecb65be7c11c1ae34a25e2e72d26ccf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Primary audit 0036d61a2ba4; translator 341b4e791700. quote.idle: repeated resets without action, billed until stop. result.send: fill empty quotes, retry unchanged. вы, снова и снова, пустые кавычки. 25 unchanged. SHA256 ead342f0efaf999d."
+    },
+    {
+      "locale": "ru",
+      "namespace": "cli.cloud_prepare",
+      "source_sha256": "2d9a6e31a2c14293d836ae244a5ca7d8cecb65be7c11c1ae34a25e2e72d26ccf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Second safety audit 91fac5324bc9; translator 341b4e791700. quote.idle: resets without input, fees until stop. result.send: fill empty quotes, retry unchanged. 25 unchanged; ICU + renders. вы, промпт, таймер простоя. SHA256 ead342f0efaf999d."
     }
   ]
 }

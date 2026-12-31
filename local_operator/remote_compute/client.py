@@ -68,6 +68,7 @@ from local_operator.providers.auth_store import (
     AuthStore,
     AuthStoreError,
     CredentialInvalidError,
+    StoredCredential,
 )
 from local_operator.remote_compute.config import (
     invalid_override,
@@ -475,13 +476,33 @@ class RemoteComputeClient:
     up without rebuilding the client.
     """
 
-    def __init__(self, client: httpx.AsyncClient, *, credential_id: int | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        credential_id: int | None = None,
+        expected_owner: str | None = None,
+    ) -> None:
         self.client = client
         self.selected = credential_id
+        self._expected_owner = expected_owner
         # RESOLVED ONCE PER CLIENT, not per request: an unusable override has to
         # be refused BEFORE a request is composed, and the destination warning
         # then lands once rather than ahead of every poll of a watch.
         self.api_url = resolve_api_url()
+
+    def _require_owner(self, data: dict[str, Any]) -> None:
+        if (
+            not self._expected_owner
+            or data.get("account_id") != self._expected_owner
+            or data.get("api_endpoint") != self.api_url + "/v1"
+        ):
+            raise LoginRequired("radient_identity_changed")
+
+    def _guard_login(self, row: StoredCredential) -> None:
+        if row.provider != "radient" or row.credential_type != "oauth":
+            raise LoginRequired("radient_identity_changed")
+        self._require_owner(row.data)
 
     async def _headers(self) -> dict[str, str]:
         """A fresh bearer, or a typed refusal — never a fallback to an API key.
@@ -503,7 +524,18 @@ class RemoteComputeClient:
                     "`lop login radient`."
                 )
             try:
-                credentials = await store.ensure_oauth_fresh_or_raise(selected)
+                if self._expected_owner is None:
+                    credentials = await store.ensure_oauth_fresh_or_raise(selected)
+                else:
+                    # A profile switch can reuse the same numeric row ID. Check
+                    # each acquisition (including refresh-lock rereads) AND the
+                    # exact returned snapshot from which we take the bearer.
+                    self._guard_login(row)
+                    credentials = await store.ensure_oauth_fresh_or_raise(
+                        selected, row_guard=self._guard_login
+                    )
+                    if credentials is not None:
+                        self._require_owner(credentials)
             except AuthStoreError as failure:
                 # Chained, never flattened: a token endpoint that could not be
                 # reached and a grant the IdP revoked arrive here as one
