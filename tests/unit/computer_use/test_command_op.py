@@ -801,6 +801,44 @@ async def test_quoting_a_destination_is_not_an_edit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,payload,field",
+    [
+        ("Open #release without changing the draft", "#release", None),
+        ("Open #release and check the draft", "#release", None),
+        ('Go to the "release" channel, then type hello', "hello", None),
+        ("Open #release channel please", "#release channel", None),
+        ("Open #release (channel) please", "#release (channel)", None),
+        ("Go to the release channel", "release", "Search"),
+        ("Open #release", "#release", "Filter people"),
+    ],
+)
+async def test_navigation_requires_independent_edit_or_query_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, payload: str, field: str | None
+) -> None:
+    actions = [{"kind": "type", "text": payload}]
+    if field:
+        actions.append(_SUBMIT)
+    reply = {"done": True, "destination": None, "actions": actions}
+    async with _command_env(tmp_path, monkeypatch, replies=[reply]) as (host, _, tool, ctx, _, _):
+        _install_list_window(monkeypatch, host, composer=True, stuck=True)
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if field and path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
+                body["result"]["tree"]["nodes"][0].update(role="AXSearchField", name=field)
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        result = await tool.execute(
+            "route", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+        assert not _wire_paths(host, "/batch")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [True, False])
 @pytest.mark.parametrize("tail", ["unrequested", "release", None])
 async def test_positioning_does_not_complete_or_authorize_a_selection(
@@ -857,6 +895,7 @@ async def test_navigation_rejects_whole_control_batch_before_paste(
     "command,payload,field,mode",
     [
         ("In this draft, type #release", "#release", None, "type"),
+        ("Add #release to this draft", "#release", None, "type"),
         ("Type #type in this draft", "#type", None, "type"),
         ("Escribe #include <iostream> en el editor", "#include <iostream>", None, "type"),
         ("In the search box, search for #launch", "#launch", "Search", "type"),

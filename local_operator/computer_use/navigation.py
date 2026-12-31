@@ -160,8 +160,12 @@ def _check_input(
         steps = steps[:-1]
     if selected and len(steps) == 1 and steps[0].get("kind") == "type":
         payload = " ".join(str(steps[0].get("text", "")).casefold().split())
+        # A role or a previous focus click proves where input would go,
+        # not that the user requested it. The field or query operation must
+        # be independent of the payload (including a same-named #label).
+        before = command.partition(payload)[0] if payload else ""
         if _mentions(command, payload) and (
-            _label(payload) != selected or _mentions(command.partition(payload)[0], selected)
+            _mentions(before, selected) or _mentions(before, "search")
         ):
             return
     raise TargetingError("Input requires a verified field and requested text.")
@@ -189,7 +193,7 @@ def edit_payload(action: Mapping[str, Any]) -> str | None:
 
 
 def _literal_edit(
-    command: str, action: Mapping[str, Any], names: set[str], *, verified: bool
+    command: str, action: Mapping[str, Any], names: set[str], *, typed: set[str], verified: bool
 ) -> bool:
     """Distinguish an authored payload from a proposed destination query.
 
@@ -203,20 +207,36 @@ def _literal_edit(
     if not _mentions(command, payload):
         return False
     before, _, after = command.partition(payload)
-    if not verified and any(
-        _mentions(before, "#" + name) or _mentions(before, name + " channel") for name in names
+    # Use the names already parsed with their view type. Reconstructing a
+    # bare 'name type' string misses quoted names and reordered modifiers.
+    if not verified and (
+        any(_mentions(before, name) for name in typed)
+        or any(_mentions(before, "#" + name) for name in names)
     ):
         return False
     operation = str(action.get("kind", "")).removesuffix("_text")
-    if _mentions(before, operation) or _mentions(after, "draft"):
+    instruction = before.strip(' "“')
+    if _mentions(before, operation) or instruction == "draft":
         return True
-    # Quotes alone do not turn a name into a payload, and echoing the
-    # entire instruction is not an independent request to enter text.
-    if _label(payload) in names or not before.strip(' "“'):
+    # Insertion into a draft requires both an action and a recipient. An
+    # incidental mention of the draft after a navigation is not a request.
+    if instruction == "add" and after.lstrip().startswith("to ") and _mentions(after, "draft"):
+        return True
+    # A bigger substring or paired punctuation is not evidence of an edit.
+    # For source text, require independent syntax evidence: a preprocessor
+    # file literal, not just a #word that could equally well be a view.
+    if (
+        typed
+        or not instruction
+        or not after.strip()
+        or not payload.startswith("#")
+        or " " not in payload
+    ):
         return False
-    return (before.endswith(('"', "“")) and after.startswith(('"', "”"))) or (
-        bool(after.strip()) and any(_mentions(payload, "#" + name) for name in names)
-    )
+    from pygments.lexers.c_cpp import CFamilyLexer
+    from pygments.token import Comment
+
+    return any(token is Comment.PreprocFile for token, _ in CFamilyLexer().get_tokens(payload))
 
 
 def _focused_input(tree: Tree | None, selected: str, command: str) -> str:
@@ -235,7 +255,9 @@ def _focused_input(tree: Tree | None, selected: str, command: str) -> str:
     if selected and (node.role not in _INPUT_ROLES or label != selected):
         raise TargetingError("The active input no longer matches the selected field.")
     if node.role in _INPUT_ROLES and (
-        selected or _mentions(command, label) or node.role == "AXSearchField"
+        selected
+        or _mentions(command, label)
+        or (node.role == "AXSearchField" and _mentions(command, "search"))
     ):
         return label
     return ""
@@ -397,7 +419,7 @@ def command_destination(
             return None
         if candidates and not picker and actions:
             if len(steps) == 1 and _literal_edit(
-                text, steps[0], candidates, verified=previously_verified
+                text, steps[0], typed | marked, typed=typed, verified=previously_verified
             ):
                 return None
             # Check the whole batch before dispatch: a click cannot authorize
