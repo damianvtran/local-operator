@@ -6,6 +6,7 @@ from typing import Any, cast
 
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -160,6 +161,9 @@ def test_prctl_hardening_child_subprocess():
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "BASH_ENV",
+        "DATA_GYM_CACHE_DIR",
+        "TIKTOKEN_CACHE_DIR",
+        "LOCAL_OPERATOR_PATH_PRIMED",
     ],
 )
 def test_build_reexec_env_strips_every_python_and_token_hook(bad_name: str):
@@ -182,6 +186,85 @@ def test_build_reexec_env_strips_every_python_and_token_hook(bad_name: str):
     assert clean["LOP_RUN_TOKEN_FD"] == "9"
 
 
+_IMAGE_PATH = "/opt/lop/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin"
+_IMAGE_HINTS = {"LOCAL_OPERATOR_PATH_PRIMED": "1", "TIKTOKEN_CACHE_DIR": "/opt/tiktoken-cache"}
+
+
+def test_baked_startup_hints_reach_runtime_but_not_tools(monkeypatch):
+    from local_operator.session.runtime.launch import _runtime_env
+
+    monkeypatch.setattr(runner_mod, "_has_baked_tokenizer", lambda: True)
+    clean = build_reexec_env({"PATH": _IMAGE_PATH, **_IMAGE_HINTS}, token_fd=7)
+    unprimed = build_reexec_env({"PATH": _IMAGE_PATH}, token_fd=7)
+    assert not unprimed.keys() & _IMAGE_HINTS.keys()
+    assert clean == {**unprimed, **_IMAGE_HINTS}
+    assert clean["PATH"] == _IMAGE_PATH
+    clean.pop("LOP_RUN_TOKEN_FD")  # consumed by load_initial_run_token before session startup
+    monkeypatch.setattr(os, "environ", clean)
+    runtime = _runtime_env("abcdef123456", "/workspace", defer_materialise=False)
+    assert _IMAGE_HINTS.items() <= runtime.items()
+    policy = ShellEnvironmentPolicy(mode="allowlist", inherit=(), exclude=frozenset())
+    assert not _IMAGE_HINTS.keys() & child_environment(policy, parent=runtime).keys()
+
+
+@pytest.mark.parametrize("value", ["", "0", "true", "1 ", "1\n"])
+def test_non_image_marker_does_not_prime_path(value):
+    clean = build_reexec_env({"PATH": _IMAGE_PATH, "LOCAL_OPERATOR_PATH_PRIMED": value}, token_fd=7)
+    assert "LOCAL_OPERATOR_PATH_PRIMED" not in clean
+
+
+def test_non_image_path_does_not_gain_trusted_marker():
+    clean = build_reexec_env(
+        {
+            "PATH": "/opt/lop/bin:/usr/local/bin:/workspace/bin:/usr/bin:/bin",
+            "LOCAL_OPERATOR_PATH_PRIMED": "1",
+        },
+        token_fd=7,
+    )
+    assert "LOCAL_OPERATOR_PATH_PRIMED" not in clean
+
+
+def test_cache_override_never_consulted_even_with_a_baked_seed(monkeypatch):
+    def unexpected():
+        pytest.fail("only the exact Dockerfile constant can select the image cache")
+
+    monkeypatch.setattr(runner_mod, "_has_baked_tokenizer", unexpected)
+    for cache in ("", "/opt/tiktoken-cache/", "/opt/tiktoken-cache/../other", "/workspace/cache"):
+        clean = build_reexec_env({"TIKTOKEN_CACHE_DIR": cache}, token_fd=7)
+        assert "TIKTOKEN_CACHE_DIR" not in clean
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "symlink", "linked-dir", "owner", "writable", "unreadable"]
+)
+def test_only_readable_immutable_image_seed_survives(monkeypatch, fault):
+    # Model the image filesystem without creating /opt or needing root on a test host.
+    cache = Path("/opt/tiktoken-cache")
+    url = b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+    seed = cache / hashlib.sha1(url, usedforsecurity=False).hexdigest()
+
+    def lstat(path):
+        assert path in (cache.parent, cache, seed)
+        if fault == "missing" and path == seed:
+            raise FileNotFoundError
+        mode = stat.S_IFREG if path == seed else stat.S_IFDIR
+        if (fault == "symlink" and path == seed) or (fault == "linked-dir" and path == cache):
+            mode = stat.S_IFLNK
+        return SimpleNamespace(st_mode=mode, st_uid=10001 if fault == "owner" else 0)
+
+    def access(path, mode):
+        if mode == os.W_OK:
+            return fault == "writable" and path == cache
+        assert mode == os.R_OK and path == seed
+        return fault != "unreadable"
+
+    image_os = SimpleNamespace(lstat=lstat, access=access, R_OK=os.R_OK, W_OK=os.W_OK)
+    monkeypatch.setattr(runner_mod, "os", image_os)
+    clean = build_reexec_env(_IMAGE_HINTS, token_fd=7)
+    assert ("TIKTOKEN_CACHE_DIR" in clean) is (fault is None)
+    assert clean["LOCAL_OPERATOR_PATH_PRIMED"] == "1"
+
+
 def test_real_execve_reexec_never_executes_pythonpath_sitecustomize(tmp_path: Path):
     """Counterfactual: poison PYTHONPATH at runtime after boot, before execve.
 
@@ -198,22 +281,15 @@ def test_real_execve_reexec_never_executes_pythonpath_sitecustomize(tmp_path: Pa
     )
     token = "run-token-super-secret-0123456789abcdef"
 
-    driver = tmp_path / "driver.py"
-    driver.write_text(
-        "import os, sys\n"
-        "from local_operator.remote_compute.runner import exec_token_reexec\n"
-        f"os.environ['PYTHONPATH'] = {str(poison_dir)!r}\n"
-        f"os.environ['LOP_RUN_TOKEN'] = {token!r}\n"
-        f"exec_token_reexec({token!r})\n",
-        encoding="utf-8",
-    )
     clean_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": _IMAGE_PATH,
+        **_IMAGE_HINTS,
         "HOME": str(tmp_path),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    # Use driver wrapper passing --self-test-fd-scrub argv to exec_token_reexec
-    driver.write_text(
+    # stdin and -m both import this checkout via cwd without a PYTHONPATH. A
+    # driver file under tmp_path instead selects the venv's editable checkout.
+    driver = (
         "import os, sys\n"
         "from local_operator.remote_compute.runner import exec_token_reexec\n"
         f"os.environ['PYTHONPATH'] = {str(poison_dir)!r}\n"
@@ -221,11 +297,16 @@ def test_real_execve_reexec_never_executes_pythonpath_sitecustomize(tmp_path: Pa
         f"os.environ['LOP_RUN_TOKEN'] = {token!r}\n"
         f"exec_token_reexec({token!r}, argv=[sys.executable, "
         "'-m', 'local_operator.remote_compute.runner', "
-        "'--self-test-fd-scrub'])\n",
-        encoding="utf-8",
+        "'--self-test-fd-scrub'])\n"
     )
     proc = subprocess.run(
-        [sys.executable, str(driver)], env=clean_env, capture_output=True, text=True, timeout=60
+        [sys.executable, "-"],
+        input=driver,
+        cwd=Path(__file__).resolve().parents[3],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert not marker.exists(), "sitecustomize.py executed after re-exec — PYTHONPATH leaked!"
@@ -474,6 +555,8 @@ def _fake_probe_script(
         "p.add_argument('--token-parameter-arn', default='')\n"
         "a = p.parse_args()\n"
         "assert 'LOP_RUN_TOKEN' not in os.environ and 'RADIENT_API_KEY' not in os.environ\n"
+        "assert 'LOCAL_OPERATOR_PATH_PRIMED' not in os.environ\n"
+        "assert 'TIKTOKEN_CACHE_DIR' not in os.environ\n"
         "fd_data = os.read(a.key_fd, 4096).decode()\n"
         "assert len(fd_data) > 10, 'fd carried no token'\n"
         f"probes = [{{'name': n, 'pass': True}} for n in {names!r}]\n"
@@ -492,6 +575,8 @@ def test_image_probes_strict_pass_and_env_isolation(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", "/nonexistent/python")
     monkeypatch.setenv("LOP_RUN_TOKEN", "env-leak-should-not-happen")
     monkeypatch.setenv("RADIENT_API_KEY", "env-leak-should-not-happen")
+    for name, value in _IMAGE_HINTS.items():
+        monkeypatch.setenv(name, value)
     out = run_image_probes_strict(
         "run-token-1234567890",
         probes_python=sys.executable,
