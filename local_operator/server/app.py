@@ -52,71 +52,21 @@ from local_operator.server.desktop import (
     require_desktop,
     standalone_write_admitted,
 )
-from local_operator.server.routes import (
-    agents,
-    auth,
-    capabilities,
-    chat,
-    config,
-    credentials,
-    desktop_account_profile,
-    desktop_aida,
-    desktop_answer_intents,
-    desktop_approvals,
-    desktop_catalogues,
-    desktop_claim,
-    desktop_cloud_sessions,
-    desktop_code_requests,
-    desktop_community,
-    desktop_computer,
-    desktop_credentials,
-    desktop_guard,
-    desktop_hub,
-    desktop_imports,
-    desktop_librarian,
-    desktop_library,
-    desktop_lifecycle,
-    desktop_link_preview,
-    desktop_mcp,
-    desktop_mesh,
-    desktop_mesh_pairings,
-    desktop_mobile_doctor,
-    desktop_mobile_password,
-    desktop_monitors,
-    desktop_notifications,
-    desktop_operator_setup,
-    desktop_preferences,
-    desktop_profile_proposals,
-    desktop_profiles,
-    desktop_projects,
-    desktop_quota,
-    desktop_radient,
-    desktop_remote_compute,
-    desktop_runtimes,
-    desktop_search,
-    desktop_session_files,
-    desktop_sessions,
-    desktop_settings_intents,
-    desktop_team_bridge,
-    desktop_tunnel,
-    desktop_tunnel_setup,
-    desktop_voice,
-    desktop_wakes,
-    health,
-    i18n,
-    jobs,
-    location,
-    models,
-    notification_sounds,
-    schedules,
-    settings,
-    speech,
-    sse,
-    static,
-    stt,
-    transcription,
-    tts,
-)
+# ROUTE MODULES ARE IMPORTED ON FIRST RESOLUTION, NOT HERE.
+#
+# These 63 ``server.routes.*`` modules were 1.41-1.50 s CPU of this module's
+# ~1.9 s import (75-80 %; ``routes.desktop_sessions`` alone ~0.55 s, because
+# nearly every desktop router imports its helpers) while ``import
+# local_operator.server.app`` needs none of them: the app object, the include
+# calls and the middleware are ~3 ms. Each router is included through
+# ``include_lazy_router`` (``utils.lazy_routes``): the app records the same
+# include context, and the module is imported by the first thing that resolves
+# its route table — the announced daemon's boot warm on a background lane, or
+# a request that lands first. The six names below are the modules ``app.py``
+# itself calls into outside their include site (the lifespan arms
+# ``desktop_sessions``' handoff prewarm, resumes the intent appliers, drains
+# the tunnel/approval services); ``lazy_route_module`` keeps those call sites
+# unchanged and imports on first attribute access.
 from local_operator.server.utils import local_tokens
 from local_operator.server.utils.event_broker import EventBroker
 from local_operator.server.utils.executors import (
@@ -124,6 +74,7 @@ from local_operator.server.utils.executors import (
     run_background,
     run_mesh,
 )
+from local_operator.server.utils.lazy_routes import include_lazy_router, lazy_route_module
 from local_operator.server.utils.static_roots import (
     host_is_acceptable,
     is_static_path,
@@ -147,6 +98,15 @@ from local_operator.types import OperatorType
 # all, so the call lives there.
 
 logger = get_logger("local_operator.server")
+
+# The route modules ``app.py`` calls into outside their include site, resolved
+# on first attribute access (see the block above).
+desktop_approvals = lazy_route_module("desktop_approvals")
+desktop_answer_intents = lazy_route_module("desktop_answer_intents")
+desktop_imports = lazy_route_module("desktop_imports")
+desktop_sessions = lazy_route_module("desktop_sessions")
+desktop_settings_intents = lazy_route_module("desktop_settings_intents")
+desktop_tunnel_setup = lazy_route_module("desktop_tunnel_setup")
 
 
 @asynccontextmanager
@@ -398,6 +358,17 @@ async def _boot_warmup_coordinator(
             )
 
             warm_first_request_dispatch(app, cancelled=cancelled)
+            # The legacy managed-mode gate compiles its matchers FROM THE ROUTER,
+            # and the route modules resolve lazily (``utils.lazy_routes``): the
+            # dispatch warm above has just hydrated every one of them. Build the
+            # matchers HERE, on the boot thread, so the first gated request reads
+            # a cached table instead of walking (and, on a cold boot, importing)
+            # the routing table on the event loop.
+            if not cancelled.is_set():
+                try:
+                    _legacy_gate_matchers()
+                except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                    logger.debug("legacy gate matchers warm unavailable at startup", exc_info=True)
             # The cold-open import graph too: the first desktop open after a
             # (re)start otherwise imports it on its own path (~0.5 s CPU).
             # Same job, after the dispatch warm, so a request that lands early
@@ -1974,6 +1945,10 @@ def _iter_routes(routes: Iterable[Any]) -> Iterator[tuple[str, frozenset[str]]]:
     ``path`` is ``None``, with the real routes hanging off ``original_router``.
     A flat scan of ``app.routes`` therefore sees the four docs endpoints and
     nothing else -- which would make the gate coverage test vacuously green.
+
+    Reading ``original_router.routes`` also resolves a lazily included router
+    (``utils.lazy_routes``): the walk imports route modules that have not been
+    touched yet, so it always sees the complete table.
     """
     for route in routes:
         nested = getattr(route, "routes", None)
@@ -1989,7 +1964,12 @@ def _iter_routes(routes: Iterable[Any]) -> Iterator[tuple[str, frozenset[str]]]:
 
 
 def legacy_gate_routes() -> list[tuple[str, frozenset[str]]]:
-    """The router's own view of the gated families, shared by the gate and its test."""
+    """The router's own view of the gated families, shared by the gate and its test.
+
+    The walk resolves every lazily included route module (``utils.lazy_routes``)
+    it passes, so the gate is built from the COMPLETE routing table no matter
+    which modules happened to be imported first.
+    """
     return sorted(
         (path, methods)
         for path, methods in set(_iter_routes(app.routes))
@@ -2006,7 +1986,9 @@ def _legacy_gate_matchers() -> tuple[tuple[Pattern[str], frozenset[str]], ...]:
     hand-written ``len(parts) == 4`` check did.
 
     Cached because it would otherwise recompile on every request; the routing
-    table is fixed once the app is constructed.
+    table is fixed once the app is constructed (a lazy route module importing
+    later only ADDS its routes to a table whose walk hydrates every module, so
+    the first build already saw them all).
     """
     matchers: list[tuple[Pattern[str], frozenset[str]]] = []
     for path, methods in legacy_gate_routes():
@@ -2052,8 +2034,24 @@ def _legacy_desktop_gated(path: str, method: str) -> bool:
         return True
     if not path.startswith(_LEGACY_GATED_PREFIXES):
         return False
+    try:
+        matchers = _legacy_gate_matchers()
+    except Exception:  # noqa: BLE001 — a gate that cannot see its table must still refuse
+        # The matchers are built from the router, and the routers resolve their
+        # modules lazily (``utils.lazy_routes``): a route module that cannot be
+        # imported leaves the table incomplete, so the gate cannot prove this
+        # path is NOT a route of one of the gated families. Fail CLOSED — refuse
+        # it as gated (a lazy route must never answer ungated because its
+        # module was unreadable).
+        logger.warning(
+            "legacy gate matchers unavailable; refusing %s %s as gated",
+            method,
+            path,
+            exc_info=True,
+        )
+        return True
     return any(
-        method in methods and regex.match(path) for regex, methods in _legacy_gate_matchers()
+        method in methods and regex.match(path) for regex, methods in matchers
     )
 
 
@@ -2326,84 +2324,84 @@ async def desktop_validation_error(request: Request, error: RequestValidationErr
 # FastAPI materializes included routers lazily in match order. Probing a
 # fresh daemon must not compile every unrelated desktop route on the loop.
 # Keep the original routers (including all auth dependencies) and middleware.
-app.include_router(health.router)
-app.include_router(desktop_preferences.router)
-app.include_router(capabilities.router)
+include_lazy_router(app, "health")
+include_lazy_router(app, "desktop_preferences")
+include_lazy_router(app, "capabilities")
 # The i18n catalogue surface, beside the capability that advertises it. Public
 # like the capability route it is negotiated through; nothing calls it until a
 # client sees `features.i18n`, so it ships dark without a switch.
-app.include_router(i18n.router)
+include_lazy_router(app, "i18n")
 # Aida's two routes, beside the capabilities that advertise them. Registered
 # unconditionally (the handlers answer `enabled: false` themselves): hiding
 # the routes on the env switch would make the desktop's discovery loop read a
 # 404 as a broken backend rather than a switched-off feature.
-app.include_router(desktop_aida.router)
+include_lazy_router(app, "desktop_aida")
 # The Librarian's control plane, beside Aida's and for the same reason: the
 # handlers answer `enabled: false` themselves, so a switched-off install is a
 # typed refusal rather than a 404 the desktop would read as a broken backend.
-app.include_router(desktop_librarian.router)
+include_lazy_router(app, "desktop_librarian")
 # The way IN to a daemon the desktop app did not start. It carries no
 # `require_desktop` dependency on purpose (that is the deadlock the design
 # names): the gate is the record's 0600 key, checked inside the route.
-app.include_router(desktop_claim.router)
-app.include_router(auth.router)
-app.include_router(settings.router)
-app.include_router(location.router)
-app.include_router(desktop_sessions.router)
-app.include_router(desktop_settings_intents.router)
-app.include_router(desktop_answer_intents.router)
-app.include_router(desktop_catalogues.router)
-app.include_router(desktop_profiles.router)
-app.include_router(desktop_profile_proposals.router)
-app.include_router(desktop_imports.router)
+include_lazy_router(app, "desktop_claim")
+include_lazy_router(app, "auth")
+include_lazy_router(app, "settings")
+include_lazy_router(app, "location")
+include_lazy_router(app, "desktop_sessions")
+include_lazy_router(app, "desktop_settings_intents")
+include_lazy_router(app, "desktop_answer_intents")
+include_lazy_router(app, "desktop_catalogues")
+include_lazy_router(app, "desktop_profiles")
+include_lazy_router(app, "desktop_profile_proposals")
+include_lazy_router(app, "desktop_imports")
 # Agent Hub update availability/apply. Beside the profile routes it extends; no
 # sibling declares a `/v1/desktop/hub...` template, so nothing can swallow it.
-app.include_router(desktop_hub.router)
+include_lazy_router(app, "desktop_hub")
 # The projects surface: `/v1/desktop/projects` and its `.../{key}` templates.
 # Registered after the profile routes for the reason every block in this file
 # gives — FastAPI matches in declaration order, and no sibling above declares a
 # `/v1/desktop/projects...` template, so nothing can swallow these.
-app.include_router(desktop_projects.router)
-app.include_router(desktop_lifecycle.router)
+include_lazy_router(app, "desktop_projects")
+include_lazy_router(app, "desktop_lifecycle")
 # `/v1/desktop/mcp` and its two POSTs: literal paths, no collision with the
 # session-scoped `/v1/desktop/sessions/{id}/mcp` above.
-app.include_router(desktop_mcp.router)
-app.include_router(desktop_search.router)
-app.include_router(desktop_radient.router)
-app.include_router(desktop_account_profile.router)
+include_lazy_router(app, "desktop_mcp")
+include_lazy_router(app, "desktop_search")
+include_lazy_router(app, "desktop_radient")
+include_lazy_router(app, "desktop_account_profile")
 # `/v1/desktop/tunnel` is a literal path, so it collides with nothing above it
 # whatever the order: no sibling declares a single-segment `/v1/desktop/{...}`
 # template that could swallow it.
-app.include_router(desktop_tunnel.router)
-app.include_router(desktop_tunnel_setup.router)
+include_lazy_router(app, "desktop_tunnel")
+include_lazy_router(app, "desktop_tunnel_setup")
 # `/v1/desktop/mobile/password` (capability `features.mobile_password_read`):
 # a literal path, beside the tunnel block it serves ("Using your own tunnel?").
-app.include_router(desktop_mobile_password.router)
-app.include_router(desktop_mobile_doctor.router)
+include_lazy_router(app, "desktop_mobile_password")
+include_lazy_router(app, "desktop_mobile_doctor")
 # Turn on phone approvals (design v2 §6, capability `features.operator_setup`):
 # `/v1/desktop/operator/setup`, a fixed two-segment path no sibling template shadows.
-app.include_router(desktop_operator_setup.router)
+include_lazy_router(app, "desktop_operator_setup")
 # Agent messages (Team Bridge, capability `features.team_bridge`):
 # `/v1/desktop/team-bridge/{status,settings,allowlist}`. Registered after the
 # tunnel block for the reason every block here gives -- FastAPI matches in
 # declaration order -- and its two-segment literal templates collide with
 # nothing registered above: no sibling declares a `/v1/desktop/team-bridge...`
 # path or a single-segment `/v1/desktop/{...}` template that could swallow it.
-app.include_router(desktop_team_bridge.router)
+include_lazy_router(app, "desktop_team_bridge")
 # The Team Bridge link-preview surface: `/v1/desktop/team-bridge/link-preview/
 # {resolve,artifact/{id}}`. Registered after the bridge module for the reason
 # every block here gives -- FastAPI matches in declaration order -- and its two
 # templates collide with nothing registered above: every sibling under
 # `/v1/desktop/team-bridge/` names a LITERAL first segment, so nothing there can
 # swallow `link-preview`.
-app.include_router(desktop_link_preview.router)
+include_lazy_router(app, "desktop_link_preview")
 # `/v1/desktop/quota-notice`, the pre-emptive no-quota notice (design:
 # "pre-emptive no-quota notice"). A single-segment literal path with nothing
 # registered above it that could swallow it, and its own module rather than a
 # `desktop_catalogues` child for two reasons: the model-access work edits that
 # module, and the catalogue usage route returns credential identities that
 # this advisory must never echo. See `routes/desktop_quota.py`.
-app.include_router(desktop_quota.router)
+include_lazy_router(app, "desktop_quota")
 # The Local Operator Community member door (RFC v2.4 §7.2):
 # `/v1/desktop/community/communities...`. Every template starts with the
 # literal `community/communities` segment pair, which no sibling above
@@ -2411,14 +2409,14 @@ app.include_router(desktop_quota.router)
 # unconditionally: the handlers answer `community_disabled` themselves while
 # `LOCAL_OPERATOR_COMMUNITY` is off, so a dark install is a typed refusal
 # rather than a 404 the renderer would read as a broken backend.
-app.include_router(desktop_community.router)
+include_lazy_router(app, "desktop_community")
 # The machine-wide wake surface. Registered AFTER `desktop_sessions` and after
 # the lifecycle routes for the reason the sessions module documents about its
 # own ordering: FastAPI matches in declaration order, so a `/v1/desktop/...`
 # path a sibling swallows would answer here with that sibling's handler. These
 # templates (`/v1/desktop/wakes`, `/v1/desktop/wakes/{a}/{b}`) collide with
 # nothing registered above.
-app.include_router(desktop_wakes.router)
+include_lazy_router(app, "desktop_wakes")
 # The machine-wide MONITOR surface, the wake surface's standing-watch sibling:
 # list, arm and cancel over the monitor index. Registered after the wake surface
 # for the reason each block above gives — FastAPI matches in declaration order —
@@ -2426,13 +2424,13 @@ app.include_router(desktop_wakes.router)
 # collide with nothing registered earlier: no block above declares
 # `/monitors`, and the sessions router has no single-segment `/v1/desktop/{...}`
 # path.
-app.include_router(desktop_monitors.router)
+include_lazy_router(app, "desktop_monitors")
 # The machine-wide RUNTIME roster: which runtime PROCESSES are live, where each is
 # listening and whether it answered. Registered after the wake surface for the same
 # reason the wake surface is after the lifecycle routes — `/v1/desktop/runtimes`
 # collides with no template above it, and declaration order is what decides a
 # collision if one is ever introduced.
-app.include_router(desktop_runtimes.router)
+include_lazy_router(app, "desktop_runtimes")
 # The MESH surface (`features.peers`/`features.session_transfer`): the peer catalogue,
 # the networks tab's read, invite/remove, the transfer route and `include_peers`
 # listings. Registered after every module above it for the reason each block above
@@ -2441,7 +2439,7 @@ app.include_router(desktop_runtimes.router)
 # `/v1/desktop/sessions/{id}/transfer`) collide with no template declared earlier:
 # the sessions router has no single-segment `/v1/desktop/{...}` path and no `/transfer`
 # child, and no block above declares `/peers` or `/networks`.
-app.include_router(desktop_mesh.router)
+include_lazy_router(app, "desktop_mesh")
 # The APPROVALS surface (`features.approvals`): the onboarding card's read and its
 # two answers. DEVICE-LOCAL — these routes open no socket, so there is nothing to
 # collide with and nothing to dial — but registered here anyway, with the mesh block
@@ -2449,19 +2447,19 @@ app.include_router(desktop_mesh.router)
 # (`/v1/desktop/approvals`, `/v1/desktop/approvals/{id}/approve|deny`) match no
 # template declared earlier (`{id}/approve`/`{id}/deny` are two-segment children of a
 # path nothing else declares).
-app.include_router(desktop_approvals.router)
+include_lazy_router(app, "desktop_approvals")
 # The GUARD surface (`features.guard`): the TUI's `/guard` screen over HTTP (status, stop
 # sharing, share again, the non-Team card, receipts). Device-local and additive; every
 # template sits under `/v1/desktop/guard`, which no router above declares.
-app.include_router(desktop_guard.router)
+include_lazy_router(app, "desktop_guard")
 # The op-generic TYPED approval routes (`{id}/approve-operation`, `{id}/apply-operation`):
 # their own router because `desktop_approvals.router`'s route set is a pinned contract.
 # Two-segment children of the same template family, so they collide with nothing above.
-app.include_router(desktop_credentials.router)
+include_lazy_router(app, "desktop_credentials")
 # Mesh pairing cards for the Mesh approvals (`features.mesh_pairing`): `GET
 # /v1/desktop/mesh/pairings` and `.../{side}/{invite_id}/answer`. Their own router for
 # the same pinned-contract reason; the `/v1/desktop/mesh/` prefix collides with nothing.
-app.include_router(desktop_mesh_pairings.router)
+include_lazy_router(app, "desktop_mesh_pairings")
 # The CODE-REQUEST surface (`features.code_requests`): the per-session read of which PRs
 # and MRs this conversation touched, and the refresh affordance. Registered after the
 # approvals block for the reason each block above gives — FastAPI matches in declaration
@@ -2469,23 +2467,23 @@ app.include_router(desktop_mesh_pairings.router)
 # `/refresh` child) collide with nothing declared earlier: the sessions router has no
 # `/code-requests` child of a session, and the two-segment `/refresh` path is declared
 # after its own parent here, so the literal suffix cannot be swallowed.
-app.include_router(desktop_code_requests.router)
+include_lazy_router(app, "desktop_code_requests")
 # The SESSION-FILE index (`features.session_files`): the per-session list of files the
 # conversation and its subagents produced, and the materialise child that copies a digest-only
 # artifact out to a real file. Registered after the code-request block for the same
 # declaration-order reason; its templates (`/v1/desktop/sessions/{id}/files` and
 # `/files/{file_id}/materialise`) match no sessions-router route (no `/files` child of a
 # session is declared there) and the POST's literal suffix cannot be swallowed by a parent.
-app.include_router(desktop_session_files.router)
+include_lazy_router(app, "desktop_session_files")
 # The global Library's own plane. `/v1/desktop/library/*` shares no prefix with
 # the sessions router, so declaration order cannot shadow a session child; the
 # service's own content route is id-addressed and never accepts a path.
-app.include_router(desktop_library.router)
+include_lazy_router(app, "desktop_library")
 # The operator's inbox (`features.notifications`). `/v1/desktop/notifications`
 # shares no prefix with the sessions router, and its literal children (`/count`,
 # `/seen`) are declared BEFORE the `/{item_id}` template inside the module, so
 # a literal can never be read as an item id.
-app.include_router(desktop_notifications.router)
+include_lazy_router(app, "desktop_notifications")
 # The RADIENT REMOTE COMPUTE surface (``features.remote_compute``): the device
 # dropdown's Radient group, the runs panel and the three writes. Registered last in
 # the desktop family for the reason every block above gives — FastAPI matches in
@@ -2494,23 +2492,23 @@ app.include_router(desktop_notifications.router)
 # ``/runs/{id}[/cancel]`` children sit under that literal, and no block above
 # declares that prefix. The prefix is what keeps it off the sessions router's
 # ``/v1/desktop/{...}`` family, of which there is none.
-app.include_router(desktop_remote_compute.router)
-app.include_router(desktop_cloud_sessions.router)
+include_lazy_router(app, "desktop_remote_compute")
+include_lazy_router(app, "desktop_cloud_sessions")
 # Notification sounds (`features.notification_sounds`): the built-in and custom
 # sound list, rendered audio, and add/rename/remove of the user's own sounds.
 # Its own `/v1/notification-sounds` prefix shares nothing with the desktop
 # family above, and it carries `require_desktop` on the router itself.
-app.include_router(notification_sounds.router)
+include_lazy_router(app, "notification_sounds")
 # Per-session VOICE MODE (`features.voice`): `/v1/desktop/voice` and its
 # `/utterance` and `/text` children. Literal paths that no template above
 # declares, so declaration order cannot make one swallow them.
-app.include_router(desktop_voice.router)
+include_lazy_router(app, "desktop_voice")
 # Voice Lock Stage B's `WS /v1/desktop/voice/live`: its own router because the
 # voice router's `require_desktop` dependency cannot bind a WebSocket; the route
 # applies the same Host/Origin/bearer rules itself before accepting.
-app.include_router(desktop_voice.live_router)
+include_lazy_router(app, "desktop_voice", "live_router")
 # Native Computer Use companion status, app block list, and live worker peering.
-app.include_router(desktop_computer.router)
+include_lazy_router(app, "desktop_computer")
 
 # Install the loop-local work fence before lifespan publishes its reload
 # capability. It drains real request bodies, not just endpoint construction;
@@ -2906,71 +2904,45 @@ app.add_middleware(early_paint_hold.EarlyPaintHoldMiddleware)
 # Include routers from the routes modules
 
 # /v1/chat
-app.include_router(
-    chat.router,
-)
+include_lazy_router(app, "chat")
 
 # /v1/agents
-app.include_router(
-    agents.router,
-)
+include_lazy_router(app, "agents")
 
 # /v1/jobs
-app.include_router(
-    jobs.router,
-)
+include_lazy_router(app, "jobs")
 
 # /v1/config
-app.include_router(
-    config.router,
-)
+include_lazy_router(app, "config")
 
 # /v1/credentials
-app.include_router(
-    credentials.router,
-)
+include_lazy_router(app, "credentials")
 
 # /v1/models
-app.include_router(
-    models.router,
-)
+include_lazy_router(app, "models")
 
 # /v1/static
-app.include_router(
-    static.router,
-)
+include_lazy_router(app, "static")
 
 # /v1/sse - the only streaming transport the HTTP plane serves. The deprecated
 # /v1/ws socket mount that used to sit above this was removed rather than kept
 # as a fallback: it carried the same frames on a second, unversioned contract,
 # and every maintained client negotiates SSE from /v1/sse/capabilities.
-app.include_router(
-    sse.router,
-)
+include_lazy_router(app, "sse")
 
 # /v1/schedules
-app.include_router(
-    schedules.router,
-)
+include_lazy_router(app, "schedules")
 
 # /v1/transcriptions
-app.include_router(
-    transcription.router,
-)
+include_lazy_router(app, "transcription")
 
 # /v1/stt — the cascade surface beside the legacy Radient-only route it
 # extends; both paths are gated in managed mode above.
-app.include_router(
-    stt.router,
-)
+include_lazy_router(app, "stt")
 
 # /v1/speech
-app.include_router(
-    speech.router,
-)
+include_lazy_router(app, "speech")
 
 # /v1/tts — the synthesis availability report beside /v1/speech; the path is
 # gated in managed mode above.
-app.include_router(
-    tts.router,
-)
+include_lazy_router(app, "tts")

@@ -786,6 +786,28 @@ def test_server_app_import_leaves_the_tool_layer_and_tunnel_gateway(
     _assert_absent(server_app_modules, "local_operator.providers.clients", "the wire clients")
 
 
+def test_server_app_import_leaves_the_route_modules_for_first_resolution(
+    server_app_modules: set[str],
+) -> None:
+    """The 63 ``server.routes.*`` modules are included, not imported.
+
+    They were 1.41-1.50 s CPU of the ~1.9 s ``import local_operator.server.app``
+    (75-80 % of the module graph; ``routes.desktop_sessions`` ~0.55 s of it)
+    while the app object itself is ~3 ms. Each router is included through
+    ``utils.lazy_routes.include_lazy_router`` and its module is imported on
+    first resolution — the announced daemon's boot warm, or the first request
+    that needs it.
+    """
+    offenders = sorted(
+        name for name in server_app_modules if name.startswith("local_operator.server.routes.")
+    )
+    assert not offenders, (
+        f"{len(offenders)} route modules are back on the server.app import graph "
+        f"(e.g. {offenders[:5]}); include them through include_lazy_router instead of "
+        "`from local_operator.server.routes import ...`"
+    )
+
+
 def test_server_app_import_leaves_the_hub_merge_stack_for_first_use(
     server_app_modules: set[str],
 ) -> None:
