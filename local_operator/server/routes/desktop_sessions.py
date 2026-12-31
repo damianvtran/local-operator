@@ -10270,6 +10270,14 @@ async def events(
     # into ``release_paint`` so every exit that releases one releases both --
     # the snapshot frame, a refusal, a disconnect, a never-iterated body.
     release_admission = pool.hold_interactive_open()
+    # THE SESSION BEING OPENED NOW: if it is parked in the boot-handoff tail (a
+    # click on a carried id that was not the first carried id), promote it to the
+    # front of the warm queue and focus-protect it ahead of the rest of the tail.
+    # Cheap bookkeeping, never a build (the open's own acquire owns the facade).
+    # Must never fail an open.
+    note_interactive_open = getattr(pool, "note_interactive_open", None)
+    if callable(note_interactive_open):
+        note_interactive_open(session_id)
 
     def release_paint() -> None:
         release_index_hold()
@@ -10347,9 +10355,15 @@ async def events(
     # THE SESSION THE UI HAS OPEN (distinct from note_viewed, which is also
     # stamped when a stream ENDS and so can name a session the user already
     # left): the warm queue keeps this id sticky and warms it ahead of the
-    # sidebar list. Must never fail an open.
+    # sidebar list, and the serve-move handoff leads with it. ONLY a first-paint
+    # open counts: ``open_frame`` / ``condensed`` ask for the page the renderer
+    # paints, while a bare ``/events`` subscription with neither is a headless
+    # lease/watch stream (the desktop main process's computer-use lease opens
+    # ``.../events`` with NO query) and must not displace the conversation on
+    # screen in that ordering. Must never fail an open.
+    paint_open = bool(open_frame == 1 or condensed == 1)
     note_view_open = getattr(pool, "note_view_open", None)
-    if callable(note_view_open):
+    if callable(note_view_open) and paint_open:
         note_view_open(session_id)
     # COLD-CLICK FOLLOW-UP (F3): a click that paid the cold facade build proves
     # this is a session the user actually opens. Remember it (bounded focus
