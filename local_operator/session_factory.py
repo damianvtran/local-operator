@@ -4228,25 +4228,46 @@ async def _classification_request_async(
         _PREFETCHED_ROSTER_IO.reset(token)
 
 
-def _target_words(query: str, cwd: str | None) -> set[str]:
-    return set(re.findall(r"[^\W_]+", f"{query} {_workspace_dir_hint(cwd)}".casefold()))
+def _target_words(query: str, cwd: str | None) -> tuple[set[str], set[str]]:
+    # Keep adjacent words together: a product written as a compound identifier
+    # in the registry can be spelled with spaces in the request (and vice versa).
+    terms: set[str] = set()
+    for text in (query, _workspace_dir_hint(cwd)):
+        words = re.findall(r"[^\W_]+", text.casefold())
+        terms.update(words)
+        terms.update(f"{a} {b}" for a, b in zip(words, words[1:]))
+    # Initial capitals alone do not distinguish a product from a leading verb.
+    named = {word for word in re.findall(r"[^\W_]+", query)[1:] if word[:1].isupper()}
+    return terms, named
 
 
-def _image_team_grounded(row: _ClassificationCandidate, words: set[str]) -> bool:
-    """Require a team identity in visible text before acting on an unseen image.
-
-    Full names/aliases and labels count, as do product words corroborated by
-    the slug (including an abbreviation in the summary). Generic prose in a
-    description or the image-routing boilerplate must not nominate a team.
-    """
+def _image_team_grounded(row: _ClassificationCandidate, target: tuple[set[str], set[str]]) -> bool:
+    """Use explicit address keys and product names, not incidental summary prose."""
+    terms, named = target
     slug = row.name.casefold()
     for key in (row.name, row.label, *row.aliases):
-        parts = set(re.findall(r"[^\W_]+", key.casefold()))
-        if parts and (parts <= words or len(parts & words) >= 2):
+        parts = re.findall(r"[^\W_]+", key.casefold())
+        if parts and (
+            all(part in terms for part in parts)
+            or any(f"{a} {b}" in terms for a, b in zip(parts, parts[1:]))
+            or (len(parts[0]) >= 3 and parts[0] in terms and slug.startswith(parts[0]))
+        ):
             return True
+    # Descriptions aren't address keys. Only match identifier compounds or
+    # proper-name pairs, not arbitrary shared bigrams like "user data".
+    for match in re.finditer(r"([^\W_]+)([-_ ]+)(?=([^\W_]+))", row.description):
+        first, sep, second = match.groups()
+        if sep.strip() or (first[0].isupper() and second[0].isupper()):
+            if f"{first} {second}".casefold() in terms:
+                return True
+    # A bare prefix (e.g. a verb at the start of a team description) is not
+    # identity evidence. Require a named mention or an explicit abbreviation.
     return any(
-        len(word) >= 3 and slug.startswith(word) and word in words
-        for word in re.findall(r"[^\W_]+", row.description.casefold())
+        len(word) >= 3
+        and slug.startswith(word.casefold())
+        and word.casefold() in terms
+        and (word in named or f"({word})" in row.description)
+        for word in re.findall(r"[^\W_]+", row.description)
     )
 
 

@@ -893,6 +893,47 @@ def _real_prompt_session(
     )
 
 
+def _chart_image() -> ImageContent:
+    return ImageContent(
+        data="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAA"
+        "AC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        ("Fix the Local Operator usage estimate; design a better chart", ["lopdev"]),
+        ("Please design a better chart", []),
+    ],
+)
+async def test_image_product_outweighs_incidental_verb(
+    tmp_path: Path, registries: Any, query: str, expected: list[str]
+) -> None:
+    # The registry calls the product "local-operator" only in the description;
+    # the competing team starts both its slug and description with "design".
+    session = _real_prompt_session(tmp_path, registries)
+    stream = _text_stream()
+    classifier = _SignalClassifier(Recommendation(resources=()))
+    try:
+        session._stream_fn = stream
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        hooks.classifier = classifier
+        hooks.classification_team_auto_attach = True
+        hooks.classification_team_auto_attach_timeout_s = 1
+        hooks.index = cast(Any, _DelayedIndex())
+        await asyncio.wait_for(session.prompt(query, images=[_chart_image()]), timeout=20)
+        rows = classifier.requests[0].candidates
+        assert [row.name for row in rows if row.kind == "team"] == expected
+        assert hooks.classification_team_auto_attach_attempted == bool(expected)
+        first = _request_text(stream.requests[0])
+        assert ("identify the target from request + image" in first) == (not expected)
+    finally:
+        await session.dispose()
+
+
 @pytest.mark.asyncio
 async def test_unseen_target_hands_off_to_deferred_team_tool(
     tmp_path: Path, registries: Any
@@ -924,10 +965,7 @@ async def test_unseen_target_hands_off_to_deferred_team_tool(
         hooks.classification_team_auto_attach = True
         hooks.classification_team_auto_attach_timeout_s = 1
         hooks.index = cast(Any, _DelayedIndex())
-        image = ImageContent(
-            data="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAA"
-            "AC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
-        )
+        image = _chart_image()
         await asyncio.wait_for(
             session.prompt("This forecast seems off. Investigate and fix it.", images=[image]),
             timeout=20,
