@@ -32,7 +32,7 @@ from local_operator.computer_use.tool import (
 )
 from local_operator.computer_use.worker import ComputerUseWorkerController
 from local_operator.harness.types import AgentTool, ToolContext
-from tests.computer_use.conftest import MockComputerHostServer
+from tests.computer_use.conftest import MockComputerHostServer, make_tiny_png_b64
 from tests.unit.computer_use.system1_stub import FakeVisionSpec
 
 APP_A = "com.example.Notes"
@@ -193,6 +193,365 @@ def _err_details(res: Any) -> dict[str, Any]:
     nested = res.details.get("details")
     assert isinstance(nested, dict), res.details
     return nested
+
+
+def _install_list_window(
+    monkeypatch: pytest.MonkeyPatch,
+    host: MockComputerHostServer,
+    *,
+    labels: tuple[str, ...] = ("general-news", "# general", "regional"),
+    use_ax: bool = False,
+    moved: bool = False,
+    stuck: bool = False,
+    delayed: bool = False,
+    changed: bool = False,
+    stale: bool = False,
+    switched: bool = False,
+    confidence: float = 0.98,
+) -> list[str]:
+    """Simulate a window, not a success receipt. Only the row hit on the wire opens.
+
+    Native window screenshots have no AX tree. The label boxes are in model pixels
+    (OCR) and desktop points (AX) respectively. The postcondition depends on the
+    dispatched coordinates, independent of the plan, receipt and screenshot hash.
+    """
+    dispatch = host._dispatch
+    hits: list[str] = []
+    after_click = 0
+    png = make_tiny_png_b64(1024, 589)
+    rows = [(56, 462 + 16 * i, 80, 12, name) for i, name in enumerate(labels)]
+
+    def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        nonlocal after_click
+        status, body = dispatch(path, env)
+        params = env.get("params", {})
+        if path == "/batch" and status == 200:
+            for act in params["actions"]:
+                if act["kind"] != "click":
+                    continue
+                px = act.get("u", (act["x"] + 0.5) / 1024) * 1024
+                py = act.get("v", (act["y"] + 0.5) / 589) * 589
+                hits.append(
+                    next(
+                        (name for x, y, w, h, name in rows if x <= px < x + w and y <= py < y + h),
+                        "miss",
+                    )
+                )
+        if path == "/observe" and status == 200:
+            obs = body["result"]
+            if hits:
+                after_click += 1
+            title = hits[-1] if after_click > int(delayed) and not stuck else "general-news"
+            obs["window_title"] = f"(2) {title} (Channel) - general - Workspace"
+            if switched and after_click:
+                obs["target"]["window_id"] = "other-window"
+            obs["tree"] = None
+            if params["mode"] == "ax" and use_ax:
+                offset = 40 if moved and obs["observation_id"] != "obs-2" else 0
+                obs["tree"] = {
+                    "kind": "full",
+                    "nodes": [
+                        {
+                            "ref": f"e{i}",
+                            "role": "AXRow",
+                            "name": name,
+                            "actions": ["AXPress"],
+                            "bounds": {
+                                "x": x * 1728 / 1024,
+                                "y": 33 + offset + y * 994 / 589,
+                                "width": w * 1728 / 1024,
+                                "height": h * 994 / 589,
+                            },
+                        }
+                        for i, (x, y, w, h, name) in enumerate(rows, 1)
+                    ],
+                }
+            if params["mode"] == "window_screenshot":
+                frame = obs["frame"]
+                frame["data_b64"] = png
+                geom = frame["geometry"]
+                geom["native"].update(width=3456, height=1988)
+                geom["model_visible"].update(width=1024, height=589)
+                geom["capture_bounds"] = {"x": 0, "y": 33, "width": 1728, "height": 994}
+                if params.get("include_ocr"):
+                    if stale:
+                        obs["captured_at"] -= 100
+                    if moved:
+                        geom["capture_bounds"]["y"] = 65
+                    if changed:
+                        frame["data_b64"] = make_tiny_png_b64(1024, 589, color=(0, 0, 0))
+                    obs["ocr_blocks"] = [
+                        {
+                            "text": name,
+                            "confidence": confidence,
+                            "bounds": {"x": x, "y": y, "width": w, "height": h},
+                            "normalized_bounds": {
+                                "x": x / 1024,
+                                "y": y / 589,
+                                "width": w / 1024,
+                                "height": h / 589,
+                            },
+                        }
+                        for x, y, w, h, name in rows
+                    ]
+        return status, body
+
+    monkeypatch.setattr(host, "_dispatch", serve)
+    return hits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,declared,use_ax",
+    [
+        (
+            'Open #general channel using the sidebar or type "general" and confirm the header.',
+            None,
+            False,
+        ),
+        ("Open #general", None, False),
+        ("Open #general", None, True),
+        ("Go to the general channel", None, False),
+        ("Navigate to general", "general", True),
+    ],
+)
+async def test_command_named_row_grounds_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    declared: str | None,
+    use_ax: bool,
+) -> None:
+    plan = {
+        "done": declared is not None,
+        "actions": [{"kind": "click", "x": 87 / 1023, "y": 468 / 588}],
+    }
+    if declared:
+        plan["destination"] = declared
+    replies = [
+        plan,
+        {"done": False, "actions": [{"kind": "click", "x": 98 / 1023, "y": 429 / 588}]},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        hits = _install_list_window(monkeypatch, host, use_ax=use_ax, delayed=bool(declared))
+        res = await tool.execute(
+            "row", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert hits == ["# general"]
+        assert not res.is_error, res.text
+        assert res.details is not None
+        assert res.details["stop_reason"] == "done"
+        assert len(calls) == (1 if declared else 3)
+        observations = _wire_paths(host, "/observe")
+        assert sum(bool(r["envelope"]["params"].get("include_ocr")) for r in observations) == int(
+            not use_ax
+        )
+        assert res.details["steps"][0]["verified_by"] == "window_title"
+        assert res.details["steps"][0]["clicks"][0]["planned_frame_point"] == [87, 468]
+        action = _wire_paths(host, "/batch")[0]["envelope"]["params"]["actions"][0]
+        assert action["observation_id"] == ("obs-1" if use_ax else "obs-3")
+        assert action["frame_id"] == ("frame-1" if use_ax else "frame-3")
+        assert "destination" not in action
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "window,expected_hits",
+    [
+        ({"labels": ("general-news", "not-general")}, []),
+        ({"labels": ("general", "#general")}, []),
+        ({"labels": ()}, []),
+        ({"moved": True}, []),
+        ({"moved": True, "use_ax": True}, []),
+        ({"changed": True}, []),
+        ({"stale": True}, []),
+        ({"confidence": 0.3}, []),
+        ({"stuck": True}, ["# general"]),
+        ({"switched": True}, ["# general"]),
+    ],
+)
+async def test_command_named_row_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    window: dict[str, Any],
+    expected_hits: list[str],
+) -> None:
+    replies = [{"done": True, "actions": [{"kind": "click", "x": 0.085, "y": 468 / 588}]}]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        hits = _install_list_window(monkeypatch, host, **window)
+        res = await tool.execute(
+            "row", {"op": "command", "command": "Open #general", "app_id": APP_A}, None, None, ctx
+        )
+        assert hits == expected_hits
+        assert res.is_error
+        assert _err_details(res)["stop_reason"] == "unverified_target"
+        assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["Go to the general channel", "Open #general channel"])
+async def test_command_does_not_accept_empty_false_done(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    async with _command_env(tmp_path, monkeypatch, replies=[{"done": True, "actions": []}]) as (
+        host,
+        _,
+        tool,
+        ctx,
+        _,
+        _,
+    ):
+        hits = _install_list_window(monkeypatch, host, use_ax=True)
+        res = await tool.execute(
+            "empty", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert not hits
+        assert res.is_error
+        assert _err_details(res)["stop_reason"] == "unverified_target"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ['Search for "#general"', "Draft #general", "Search #general"])
+async def test_command_payload_is_not_a_navigation_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    replies = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e2"}]},
+        {"done": True, "actions": [{"kind": "type", "text": "#general"}]},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        host.next_observe_overrides.append(
+            {
+                "window_title": "Inbox (Room) - Example",
+                "tree": {
+                    "kind": "full",
+                    "nodes": [
+                        {
+                            "role": "AXTextField",
+                            "ref": "e2",
+                            "name": "Find",
+                            "actions": ["AXFocus"],
+                            "bounds": {"x": 44, "y": 40, "width": 92, "height": 18},
+                        },
+                        {
+                            "role": "AXRow",
+                            "ref": "e3",
+                            "name": "#general",
+                            "actions": ["AXPress"],
+                            "bounds": {"x": 44, "y": 60, "width": 92, "height": 18},
+                        },
+                    ],
+                },
+            }
+        )
+        res = await tool.execute(
+            "payload", {"op": "command", "command": command, "app_id": APP_A}, None, None, ctx
+        )
+        assert not res.is_error, res.text
+        assert len(calls) == 2
+        assert res.details is not None
+        assert res.details["steps"][0]["clicks"][0]["element"]["ref"] == "e2"
+        assert (
+            _wire_paths(host, "/batch")[1]["envelope"]["params"]["actions"][0]["text"] == "#general"
+        )
+        assert not any(
+            req["envelope"]["params"].get("include_ocr") for req in _wire_paths(host, "/observe")
+        )
+
+
+@pytest.mark.asyncio
+async def test_command_verified_selection_does_not_end_a_longer_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replies = [
+        {"done": False, "actions": [{"kind": "click", "x": 0.085, "y": 468 / 588}]},
+        {"done": True, "actions": [{"kind": "click", "ref": "e3"}]},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        calls,
+        _,
+    ):
+        hits = _install_list_window(monkeypatch, host, use_ax=True)
+        res = await tool.execute(
+            "multi",
+            {"op": "command", "command": "Open #general, then click regional", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+        assert not res.is_error, res.text
+        assert hits == ["# general", "regional"]
+        assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed,expected_batches", [("regional", 0), ("general", 1)])
+async def test_command_keyboard_destination_checks_payload_and_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    typed: str,
+    expected_batches: int,
+) -> None:
+    replies = [
+        {
+            "done": True,
+            "destination": "general",
+            "actions": [
+                {"kind": "key", "keys": ["meta", "k"]},
+                {"kind": "type", "text": typed},
+                {"kind": "key", "keys": ["enter"]},
+            ],
+        }
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _,
+        tool,
+        ctx,
+        _,
+        _,
+    ):
+        _install_list_window(monkeypatch, host)
+        res = await tool.execute(
+            "key", {"op": "command", "command": "Open #general", "app_id": APP_A}, None, None, ctx
+        )
+        assert res.is_error
+        assert _err_details(res)["stop_reason"] == "unverified_target"
+        assert len(_wire_paths(host, "/batch")) == expected_batches
+        assert not any(
+            req["envelope"]["params"].get("include_ocr") for req in _wire_paths(host, "/observe")
+        )
 
 
 @pytest.mark.asyncio
@@ -996,7 +1355,7 @@ async def test_command_click_by_element_ref_lands_on_the_exact_element_centre(
     record = steps[0]["clicks"][0]
     assert record["source"] == "element_ref"
     assert record["frame_point"] == [400, 280]
-    assert record["screen_point"] == [400.5, 280.5]
+    assert record["screen_point"] == [400.0, 280.0]
     assert record["element"] == {
         "ref": "e3",
         "role": "AXTextField",
@@ -1058,7 +1417,7 @@ async def test_command_pixel_click_just_outside_a_button_snaps_onto_its_centre(
     assert record["source"] == "ax_snap"
     assert record["planned_frame_point"] == [120, 58]
     assert record["frame_point"] == [140, 76]
-    assert record["screen_point"] == [140.5, 76.5]
+    assert record["screen_point"] == [140.0, 76.0]
     assert record["element"]["ref"] == "e2"
     assert record["element"]["role"] == "AXButton"
     assert record["element"]["name"] == "Save"

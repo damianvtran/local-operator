@@ -169,6 +169,7 @@ class CommandStepDecision(BaseModel):
 
     done: bool
     actions: list[dict[str, Any]] = Field(default_factory=list)
+    destination: str | None = None
     note: str | None = None
     vendor: str | None = None
     model: str | None = None
@@ -728,6 +729,11 @@ _COMMAND_SYSTEM_PROMPT = (
     "screen with the target window on it. Translate the user's command into the next "
     "small batch of actions. Return ONLY a compact JSON object with no markdown or prose:\n"
     '{"done": <bool>, "actions": [<action>, ...], "note": "<short reason>"}\n'
+    'For navigation to a named view, include "destination" with its exact name from '
+    "the command on the selection step (one click, a keyboard sequence, or "
+    "already open). Set done=true if nothing else remains. The runtime checks "
+    "the resulting window title. Prefer a keyboard shortcut and exact name over guessing "
+    "a row. Omit destination for other steps, including search, typing and editing.\n"
     "Coordinates are normalized fractions of the screenshot: x 0.0 (left) .. 1.0 (right), "
     "y 0.0 (top) .. 1.0 (bottom). Give at least 4 decimal places (e.g. 0.5123): "
     "fractions are carried at full precision to the companion, so a fraction addresses "
@@ -1407,6 +1413,7 @@ class System1VisualAdapter:
         )
         prompt_parts.append(
             'Respond ONLY with JSON: {"done": <bool>, "actions": [...], "note": "..."}'
+            ' plus "destination" when selecting the requested named view.'
         )
         user_prompt = "\n".join(prompt_parts)
         spec = await self._vision_model_spec_async()
@@ -1460,6 +1467,11 @@ class System1VisualAdapter:
             return _invalid("Vision response is neither done nor carries actions.")
         raw_note = raw_json.get("note")
         note = raw_note.strip()[:200] if isinstance(raw_note, str) and raw_note.strip() else None
+        destination = raw_json.get("destination")
+        if destination is not None and (
+            not isinstance(destination, str) or not destination.strip() or len(destination) > 128
+        ):
+            return _invalid("Vision destination must be a short literal name.")
         field_map = _action_field_map()
         max_duration_ms = COMMAND_MAX_ACTION_DURATION_MS
         if max_action_duration_ms is not None:
@@ -1487,6 +1499,7 @@ class System1VisualAdapter:
         return CommandStepDecision(
             done=done_flag,
             actions=actions,
+            destination=destination,
             note=note,
             vendor=vendor,
             model=model,

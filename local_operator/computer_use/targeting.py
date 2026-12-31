@@ -557,6 +557,7 @@ def resolve_click_target(
     *,
     tree: Tree | None,
     geometry: FrameGeometry | None,
+    normalized_points: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Refine one projected command action's click point with the AX structure.
 
@@ -613,12 +614,16 @@ def resolve_click_target(
         # The fractional target is the precise dispatch: the element centre as a
         # unit fraction of the captured span, never a quantised model pixel.
         refined["u"], refined["v"] = fraction
-        landing = frame_point_to_desktop(geometry, float(frame_point[0]), float(frame_point[1]))
+        landing = (
+            frame_fraction_to_desktop(geometry, *fraction)
+            if normalized_points
+            else frame_point_to_desktop(geometry, *frame_point)
+        )
         record.update(
             {
                 "source": "element_ref",
                 "frame_point": [frame_point[0], frame_point[1]],
-                "frame_fraction": [fraction[0], fraction[1]],
+                "frame_fraction": list(fraction) if normalized_points else None,
                 "screen_point": (
                     [round(landing[0], 2), round(landing[1], 2)] if landing is not None else None
                 ),
@@ -633,48 +638,37 @@ def resolve_click_target(
         final = planned
         target = None
         snapped_fraction: tuple[float, float] | None = None
-        if tree is not None and geometry is not None:
-            desktop_point = frame_point_to_desktop(geometry, float(planned[0]), float(planned[1]))
-            if desktop_point is not None:
-                target = ax_target_at_point(tree, desktop_point)
-                if target is not None and target.matched == "near" and target.activates:
-                    snapped = desktop_point_to_frame_point(geometry, *target.center)
-                    if snapped is not None:
-                        final = snapped
-                        snapped_fraction = desktop_point_to_frame_fraction(geometry, *target.center)
-        if final != planned:
-            refined["x"], refined["y"] = final
-        if snapped_fraction is not None:
-            # A snapped point dispatches the element centre as a unit fraction.
-            refined["u"], refined["v"] = snapped_fraction
-        elif final != planned:
-            refined.pop("u", None)
-            refined.pop("v", None)
-        desktop_final = (
-            frame_point_to_desktop(geometry, float(final[0]), float(final[1]))
-            if geometry is not None
-            else None
-        )
-        frame_fraction: list[float] | None = (
-            [snapped_fraction[0], snapped_fraction[1]] if snapped_fraction is not None else None
-        )
-        if frame_fraction is None:
-            raw_u = refined.get("u")
-            raw_v = refined.get("v")
-            if (
-                isinstance(raw_u, (int, float))
-                and not isinstance(raw_u, bool)
-                and isinstance(raw_v, (int, float))
-                and not isinstance(raw_v, bool)
-                and math.isfinite(float(raw_u))
-                and math.isfinite(float(raw_v))
-                and 0.0 <= float(raw_u) <= 1.0
-                and 0.0 <= float(raw_v) <= 1.0
-            ):
-                frame_fraction = [float(raw_u), float(raw_v)]
+        # Native input prioritizes (u,v). A compatibility pixel can round onto
+        # the adjacent row, causing a wrong hit-test, receipt and AX press retry.
+        raw_u, raw_v = refined.get("u"), refined.get("v")
+        frame_fraction: list[float] | None = None
+        if normalized_points and (raw_u is not None or raw_v is not None):
+            if raw_u is None or raw_v is None:
+                raise TargetingError("incomplete click fraction")
+            desktop_final = frame_fraction_to_desktop(geometry, raw_u, raw_v)
+            if desktop_final is None:
+                raise TargetingError("unusable click fraction")
+            frame_fraction = [float(raw_u), float(raw_v)]
+        else:
+            desktop_final = frame_point_to_desktop(geometry, *planned)
+        if tree is not None and desktop_final is not None:
+            target = ax_target_at_point(tree, desktop_final)
+            if target is not None and target.matched == "near" and target.activates:
+                snapped = desktop_point_to_frame_point(geometry, *target.center)
+                snapped_fraction = desktop_point_to_frame_fraction(geometry, *target.center)
+                if snapped is not None and snapped_fraction is not None:
+                    final = snapped
+                    refined["x"], refined["y"] = final
+                    refined["u"], refined["v"] = snapped_fraction
+                    frame_fraction = list(snapped_fraction) if normalized_points else None
+                    desktop_final = (
+                        frame_fraction_to_desktop(geometry, *snapped_fraction)
+                        if normalized_points
+                        else frame_point_to_desktop(geometry, *final)
+                    )
         record.update(
             {
-                "source": "ax_snap" if final != planned else "point",
+                "source": "ax_snap" if snapped_fraction is not None else "point",
                 "planned_frame_point": [planned[0], planned[1]],
                 "frame_point": [final[0], final[1]],
                 "frame_fraction": frame_fraction,

@@ -370,9 +370,8 @@ def test_ref_click_resolves_to_the_exact_element_centre() -> None:
     assert record is not None
     assert record["source"] == "element_ref"
     assert record["frame_point"] == [273, 31]
-    # The landing point is the centre pixel of the frame point (0.5 pt off the
-    # geometric centre, well inside the 114x41 tab).
-    assert record["screen_point"] == [461.53, 53.15]
+    # The companion uses the precise fraction, not the legacy rounded pixel.
+    assert record["screen_point"] == [462.0, 53.5]
     assert record["press_op"] == "press"
     assert record["element"] == {
         "ref": "e75",
@@ -426,6 +425,31 @@ def test_vision_point_on_the_wrong_neighbour_is_not_teleported_elsewhere() -> No
     assert record is not None
     assert record["element"]["ref"] == "e74"
     assert (action["x"], action["y"]) == (216, 31)  # (365.5 logical) is e74's centre
+
+
+def test_point_hit_testing_and_receipt_follow_the_native_fraction_at_a_row_boundary() -> None:
+    tree = Tree(
+        kind="full",
+        nodes=(
+            _node("e1", "AXButton", "North", (10, 0, 120, 100), actions=("AXPress",)),
+            _node("e2", "AXButton", "South", (10, 100, 120, 100), actions=("AXPress",)),
+        ),
+    )
+    # Both are valid representations of one planner coordinate. On a resized
+    # frame the centre of the compatibility pixel can fall across a row boundary.
+    action, record = resolve_click_target(
+        {"kind": "click", "x": 32, "y": 59, "u": 0.03125, "v": 99.99 / 1117},
+        tree=tree,
+        geometry=CHROME_GEOMETRY,
+    )
+    assert record is not None and record["element"]["ref"] == "e1"
+    assert record["screen_point"] == [54.0, 99.99]
+    assert (action["u"], action["v"]) == (0.03125, 99.99 / 1117)
+    _, legacy = resolve_click_target(
+        action, tree=tree, geometry=CHROME_GEOMETRY, normalized_points=False
+    )
+    assert legacy is not None and legacy["element"]["ref"] == "e2"
+    assert legacy["frame_fraction"] is None
 
 
 def test_point_without_ax_structure_passes_through_untouched() -> None:
