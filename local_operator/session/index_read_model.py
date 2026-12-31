@@ -2251,10 +2251,12 @@ def frame_facts(
 #: on the packed blob makes hits a pure function of payload bytes (safe across
 #: companion rebuilds and corrupt-payload tests) while skipping zlib
 #: decompression, JSON parsing, and ``CondensedRunSummary.from_dict`` on warm
-#: opens. Bounded by both entry count and raw blob bytes.
+#: opens. The per-item byte cap covers a large settled run's payload (hundreds
+#: of KiB, 3k+ collapsed segments, ~0.10-0.13 s to decode every time it was
+#: refused); the publication blobs are immutable so the memo cannot go stale.
 _CONDENSED_RUN_CACHE_MAX = 4096
-_CONDENSED_RUN_CACHE_MAX_BYTES = 8 * 1024 * 1024
-_CONDENSED_RUN_CACHE_MAX_ITEM_BYTES = 32 * 1024
+_CONDENSED_RUN_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_CONDENSED_RUN_CACHE_MAX_ITEM_BYTES = 1024 * 1024
 _CONDENSED_RUN_CACHE_LOCK = threading.Lock()
 _CONDENSED_RUN_CACHE: OrderedDict[bytes | str, tuple[CondensedRunSummary, int]] = OrderedDict()
 _CONDENSED_RUN_CACHE_BYTES = 0

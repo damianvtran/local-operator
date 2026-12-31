@@ -46,7 +46,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -254,6 +256,128 @@ class _DeferredSelectFailed(Exception):
     escapes to ``read_condensed_page``'s ``except Exception``): either way Path 1
     yields no selection. This carries the same outcome to the same route.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class CondensedReadPhases:
+    """Wall-clock split of one :func:`read_condensed_page` call, for slow-open rows.
+
+    ``state`` is the ``condensed_state`` of the page that answered (``indexed``
+    or ``streaming``), and the three marks are seconds spent in each phase:
+    ``select_s`` choosing a window (companion SQLite / resident index),
+    ``assemble_s`` materializing an indexed page, and ``stream_s`` in the cold
+    streaming fallback. Sums to (approximately) the read time the caller times.
+    """
+
+    state: str
+    select_s: float
+    assemble_s: float
+    stream_s: float
+
+
+#: Process-wide LRU of hide-cross reprojected run summaries keyed by the
+#: immutable companion publication identity, the run's seq span and the
+#: projection flags. Opening a settled run that carries cross-session rows
+#: under ``hide_cross_session=1`` re-reads and re-projects every one of its
+#: journal rows on every open (measured 0.3-0.7 s on 10k-20k-row runs) even
+#: though the projection is a pure function of an immutable publication: any
+#: new companion changes the publication signature/generation in the key, and
+#: an append-only journal leaves the covered rows byte-identical. The memo only
+#: caches the exact result of :func:`_reproject_run_hide_cross` (including a
+#: ``None`` projection), so a hit is byte-identical to recomputing it.
+_HIDE_CROSS_REPROJECT_CACHE_MAX_ENTRIES: Final = 32
+_HIDE_CROSS_REPROJECT_CACHE_MAX_UNITS: Final = 24 * 1024 * 1024
+_HIDE_CROSS_REPROJECT_CACHE_LOCK = threading.Lock()
+_HIDE_CROSS_REPROJECT_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[CondensedRunSummary | None, int]
+] = OrderedDict()
+_HIDE_CROSS_REPROJECT_CACHE_UNITS = 0
+
+
+def _reset_hide_cross_reproject_cache() -> None:
+    """Drop the hide-cross run summary memo (tests; keyed by publication otherwise)."""
+    global _HIDE_CROSS_REPROJECT_CACHE_UNITS
+    with _HIDE_CROSS_REPROJECT_CACHE_LOCK:
+        _HIDE_CROSS_REPROJECT_CACHE.clear()
+        _HIDE_CROSS_REPROJECT_CACHE_UNITS = 0
+
+
+def _reproject_summary_units(summary: CondensedRunSummary | None) -> int:
+    if summary is None:
+        return 16
+    segs = len(summary.segments_by_turn) + len(summary.segments_by_response or ())
+    return (
+        256
+        + 8
+        * (
+            len(summary.visible_seqs_by_turn)
+            + len(summary.narration_seqs)
+            + len(summary.cross_session_visible_seqs)
+        )
+        + 512 * segs
+    )
+
+
+def _reproject_run_cache_key(
+    view_key: tuple[Any, ...] | None,
+    *,
+    first_seq: int,
+    last_seq: int,
+    settled: bool,
+    is_tail_run: bool,
+    older_rows_exist: bool,
+    supplements: bool,
+    diff_bindings: bool,
+) -> tuple[Any, ...] | None:
+    if view_key is None:
+        return None
+    return (
+        view_key,
+        first_seq,
+        last_seq,
+        settled,
+        is_tail_run,
+        older_rows_exist,
+        supplements,
+        diff_bindings,
+    )
+
+
+def _cached_hide_cross_reprojection(
+    key: tuple[Any, ...] | None,
+) -> tuple[bool, CondensedRunSummary | None]:
+    """Look up a memoized hide-cross reprojection; ``(hit, value)``."""
+    if key is None:
+        return False, None
+    with _HIDE_CROSS_REPROJECT_CACHE_LOCK:
+        hit = _HIDE_CROSS_REPROJECT_CACHE.get(key)
+        if hit is None:
+            return False, None
+        _HIDE_CROSS_REPROJECT_CACHE.move_to_end(key)
+        return True, hit[0]
+
+
+def _store_hide_cross_reprojection(
+    key: tuple[Any, ...] | None, summary: CondensedRunSummary | None
+) -> None:
+    global _HIDE_CROSS_REPROJECT_CACHE_UNITS
+    if key is None:
+        return
+    units = _reproject_summary_units(summary)
+    if units > _HIDE_CROSS_REPROJECT_CACHE_MAX_UNITS:
+        return
+    with _HIDE_CROSS_REPROJECT_CACHE_LOCK:
+        existing = _HIDE_CROSS_REPROJECT_CACHE.pop(key, None)
+        if existing is not None:
+            _HIDE_CROSS_REPROJECT_CACHE_UNITS -= existing[1]
+        _HIDE_CROSS_REPROJECT_CACHE[key] = (summary, units)
+        _HIDE_CROSS_REPROJECT_CACHE_UNITS += units
+        while (
+            len(_HIDE_CROSS_REPROJECT_CACHE) > _HIDE_CROSS_REPROJECT_CACHE_MAX_ENTRIES
+            or _HIDE_CROSS_REPROJECT_CACHE_UNITS > _HIDE_CROSS_REPROJECT_CACHE_MAX_UNITS
+        ):
+            _old_key, (_old_val, old_units) = _HIDE_CROSS_REPROJECT_CACHE.popitem(last=False)
+            _HIDE_CROSS_REPROJECT_CACHE_UNITS -= old_units
 
 
 def _materialize_deferred(
@@ -1204,13 +1328,39 @@ def _reproject_run_hide_cross(
     older_rows_exist: bool,
     supplements: bool,
     diff_bindings: bool,
+    cache_view: tuple[Any, ...] | None = None,
+    seq_span: tuple[int, int] | None = None,
 ) -> CondensedRunSummary | None:
     """Re-project a single run after filtering cross-session records.
 
     Matches client ``visibleRecords(records, true)`` bit-for-bit, including
     failed ``send`` subtraction, peer internal episodes, mixed quiet groups,
     and dropping orphaned empty ``assistant(tool_calls=[send])`` rows.
+
+    ``cache_view`` names the immutable publication the entries were read from
+    (plus the run's ``seq_span`` when the entry list may be missing rows), so a
+    repeated open of the same publication reuses this exact projection instead
+    of decoding and re-collapsing thousands of rows again.
     """
+    if seq_span is not None:
+        first_seq, last_seq = seq_span
+    else:
+        first_seq = entries_with_seq[0][0] if entries_with_seq else -1
+        last_seq = entries_with_seq[-1][0] if entries_with_seq else -1
+    cache_key = _reproject_run_cache_key(
+        cache_view,
+        first_seq=first_seq,
+        last_seq=last_seq,
+        settled=settled,
+        is_tail_run=is_tail_run,
+        older_rows_exist=older_rows_exist,
+        supplements=supplements,
+        diff_bindings=diff_bindings,
+    )
+    if cache_key is not None:
+        hit, cached = _cached_hide_cross_reprojection(cache_key)
+        if hit:
+            return cached
     raw_rows = _raw_run_rows_from_entries(
         entries_with_seq, supplements=supplements, diff_bindings=diff_bindings
     )
@@ -1247,12 +1397,15 @@ def _reproject_run_hide_cross(
             )
         else:
             filtered_rows.append(rr)
-    return project_run(
+    summary = project_run(
         filtered_rows,
         settled=settled,
         is_tail_run=is_tail_run,
         older_rows_exist=older_rows_exist,
     )
+    if cache_key is not None:
+        _store_hide_cross_reprojection(cache_key, summary)
+    return summary
 
 
 def _resident_condensed_window(
@@ -1667,6 +1820,51 @@ def _read_appended_suffix(
         seq += 1
         offset = end_off
     return entries_out, classified
+
+
+def _suffix_extends_unsettled_tail(
+    suffix_entries: Sequence[tuple[int, TranscriptEntry, int, int]],
+    *,
+    supplements: bool,
+    diff_bindings: bool,
+) -> bool:
+    """Whether appending ``suffix_entries`` provably leaves the tail run unsettled.
+
+    An idle-session reader (``live=False``) whose companion predates an append
+    inside an UNSETTLED tail run can extend that run's summary without
+    re-partitioning thousands of rows only when no appended row can settle it:
+    no completion marker and no terminal / quiet-closing / final-assistant row.
+    The caller separately rejects any appended user row (run boundary). A pure
+    tool / thinking / metadata continuation leaves the tail raw in the generic
+    partition exactly as the extended summary treats it.
+    """
+    for _seq, entry, _bstart, _bend in suffix_entries:
+        payload = entry.payload
+        if entry.type == "custom" and isinstance(payload, Mapping):
+            if payload.get("custom_type") == "completion_attention":
+                return False
+        if entry.type == "message" and isinstance(payload, Mapping):
+            if payload.get("role") == "assistant":
+                rec = durable_record_from_entry(
+                    _wire_entry_dict(entry),
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                )
+                if (
+                    rec is not None
+                    and rec.kind == "assistant"
+                    and not rec.streaming
+                    and not rec.calls_tools
+                ):
+                    return False
+            rec = durable_record_from_entry(
+                _wire_entry_dict(entry),
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+            )
+            if rec is not None and (is_terminal_marker(rec) or is_quiet_turn_close(rec)):
+                return False
+    return True
 
 
 def _verify_append_anchor(directory: str | Path, anchor: CondensedAppendAnchor) -> str | None:
@@ -2532,6 +2730,9 @@ def _materialize_deferred_tail_suffix(
     diff_bindings: bool,
     journal_order: bool,
     strip_memo: StripMemo,
+    hide_cross_session: bool = False,
+    has_more: bool = False,
+    reproject_view_key: tuple[Any, ...] | None = None,
 ) -> tuple[list[CondensedRunSummary], bool] | None:
     """Keep only the newest deferred runs whose wire cost can reach the budget.
 
@@ -2546,16 +2747,42 @@ def _materialize_deferred_tail_suffix(
     or older rows of the crossing run were skipped, or ``None`` when the deferred
     rows are not all settled and the caller must take the ordinary eager
     materialization.
+
+    Under ``hide_cross_session=True`` a deferred run carrying cross-session
+    content must be its hide-cross re-projection before its cost is meaningful.
+    A memoized re-projection (same immutable publication + run span) is used
+    directly; without one this returns ``None`` so the caller takes the eager
+    materialization, which computes and memoizes it for the next open.
     """
     decoded: list[CondensedRunSummary] = []
     accumulated = 0
     trimmed_any = False
     try:
         with index_read_model.deferred_run_range_reader(deferred) as fetch_ranges:
-            for _pos, blob in reversed(deferred.rows):
+            total_deferred = len(deferred.rows)
+            for rev_pos, (_pos, blob) in enumerate(reversed(deferred.rows)):
                 run = index_read_model.decode_deferred_run(blob)
                 if not run.settled:
                     return None
+                if hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
+                    # Deferred runs are older than the newest (raw) run, so they
+                    # are never the tail run; ``older_rows_exist`` follows the
+                    # eager Step-3 rule for their ascending position.
+                    logical_idx = total_deferred - 1 - rev_pos
+                    cache_key = _reproject_run_cache_key(
+                        reproject_view_key,
+                        first_seq=run.first_seq,
+                        last_seq=run.last_seq,
+                        settled=True,
+                        is_tail_run=False,
+                        older_rows_exist=has_more or logical_idx > 0,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                    )
+                    hit, cached = _cached_hide_cross_reprojection(cache_key)
+                    if not hit or cached is None:
+                        return None
+                    run = cached
                 cost, trimmed = _settled_run_tail_cost(
                     run,
                     fetch_ranges=fetch_ranges,
@@ -2673,7 +2900,6 @@ def _assemble_indexed_page(
                 live
                 and before_id is None
                 and around_id is None
-                and not hide_cross_session
                 and max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
                 and append_base is None
                 and runs
@@ -2698,6 +2924,7 @@ def _assemble_indexed_page(
                                 inline_ui_image_grid=inline_ui_image_grid,
                                 floor_offset=selection.covered_end,
                                 require_structural=True,
+                                hide_cross_session=hide_cross_session,
                             )
                 except OSError:
                     fast_page = None
@@ -2760,11 +2987,18 @@ def _assemble_indexed_page(
                 can_extend_unsettled_tail = (
                     bool(runs)
                     and (not runs[-1].settled)
-                    and live
                     and before_id is None
                     and around_id is None
                     and bool(suffix_entries)
                     and not any(_is_run_boundary_entry(e)[0] for _, e, _, _ in suffix_entries)
+                    and (
+                        live
+                        or _suffix_extends_unsettled_tail(
+                            suffix_entries,
+                            supplements=supplements,
+                            diff_bindings=diff_bindings,
+                        )
+                    )
                 )
                 if can_extend_unsettled_tail:
                     last_run = runs[-1]
@@ -3016,6 +3250,97 @@ def _assemble_indexed_page(
     start_run_idx = 0
     end_run_idx = len(runs) - 1
 
+    # Publication-scoped memo view for hide-cross run re-projections: the
+    # companion publication is immutable and content-addressed (signature +
+    # journal generation + covered row span), so identical keys describe the
+    # very same journal rows across opens.
+    reproject_view_key: tuple[Any, ...] | None = (
+        "condensed-run",
+        str(root) if root is not None else None,
+        sid,
+        selection.source,
+        selection.journal_generation,
+        selection.covered_end,
+        selection.covered_rows,
+        selection.covered_last_id,
+        selection.total_runs,
+    )
+    trimmed_tail: dict[int, CondensedRunSummary] = {}
+    hide_cross_precomputed: dict[int, CondensedRunSummary | None] = {}
+
+    def _ranges_for_tail_cost(
+        cost_runs: Sequence[CondensedRunSummary],
+    ) -> dict[int, tuple[str, int, int]]:
+        """Fetch node ranges for the seqs a tail-cost walk is about to read."""
+        needed: set[int] = set()
+        for cost_run in cost_runs:
+            needed.update(cost_run.visible_seqs_by_turn)
+            needed.update(cost_run.narration_seqs)
+            for seg in (*cost_run.segments_by_turn, *(cost_run.segments_by_response or ())):
+                needed.update(seg.media_seqs)
+        missing = [
+            s
+            for s in needed
+            if s < selection.covered_rows and s not in appended_entries and s not in node_ranges
+        ]
+        if missing:
+            fetched = _fetch_seq_range_from_store(
+                root,
+                sid,
+                resident_index,
+                journal,
+                min(missing),
+                max(missing),
+                covered_end=selection.covered_end,
+                live_inode=live_inode,
+                existing_ranges=node_ranges,
+            )
+            node_ranges.update(fetched)
+        return {s: node_ranges[s] for s in needed if s in node_ranges and s not in appended_entries}
+
+    def _tail_trim_eligible(run_idx: int) -> bool:
+        """Whether the last selected run may be trimmed to its newest page items.
+
+        Same shape :func:`_settled_run_tail_cost` assumes (plain tail slot: no
+        cursor, anchor or pre-expanded segment), so its lower-bound cut is byte
+        identical to ``_bound_condensed_page`` trimming the whole run.
+        """
+        return (
+            around_id is None
+            and cursor_seq is None
+            and target_seq is None
+            and not pre_expand_ids
+            and run_idx == len(runs) - 1
+            and run_idx == end_run_idx
+            and run_idx >= start_run_idx
+        )
+
+    def _trim_tail_run(run_obj: CondensedRunSummary, run_idx: int) -> CondensedRunSummary | None:
+        if not _tail_trim_eligible(run_idx):
+            return None
+        _cost, trimmed = _settled_run_tail_cost(
+            run_obj,
+            fetch_ranges=_ranges_for_tail_cost,
+            journal=journal,
+            root=root,
+            sid=sid,
+            resident_index=resident_index,
+            covered_end=selection.covered_end,
+            covered_rows=selection.covered_rows,
+            live_inode=live_inode,
+            live_size=live_size,
+            appended_entries=appended_entries,
+            node_ranges=node_ranges,
+            display_mode=display_mode,
+            session_id=session_id,
+            supplements=supplements,
+            diff_bindings=diff_bindings,
+            journal_order=journal_order,
+            strip_memo=strip_memo,
+            budget=max_wire_bytes,
+        )
+        return trimmed
+
     # Step 1: Load raw/unsettled runs in bounded batches so giant unsettled runs
     # never pread/strip rows beyond ``max_wire_bytes``, and skip older/newer runs
     # that cannot fit alongside them.
@@ -3088,7 +3413,6 @@ def _assemble_indexed_page(
                     and around_id is None
                     and cursor_seq is None
                     and not selection.is_prefix
-                    and not hide_cross_session
                     and not pre_expand_ids
                     and deferred.cursor_seq is None
                     and deferred.target_seq is None
@@ -3112,11 +3436,19 @@ def _assemble_indexed_page(
                         diff_bindings=diff_bindings,
                         journal_order=journal_order,
                         strip_memo=strip_memo,
+                        hide_cross_session=hide_cross_session,
+                        has_more=has_more,
+                        reproject_view_key=reproject_view_key,
                     )
                 if tail_suffix is not None:
                     older_runs, skipped_older = tail_suffix
                     if skipped_older:
                         batched_capped_older = True
+                        selection_window_valid = False
+                    elif hide_cross_session:
+                        # The spliced runs may be hide-cross re-projections (not
+                        # the companion's raw summaries); never reuse them as an
+                        # append-incremental base for a later page.
                         selection_window_valid = False
                 else:
                     older_runs, older_ranges = _materialize_deferred(deferred)
@@ -3239,6 +3571,23 @@ def _assemble_indexed_page(
                 extra_full_run_seqs.add(s)
         elif hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
             hide_cross_reproj_indices.add(idx)
+            cache_key = _reproject_run_cache_key(
+                reproject_view_key,
+                first_seq=run.first_seq,
+                last_seq=run.last_seq,
+                settled=True,
+                is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
+                older_rows_exist=has_more or idx > 0,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+            )
+            cache_hit, cached_reproj = _cached_hide_cross_reprojection(cache_key)
+            if cache_hit:
+                # The memoized re-projection is exactly the summary Step 3 would
+                # compute from every row of this run, so the whole run need not
+                # be pread; the seqs of its projected items are collected below.
+                hide_cross_precomputed[idx] = cached_reproj
+                continue
             if run.first_seq < selection.covered_rows:
                 r_ranges = _fetch_seq_range_from_store(
                     root,
@@ -3304,13 +3653,46 @@ def _assemble_indexed_page(
                             )
                         end_run_idx = min(end_run_idx, idx)
 
+    # Bounded settled-tail trim: when the last selected run is settled and the
+    # page cannot hold it whole, cut it to its newest page items BEFORE preading,
+    # stripping and segment-wiring its older rows. The lower-bound cut from
+    # ``_settled_run_tail_cost`` is exactly the cut ``_bound_condensed_page``
+    # makes over the full run, so the page stays byte-identical while the work
+    # drops from O(run) to O(tail window).
+    tail_idx = len(runs) - 1
+    if _tail_trim_eligible(tail_idx):
+        _tail_is_raw, _tail_mid, _tail_hi = run_modes[tail_idx]
+        if not _tail_is_raw:
+            tail_base: CondensedRunSummary | None
+            if tail_idx in hide_cross_reproj_indices:
+                tail_base = (
+                    hide_cross_precomputed.get(tail_idx)
+                    if tail_idx in hide_cross_precomputed
+                    else None
+                )
+            else:
+                tail_base = runs[tail_idx]
+            if tail_base is not None:
+                trimmed = _trim_tail_run(tail_base, tail_idx)
+                if trimmed is not None:
+                    trimmed_tail[tail_idx] = trimmed
+                    selection_window_valid = False
+
     # Collect discrete seqs needed for settled runs in one coalesced pread pass.
     seqs_to_load: set[int] = set(extra_full_run_seqs)
     for idx in range(start_run_idx, end_run_idx + 1):
         is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
         if is_raw_run:
             continue
-        run = runs[idx]
+        if idx in trimmed_tail:
+            run = trimmed_tail[idx]
+        elif idx in hide_cross_precomputed:
+            precomputed_run = hide_cross_precomputed[idx]
+            if precomputed_run is None:
+                continue
+            run = precomputed_run
+        else:
+            run = runs[idx]
         seqs_to_load.update(run.visible_seqs_by_turn)
         if display_mode == "by-response":
             seqs_to_load.update(run.narration_seqs)
@@ -3400,6 +3782,8 @@ def _assemble_indexed_page(
                     older_rows_exist=has_more or idx > 0,
                     supplements=supplements,
                     diff_bindings=diff_bindings,
+                    cache_view=reproject_view_key,
+                    seq_span=(run.first_seq, cursor_seq - 1),
                 )
                 reprojected_hide_cross = True
             else:
@@ -3415,23 +3799,36 @@ def _assemble_indexed_page(
                 continue
             active_run = reproj
         elif idx in hide_cross_reproj_indices:
-            full_entries = [
-                (s, raw_by_seq[s])
-                for s in range(run.first_seq, run.last_seq + 1)
-                if s in raw_by_seq
-            ]
-            reproj = _reproject_run_hide_cross(
-                full_entries,
-                settled=True,
-                is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
-                older_rows_exist=has_more or idx > 0,
-                supplements=supplements,
-                diff_bindings=diff_bindings,
-            )
+            if idx in hide_cross_precomputed:
+                reproj = hide_cross_precomputed[idx]
+            else:
+                full_entries = [
+                    (s, raw_by_seq[s])
+                    for s in range(run.first_seq, run.last_seq + 1)
+                    if s in raw_by_seq
+                ]
+                reproj = _reproject_run_hide_cross(
+                    full_entries,
+                    settled=True,
+                    is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
+                    older_rows_exist=has_more or idx > 0,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    cache_view=reproject_view_key,
+                    seq_span=(run.first_seq, run.last_seq),
+                )
+                if reproj is not None and idx not in trimmed_tail:
+                    trimmed = _trim_tail_run(reproj, idx)
+                    if trimmed is not None:
+                        trimmed_tail[idx] = trimmed
+                        selection_window_valid = False
             if reproj is None:
                 continue
             active_run = reproj
             reprojected_hide_cross = True
+
+        if idx in trimmed_tail:
+            active_run = trimmed_tail[idx]
 
         cross_vis = set(active_run.cross_session_visible_seqs) if hide_cross_session else set()
         vis_seqs = set(active_run.visible_seqs_by_turn)
@@ -3783,6 +4180,7 @@ def _bounded_raw_tail_snapshot(
     require_structural: bool = False,
     deadline: float | None = None,
     live: bool = True,
+    hide_cross_session: bool = False,
 ) -> CondensedPageResult | None:
     """First-paint page for a live raw (unsettled) tail, bounded by the WIRE budget.
 
@@ -3804,7 +4202,10 @@ def _bounded_raw_tail_snapshot(
     - It runs only for a plain-journal tail read (``before_id``/``around_id``
       None), ``live=True`` (which forces the newest run raw in
       :func:`_partition_entries_into_runs` irrespective of settlement markers),
-      ``hide_cross_session=False``, and a snapshot-sized wire budget.
+      and a snapshot-sized wire budget. Under ``hide_cross_session=True`` the
+      collected rows are filtered through the same ``durable_record_from_entry``
+      + ``is_cross_session_record`` predicate the generic raw-run projection
+      uses, so the bounded page stays byte-identical to the streaming one.
     - It walks backward from EOF with the SAME chunked line iterator and row
       filters, parsing entries only until the newest run's rows saturate the
       page budget -- proven by calling the exact same ``_strip_and_clip_entries``
@@ -3840,6 +4241,7 @@ def _bounded_raw_tail_snapshot(
     if scan_limit <= 0:
         return None
     rows_rev: list[TranscriptEntry] = []
+    hidden_cross: dict[int, bool] = {}
     visible_est = 0
     saw_structural = False
     saw_attention_started = False
@@ -3856,7 +4258,24 @@ def _bounded_raw_tail_snapshot(
     def _attempt(require_capped: bool = True) -> _BoundedCondensedPage | None:
         if not rows_rev:
             return None
-        pairs = list(enumerate(reversed(rows_rev)))
+        if hide_cross_session:
+            pairs: list[tuple[int, TranscriptEntry]] = []
+            for i, entry in enumerate(reversed(rows_rev)):
+                rev_idx = len(rows_rev) - 1 - i
+                hidden = hidden_cross.get(rev_idx)
+                if hidden is None:
+                    rec = durable_record_from_entry(
+                        _wire_entry_dict(entry),
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                    )
+                    hidden = rec is not None and is_cross_session_record(rec)
+                    hidden_cross[rev_idx] = hidden
+                if hidden:
+                    continue
+                pairs.append((i, entry))
+        else:
+            pairs = list(enumerate(reversed(rows_rev)))
         binding_view = session_id if diff_bindings and session_id else None
         memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
         entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
@@ -4533,7 +4952,6 @@ def read_condensed_tail_streaming(
             before_id is None
             and around_id is None
             and tail_at_eof
-            and not hide_cross_session
             and source_is_plain
             and wire_budget <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
             and end_of_file > 0
@@ -4552,6 +4970,7 @@ def read_condensed_tail_streaming(
                 inline_ui_image_grid=inline_ui_image_grid,
                 deadline=deadline,
                 live=live,
+                hide_cross_session=hide_cross_session,
             )
             if fast is not None:
                 end_stat = os.fstat(handle.fileno())
@@ -5016,6 +5435,7 @@ def read_condensed_page(
     append_base: CondensedAppendBase | None = None,
     append_previous: CondensedPageResult | None = None,
     append_base_out: list[CondensedAppendBase | None] | None = None,
+    phases_out: list[CondensedReadPhases] | None = None,
 ) -> CondensedPageResult:
     """Read one condensed transcript page via SQLite companion, resident index, or streaming.
 
@@ -5030,14 +5450,31 @@ def read_condensed_page(
     page: the journal's anchored suffix is re-verified (digest, same inode,
     append-only growth) before its older window runs can be reused, and the
     unchanged witness answers ``append_previous`` directly.
+
+    ``phases_out`` (when given) receives one :class:`CondensedReadPhases` naming
+    the state that answered and the read's select / assemble / stream split.
     """
     session_dir = Path(directory)
+    phase_acc = {"select": 0.0, "assemble": 0.0}
+
+    def _emit_phases(state: str, stream_s: float = 0.0) -> None:
+        if phases_out is not None:
+            phases_out.append(
+                CondensedReadPhases(
+                    state=state,
+                    select_s=phase_acc["select"],
+                    assemble_s=phase_acc["assemble"],
+                    stream_s=stream_s,
+                )
+            )
+
     verified_append: CondensedAppendBase | None = None
     if append_base is not None:
         # Witness contract identical to ``extend_cached_tail_page``: only a
         # verified append-only move on the same inode may reuse cached runs.
         status = _verify_append_anchor(session_dir, append_base.anchor)
         if status == "unchanged" and append_previous is not None:
+            _emit_phases(append_previous.condensed_state)
             return append_previous
         if status is not None:
             verified_append = append_base
@@ -5063,34 +5500,40 @@ def read_condensed_page(
         resident_idx = ti.resident(root, sid)
 
         def _assemble(selection: index_read_model.CondensedWindowSelection) -> CondensedPageResult:
-            return _assemble_indexed_page(
-                journal,
-                root=root,
-                sid=sid,
-                resident_index=resident_idx,
-                selection=selection,
-                live_source=live_source,
-                before_id=before_id,
-                around_id=around_id,
-                limit_turns=limit_clamped,
-                display_mode=display_mode,
-                hide_cross_session=hide_cross_session,
-                live=live,
-                session_id=session_id or sid,
-                journal_order=journal_order,
-                order_ids=order_ids,
-                supplements=supplements,
-                diff_bindings=diff_bindings,
-                inline_ui=inline_ui,
-                inline_ui_provider_login=inline_ui_provider_login,
-                inline_ui_image_grid=inline_ui_image_grid,
-                max_wire_bytes=wire_budget,
-                append_base=verified_append,
-                append_base_out=append_base_out,
-            )
+            assemble_started = time.monotonic() if phases_out is not None else 0.0
+            try:
+                return _assemble_indexed_page(
+                    journal,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_idx,
+                    selection=selection,
+                    live_source=live_source,
+                    before_id=before_id,
+                    around_id=around_id,
+                    limit_turns=limit_clamped,
+                    display_mode=display_mode,
+                    hide_cross_session=hide_cross_session,
+                    live=live,
+                    session_id=session_id or sid,
+                    journal_order=journal_order,
+                    order_ids=order_ids,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    inline_ui=inline_ui,
+                    inline_ui_provider_login=inline_ui_provider_login,
+                    inline_ui_image_grid=inline_ui_image_grid,
+                    max_wire_bytes=wire_budget,
+                    append_base=verified_append,
+                    append_base_out=append_base_out,
+                )
+            finally:
+                if phases_out is not None:
+                    phase_acc["assemble"] += time.monotonic() - assemble_started
 
         # Path 1: SQLite companion (exact or append-prefix hybrid).
         selection: index_read_model.CondensedWindowSelection | None = None
+        select_started = time.monotonic() if phases_out is not None else 0.0
         try:
             res = index_read_model.condensed_window(
                 root,
@@ -5110,6 +5553,9 @@ def read_condensed_page(
                 selection = res.value
         except Exception:  # noqa: BLE001 — fall through to resident / streaming
             selection = None
+        finally:
+            if phases_out is not None:
+                phase_acc["select"] += time.monotonic() - select_started
 
         if selection is not None:
             try:
@@ -5128,6 +5574,7 @@ def read_condensed_page(
 
         # Path 2: Resident in-memory TranscriptIndex.
         if resident_idx is not None:
+            resident_select_started = time.monotonic() if phases_out is not None else 0.0
             try:
                 selection = _resident_condensed_window(
                     resident_idx,
@@ -5139,6 +5586,9 @@ def read_condensed_page(
                 )
             except Exception:  # noqa: BLE001
                 selection = None
+            finally:
+                if phases_out is not None:
+                    phase_acc["select"] += time.monotonic() - resident_select_started
             if selection is not None:
                 try:
                     return _assemble(selection)
@@ -5165,14 +5615,17 @@ def read_condensed_page(
         # the bounded raw-tail fast page was already assembled from the suffix,
         # it IS that page for this witness.
         if exc.fast_page is not None:
+            _emit_phases(exc.fast_page.condensed_state)
             return exc.fast_page
         page = None
         append_bound_fallback = True
     if page is not None:
+        _emit_phases(page.condensed_state)
         return page
 
     # Path 3: Bounded cold backward streaming fallback.
-    return read_condensed_tail_streaming(
+    stream_started = time.monotonic() if phases_out is not None else 0.0
+    streamed = read_condensed_tail_streaming(
         session_dir,
         before_id=before_id,
         around_id=around_id,
@@ -5199,6 +5652,9 @@ def read_condensed_page(
         ),
         max_wire_bytes=wire_budget,
     )
+    if phases_out is not None:
+        _emit_phases(streamed.condensed_state, time.monotonic() - stream_started)
+    return streamed
 
 
 # ---------------------------------------------------------------------------

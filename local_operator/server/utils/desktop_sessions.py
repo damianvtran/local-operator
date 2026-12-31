@@ -733,6 +733,10 @@ class OpenFrameTiming:
         "history_resume_s",
         "history_read_s",
         "history_size_s",
+        "condensed_state",
+        "history_select_s",
+        "history_assemble_s",
+        "history_stream_s",
     )
 
     def __init__(self, route_at: float) -> None:
@@ -761,6 +765,12 @@ class OpenFrameTiming:
         self.history_resume_s: float | None = None
         self.history_read_s: float | None = None
         self.history_size_s: float | None = None
+        #: ``condensed_state`` of the page the open actually used (indexed /
+        #: streaming), known on cache hits too, and the read's phase split.
+        self.condensed_state: str | None = None
+        self.history_select_s: float | None = None
+        self.history_assemble_s: float | None = None
+        self.history_stream_s: float | None = None
 
 
 @dataclass(slots=True)
@@ -817,7 +827,12 @@ class _ColdSnapshotCut:
 
 
 def _read_condensed_sized(
-    directory: Any, *, want_size: bool, phase_out: list[float] | None = None, **kwargs: Any
+    directory: Any,
+    *,
+    want_size: bool,
+    phase_out: list[float] | None = None,
+    phases_out: list[Any] | None = None,
+    **kwargs: Any,
 ) -> tuple[Any, int | None]:
     """Read one condensed page in a worker and size it there for the page cache.
 
@@ -826,9 +841,10 @@ def _read_condensed_sized(
     ``read_condensed_page`` is resolved from this module's globals so a test spy
     patching it still observes the real call. ``phase_out`` (when given) gets
     one monotonic mark after the page read so the open's worker stage can split
-    the read itself from the cache-sizing walk that follows it.
+    the read itself from the cache-sizing walk that follows it; ``phases_out``
+    receives the reader's select/assemble/stream split and answering state.
     """
-    result = read_condensed_page(directory, **kwargs)
+    result = read_condensed_page(directory, **kwargs, phases_out=phases_out)
     if phase_out is not None:
         phase_out.append(time.monotonic())
     if want_size and result is not kwargs.get("append_previous"):
@@ -8018,8 +8034,11 @@ class DesktopSessionBridge:
             submitted_at = time.monotonic()
             timing_marks: list[float] = []
             read_marks: list[float] = []
+            phase_marks: list[Any] = []
 
-            def _read_worker() -> tuple[Any, int | None, Any, list[float], list[float], float]:
+            def _read_worker() -> (
+                tuple[Any, int | None, Any, list[float], list[float], float, list[Any]]
+            ):
                 # Worker-side stamp of the page-read start, so the slow-open
                 # line separates the shared-lane queue wait from the read. The
                 # marks ride the shared result: a coalesced joiner reports the
@@ -8031,6 +8050,7 @@ class DesktopSessionBridge:
                         self.root / "sessions" / self.session_id,
                         want_size=True,
                         phase_out=read_marks,
+                        phases_out=phase_marks,
                         before_id=before_id,
                         around_id=around_id,
                         limit_turns=limit_turns,
@@ -8061,6 +8081,7 @@ class DesktopSessionBridge:
                         timing_marks,
                         read_marks,
                         submitted_at,
+                        phase_marks,
                     )
                 finally:
                     timing_marks.append(time.monotonic())
@@ -8072,6 +8093,7 @@ class DesktopSessionBridge:
                 shared_marks,
                 shared_read_marks,
                 shared_submitted_at,
+                shared_phase_marks,
             ) = await open_io.offload_coalesced(flight_key, _read_worker)
             resumed_at = time.monotonic()
             # A COALESCED JOINER STILL REPORTS A REAL WORKER READ. It shared
@@ -8092,6 +8114,13 @@ class DesktopSessionBridge:
                 if shared_read_marks:
                     open_timing.history_read_s = max(0.0, shared_read_marks[0] - worker_started)
                     open_timing.history_size_s = max(0.0, worker_ended - shared_read_marks[0])
+                if shared_phase_marks:
+                    phases = shared_phase_marks[0]
+                    open_timing.history_select_s = max(0.0, phases.select_s)
+                    open_timing.history_assemble_s = max(0.0, phases.assemble_s)
+                    open_timing.history_stream_s = max(0.0, phases.stream_s)
+                    if phases.state:
+                        open_timing.condensed_state = phases.state
             if (
                 result is not previous
                 and result_size is not None
@@ -8143,6 +8172,10 @@ class DesktopSessionBridge:
                     result_size,
                     meta=CondensedPageMeta(request_key=request_key),
                 )
+        if open_timing is not None:
+            # Includes cache hits (no worker ran): the state that answered is
+            # still the fact the slow-open row needs.
+            open_timing.condensed_state = result.condensed_state
         if opening_cut is not None:
             opening_cut.attempted = True
             opening_cut.absent = result.source_absent
