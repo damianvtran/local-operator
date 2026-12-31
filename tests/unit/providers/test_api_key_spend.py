@@ -1275,9 +1275,7 @@ def _stored_api_key_row(row_id: int, secret: str, ref: str | None, account_id: s
 
 
 @pytest.mark.asyncio
-async def test_metered_oauth_uses_only_served_vertex_account(
-    ledger_env, monkeypatch
-) -> None:
+async def test_metered_oauth_uses_only_served_vertex_account(ledger_env, monkeypatch) -> None:
     from local_operator.providers import auth_store, controller
     from local_operator.providers.usage_cache import UsageCacheStore
 
@@ -1297,21 +1295,15 @@ async def test_metered_oauth_uses_only_served_vertex_account(
         )
     )
     _write_calls(ledger_env, rows)
-    credentials = [
-        _stored_api_key_row(i, "", ref) for i, ref in enumerate(("a", "b"), 1)
-    ]
+    credentials = [_stored_api_key_row(i, "", ref) for i, ref in enumerate(("a", "b"), 1)]
     for credential in credentials:
         credential.provider = provider
         credential.credential_type = "oauth"
     store = _FakeKeyAuthStore(credentials)
     monkeypatch.setattr(auth_store, "shared_auth_store", lambda: store)
     cache = UsageCacheStore(ledger_env.parent / "usage.db")
-    ctrl = controller.ProviderController(
-        cast(Any, store), login_callbacks=None, usage_cache=cache
-    )
-    access = auth_store.OAuthAccess(
-        access_token="fixture", credential_id=1, account_ref="a"
-    )
+    ctrl = controller.ProviderController(cast(Any, store), login_callbacks=None, usage_cache=cache)
+    access = auth_store.OAuthAccess(access_token="fixture", credential_id=1, account_ref="a")
     try:
         async with httpx.AsyncClient() as client:
             report = await ctrl._fetch_one(client, provider, access=access)

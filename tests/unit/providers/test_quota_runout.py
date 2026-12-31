@@ -814,11 +814,33 @@ def test_multi_account_isolation_in_sqlite_and_no_credential_leak(tmp_path: Path
 # -------------------------------------------
 
 
+def test_weekly_quantized_refresh_inside_confidence_ramp() -> None:
+    samples = [(T0 - h * HOUR_MS, 0.04) for h in range(48, 0, -1)]
+    previous: float | None = None
+    for minute in range(0, 721, 5):
+        now = T0 + minute * MIN_MS
+        used = round(0.04 + 0.025 * minute / 60, 2)
+        samples.append((now, used))
+        # Check every bucket phase once the recent window is fully active.
+        if minute < 300:
+            continue
+        est = estimate_quota_runout(
+            samples,
+            now_ms=now,
+            used_ratio=used,
+            window_duration_ms=7 * DAY_MS,
+            resets_at_ms=T0 + 110 * HOUR_MS,
+        )
+        assert est is not None and est.surface and est.eta_seconds is not None
+        if previous is not None:
+            assert est.eta_seconds == pytest.approx(previous, rel=0.05), minute
+        previous = est.eta_seconds
+
+
 def test_weekly_quantized_refresh_keeps_hourly_session_continuous() -> None:
     samples = [(T0 - h * HOUR_MS, 0.0) for h in (28, 18, 9)]
     samples.extend(
-        (T0 - m * MIN_MS, u)
-        for m, u in ((150, 0.06), (115, 0.09), (75, 0.12), (58, 0.14))
+        (T0 - m * MIN_MS, u) for m, u in ((150, 0.06), (115, 0.09), (75, 0.12), (58, 0.14))
     )
     # Five-minute refreshes move bucket medians across the one-hour mark.
     for minute in range(0, 181, 5):
@@ -860,10 +882,9 @@ def test_weekly_acceleration_after_idle_and_cache_countdown() -> None:
     lim = _limit("openai:7d", resets_ms=reset, window="7 day", label="7 day", used=0.18)
     lim.quota_runout = est
     report = UsageReport(provider="openai", limits=[lim], fetched_at=T0)
-    cached = (
-        refresh_cached_estimates([report], now_ms=T0 + MIN_MS)[0].limits[0].quota_runout
-    )
+    cached = refresh_cached_estimates([report], now_ms=T0 + MIN_MS)[0].limits[0].quota_runout
     assert cached is not None and cached.surface
+    assert est.eta_seconds is not None
     assert cached.eta_seconds == pytest.approx(est.eta_seconds - 60)
 
 

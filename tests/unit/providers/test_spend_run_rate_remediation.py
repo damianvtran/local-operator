@@ -823,6 +823,7 @@ def test_live_rate_tracks_sustained_changes_across_spend_sources(old, new) -> No
         bucket["total_cost"] = new
     radient = radient_series_run_rate(buckets, end, scope="account")
     cumulative = 1000.0
+    counter = wallet = None
     for i in range(len(buckets) + 1):
         now = end - (len(buckets) - i) * HOUR_MS
         if i:

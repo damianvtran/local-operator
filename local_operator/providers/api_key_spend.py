@@ -307,9 +307,7 @@ def resolve_metered_key_scope(
             and (
                 row_ref[r.id] == explicit_ref
                 if explicit_ref
-                else aid
-                and isinstance(r.data, dict)
-                and r.data.get("account_id") == aid
+                else aid and isinstance(r.data, dict) and r.data.get("account_id") == aid
             )
         ]
         if len(matches) == 1:

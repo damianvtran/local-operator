@@ -4676,9 +4676,8 @@ class ProviderController:
         # already resolve the per-key ref on the None-ref route.
         resolved_ref = (
             getattr(access, "account_ref", None)
-            if access is not None and (
-                getattr(access, "kind", None) != "oauth" or metered_only_usage(provider)
-            )
+            if access is not None
+            and (getattr(access, "kind", None) != "oauth" or metered_only_usage(provider))
             else None
         )
         if isinstance(resolved_ref, str) and resolved_ref:

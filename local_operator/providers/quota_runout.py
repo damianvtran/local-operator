@@ -478,7 +478,15 @@ def _recent_burn(run: Sequence[tuple[float, float]], min_delta: float) -> float 
         rates.append(delta * HOUR_MS / (b[0] - a[0]))
     # Bound a sudden step by the slower half rather than switching back
     # to the day-scale fit when quantization tips their ratio over a cutoff.
-    return min(delta_total * HOUR_MS / span, 1.5 * min(rates))
+    pace = delta_total * HOUR_MS / span
+    # With repeated polls, a rounded endpoint entering or leaving the window
+    # can shift confidence even at constant burn. Fit across all bucket medians
+    # instead; keep the endpoint estimate for sparse, irregular observations.
+    if len(recent) >= 2 * P_MIN_SAMPLES:
+        pace = statistics.linear_regression(
+            [(t - end) / HOUR_MS for t, _ in recent], [u for _, u in recent]
+        ).slope
+    return min(pace, 1.5 * min(rates))
 
 
 def _decide_pre_reset(
@@ -778,9 +786,10 @@ def estimate_quota_runout(
     # dilute a confirmed acceleration with yesterday's idle hours.
     if recent is not None and recent > slope:
         # An ordinary workday can clear the net-rise gate over four hours.
-        # Fade in over one reporting point/hour below full confidence to
-        # avoid flipping between day and session rates on rounded readings.
-        weight = _clamp(1.0 + (recent - p["min_delta"]) / 0.01, 0.0, 1.0)
+        # Fade in from the minimum four-hour pace (two deltas over four
+        # hours) to one delta per hour, rather than amplifying rounding.
+        threshold = p["min_delta"]
+        weight = 1.0 if recent >= threshold else max(0.0, 2 * recent / threshold - 1)
         slope += weight * (recent - slope)
     if slope <= 1e-4:
         return None

@@ -358,6 +358,7 @@ def estimate_spend_run_rate(
     spend = [0.0] * n_bins  # USD in bin k within [t_obs_start, t_ref]
     obs_h = [0.0] * n_bins  # observed hours in bin k within [t_obs_start, t_ref]
 
+    obs_m: list[tuple[float, float]] = []
     if obs_windows is None:
         span_h = (t_ref - t_obs_start) / HOUR_MS
         if span_h < min_span_h or span_h <= 0:
@@ -401,7 +402,6 @@ def estimate_spend_run_rate(
             if ob_c > oa_c:
                 obs_in.append((oa_c, ob_c))
         obs_in.sort()
-        obs_m: list[tuple[float, float]] = []
         for oa, ob in obs_in:
             if obs_m and oa <= obs_m[-1][1]:
                 obs_m[-1] = (obs_m[-1][0], max(obs_m[-1][1], ob))
