@@ -79,6 +79,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -336,6 +337,49 @@ DRAIN_WARN_S = 0.5
 #: raise it.
 SMOKE_TIMEOUT_S = 10.0
 
+#: A reload phase at or beyond this says so at WARNING when the reload moves on
+#: (or is refused). The daemon's console logging runs at WARNING by default, so
+#: INFO phase timings never reach the desktop log an operator reads when a move
+#: took ten seconds to come back (measured 0.136.11: the click during the move
+#: waited 10,221 ms and the log showed none of it). ``exec -> Started server
+#: process`` cannot be observed here — the successor image owns that half and
+#: ``server/app._lifespan`` logs its own slow phases after the move.
+RELOAD_PHASE_WARN_S = 0.5
+
+
+class ReloadPhases:
+    """Named wall-clock segments of one reload attempt, for the slow-phase log.
+
+    ``mark`` closes the segment since the previous mark and charges it to a
+    name; ``report`` writes ONE WARNING naming every segment at or over
+    :data:`RELOAD_PHASE_WARN_S` — the fence-close window only when it is itself
+    over the threshold — and nothing on a quick reload.
+    """
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._last = self._started
+        self.phases: list[tuple[str, float]] = []
+
+    def mark(self, name: str) -> float:
+        now = time.monotonic()
+        self.phases.append((name, now - self._last))
+        self._last = now
+        return now
+
+    def report(self, outcome: str, *, window: tuple[str, float] | None = None) -> None:
+        slow = [(name, seconds) for name, seconds in self.phases if seconds >= RELOAD_PHASE_WARN_S]
+        if window is not None and window[1] >= RELOAD_PHASE_WARN_S:
+            slow.append(window)
+        if not slow:
+            return
+        logger.warning(
+            "serve reload timing: %s in %.2fs (slow: %s)",
+            outcome,
+            time.monotonic() - self._started,
+            ", ".join(f"{name} {seconds:.2f}s" for name, seconds in slow),
+        )
+
 
 class ReloadRefusal(Exception):
     """A reload that must not happen, with the sentence a caller can print."""
@@ -506,6 +550,9 @@ class ReloadWatch:
             raise ReloadRefusal("another daemon transition owns admission")
         scheduler = getattr(state, "scheduler_service", None)
         hub = state.hub_sync
+        phases = ReloadPhases()
+        fence_at: float | None = None
+        reported = False
         try:
             if scheduler is not None:
                 # Pausing timer dispatch starts NOW because a schedule firing
@@ -518,11 +565,14 @@ class ReloadWatch:
             # after the fence, where nothing new can join it — counting it here
             # would let steady traffic starve the drain to the budget.
             await self.drain(count_requests=False)
+            phases.mark("drain")
             # Smoke may await a worker thread; the daemon keeps serving across it,
             # and the drain after it re-asks the inventory because a runtime spawn
             # can arrive during it.
             await asyncio.to_thread(_smoke, plan.interpreter)
+            phases.mark("smoke")
             await self.drain(count_requests=False)
+            phases.mark("drain")
             fresh = self.plan()
             if fresh.target_root != plan.target_root:
                 raise ReloadRefusal(
@@ -532,11 +582,13 @@ class ReloadWatch:
             # unchanged. Every non-health request from here gets the retryable 503,
             # and the requests already admitted still count.
             setattr(state, ADMISSION_ATTR, True)
+            fence_at = time.monotonic()
             # Let the requests admitted before the fence finish. Nothing new can
             # enter, so this converges; the tight poll keeps the fenced window at
             # the remainder of one request rather than a full poll tick, and a
             # settle that finds zero requests returns without yielding at all.
             await self.drain(poll_s=FENCE_SETTLE_POLL_S)
+            phases.mark("fence settle")
             # No await below: tasks on the daemon loop cannot start new work in a
             # sampled-predicate-to-exec gap. The hub's new-dispatch fence closes
             # in this same synchronous block, NOT earlier: desktop hub routes
@@ -555,6 +607,7 @@ class ReloadWatch:
             # write is a tiny staged marker file; on a successful execve this
             # frame never resumes, and on a failed exec the marker is removed.
             handoff = capture_move_handoff(self.app)
+            phases.mark("verdict + handoff")
             logger.info(
                 "serve reload: pid %d is leaving %s for %s (interpreter %s, listener fd %d)",
                 os.getpid(),
@@ -563,6 +616,14 @@ class ReloadWatch:
                 plan.interpreter,
                 plan.listener_fd,
             )
+            # Slow phases at WARNING (the daemon's console floor), one line, no
+            # await: the fence window is what every open admitted after the fence
+            # was answered 503 behind (gate_delay_ms in the interaction row).
+            phases.report(
+                "fence closed -> exec",
+                window=("fence close -> exec", time.monotonic() - fence_at),
+            )
+            reported = True
             try:
                 _exec(plan)
             finally:
@@ -576,6 +637,15 @@ class ReloadWatch:
                     scheduler.end_reload()
             finally:
                 hub.end_reload()
+            if not reported:
+                phases.report(
+                    "refused",
+                    window=(
+                        ("fence close -> abort", time.monotonic() - fence_at)
+                        if fence_at is not None
+                        else None
+                    ),
+                )
 
     def plan(self, *, allow_same_build: bool = False) -> ReloadPlan:
         """Resolve what the replacement will be, or refuse with the reason.

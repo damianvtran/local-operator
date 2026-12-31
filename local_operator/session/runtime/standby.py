@@ -648,6 +648,43 @@ def enable_warming(root: "Path | None" = None, *, daemon: bool = False) -> None:
     _start_supervisor()
 
 
+#: Whether a ``lop serve`` process armed its daemon warm without starting it
+#: (:func:`arm_daemon_warming`). A one-element list, like ``_WARMING``.
+_ARMED_DAEMON: list[bool] = [False]
+
+
+def arm_daemon_warming() -> None:
+    """Record that this ``lop serve`` process warms its slot ONCE THE SERVER IS READY.
+
+    The daemon used to call :func:`enable_warming` at CLI dispatch — ~4.7 s
+    before readiness in the measured 0.136.11 serve move — so the supervisor
+    forked the standby interpreter immediately and its ~1.1 s import ran
+    alongside the app import, the lifespan and the first click's open. The
+    warm is deferred instead to the boot warmup coordinator's first-paint gate
+    (:func:`start_armed_warming`, ``server/app._boot_warmup_coordinator``),
+    where every other speculative boot warm already waits. The purpose is
+    unchanged — a spare for LATER runtime starts, refilled behind every engage
+    by the supervisor — only the FIRST spare of the process arrives after the
+    first paint instead of during the boot.
+    """
+    _ARMED_DAEMON[0] = True
+
+
+def start_armed_warming() -> None:
+    """Start the daemon warm :func:`arm_daemon_warming` deferred; no-op if unarmed.
+
+    Called by the running server after readiness and behind the first paint.
+    Never raises: a console that cannot warm simply spawns cold.
+    """
+    if not _ARMED_DAEMON[0]:
+        return
+    _ARMED_DAEMON[0] = False
+    try:
+        enable_warming(daemon=True)
+    except Exception:  # noqa: BLE001 — a missing warm is a slower first engage
+        logger.debug("deferred daemon standby warm failed to start", exc_info=True)
+
+
 def _start_supervisor() -> None:
     """Start (or just wake) the one thread that owns every fork."""
     thread = _SUPERVISOR[0]

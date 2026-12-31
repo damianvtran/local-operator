@@ -18,10 +18,10 @@ from local_operator.session.runtime import standby
 @pytest.mark.parametrize(
     ("platform", "reload", "install", "expected"),
     [
-        ("darwin", False, False, ["policy", "warm", "serve"]),
-        ("darwin", True, False, ["warm", "serve"]),
+        ("darwin", False, False, ["policy", "arm", "serve"]),
+        ("darwin", True, False, ["arm", "serve"]),
         ("darwin", False, True, ["install"]),
-        ("linux", False, False, ["warm", "serve"]),
+        ("linux", False, False, ["arm", "serve"]),
     ],
 )
 def test_only_serve_claims_policy_before_warming(
@@ -30,7 +30,7 @@ def test_only_serve_claims_policy_before_warming(
     calls: list[str] = []
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(serve_qos, "prioritize_serve_loop", lambda: calls.append("policy"))
-    monkeypatch.setattr(standby, "enable_warming", lambda daemon: calls.append("warm"))
+    monkeypatch.setattr(standby, "arm_daemon_warming", lambda: calls.append("arm"))
     monkeypatch.setattr(cli, "serve_command", lambda *a, **kw: calls.append("serve") or 0)
     monkeypatch.setattr(
         services,
@@ -42,6 +42,30 @@ def test_only_serve_claims_policy_before_warming(
     )
     assert cli._dispatch_serve(args, None) == 0
     assert calls == expected
+
+
+def test_serve_dispatch_arms_the_standby_warm_instead_of_forking_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The daemon's spare is warmed after readiness, never synchronously at dispatch.
+
+    Forking it here put the standby's ~1.1 s interpreter import alongside the app
+    import, the lifespan and the first click's open (observed spawning 4.72 s into
+    the measured 0.136.11 serve move). The dispatch only ARMS the warm; the boot
+    warmup coordinator starts it behind the first-paint gate.
+    """
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(serve_qos, "prioritize_serve_loop", lambda: None)
+    monkeypatch.setattr(standby, "_ARMED_DAEMON", [False])
+    warmed: list[Any] = []
+    monkeypatch.setattr(standby, "enable_warming", lambda **kw: warmed.append(kw))
+    monkeypatch.setattr(cli, "serve_command", lambda *a, **kw: 0)
+    args = argparse.Namespace(
+        install_service=False, reload=False, host="localhost", port=0, listener_fd=None
+    )
+    assert cli._dispatch_serve(args, None) == 0
+    assert warmed == [], "the daemon forked a standby during CLI dispatch"
+    assert standby._ARMED_DAEMON == [True], "the dispatch must arm the post-readiness warm"
 
 
 @pytest.mark.parametrize("case", ["foreign", "worker", "linux", "missing"])

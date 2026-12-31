@@ -11,7 +11,9 @@ end.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -105,6 +107,13 @@ async def test_idle_update_opt_in_closes_pairing_only_after_commit(
     monkeypatch.setattr(desktop_idle_update, "run", no_control_task)
     setattr(app.state, desktop_idle_update.ATTACHED, object())
     async with lifespan(app):
+        # The attestation listener is bound by a post-readiness task now
+        # (_start_mesh_pairing_attest): give the loop a turn so it has run
+        # before reading the admission callback it captured.
+        for _ in range(200):
+            if hasattr(app.state, "pairing_admission_probe"):
+                break
+            await asyncio.sleep(0.01)
         admits = app.state.pairing_admission_probe
         assert admits()
         setattr(app.state, reload.ADMISSION_ATTR, True)
@@ -286,3 +295,190 @@ async def test_lifespan_starts_no_retirement_poll_without_a_record(
         await asyncio.sleep(0)
         assert started == []
         assert getattr(app.state, "serve_retire", None) is None
+
+
+@pytest.mark.asyncio
+async def test_request_independent_boot_work_runs_only_after_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_app_state: None
+) -> None:
+    """The boot keeps its load-bearing order before yield; the pairing-attest bind
+    and the rolling-contract publish wait for readiness instead of delaying it.
+
+    Measured 0.136.11 serve move: the lifespan spent 1.363 s before the yield,
+    and the moving client's first fetch->headers waited behind it. Those two
+    awaits are request-independent — a pairing card answer fails closed until
+    the socket exists, and the record's contract reads "unknown" (refuse the
+    reload) until published — so they must NOT delay the yield, while the steps
+    whose order is load-bearing must still run, in order, before it.
+    """
+    from local_operator.network import pairing_attest
+    from local_operator.scheduler_service import SchedulerService
+    from local_operator.server import app as app_module
+    from local_operator.server import reload as serve_reload
+    from local_operator.session.runtime import registry as session_registry
+    from local_operator.team_bridge import http_pool
+
+    events: list[str] = []
+
+    class FakeService:
+        in_flight = 0
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    service = FakeService()
+
+    async def fake_start_service(config_dir: Any, **kwargs: Any) -> Any:
+        events.append("attest")
+        return service
+
+    class FakeWatch:
+        async def run(self) -> None:
+            await asyncio.Event().wait()
+
+    def fake_install(application: Any, stop: Any = None) -> Any:
+        events.append("reload-install")
+        return FakeWatch()
+
+    original_start = SchedulerService.start
+
+    async def spy_start(self: Any) -> None:
+        events.append("scheduler")
+        await original_start(self)
+
+    original_publisher = serve_registry.publisher
+
+    def spy_publisher(record: Any, root: Any = None) -> Any:
+        events.append("record-publish")
+        return original_publisher(record, root=root)
+
+    original_heartbeat = session_registry.RecordPublisher.heartbeat
+
+    def spy_heartbeat(self: Any, **updates: Any) -> None:
+        if "rolling_reload_contract" in updates:
+            events.append("rolling-contract")
+        original_heartbeat(self, **updates)
+
+    original_bind = http_pool.bind_hub_pool
+
+    def spy_bind() -> None:
+        events.append("hub-pool")
+        original_bind()
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(pairing_attest, "start_service", fake_start_service)
+    monkeypatch.setattr(SchedulerService, "start", spy_start)
+    monkeypatch.setattr(serve_reload, "install", fake_install)
+    monkeypatch.setattr(serve_registry, "publisher", spy_publisher)
+    monkeypatch.setattr(session_registry.RecordPublisher, "heartbeat", spy_heartbeat)
+    monkeypatch.setattr(http_pool, "bind_hub_pool", spy_bind)
+    monkeypatch.setattr(
+        app_module.desktop_sessions,
+        "arm_boot_handoff_prewarm",
+        lambda _app: events.append("handoff-arm") or (),
+    )
+    serve_registry.announce_address(app, "127.0.0.1", 58474)
+
+    async with lifespan(app):
+        assert events == [
+            "handoff-arm",
+            "scheduler",
+            "reload-install",
+            "record-publish",
+            "hub-pool",
+        ], f"load-bearing order changed or request-independent work awaited pre-yield: {events}"
+        assert app.state.mesh_pairing_attest is None, "the listener bound before readiness"
+        for _ in range(200):
+            if "attest" in events and "rolling-contract" in events:
+                break
+            await asyncio.sleep(0.01)
+        assert set(events[5:]) == {"attest", "rolling-contract"}, events
+        assert app.state.mesh_pairing_attest is service, "the deferred listener still ran"
+    assert service.closed is True, "shutdown closes the listener the deferred task bound"
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_raise_still_settles_the_post_ready_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_app_state: None
+) -> None:
+    """An earlier teardown raise must not skip the post-ready settle.
+
+    The pairing-attest listener is bound by a post-readiness task; a raise
+    before the teardown's settle point (here ``desktop_auth.close``, the first
+    host closed in the try block) used to skip the await entirely, leaving the
+    listener socket open and its task unsettled.
+    """
+    from local_operator.network import pairing_attest
+
+    closed: list[bool] = []
+
+    class FakeService:
+        in_flight = 0
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    async def fake_start_service(config_dir: Any, **kwargs: Any) -> Any:
+        return FakeService()
+
+    async def explode() -> None:
+        raise RuntimeError("teardown exploded")
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(pairing_attest, "start_service", fake_start_service)
+    with pytest.raises(RuntimeError, match="teardown exploded"):
+        async with lifespan(app):
+            app.state.desktop_auth = type("Boom", (), {"close": staticmethod(explode)})()
+    assert closed == [True], "the listener the deferred task bound is still closed"
+    assert getattr(app.state, "mesh_pairing_attest", None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_slow_boot_logs_its_phases_at_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_app_state: None
+) -> None:
+    """Startup-complete timing must reach the desktop log.
+
+    The daemon's console logging runs at WARNING by default (serve_logging), so
+    an INFO phase line is invisible; the slow phases of the pre-yield lifespan
+    are the second the moving client's first fetch->headers waits behind
+    (0.136.11: 1.363 s between "Started server process" and the yield).
+
+    Captured on the server logger itself: the lifespan replaces the ROOT
+    handlers with its ServeLogHandler sink, which is exactly the WARNING-floor
+    pipeline the line has to reach.
+    """
+    from local_operator.server import app as app_module
+
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    server_logger = logging.getLogger("local_operator.server")
+    capture = Capture(level=logging.WARNING)
+    server_logger.addHandler(capture)
+    try:
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+        monkeypatch.setattr(app_module, "_BOOT_WARN_S", 0.0)
+        async with lifespan(app):
+            pass
+        boot = [
+            record.getMessage()
+            for record in records
+            if record.levelname == "WARNING" and "serve boot: lifespan ready" in record.getMessage()
+        ]
+        assert len(boot) == 1, f"one boot timing line, not one per phase: {records}"
+        assert "scheduler start" in boot[0] and "warmup arm" in boot[0]
+
+        records.clear()
+        monkeypatch.setattr(app_module, "_BOOT_WARN_S", 3600.0)
+        async with lifespan(app):
+            pass
+        assert not [
+            r for r in records if "serve boot: lifespan ready" in r.getMessage()
+        ], "a quiet boot writes nothing"
+    finally:
+        server_logger.removeHandler(capture)
