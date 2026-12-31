@@ -280,7 +280,7 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
     list_calls: list[dict[str, object]] = []
 
     class FakeCache:
-        def list_sync(self, *, query: str, limit: int):
+        async def alist(self, *, query: str, limit: int):
             list_calls.append({"query": query, "limit": limit})
             return [summary], False
 

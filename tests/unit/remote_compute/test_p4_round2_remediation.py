@@ -95,6 +95,10 @@ def _cloud_default_mock_transport(monkeypatch: pytest.MonkeyPatch):
     an injected transport; `open_cloud_facade`/`_create_and_open_cloud` construct
     their client internally, so route their default HTTP client through MockTransport.
     """
+    # These fixtures substitute the upstream transport, including explicit
+    # local/HTTP sign-in refusals. Pin the synthetic login the client represents.
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(cf, "cloud_login", lambda: login)
     orig_init = CloudComputeClient.__init__
 
     def _init(self: Any, client: Any = None, **kwargs: Any) -> None:
@@ -132,7 +136,9 @@ def test_canonical_watch_and_warm_cloud_never_touch_local_host(
     monkeypatch.setattr(ds_routes, "host", _host_spy)
 
     fake = _BffFakeClient()
-    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    login = cf.CloudLogin(1, "fixture", "generation", "https://api.radienthq.com")
+    monkeypatch.setattr(bff, "cloud_login", lambda: login)
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: fake)
     app = FastAPI()
     app.include_router(ds_routes.router)
     app.dependency_overrides[require_desktop] = lambda: None
@@ -169,6 +175,9 @@ def test_canonical_watch_and_warm_cloud_never_touch_local_host(
 
 
 class _BffFakeClient:
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        return {"session_id": session_id}
+
     async def patch_session(self, session_id: str, **kw: Any) -> dict[str, Any]:
         return {
             "session_id": session_id,
@@ -1227,20 +1236,16 @@ async def test_network_cloud_login_required_and_http401_show_signin_never_busy_o
         c._headers = _headers_ok.__get__(c, CloudComputeClient)  # type: ignore[method-assign]
         return c
 
+    monkeypatch.setattr(cf.CloudLogin, "client", lambda self: _make_client())
     orig_fetch = cf.CloudListingCache._fetch_all
-
-    async def _fetch_with_401(self: Any, *, client_factory: Any = None) -> Any:
-        return await orig_fetch(self, client_factory=_make_client)
-
-    monkeypatch.setattr(cf.CloudListingCache, "_fetch_all", _fetch_with_401)
     monkeypatch.setattr(CloudComputeClient, "_headers", _headers_ok)
 
     # Unit check: `alist` propagates auth 401, keeps `degraded=True` on 503.
-    cache = cf.CloudListingCache()
+    cache = cf.cloud_listing_cache()
     with pytest.raises(LoginRequired):
         await cache.alist(force=True)
 
-    async def _fetch_503(self: Any, *, client_factory: Any = None) -> Any:
+    async def _fetch_503(self: Any, **kwargs: Any) -> Any:
         raise RemoteComputeError("busy", code="capacity_unavailable", status=503)
 
     monkeypatch.setattr(cf.CloudListingCache, "_fetch_all", _fetch_503)
@@ -1248,7 +1253,7 @@ async def test_network_cloud_login_required_and_http401_show_signin_never_busy_o
     assert degraded is True and stale == []
 
     # Back to 401 for TUI `/network cloud` assertion.
-    monkeypatch.setattr(cf.CloudListingCache, "_fetch_all", _fetch_with_401)
+    monkeypatch.setattr(cf.CloudListingCache, "_fetch_all", orig_fetch)
     monkeypatch.setattr(CloudComputeClient, "aclose", lambda self: asyncio.sleep(0))
 
     app2 = _make_app()
@@ -1324,18 +1329,20 @@ async def test_resume_bare_cached_cloud_id_opens_cloud_facade_not_local_factory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cache = cf.cloud_listing_cache()
-    cache._store_success(
-        [
-            CloudSessionSummary.from_dict(
-                {
-                    "session_id": "cs-holiday01",
-                    "title": "Holiday budget plan",
-                    "status": "running",
-                    "compute_mode": "cheap",
-                }
-            )
-        ]
-    )
+
+    async def _list(self: Any, **kwargs: Any) -> Any:
+        row = CloudSessionSummary.from_dict(
+            {
+                "session_id": "cs-holiday01",
+                "title": "Holiday budget plan",
+                "status": "running",
+                "compute_mode": "cheap",
+            }
+        )
+        return cc_mod.CloudSessionPage(sessions=[row])
+
+    monkeypatch.setattr(CloudComputeClient, "list_sessions", _list)
+    await cache.alist(force=True)
 
     # `find_cached` is strictly non-network.
     async def _no_net(*a: Any, **k: Any) -> Any:
