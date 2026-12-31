@@ -352,8 +352,8 @@ class ReloadPhases:
 
     ``mark`` closes the segment since the previous mark and charges it to a
     name; ``report`` writes ONE WARNING naming every segment at or over
-    :data:`RELOAD_PHASE_WARN_S` (plus the fence-close window it is given) and
-    nothing on a quick reload.
+    :data:`RELOAD_PHASE_WARN_S` — the fence-close window only when it is itself
+    over the threshold — and nothing on a quick reload.
     """
 
     def __init__(self) -> None:
@@ -369,16 +369,15 @@ class ReloadPhases:
 
     def report(self, outcome: str, *, window: tuple[str, float] | None = None) -> None:
         slow = [(name, seconds) for name, seconds in self.phases if seconds >= RELOAD_PHASE_WARN_S]
-        if not slow and (window is None or window[1] < RELOAD_PHASE_WARN_S):
+        if window is not None and window[1] >= RELOAD_PHASE_WARN_S:
+            slow.append(window)
+        if not slow:
             return
-        named = [f"{name} {seconds:.2f}s" for name, seconds in slow]
-        if window is not None:
-            named.append(f"{window[0]} {window[1]:.2f}s")
         logger.warning(
             "serve reload timing: %s in %.2fs (slow: %s)",
             outcome,
             time.monotonic() - self._started,
-            ", ".join(named),
+            ", ".join(f"{name} {seconds:.2f}s" for name, seconds in slow),
         )
 
 

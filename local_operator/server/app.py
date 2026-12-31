@@ -260,6 +260,23 @@ def _invoke_start_index_prewarm(config_dir: Path, executors: ServerExecutors) ->
         start_index_prewarm(config_dir)
 
 
+def _release_armed_standby_warm() -> None:
+    """Start the daemon standby warm ``lop serve`` armed, once; never raises.
+
+    Called after the boot coordinator's first-paint gate, and again from its
+    failure handler: an exception before that gate must not leave the daemon
+    without a spare for its whole lifetime (``_boot_warmup_coordinator``
+    swallows such failures as best-effort). Idempotent — ``standby`` clears
+    its armed flag on the first call and starting it twice is a no-op.
+    """
+    try:
+        from local_operator.session.runtime import standby
+
+        standby.start_armed_warming()
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("standby warm could not start", exc_info=True)
+
+
 async def _boot_warmup_coordinator(
     app: FastAPI,
     config_dir: Path,
@@ -434,12 +451,7 @@ async def _boot_warmup_coordinator(
         # warm; ``lop serve`` only ARMS it at dispatch
         # (``standby.arm_daemon_warming``), so this is a no-op in a process
         # that never armed one. Never raises.
-        try:
-            from local_operator.session.runtime import standby
-
-            standby.start_armed_warming()
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("standby warm could not start", exc_info=True)
+        _release_armed_standby_warm()
 
         # Wave 1 (serialized on executors.background): project registry, then tokenizer.
         if stagger_all:
@@ -546,6 +558,10 @@ async def _boot_warmup_coordinator(
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
         logger.debug("boot warmup coordinator failed", exc_info=True)
+        # A failure BEFORE the first-paint gate must not leave an armed daemon
+        # without its spare for the life of the process: release it here, as
+        # the gate would have (idempotent when the gate already ran).
+        _release_armed_standby_warm()
 
 
 #: Boot-wide wall-clock budget for letting the serve-move handoff warm settle
@@ -1410,6 +1426,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 name="rolling-reload-contract",
             )
         )
+
+    async def _settle_post_ready() -> None:
+        """Await the post-ready tasks and close the listener one of them binds.
+
+        Idempotent: a settled task gathers immediately and the listener slot
+        is cleared once closed. Called in the teardown's ``try`` (so the
+        pairing-attest listener stops accepting before the scheduler drains)
+        and again from ``finally`` (so a teardown step that raised earlier
+        cannot leave a task running or its socket open).
+        """
+        for task in post_ready:
+            await asyncio.gather(task, return_exceptions=True)
+        mesh_attest = getattr(app.state, "mesh_pairing_attest", None)
+        if mesh_attest is not None:
+            try:
+                await mesh_attest.close()
+            except Exception:  # noqa: BLE001 — teardown never raises
+                logger.debug("mesh pairing attest close failed", exc_info=True)
+            app.state.mesh_pairing_attest = None
+
     phases.report()
     yield
     app.state.boot_sidebar_ready = None
@@ -1524,15 +1560,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # pairing-attest listener is bound there (``_start_mesh_pairing_attest``),
         # so a shutdown that beat it still closes the socket it bound, and the
         # rolling-contract write finishes rather than writing after teardown.
-        for task in post_ready:
-            await asyncio.gather(task, return_exceptions=True)
-        mesh_attest = getattr(app.state, "mesh_pairing_attest", None)
-        if mesh_attest is not None:
-            try:
-                await mesh_attest.close()
-            except Exception:  # noqa: BLE001 — teardown never raises
-                logger.debug("mesh pairing attest close failed", exc_info=True)
-            app.state.mesh_pairing_attest = None
+        # ``finally`` repeats it so a raise above cannot skip the settle.
+        await _settle_post_ready()
         await app.state.scheduler_service.shutdown()
 
         app.state.config_manager = None
@@ -1545,6 +1574,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         # Ensure warmup coordinator is cancelled even if an earlier step raised.
         warmup_cancelled.set()
+        # The post-ready tasks and the pairing-attest listener they bind are
+        # settled here too: a teardown step that raised above must not leave a
+        # task running or its socket open (idempotent after the ``try`` did it).
+        await _settle_post_ready()
         if boot_warmup_task is not None and not boot_warmup_task.done():
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)

@@ -726,6 +726,44 @@ async def test_the_armed_daemon_standby_warm_waits_for_the_first_paint_gate(
 
 
 @pytest.mark.asyncio
+async def test_a_coordinator_failure_before_the_gate_still_releases_the_armed_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An exception before the first-paint gate must not lose the daemon's spare.
+
+    The coordinator swallows its own failure as best-effort; without the
+    release in that handler an armed ``lop serve`` would run with no standby
+    for its whole lifetime.
+    """
+    from local_operator.session.runtime import standby
+
+    monkeypatch.setattr(standby, "_ARMED_DAEMON", [False])
+    warmed: list[dict[str, Any]] = []
+    monkeypatch.setattr(standby, "enable_warming", lambda **kw: warmed.append(kw))
+    standby.arm_daemon_warming()
+
+    async def exploding_paint_wait(max_wait_s: float) -> None:
+        raise RuntimeError("paint gate exploded")
+
+    monkeypatch.setattr(app_module, "_wait_for_paint_clear", exploding_paint_wait)
+    executors = ServerExecutors()
+    try:
+        await app_module._boot_warmup_coordinator(
+            FastAPI(),
+            tmp_path,
+            executors,
+            stagger_all=False,
+            cancelled=threading.Event(),
+            owned_library_indexer=[None],
+            wave1_delay_s=0.0,
+            wave2_delay_s=0.0,
+        )
+    finally:
+        executors.shutdown(wait=True, cancel_futures=True)
+    assert warmed == [{"daemon": True}], "the failure path still releases the armed warm"
+
+
+@pytest.mark.asyncio
 async def test_announced_desktop_yields_warmup_to_authenticated_sidebar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

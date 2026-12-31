@@ -399,6 +399,42 @@ async def test_request_independent_boot_work_runs_only_after_readiness(
 
 
 @pytest.mark.asyncio
+async def test_a_teardown_raise_still_settles_the_post_ready_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_app_state: None
+) -> None:
+    """An earlier teardown raise must not skip the post-ready settle.
+
+    The pairing-attest listener is bound by a post-readiness task; a raise
+    before the teardown's settle point (here ``desktop_auth.close``, the first
+    host closed in the try block) used to skip the await entirely, leaving the
+    listener socket open and its task unsettled.
+    """
+    from local_operator.network import pairing_attest
+
+    closed: list[bool] = []
+
+    class FakeService:
+        in_flight = 0
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    async def fake_start_service(config_dir: Any, **kwargs: Any) -> Any:
+        return FakeService()
+
+    async def explode() -> None:
+        raise RuntimeError("teardown exploded")
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(pairing_attest, "start_service", fake_start_service)
+    with pytest.raises(RuntimeError, match="teardown exploded"):
+        async with lifespan(app):
+            app.state.desktop_auth = type("Boom", (), {"close": staticmethod(explode)})()
+    assert closed == [True], "the listener the deferred task bound is still closed"
+    assert getattr(app.state, "mesh_pairing_attest", None) is None
+
+
+@pytest.mark.asyncio
 async def test_a_slow_boot_logs_its_phases_at_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_app_state: None
 ) -> None:

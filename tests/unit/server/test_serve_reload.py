@@ -740,15 +740,24 @@ def test_a_slow_reload_names_its_phases_at_warning(
     daemon log showed none of the phases before the exec — the drains, the
     smoke and the fence hold every open admitted after the fence was answered
     503 behind (gate_delay_ms 655.5). Slow phases are named once; a quick
-    reload stays silent.
+    reload stays silent; a fast fence window is not listed as slow.
+
+    The clock is injected (``serve_reload.time``) so the named durations are
+    exact: a real sleep of 0.05 s measured 0.11 s on a loaded host, which made
+    a fixed-duration assertion flake.
     """
-    import time
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(serve_reload, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
 
     app = _capable_app(fd=19)
     reloader = _watch(app)
     monkeypatch.setattr(reloader, "blocker", lambda **_: None)
-    monkeypatch.setattr(serve_reload, "RELOAD_PHASE_WARN_S", 0.01)
-    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: time.sleep(0.05))
+    monkeypatch.setattr(serve_reload, "RELOAD_PHASE_WARN_S", 0.5)
+
+    def slow_smoke(interpreter: Any) -> None:
+        clock["now"] += 0.6
+
+    monkeypatch.setattr(serve_reload, "_smoke", slow_smoke)
     monkeypatch.setattr(serve_reload, "_exec", lambda plan: None)
     with caplog.at_level("WARNING", logger="local_operator.server.reload"):
         asyncio.run(reloader.perform())
@@ -759,12 +768,36 @@ def test_a_slow_reload_names_its_phases_at_warning(
     ]
     assert len(warnings) == 1, f"one line per reload, not one per phase: {warnings}"
     assert "fence closed -> exec" in warnings[0]
-    assert "smoke 0.0" in warnings[0], "the slow phase is named with its duration"
-    assert "fence close -> exec" in warnings[0], "and the fenced window the blocked opens waited"
+    assert "smoke 0.60s" in warnings[0], "the slow phase is named with its measured duration"
+    assert "fence close -> exec" not in warnings[0], "a 0.00 s fence window is not 'slow'"
+
+    caplog.clear()
+    # Now the fence itself is slow: each post-fence inventory read costs 0.3 s
+    # (the settle drain's and the final verdict's), so no single named phase
+    # crosses 0.5 s — only the fence-close window the blocked opens wait out
+    # does, and it is named on its own.
+
+    def slow_verdict(*, count_requests: bool = True) -> str | None:
+        if count_requests:
+            clock["now"] += 0.3
+        return None
+
+    monkeypatch.setattr(reloader, "blocker", slow_verdict)
+    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: None)
+    with caplog.at_level("WARNING", logger="local_operator.server.reload"):
+        asyncio.run(reloader.perform())
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "WARNING" and "serve reload timing" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "fence close -> exec 0.60s" in warnings[0], warnings[0]
+    assert "fence settle" not in warnings[0] and "verdict + handoff" not in warnings[0]
 
     caplog.clear()
     monkeypatch.setattr(serve_reload, "RELOAD_PHASE_WARN_S", 3600.0)
-    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: None)
+    monkeypatch.setattr(reloader, "blocker", lambda **_: None)
     with caplog.at_level("WARNING", logger="local_operator.server.reload"):
         asyncio.run(reloader.perform())
     assert not [
