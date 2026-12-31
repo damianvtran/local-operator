@@ -79,6 +79,7 @@ from local_operator.providers.usage import (
     UsageReport,
     consume_openai_reset_credit,
     fetch_usage,
+    metered_only_usage,
     usage_kinds,
     usage_supported,
 )
@@ -4665,9 +4666,9 @@ class ProviderController:
             renew = getattr(self.auth_store, "renew_rejected_openai_access", None)
             if callable(renew):
                 recovery["renew_openai"] = lambda: renew(access)
-        # Per-key opaque ref of the served stored API-key row (None for
-        # OAuth and env credentials) so local metered ledger spend is
-        # filtered to this key rather than summed across all keys. Forward
+        # Pass the served row's opaque ledger ref for stored keys and
+        # metered-only OAuth (e.g. Vertex). A subscription OAuth ref must
+        # never be used to augment its report with API-key spend. Forward
         # ONLY a non-empty ref: an unconditional ``account_ref=None`` kwarg
         # breaks callers pinning the pre-PR ``fetch_usage`` keyword contract
         # (here surfacing as a swallowed TypeError and an empty report), while
@@ -4675,7 +4676,8 @@ class ProviderController:
         # already resolve the per-key ref on the None-ref route.
         resolved_ref = (
             getattr(access, "account_ref", None)
-            if access is not None and getattr(access, "kind", None) != "oauth"
+            if access is not None
+            and (getattr(access, "kind", None) != "oauth" or metered_only_usage(provider))
             else None
         )
         if isinstance(resolved_ref, str) and resolved_ref:

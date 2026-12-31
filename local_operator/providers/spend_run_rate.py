@@ -22,6 +22,9 @@ Estimator model (``estimate_spend_run_rate``):
   its observed coverage fraction ``cov = w_obs / w_all`` (dropped when
   ``cov <= COV_FLOOR = 0.10``), and bins are 15 minutes over an 11-day lookback
   (covering the 240h taper plus margin).
+- With continuous fine-grained observations, blend the baseline with the
+  trimmed current pace (see ``_live_daily_rate``). Explicit kernel weights
+  request only the named horizons.
 - Monthly figures use a fixed ``MONTH_DAYS = 30.0`` (never calendar-month length,
   which would make monthly run rate jump by 3-10% on the 1st of a 31-day month).
 - Sufficiency is strict: ``span_h >= min_span_h`` and total effective horizon
@@ -208,6 +211,50 @@ def _kernel_avg(h1: float, h2: float, x0: float, y0: float) -> float:
     return (y0 - x0) * (K(x0) + K(y0)) * 0.5
 
 
+def _live_daily_rate(
+    segments: Sequence[tuple[float, float, float]], t_ref: float, baseline: float
+) -> float:
+    """Blend in the middle two hours of the last four, ranked by USD/hour.
+
+    Aggregate at the native hourly resolution before trimming so a single
+    expensive call or batched charge cannot set the pace. Weight by elapsed
+    time: a partial hour enters gradually, not as a full hour at midnight.
+    """
+    start = t_ref - 4 * HOUR_MS
+    end = t_ref
+    hours: dict[int, tuple[float, float]] = {}
+    for a, b, usd in reversed(segments):
+        # Missing time (including top-ups) and coarse counter deltas don't
+        # establish a live trend. Retain the coverage-aware baseline instead.
+        if b < end or b - a > 1.5 * HOUR_MS:
+            return baseline
+        cursor = max(start, a)
+        while cursor < b:
+            hour = int(cursor // HOUR_MS)
+            stop = min(b, (hour + 1) * HOUR_MS)
+            cost, span = hours.get(hour, (0.0, 0.0))
+            hours[hour] = cost + usd * ((stop - cursor) / (b - a)), span + (stop - cursor)
+            cursor = stop
+        end = a
+        if end <= start:
+            break
+    if end > start:
+        return baseline
+
+    rates = sorted((cost * HOUR_MS / span, span / HOUR_MS) for cost, span in hours.values())
+    elapsed = middle_usd = 0.0
+    for rate, span in rates:
+        overlap = min(elapsed + span, 3.0) - max(elapsed, 1.0)
+        middle_usd += rate * max(0.0, overlap)
+        elapsed += span
+    # Let a partial hour move the estimate immediately, but clamp its
+    # influence until corroborated: even a 10x outlier can shift the live
+    # component by at most 50% / 4 when the other three hours are steady.
+    center = middle_usd / 2.0
+    live_usd = sum(min(1.5 * center, max(0.5 * center, rate)) * span for rate, span in rates)
+    return 0.30 * baseline + 0.70 * (live_usd * 24.0 / 4.0)
+
+
 def estimate_spend_run_rate(
     segments: Iterable[Any] | None,
     t_ref: Any,
@@ -254,6 +301,7 @@ def estimate_spend_run_rate(
         ):
             return None
     lo_lim = t_ref - LOOKBACK_MS
+    use_live = weights is None
     weights = weights or DEFAULT_WEIGHTS
 
     merged_in: list[tuple[float, float, float]] = []
@@ -310,6 +358,7 @@ def estimate_spend_run_rate(
     spend = [0.0] * n_bins  # USD in bin k within [t_obs_start, t_ref]
     obs_h = [0.0] * n_bins  # observed hours in bin k within [t_obs_start, t_ref]
 
+    obs_m: list[tuple[float, float]] = []
     if obs_windows is None:
         span_h = (t_ref - t_obs_start) / HOUR_MS
         if span_h < min_span_h or span_h <= 0:
@@ -353,7 +402,6 @@ def estimate_spend_run_rate(
             if ob_c > oa_c:
                 obs_in.append((oa_c, ob_c))
         obs_in.sort()
-        obs_m: list[tuple[float, float]] = []
         for oa, ob in obs_in:
             if obs_m and oa <= obs_m[-1][1]:
                 obs_m[-1] = (obs_m[-1][0], max(obs_m[-1][1], ob))
@@ -421,6 +469,30 @@ def estimate_spend_run_rate(
     if wsum <= 1e-9:
         return None
     daily = num / wsum
+    if use_live and (
+        obs_windows is None
+        or (obs_m and obs_m[-1][0] <= t_ref - 4 * HOUR_MS and obs_m[-1][1] == t_ref)
+    ):
+        # An open billing bucket may still be waiting for its first charge.
+        # Keep its exact mass in the baseline, but use completed buckets for
+        # the short trend. Counter polls instead observe actual elapsed time.
+        live_end = t_ref
+        # Identify hourly grids from the segments themselves, so raw scans and
+        # rollups with identical support cannot disagree about the open hour.
+        last_start, last_end, _ = merged[-1]
+        if (
+            obs_windows is None
+            and last_end == t_ref
+            and last_end - last_start < HOUR_MS
+            and len(merged) >= 5
+            and all(
+                a == last_start - i * HOUR_MS and b - a == HOUR_MS
+                for i, (a, b, _) in enumerate(reversed(merged[-5:-1]), 1)
+            )
+        ):
+            live_end = last_start
+            merged.pop()
+        daily = _live_daily_rate(merged, live_end, daily)
     if not math.isfinite(daily) or daily < 0.0:
         return None
     return {

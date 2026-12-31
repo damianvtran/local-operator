@@ -1274,6 +1274,62 @@ def _stored_api_key_row(row_id: int, secret: str, ref: str | None, account_id: s
     )
 
 
+@pytest.mark.asyncio
+async def test_metered_oauth_uses_only_served_vertex_account(ledger_env, monkeypatch) -> None:
+    from local_operator.providers import auth_store, controller
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    now = int(time.time() * 1000)
+    provider = "google-vertex"
+    rows = _steady_billed_rows(provider, now, hours=48, hourly_usd=1, account_ref="a")
+    for row in rows[-4:]:
+        row["cost_micro"] = 5_000_000
+    rows.extend(_steady_billed_rows(provider, now, hourly_usd=99, account_ref="b"))
+    rows.extend(
+        _steady_billed_rows(
+            provider,
+            now,
+            hourly_usd=99,
+            account_ref="a",
+            billing_basis=BASIS_SUBSCRIPTION,
+        )
+    )
+    _write_calls(ledger_env, rows)
+    credentials = [_stored_api_key_row(i, "", ref) for i, ref in enumerate(("a", "b"), 1)]
+    for credential in credentials:
+        credential.provider = provider
+        credential.credential_type = "oauth"
+    store = _FakeKeyAuthStore(credentials)
+    monkeypatch.setattr(auth_store, "shared_auth_store", lambda: store)
+    cache = UsageCacheStore(ledger_env.parent / "usage.db")
+    ctrl = controller.ProviderController(cast(Any, store), login_callbacks=None, usage_cache=cache)
+    access = auth_store.OAuthAccess(access_token="fixture", credential_id=1, account_ref="a")
+    try:
+        async with httpx.AsyncClient() as client:
+            report = await ctrl._fetch_one(client, provider, access=access)
+            assert report is not None
+            assert report.limits[0].id == "google-vertex:user-spend"
+            assert report.limits[0].amount.used == 64.0
+            assert report.spend_run_rate is not None
+            assert report.spend_run_rate.scope == "account"
+            assert 60 < report.spend_run_rate.daily_usd < 120
+            credentials[1].data["_ref"] = "a"
+            assert await ctrl._fetch_one(client, provider, access=access) is None
+    finally:
+        cache.close()
+
+
+def test_ledger_steady_rate_across_partial_hour_phases(ledger_env: Path) -> None:
+    rows = _steady_billed_rows("openai", T_REF, hours=48, hourly_usd=2.0)
+    _write_calls(ledger_env, rows)
+    for minute in range(60):
+        now = T_REF + minute * 60_000
+        ledger = read_metered_ledger_spend(("openai",), now, db_path=ledger_env)
+        assert ledger is not None and ledger.run_rate is not None
+        assert ledger.run_rate.as_of_ms == now
+        assert ledger.run_rate.daily_usd == pytest.approx(48.0, rel=0.05), minute
+
+
 def _seed_two_keys_plus_null(ledger_env: Path, now_ms: int) -> None:
     _write_calls(
         ledger_env,
