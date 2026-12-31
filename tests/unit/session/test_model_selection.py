@@ -753,3 +753,34 @@ def test_a_bad_v2_row_above_a_valid_one_is_recovered_at_any_block_size(
     saved = read_model_selection(directory)
     assert saved is not None and saved.selector == PROVIDER_A and saved.recovered is True
     assert saved == _forward_fold(directory)
+
+
+def test_the_forward_fold_yields_the_gil_periodically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole-journal selection fold cooperatively yields every N lines.
+
+    ``time.sleep(0)`` is the release point CPython honours on a worker thread;
+    the rows and their order must be unchanged by the chunking.
+    """
+    from local_operator.session import model_selection as module
+
+    directory = _journal(
+        tmp_path / "sessions" / "fold",
+        [
+            _message_row("a"),
+            _message_row("b"),
+            _selection_row(PROVIDER_A),
+            _message_row("c"),
+            _message_row("d"),
+            _message_row("e"),
+            _checkpoint_row(provider="test", model_id="conversation-a"),
+            _message_row("f"),
+        ],
+    )
+    monkeypatch.setattr(module, "_FORWARD_FOLD_YIELD_LINES", 3)
+    sleeps: list[float] = []
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    payloads = list(module._forward_payloads(directory))
+    assert sleeps and all(seconds == 0 for seconds in sleeps), "the fold yielded the GIL"
+    assert selection_from_payloads(payloads) == _forward_fold(directory)

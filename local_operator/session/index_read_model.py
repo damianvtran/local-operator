@@ -1672,6 +1672,19 @@ def _meta(db: sqlite3.Connection, pub: Publication) -> dict[str, Any]:
     return meta
 
 
+def _same_content_address(pub: Publication, prior: Publication) -> bool:
+    """Whether two resolved publications name the same immutable companion.
+
+    The token is the derivation's content address (schema, version, journal
+    signature, scan, generation) and the companion is opened immutable, so an
+    equal ``(schema, token, header)`` triple describes the same bytes whichever
+    head-document instance resolved it.
+    """
+    return (
+        pub.schema == prior.schema and pub.token_id == prior.token_id and pub.header == prior.header
+    )
+
+
 def _read(
     root: str | Path,
     sid: str,
@@ -1680,6 +1693,7 @@ def _read(
     with_publication: bool = False,
     prefix_ok: bool = False,
     witness_file: bool = False,
+    retries_out: list[int] | None = None,
 ) -> Result:
     """One read-only handle per attempt; bounded retry on publication motion.
 
@@ -1693,42 +1707,101 @@ def _read(
     signature is OLDER than the caller's page source, and it alone decides
     whether what it was asked for is answerable from the covered prefix; every
     selector that does not opt in keeps the exact-signature contract.
+
+    A RETRY REUSES THE PREVIOUS SELECTION when the re-derived publication is the
+    same content address (:func:`_same_content_address`): the companion is named
+    by its derivation and immutable, so selecting from it again can only decode
+    the same rows once more. A companion whose file identity moved (an
+    identical-token replacement) is never reused for a witnessed selection; it
+    is selected from scratch so its witness names the bytes actually read.
+
+    SELECTORS ARE NOT ALL PURE FUNCTIONS OF THE COMPANION: the append-prefix
+    selectors read the LIVE journal inside ``select()`` (the manifest's
+    ``ready`` vs ``building`` state, ``cold_tail_facts``/``condensed_window``
+    ``is_prefix``, a selector's own ``_journal_signature``) and the retry loop
+    exists partly to close that window. Reuse therefore ALSO requires the live
+    journal signature now to equal the one captured immediately BEFORE the
+    select that produced the selection: an append that landed during or after
+    that select forces a fresh select, exactly as if no reuse existed.
+
+    ``retries_out`` (when given) receives one entry: how many re-attempts the
+    read took (0 or 1), so a slow caller can tell a retry from a slow select.
     """
-    for _ in range(2):
-        probe = header(root, sid, prefix_ok=prefix_ok)
-        current = _current
-        if (
-            prefix_ok
-            and probe.state == "stale"
-            and isinstance(probe.value, Publication)
-            and _extends(probe.value, _journal_signature(Path(root), sid))
-        ):
-            current = _prefix_current
-        elif probe.state != "ready":
-            return probe
-        pub = probe.value
-        if not current(pub):
-            continue
-        try:
-            # Bracket the original handle too: if a same-token replacement lands
-            # after open, a witness first statted inside select would name the NEW
-            # file even though SQLite read the OLD one. Retry that selection.
-            initial = _file_identity(pub.path) if witness_file else None
-            with closing(
-                sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)
-            ) as db:
-                db.execute("PRAGMA trusted_schema=OFF")
-                db.execute("PRAGMA query_only=ON")
-                value = select(db, pub, _meta(db, pub))
-            if initial is not None and _file_identity(pub.path) != initial:
-                continue
-            if current(pub):
-                return Result("ready", (pub, value) if with_publication else value)
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
+    attempts = 0
+    root_path = Path(root)
+    # ``(publication, selection, companion file identity, live journal signature
+    # before the select)`` of a select whose publication moved underneath it,
+    # kept only for the same-content retry.
+    previous: (
+        tuple[
+            Publication,
+            Any,
+            tuple[int, int, int, int] | None,
+            tuple[int, int, float] | None,
+        ]
+        | None
+    ) = None
+    try:
+        for _ in range(2):
+            attempts += 1
+            probe = header(root, sid, prefix_ok=prefix_ok)
+            current = _current
+            if (
+                prefix_ok
+                and probe.state == "stale"
+                and isinstance(probe.value, Publication)
+                and _extends(probe.value, _journal_signature(root_path, sid))
+            ):
+                current = _prefix_current
+            elif probe.state != "ready":
+                return probe
+            pub = probe.value
+            if previous is not None and _same_content_address(pub, previous[0]):
+                prior_value, prior_identity, prior_live = previous[1], previous[2], previous[3]
+                try:
+                    same_companion = not witness_file or _file_identity(pub.path) == prior_identity
+                except OSError:
+                    same_companion = False
+                if (
+                    same_companion
+                    and current(pub)
+                    and _journal_signature(root_path, sid) == prior_live
+                ):
+                    return Result(
+                        "ready",
+                        (pub, prior_value) if with_publication else prior_value,
+                    )
             if not current(pub):
                 continue
-            return Result("corrupt", reason=str(exc))
-    return Result("stale")
+            try:
+                # Bracket the original handle too: if a same-token replacement lands
+                # after open, a witness first statted inside select would name the NEW
+                # file even though SQLite read the OLD one. Retry that selection.
+                initial = _file_identity(pub.path) if witness_file else None
+                # The live journal witness BEFORE select runs: a selector that reads
+                # the live journal folds what it saw at some instant at or after
+                # this capture, so reuse requires the live signature to still match
+                # it (see the docstring).
+                live_before = _journal_signature(root_path, sid)
+                with closing(
+                    sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)
+                ) as db:
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    db.execute("PRAGMA query_only=ON")
+                    value = select(db, pub, _meta(db, pub))
+                if initial is not None and _file_identity(pub.path) != initial:
+                    continue
+                if current(pub):
+                    return Result("ready", (pub, value) if with_publication else value)
+                previous = (pub, value, initial, live_before)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
+                if not current(pub):
+                    continue
+                return Result("corrupt", reason=str(exc))
+        return Result("stale")
+    finally:
+        if retries_out is not None:
+            retries_out.append(max(0, attempts - 1))
 
 
 def _run(payload: Any) -> ti.RunRecord:
@@ -2490,6 +2563,7 @@ def condensed_window(
     prefix_ok: bool = False,
     defer_older_runs: bool = False,
     raw_batch_rows: int | None = None,
+    retries_out: list[int] | None = None,
 ) -> Result:
     """Select ``limit_turns`` condensed runs and their visible/media row byte ranges in O(limit).
 
@@ -2710,6 +2784,7 @@ def condensed_window(
         select,
         prefix_ok=prefix_ok,
         witness_file=around_id is None and (defer_older_runs or raw_batch_rows is not None),
+        retries_out=retries_out,
     )
     if result.state == "ready" and result.value is None:
         return Result("missing")

@@ -267,12 +267,23 @@ class CondensedReadPhases:
     ``select_s`` choosing a window (companion SQLite / resident index),
     ``assemble_s`` materializing an indexed page, and ``stream_s`` in the cold
     streaming fallback. Sums to (approximately) the read time the caller times.
+
+    ``select_cpu_s`` is the select phase's OWN thread CPU time
+    (``time.thread_time``, same worker thread): on an uncontended frame it tracks
+    ``select_s``, and ``select_s - select_cpu_s`` is time the worker was runnable
+    but not scheduled (GIL/CPU starvation from another in-process builder).
+    ``select_retry`` is how many companion select attempts re-ran after a moved
+    publication (0 normally; up to 2 across a deferred redo): a retried
+    same-content read now reuses its first selection instead of re-running the
+    SQL.
     """
 
     state: str
     select_s: float
     assemble_s: float
     stream_s: float
+    select_cpu_s: float = 0.0
+    select_retry: int = 0
 
 
 #: Process-wide LRU of hide-cross reprojected run summaries keyed by the
@@ -5455,7 +5466,7 @@ def read_condensed_page(
     the state that answered and the read's select / assemble / stream split.
     """
     session_dir = Path(directory)
-    phase_acc = {"select": 0.0, "assemble": 0.0}
+    phase_acc = {"select": 0.0, "assemble": 0.0, "select_cpu": 0.0, "retry": 0}
 
     def _emit_phases(state: str, stream_s: float = 0.0) -> None:
         if phases_out is not None:
@@ -5465,6 +5476,8 @@ def read_condensed_page(
                     select_s=phase_acc["select"],
                     assemble_s=phase_acc["assemble"],
                     stream_s=stream_s,
+                    select_cpu_s=phase_acc["select_cpu"],
+                    select_retry=phase_acc["retry"],
                 )
             )
 
@@ -5534,6 +5547,8 @@ def read_condensed_page(
         # Path 1: SQLite companion (exact or append-prefix hybrid).
         selection: index_read_model.CondensedWindowSelection | None = None
         select_started = time.monotonic() if phases_out is not None else 0.0
+        select_cpu_started = time.thread_time() if phases_out is not None else 0.0
+        select_retries: list[int] = []
         try:
             res = index_read_model.condensed_window(
                 root,
@@ -5546,6 +5561,7 @@ def read_condensed_page(
                 prefix_ok=True,
                 defer_older_runs=defer_older_runs,
                 raw_batch_rows=_RAW_RUN_BATCH_ROWS if defer_older_runs else None,
+                retries_out=select_retries if phases_out is not None else None,
             )
             if res.state == "ready" and isinstance(
                 res.value, index_read_model.CondensedWindowSelection
@@ -5556,6 +5572,9 @@ def read_condensed_page(
         finally:
             if phases_out is not None:
                 phase_acc["select"] += time.monotonic() - select_started
+                phase_acc["select_cpu"] += time.thread_time() - select_cpu_started
+                if select_retries:
+                    phase_acc["retry"] += select_retries[-1]
 
         if selection is not None:
             try:
@@ -5575,6 +5594,7 @@ def read_condensed_page(
         # Path 2: Resident in-memory TranscriptIndex.
         if resident_idx is not None:
             resident_select_started = time.monotonic() if phases_out is not None else 0.0
+            resident_cpu_started = time.thread_time() if phases_out is not None else 0.0
             try:
                 selection = _resident_condensed_window(
                     resident_idx,
@@ -5589,6 +5609,7 @@ def read_condensed_page(
             finally:
                 if phases_out is not None:
                     phase_acc["select"] += time.monotonic() - resident_select_started
+                    phase_acc["select_cpu"] += time.thread_time() - resident_cpu_started
             if selection is not None:
                 try:
                     return _assemble(selection)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -535,6 +536,13 @@ def selection_from_payloads(payloads: Iterable[dict[str, Any]]) -> StoredModelSe
     return replace(selected, recovered=unusable) if selected is not None else None
 
 
+#: Lines between cooperative GIL yields in the whole-journal selection fold
+#: (:func:`_forward_payloads`): the same idiom (and cadence) as
+#: ``transcript_index._SCAN_YIELD_ROWS``, so a legacy journal's fold never holds
+#: the GIL for its whole length against an in-flight open.
+_FORWARD_FOLD_YIELD_LINES = 512
+
+
 def _forward_payloads(directory: Path, *, read_only: bool = False) -> Iterable[dict[str, Any]]:
     """Every custom payload in the journal, oldest first — the original scan.
 
@@ -552,13 +560,23 @@ def _forward_payloads(directory: Path, *, read_only: bool = False) -> Iterable[d
     idea of which rows count — that reader walks them BACKWARD instead (it runs on
     exactly the journals whose fold here is expensive), and this is the shape it
     must stay in step with.
+
+    THE LOOP YIELDS THE GIL PERIODICALLY: it JSON-decodes custom rows back to
+    back on a worker thread of the serving process (the cold-open
+    ``model_synthesis`` phase), and a whole-journal fold there starves an
+    in-flight open's worker exactly as an unchunked scan would. CPython releases
+    the GIL on ``time.sleep``, so a zero-length sleep every
+    ``_FORWARD_FOLD_YIELD_LINES`` lines gives the loop its turn; the rows, their
+    order and the fold are unchanged.
     """
     path = _journal_for_read(directory, read_only=read_only)
     if path is None:
         return
     try:
         with path.open(encoding="utf-8") as handle:
-            for line in handle:
+            for line_idx, line in enumerate(handle):
+                if line_idx and line_idx % _FORWARD_FOLD_YIELD_LINES == 0:
+                    time.sleep(0)
                 # Large transcripts mostly contain messages. Do not parse
                 # their payloads just to recover a two-field selector.
                 if '"custom_type"' not in line:
