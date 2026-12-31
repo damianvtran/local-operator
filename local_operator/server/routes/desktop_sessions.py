@@ -10418,8 +10418,15 @@ async def events(
     # -- nor bump the first-paint gate through its release. The transcript
     # index paint hold above stays for every ``/events`` open: a lease stream
     # still writes its snapshot frame, and the hold only defers that
-    # journal's background index scans for the frame's own read.
-    release_index_hold = transcript_index.hold_paint(pool.root, session_id)
+    # journal's background index scans for the frame's own read. It is taken
+    # with ``note_activity=paint_open`` so only a genuine paint open stamps /
+    # holds the process-wide interactive-open activity window: a live paint
+    # hold keeps that window open for its whole first frame
+    # (``interactive_open_remaining``), so a bare lease's long-lived watch hold
+    # must not defer unrelated background builders for its lifetime.
+    release_index_hold = transcript_index.hold_paint(
+        pool.root, session_id, note_activity=paint_open
+    )
     if paint_open:
         release_admission = pool.hold_interactive_open()
     else:
