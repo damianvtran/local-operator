@@ -145,6 +145,7 @@ if TYPE_CHECKING:
 
     from local_operator.mcp.auth import ManagedAuthStore
     from local_operator.network.credentials.mcp_bearer import BrokeredBearerAuth
+    from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
     from local_operator.plugins.store import PluginStore
 
 logger = logging.getLogger(__name__)
@@ -4222,7 +4223,7 @@ class McpManager:
         *,
         interactive: bool = False,
         force_brokered: bool = False,
-    ) -> OAuthClientProvider | BrokeredBearerAuth | None:
+    ) -> OAuthClientProvider | BrokeredBearerAuth | CustodyBearerAuth | None:
         """The auth this server's HTTP client is built with.
 
         TWO SHAPES, decided by where the grant lives:
@@ -4269,6 +4270,23 @@ class McpManager:
         brokered = self._brokered_mcp_auth(url, ignore_local=force_brokered)
         if brokered is not None:
             return brokered
+
+        # Refresh custody (design §4.6.2, S3): while an active refresh_custody
+        # lease exists for this server's key, the lease service is the single
+        # refresher. Use CustodyBearerAuth (POST …/bearer) instead of the local
+        # OAuthClientProvider so no local refresh can spend the refresh token.
+        # Imported here so httpx2 only arrives when custody is actually active.
+        try:
+            from local_operator.remote_compute.credential_lease_custody import (
+                custody_active_for_key,
+            )
+
+            if custody_active_for_key(f"mcp:{url}"):
+                from local_operator.remote_compute.custody_bearer import CustodyBearerAuth
+
+                return CustodyBearerAuth(key=f"mcp:{url}", url=url)
+        except Exception:  # noqa: BLE001 — a custody read failure keeps the local path
+            logger.debug("credential custody check failed for %r", url, exc_info=True)
 
         if not server_is_oauth_capable(cfg, self._effective_auth_store()):
             return None

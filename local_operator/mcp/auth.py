@@ -47,6 +47,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import datetime
 import ipaddress
 import json
 import logging
@@ -59,6 +60,7 @@ import time
 import unicodedata
 import uuid
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
@@ -1684,6 +1686,83 @@ class McpTokenStorage:
         if promoted is not None and promoted[0] == self.server_url:
             creds["client_info"] = dict(promoted[1])
         self._write(creds)
+
+    def apply_handback_material(self, material: Mapping[str, Any]) -> bool:
+        """Rewrite this row from refresh-custody handback material (design §4.6.4).
+
+        While Radient Cloud holds custody of this credential's refresh token the
+        lease service is the ONE refresher, and the row on disk is stale. On
+        handback the server returns the rotated material; the laptop must adopt
+        it BEFORE it may resume local refresh, otherwise it presents the spent
+        refresh token and a reuse-detecting provider logs the user out.
+
+        One atomic row upsert (the store's own write path), clears the dead-grant
+        tombstone and the unconfirmed-send marker because the material is fresh
+        and authoritative, and merges a rotated client registration when present.
+        Returns ``False`` when the material carries no token at all.
+        """
+        creds = self._read() or {}
+        stored_tokens = creds.get("tokens")
+        new_tokens: dict[str, Any] = (
+            dict(stored_tokens) if isinstance(stored_tokens, Mapping) else {}
+        )
+        access = str(material.get("access_token") or "").strip()
+        refresh = str(material.get("refresh_token") or "").strip()
+        if not access and not refresh:
+            return False
+        if access:
+            new_tokens["access_token"] = access
+        if refresh:
+            new_tokens["refresh_token"] = refresh
+        if not new_tokens.get("token_type"):
+            new_tokens["token_type"] = "Bearer"
+        expires_at = material.get("expires_at")
+        if isinstance(expires_at, str) and expires_at.strip():
+            stamp = expires_at.strip()
+            new_tokens["expires_at"] = stamp
+            try:
+                moment = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=datetime.timezone.utc)
+                new_tokens["expires_in"] = max(0, int(moment.timestamp() - time.time()))
+            except ValueError:
+                pass
+        client = material.get("client")
+        client_map = dict(client) if isinstance(client, Mapping) else {}
+        scope = material.get("scope") or client_map.get("scope")
+        if isinstance(scope, str) and scope.strip():
+            new_tokens["scope"] = scope.strip()
+        creds["tokens"] = new_tokens
+        creds[TOKENS_OBTAINED_AT_KEY] = time.time()
+        stored_client = creds.get("client_info")
+        client_info: dict[str, Any] = (
+            dict(stored_client) if isinstance(stored_client, Mapping) else {}
+        )
+        changed_client = False
+        if isinstance(client_map.get("id"), str) and client_map["id"].strip():
+            client_info["client_id"] = client_map["id"].strip()
+            changed_client = True
+        if isinstance(client_map.get("secret"), str) and client_map["secret"].strip():
+            client_info["client_secret"] = client_map["secret"].strip()
+            changed_client = True
+        token_endpoint = client_map.get("token_endpoint")
+        if isinstance(token_endpoint, str) and token_endpoint.strip():
+            client_info["token_endpoint"] = token_endpoint.strip()
+            changed_client = True
+        if isinstance(client_map.get("scope"), str) and client_map["scope"].strip():
+            client_info["scope"] = client_map["scope"].strip()
+            changed_client = True
+        if (
+            isinstance(client_map.get("revocation_endpoint"), str)
+            and client_map["revocation_endpoint"].strip()
+        ):
+            client_info["revocation_endpoint"] = client_map["revocation_endpoint"].strip()
+            changed_client = True
+        if changed_client:
+            creds["client_info"] = client_info
+        creds.pop(GRANT_DEAD_AT_KEY, None)
+        creds.pop(GRANT_UNCONFIRMED_SEND_KEY, None)
+        return self._write(creds)
 
     def store_refresh_result(self, tokens: OAuthToken, *, presented_refresh_token: str) -> bool:
         """Persist a refresh response, but only into the grant it was computed from.
@@ -5753,6 +5832,15 @@ async def ensure_mcp_oauth_fresh(
         if resource_metadata_url
         else await discover_oauth_endpoints(server_url)
     )
+
+    # Radient Cloud refresh custody (design §4.6.2, S3): while an active
+    # refresh_custody lease exists for this server, the lease service is the ONE
+    # refresher. The local refresh path must not spend the refresh token here;
+    # `_build_oauth_auth` wires a custody bearer instead (the /bearer route).
+    from local_operator.remote_compute.credential_lease_custody import custody_active_for_key
+
+    if custody_active_for_key(f"mcp:{server_url}"):
+        return endpoints
 
     if _stored_token_is_fresh(storage, await storage.get_tokens()):
         return endpoints

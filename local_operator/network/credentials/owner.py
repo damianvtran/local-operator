@@ -2018,6 +2018,84 @@ class MeshCredentialBroker:
             until = self._lent_github_holds.get((key, holder), 0)
         return until if until > int(time.time() * 1000) else 0
 
+    async def _serve_github_custody(
+        self, *, key: str, provider: str, by: str, common: dict[str, Any]
+    ) -> Any:
+        """Serve the installation token the lease service minted under custody.
+
+        Single-refresher arm (design §4.6.2/§4.6.5): the server holds the App
+        PEM and mints the 1 h installation token; this device must not mint
+        locally. The token is granted under the same ceiling/hold arithmetic as
+        the local App arm and registered with the lender so revoke still kills
+        it. Never logs the token.
+        """
+        from local_operator.remote_compute.credential_lease_custody import (
+            CustodyError,
+            resolve_custody_bearer,
+        )
+
+        try:
+            bearer = await resolve_custody_bearer(github_app.GITHUB_KEY, config_dir=self.root)
+        except CustodyError as exc:
+            return BrokerError(
+                code="refresh_failed",
+                retry_after_ms=30_000,
+                message=str(exc),
+                **common,
+            )
+        except Exception as exc:  # noqa: BLE001 — class only, never the bearer
+            logger.warning("github custody bearer failed: %s", type(exc).__name__)
+            return BrokerError(
+                code="refresh_failed",
+                retry_after_ms=30_000,
+                message="the Radient Cloud credential lease service could not mint a GitHub token",
+                **common,
+            )
+        try:
+            from local_operator.remote_compute.credential_lease_custody import parse_iso_epoch
+
+            expires_epoch = parse_iso_epoch(bearer.expires_at)
+        except Exception:  # noqa: BLE001
+            expires_epoch = None
+        expires_ms = int(expires_epoch * 1000) if expires_epoch else 0
+        now_ms = int(time.time() * 1000)
+        ttl_ms = int(_grant_ttl_s(self.root) * 1000)
+        ceiling = now_ms + ttl_ms
+        grant_exp = min(expires_ms, ceiling) if expires_ms else ceiling
+        grant = Grant(
+            access_token=bearer.access_token,
+            kind="bearer",
+            token_expires_at_ms=expires_ms,
+            lent_source=github_app.SOURCE_APP,
+            grant_expires_at_ms=grant_exp,
+            hold_until_ms=_offline_hold_until_ms(self.root, now_ms, expires_ms, grant_exp),
+            credential_ref=CredentialRef(
+                owner_device=self.self_device,
+                owner_device_name=self.self_device_name,
+                provider=provider or github_app.GITHUB_KEY,
+                kind=github_app.GITHUB_KIND,
+                credential_id=synthetic_credential_id(key, self.self_device),
+            ),
+            served_by=self.self_device,
+            refreshed=True,
+            scope=GrantScope(kind="device", session_id=""),
+            identity={},
+            narrowing={},
+            grant_id=f"g_{os.urandom(8).hex()}",
+        )
+        try:
+            self._lender().register(
+                key=key,
+                holder=by,
+                grant_id=grant.grant_id,
+                token=bearer.access_token,
+                revoke_at_ms=grant.hold_until_ms or grant_exp,
+                token_exp_ms=expires_ms,
+            )
+        except Exception:  # noqa: BLE001 — registration is cleanup, the grant still stands
+            logger.debug("github custody lender registration failed", exc_info=True)
+        return grant
+
     async def _serve_github_app(
         self, *, key: str, provider: str, by: str, common: dict[str, Any]
     ) -> Any:
@@ -2030,10 +2108,27 @@ class MeshCredentialBroker:
         revoked at its window end. The mint is blocking HTTP and runs off this
         loop through the broker's executor — a stuck GitHub must not stall the
         relay (the same reason the MCP refresh leaves the loop for its lock).
+
+        While a Radient Cloud ``refresh_custody`` lease holds the GitHub App key
+        the lease service is the single minter (design §4.6.2/§4.6.5): this
+        device consumes the server-minted installation token from the bearer
+        route instead of minting locally.
         """
         scope_refusal = self._github_scope_refusal(key, by)
         if scope_refusal is not None:
             return scope_refusal
+        try:
+            from local_operator.remote_compute.credential_lease_custody import (
+                custody_entry_for_key,
+            )
+
+            custody = custody_entry_for_key(github_app.GITHUB_KEY, self.root)
+        except Exception:  # noqa: BLE001 — a custody read failure keeps the local path
+            custody = None
+        if custody is not None and custody.state == "active":
+            return await self._serve_github_custody(
+                key=key, provider=provider, by=by, common=common
+            )
         try:
             app = github_app.read_app_key(self.root)
         except github_app.GithubAppKeyError as exc:
