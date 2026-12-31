@@ -251,6 +251,41 @@ async def test_a_harness_injection_is_not_human_input(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize(
+    ("capable", "answer_surface", "expected"),
+    [(True, "desktop", True), (False, "desktop", False), (True, "mobile", False)],
+)
+async def test_answer_preserves_only_the_current_viewers_inline_ui(
+    tmp_path: Path, queued: bool, capable: bool, answer_surface: str, expected: bool
+) -> None:
+    """An answer has no viewer declaration of its own. Never transfer the opt-in."""
+    session = make_session(tmp_path, _stream(0))
+    session.steer("compare", input_surface="desktop", inline_ui=capable)
+    session._note_run_input_surface(session._steering_queue.get_nowait())
+    assert (session._live_inline_ui_hint() is not None) is capable
+    session._is_streaming = True
+    undo = session.note_answer_surface("ask-1" if queued else None, answer_surface)
+    if queued:
+        session._note_run_input_surface(
+            CustomMessage(
+                custom_type="ask_response",
+                attribution="user",
+                details={"ask_id": "ask-1", "status": "answered"},
+            )
+        )
+    assert session._run_input_surface == answer_surface
+    assert (session._live_inline_ui_hint() is not None) is expected
+    if not queued:
+        undo()
+        assert (session._live_inline_ui_hint() is not None) is capable
+    # A later steer is a new declaration, even on the very same surface.
+    session.steer("plain text", input_surface="desktop", inline_ui=False)
+    session._note_run_input_surface(session._steering_queue.get_nowait())
+    assert session._live_inline_ui_hint() is None
+
+
+@pytest.mark.asyncio
 async def test_a_queued_ask_answer_carries_the_answering_surface(tmp_path: Path) -> None:
     """R10: the control server notes the answer's surface; the ``ask_response``
     row that opens the next run picks it up."""
@@ -264,6 +299,7 @@ async def test_a_queued_ask_answer_carries_the_answering_surface(tmp_path: Path)
     session._note_run_input_surface(row)
     assert session._run_input_surface == "mobile"
     assert "ask-1" not in session._ask_answer_surfaces
+    assert session._live_inline_ui_hint() is None  # A fresh run never inherited an opt-in.
 
 
 def test_a_spooled_line_keeps_its_surface_and_a_legacy_line_reads_unknown() -> None:
