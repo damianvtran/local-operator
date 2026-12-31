@@ -21328,16 +21328,13 @@ class OperatorApp(App[None]):
             choice = pieces[1].split(maxsplit=1) if len(pieces) > 1 else []
             if not choice:
                 notice(
-                    "Name the Radient Pass model after `model`: "
-                    "/new cloud model <id> [prompt].",
+                    "Name a Radient Pass model after `model`: /new cloud model <id> [prompt].",
                     "error",
                 )
                 return
             model = choice[0]
             clean = choice[1] if len(choice) > 1 else ""
-        self._run_session_transition(
-            self._create_and_open_cloud(mode, clean, notice, model=model)
-        )
+        self._run_session_transition(self._create_and_open_cloud(mode, clean, notice, model=model))
 
     def _cmd_network_cloud(self, arg: str, notice: NoticeFn) -> None:
         """`/network cloud [cheap|fast|new cheap|fast] [prompt]` — cloud destination in `/network`.

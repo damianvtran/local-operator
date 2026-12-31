@@ -58,9 +58,7 @@ class _FakeAppHost:
     def _cmd_network_cloud(self, arg: str, notice: Any) -> None:
         OperatorApp._cmd_network_cloud(cast(Any, self), arg, notice)
 
-    def _create_and_open_cloud(
-        self, mode: str, prompt: str, notice: Any, *, model: str = ""
-    ):
+    def _create_and_open_cloud(self, mode: str, prompt: str, notice: Any, *, model: str = ""):
         self.created.append((mode, prompt))
         self.models.append(model)
 
