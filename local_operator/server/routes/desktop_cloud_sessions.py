@@ -25,8 +25,9 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from anyio import CancelScope, to_thread
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -250,6 +251,7 @@ class CreateCloudSessionBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     model: str | None = Field(default="default")
+    effort: str | None = None
     compute_mode: str = Field(default="cheap")
     prompt: str | None = None
     images: list[Any] | None = None
@@ -275,6 +277,19 @@ class SteerCloudSessionBody(BaseModel):
 
 class StopCloudSessionBody(BaseModel):
     mode: str = Field(default="interrupt")
+
+
+class CloudSettingsBody(BaseModel):
+    """An explicit set of settings, never an arbitrary runner control frame."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    provider: str | None = None
+    model_id: str | None = Field(default=None, alias="modelId")
+    effort: str | None = None
+    team: str | None = None
+    team_source: Literal["local"] | None = Field(default=None, alias="teamSource")
+    request_id: str | None = Field(default=None, alias="requestId")
 
 
 class PatchCloudSessionBody(BaseModel):
@@ -384,6 +399,7 @@ async def create_cloud_session(body: CreateCloudSessionBody) -> JSONResponse:
     async def _do(client: CloudComputeClient) -> JSONResponse:
         res = await client.create_session(
             model=body.model or "default",
+            effort=body.effort,
             compute_mode=body.compute_mode,
             prompt=body.prompt,
             client_request_id=body.client_request_id,
@@ -496,7 +512,7 @@ async def cloud_session_stream(session_id: str) -> Any:
         import asyncio
 
         client = _client_factory()
-        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
+        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
         _DONE = object()
 
         async def _produce() -> None:
@@ -505,8 +521,9 @@ async def cloud_session_stream(session_id: str) -> Any:
                     await queue.put(ev)
             except Exception as exc:  # noqa: BLE001
                 await queue.put(exc)
-            finally:
-                await queue.put(_DONE)
+            # A cancelled producer has no consumer. Enqueueing the sentinel in a
+            # finally block could deadlock forever on a full queue during teardown.
+            await queue.put(_DONE)
 
         task = asyncio.create_task(_produce())
         try:
@@ -549,13 +566,17 @@ async def cloud_session_stream(session_id: str) -> Any:
             err = json.dumps({"code": "stream_interrupted"}, sort_keys=True)
             yield f"event: error\ndata: {err}\n\n"
         finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            try:
-                await client.aclose()
-            except Exception:  # noqa: BLE001
-                pass
+            # Starlette cancels the response's task group on disconnect. Finish
+            # closing the upstream even inside that cancelled scope, so reopening
+            # or reattaching cannot keep one stream per previous view alive.
+            with CancelScope(shield=True):
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                try:
+                    await client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
 
     return StreamingResponse(
         _gen(),
@@ -630,6 +651,80 @@ async def stop_cloud_session(
         return await _with_client(_do)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="stop")
+
+
+@router.get("/v1/desktop/cloud-sessions/{session_id}/settings")
+async def cloud_session_settings(session_id: str) -> JSONResponse:
+    try:
+        bare = bare_cloud_session_id(session_id)
+    except RemoteComputeError as exc:
+        return _refusal(exc)
+
+    async def _do(client: CloudComputeClient) -> JSONResponse:
+        settings = await client.session_settings(bare)
+        # Only this process can mark a definition as local. A runner cannot
+        # select a local team by claiming that provenance on a remote row.
+        remote = settings.get("teams")
+        if isinstance(remote, list):
+            names: set[str] = set()
+            for row in remote:
+                if isinstance(row, dict):
+                    row.pop("source", None)
+                    names.add(str(row.get("name")).casefold())
+            if settings.get("cloud_team_import") is True:
+                from local_operator.paths import config_dir
+                from local_operator.remote_compute.cloud_teams import cloud_team_choices
+
+                try:
+                    local = await to_thread.run_sync(cloud_team_choices, config_dir())
+                except (OSError, ValueError):
+                    settings["degraded"] = True
+                else:
+                    remote.extend(
+                        {**row, "source": "local"}
+                        for row in local
+                        if row["name"].casefold() not in names
+                    )
+        return _ok(settings)
+
+    try:
+        return await _with_client(_do)
+    except (RemoteComputeError, LoginRequired) as exc:
+        return _refusal(exc, operation="settings")
+
+
+@router.patch("/v1/desktop/cloud-sessions/{session_id}/settings")
+async def change_cloud_session_settings(session_id: str, body: CloudSettingsBody) -> JSONResponse:
+    try:
+        bare = bare_cloud_session_id(session_id)
+    except RemoteComputeError as exc:
+        return _refusal(exc)
+
+    async def _do(client: CloudComputeClient) -> JSONResponse:
+        fields = body.model_dump(exclude_none=True, exclude={"team_source"})
+        if body.team_source == "local":
+            from local_operator.paths import config_dir
+            from local_operator.remote_compute.cloud_teams import cloud_team_bundle
+
+            # Never accept a bundle from the renderer. Only an explicit selection
+            # builds the exact named roster, using the credential-safe mesh codec.
+            if not body.team or set(fields) - {"team", "request_id"}:
+                raise InvalidRequest("invalid_request", code="invalid_request", status=400)
+            try:
+                fields["team_bundle"] = await to_thread.run_sync(
+                    cloud_team_bundle, config_dir(), body.team
+                )
+            except (ValueError, OSError):
+                raise InvalidRequest(
+                    "invalid_request", code="invalid_request", status=400
+                ) from None
+        result = await client.change_session_settings(bare, **fields)
+        return _ok(result)
+
+    try:
+        return await _with_client(_do)
+    except (RemoteComputeError, LoginRequired) as exc:
+        return _refusal(exc, operation="settings")
 
 
 @router.patch("/v1/desktop/cloud-sessions/{session_id}")
