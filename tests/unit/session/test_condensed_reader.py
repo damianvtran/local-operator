@@ -6861,6 +6861,9 @@ def test_deferred_tail_suffix_trims_giant_settled_run_to_fitting_items(
     trimmed_stripped, trimmed_pread = stripped_rows, pread_rows
     with monkeypatch.context() as m:
         _force_eager(m)
+        # Also disable the settled-run bound (deferred tail-suffix trim and the
+        # older-run seqs walk) so the control is the untrimmed eager assembly.
+        m.setattr(condensed_reader, "_settled_run_tail_cost", lambda *a, **k: (0, None))
         stripped_rows = 0
         pread_rows = 0
         want = condensed_reader.read_condensed_page(
@@ -8261,6 +8264,68 @@ def test_settled_tail_trim_with_hide_cross_parity(
         sdir, **{**full_kwargs, "hide_cross_session": not hide}
     )
     assert _page_json(full) != _page_json(other)
+
+
+def test_settled_older_runs_past_the_wire_budget_are_never_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The settled ``seqs_to_load`` walk stops once the newest runs fill the budget.
+
+    Five settled single-turn runs; the newest run fits the budget whole and the
+    next older one crosses it (trimmed to its newest items). The three older
+    runs can never enter the page, so their seqs are never pread/stripped and
+    the page stays byte-identical to the eager (unbounded) load.
+    """
+    sid = "sess-settled-multi-run-bound"
+    lines: list[bytes] = []
+    for turn in range(5):
+        lines.extend(_defer_settled_turn(turn, groups=8, base_ts=1_700_000_000.0))
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+
+    loaded: list[int] = []
+    real_pread = condensed_reader._pread_entries_by_seq
+
+    def spy_pread(journal: Any, ranges: Any, **kw: Any) -> Any:
+        loaded.append(len(ranges))
+        return real_pread(journal, ranges, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", spy_pread)
+    cost_calls: list[tuple[int, int, bool]] = []
+    real_cost = condensed_reader._settled_run_tail_cost
+
+    def spy_cost(run: Any, **kw: Any) -> Any:
+        cost, trimmed = real_cost(run, **kw)
+        cost_calls.append((run.first_seq, cost, trimmed is not None))
+        return cost, trimmed
+
+    monkeypatch.setattr(condensed_reader, "_settled_run_tail_cost", spy_cost)
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        session_id=sid,
+        max_wire_bytes=12_000,
+        snapshot_budget=True,
+    )
+    got = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert got.condensed_state == "indexed" and got.has_more
+    bounded_pread = sum(loaded)
+    # The newest run fit whole (tail trim recorded its lower bound); the next
+    # older run crossed the remaining budget and was trimmed there, so the
+    # newest-first walk stopped after two runs and skipped the three older ones.
+    assert len(cost_calls) == 2, cost_calls
+    assert cost_calls[0][2] is False
+    assert cost_calls[1][2] is True
+    assert cost_calls[0][1] < 12_000
+    assert cost_calls[1][1] >= 12_000 - cost_calls[0][1]
+
+    # Control: disabling the settled-run bound (tail trim + older-run walk)
+    # restores the eager load of every selected run; the pages are identical.
+    loaded.clear()
+    with monkeypatch.context() as m:
+        m.setattr(condensed_reader, "_settled_run_tail_cost", lambda *a, **k: (0, None))
+        want = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert _page_json(got) == _page_json(want)
+    assert bounded_pread < sum(loaded), "the older runs' seqs were still pread"
 
 
 def test_hide_cross_bounded_raw_tail_matches_generic_and_filters(

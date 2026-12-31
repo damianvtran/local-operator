@@ -275,6 +275,12 @@ async def test_a_bare_lease_stream_is_not_an_interactive_open(api, monkeypatch):
     )
     await asyncio.wait_for(_until(lambda: ("build", CLICKED) in log), 10)
     assert pool._interactive_opens == 0, "a bare lease must take no interactive admission hold"
+    # The lease's transcript-index paint hold is still live for its own frame's
+    # scan pause, but it must NOT register interactive-open activity: with the
+    # live-hold window that would defer unrelated background builders for the
+    # whole watch stream.
+    assert ti._PAINT_HOLDS.get(ti._key(pool.root, CLICKED)), "the lease dropped its scan hold"
+    assert not ti.interactive_open_recent(), "a bare lease stamped interactive-open activity"
     # A cold background read on another session is NOT held behind the lease:
     # with the lease treated as a paint this waited INTERACTIVE_ADMISSION_WAIT_S.
     started = time.monotonic()
@@ -301,6 +307,7 @@ async def test_a_paint_open_still_takes_the_hold_and_credits_the_gate(api, monke
     opener = asyncio.create_task(_open_until_snapshot(client, CLICKED, asyncio.Event()))
     await asyncio.wait_for(_until(lambda: pool._interactive_opens == 1), 10)
     assert pool._interactive_served == 0
+    assert ti.interactive_open_recent(), "a paint open must stamp interactive-open activity"
     gates[CLICKED].set()
     await asyncio.wait_for(_until(lambda: pool._interactive_served == 1), 10)
     assert pool._interactive_opens == 0

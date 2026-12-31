@@ -3277,6 +3277,7 @@ def _assemble_indexed_page(
         selection.total_runs,
     )
     trimmed_tail: dict[int, CondensedRunSummary] = {}
+    tail_trim_cost: dict[int, int] = {}
     hide_cross_precomputed: dict[int, CondensedRunSummary | None] = {}
 
     def _ranges_for_tail_cost(
@@ -3329,7 +3330,7 @@ def _assemble_indexed_page(
     def _trim_tail_run(run_obj: CondensedRunSummary, run_idx: int) -> CondensedRunSummary | None:
         if not _tail_trim_eligible(run_idx):
             return None
-        _cost, trimmed = _settled_run_tail_cost(
+        cost, trimmed = _settled_run_tail_cost(
             run_obj,
             fetch_ranges=_ranges_for_tail_cost,
             journal=journal,
@@ -3350,6 +3351,7 @@ def _assemble_indexed_page(
             strip_memo=strip_memo,
             budget=max_wire_bytes,
         )
+        tail_trim_cost[run_idx] = cost
         return trimmed
 
     # Step 1: Load raw/unsettled runs in bounded batches so giant unsettled runs
@@ -3690,32 +3692,34 @@ def _assemble_indexed_page(
                     selection_window_valid = False
 
     # Collect discrete seqs needed for settled runs in one coalesced pread pass.
+    #
+    # BOUNDED OLDER-RUN WALK: every selected settled run used to be pread,
+    # JSON-decoded and stripped before ``_bound_condensed_page`` kept only the
+    # newest items that fit ``max_wire_bytes``. Walking the selected runs
+    # NEWEST-FIRST and accumulating each run's lower-bound item cost
+    # (``_settled_run_tail_cost``, same short-circuit
+    # ``_materialize_deferred_tail_suffix`` and ``_load_and_strip_span_bounded``
+    # use) stops as soon as the newest items alone reach ``max_wire_bytes``:
+    # the bound admits items newest-first and every item adds strictly positive
+    # bytes, so every OLDER run is guaranteed to be dropped by the bound and
+    # its seqs never need loading. The run that crosses the budget is trimmed to
+    # its newest items on that walk (exactly the cut the bound would make),
+    # keeping the page byte-identical.
     seqs_to_load: set[int] = set(extra_full_run_seqs)
-    for idx in range(start_run_idx, end_run_idx + 1):
-        is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
-        if is_raw_run:
-            continue
-        if idx in trimmed_tail:
-            run = trimmed_tail[idx]
-        elif idx in hide_cross_precomputed:
-            precomputed_run = hide_cross_precomputed[idx]
-            if precomputed_run is None:
-                continue
-            run = precomputed_run
-        else:
-            run = runs[idx]
-        seqs_to_load.update(run.visible_seqs_by_turn)
+
+    def _add_settled_run_seqs(run_obj: CondensedRunSummary, run_idx: int) -> None:
+        seqs_to_load.update(run_obj.visible_seqs_by_turn)
         if display_mode == "by-response":
-            seqs_to_load.update(run.narration_seqs)
+            seqs_to_load.update(run_obj.narration_seqs)
         segs = (
-            run.segments_by_response
-            if (display_mode == "by-response" and run.segments_by_response is not None)
-            else run.segments_by_turn
+            run_obj.segments_by_response
+            if (display_mode == "by-response" and run_obj.segments_by_response is not None)
+            else run_obj.segments_by_turn
         )
         for seg in segs:
             seqs_to_load.update(seg.media_seqs)
             if (
-                (idx, seg.id) not in preloaded_pre_expand
+                (run_idx, seg.id) not in preloaded_pre_expand
                 and seg.first_seq is not None
                 and seg.last_seq is not None
                 and (
@@ -3725,6 +3729,78 @@ def _assemble_indexed_page(
             ):
                 for s in range(seg.first_seq, seg.last_seq + 1):
                     seqs_to_load.add(s)
+
+    bound_active = (
+        around_id is None
+        and cursor_seq is None
+        and target_seq is None
+        and not pre_expand_ids
+        and not extra_full_run_seqs
+        and lo_seq_cut is None
+        and hi_seq_cut is None
+    )
+    bound_acc = 0
+    for idx in range(end_run_idx, start_run_idx - 1, -1):
+        is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
+        if is_raw_run:
+            preloaded = preloaded_raw.get(idx)
+            if bound_active and preloaded is not None:
+                # Preloaded raw entries are merged into the page: their exact
+                # wire cost counts toward the budget like any newer item.
+                bound_acc += sum(_entry_wire_size(row, strip_memo) + 1 for row in preloaded[0])
+            continue
+        if idx in trimmed_tail:
+            run_obj: CondensedRunSummary | None = trimmed_tail[idx]
+        elif idx in hide_cross_precomputed:
+            run_obj = hide_cross_precomputed[idx]
+        else:
+            run_obj = runs[idx]
+        if run_obj is None:
+            continue
+        if bound_active:
+            if idx in hide_cross_reproj_indices and idx not in hide_cross_precomputed:
+                # The run's kept items are only known after its hide-cross
+                # re-projection: load it and every older run eagerly.
+                bound_active = False
+            else:
+                cost = tail_trim_cost.get(idx)
+                if cost is None:
+                    cost, trimmed = _settled_run_tail_cost(
+                        run_obj,
+                        fetch_ranges=_ranges_for_tail_cost,
+                        journal=journal,
+                        root=root,
+                        sid=sid,
+                        resident_index=resident_index,
+                        covered_end=selection.covered_end,
+                        covered_rows=selection.covered_rows,
+                        live_inode=live_inode,
+                        live_size=live_size,
+                        appended_entries=appended_entries,
+                        node_ranges=node_ranges,
+                        display_mode=display_mode,
+                        session_id=session_id,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        journal_order=journal_order,
+                        strip_memo=strip_memo,
+                        budget=max(1, max_wire_bytes - bound_acc),
+                    )
+                    if trimmed is not None:
+                        trimmed_tail[idx] = trimmed
+                        run_obj = trimmed
+                        selection_window_valid = False
+                _add_settled_run_seqs(run_obj, idx)
+                bound_acc += cost
+                if bound_acc >= max_wire_bytes:
+                    if idx > start_run_idx:
+                        # Older runs cannot reach the page: never load their
+                        # seqs and never project them in Step 3.
+                        batched_capped_older = True
+                        start_run_idx = idx
+                    break
+                continue
+        _add_settled_run_seqs(run_obj, idx)
 
     if lo_seq_cut is not None:
         seqs_to_load = {s for s in seqs_to_load if s >= lo_seq_cut}
