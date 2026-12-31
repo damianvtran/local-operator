@@ -212,15 +212,20 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     original selection. Do not replay a tail mixed with unrelated actions.
     """
     steps = [a for a in plan.actions if a.get("kind") != "wait"]
-    if (
-        steps
-        and not _submits(steps)
-        and not any(
-            a.get("kind") in {"type", "paste_text"} and _label(str(a.get("text"))) == selected.name
-            for a in steps
-        )
+    if steps and not any(
+        a.get("kind") in {"type", "paste_text"} and _label(str(a.get("text"))) == selected.name
+        for a in steps
     ):
-        return False
+        if not _submits(steps):
+            return False
+        # A new control can take its own query and submit in one batch.
+        # DirectControl.verify must still prove the click and literal payload.
+        if (
+            plan.destination_supplied
+            and plan.destination is None
+            and steps[0].get("kind") == "click"
+        ):
+            return False
     if (
         (plan.destination and _label(plan.destination) != selected.name)
         or (plan.destination_type and _label(plan.destination_type) != selected.category)

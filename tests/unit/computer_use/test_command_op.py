@@ -748,6 +748,64 @@ async def test_titled_window_executes_the_step_after_verified_selection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "label,role,payload,allowed",
+    [
+        ("Search", None, "invoices", True),
+        ("Search", "AXSearchField", "invoices", True),
+        ("Search", "AXTextArea", "invoices", False),
+        ("Archive", None, "invoices", False),
+        ("Search", None, "unrequested", False),
+        ("Search", None, "#general", False),
+    ],
+)
+async def test_verified_selection_then_control_submission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    role: str | None,
+    payload: str,
+    allowed: bool,
+) -> None:
+    replies = [
+        {"done": False, "destination": "general", "actions": [_ROW_MISS]},
+        {
+            "done": True,
+            "destination": None,
+            "actions": [_ROW_MISS, {"kind": "type", "text": payload}, _SUBMIT],
+        },
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (host, _, tool, ctx, _, _):
+        hits = _install_list_window(
+            monkeypatch, host, labels=(label, "# general", "regional"), use_ax=bool(role)
+        )
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if role and hits and path == "/observe" and env["params"]["mode"] == "ax":
+                body["result"]["tree"]["nodes"][0].update(
+                    role=role, actions=["AXSetValue"], focused=role == "AXTextArea"
+                )
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        command = "Open the general channel, then search for invoices"
+        result = await tool.execute(
+            "search", {"op": "command", "app_id": APP_A, "command": command}, None, None, ctx
+        )
+        batches = _wire_paths(host, "/batch")
+        if allowed:
+            assert not result.is_error and hits == ["# general", "Search"], result.text
+            actions = batches[1]["envelope"]["params"]["actions"]
+            assert [a["kind"] for a in actions] == ["click", "type", "key"]
+            assert actions[1]["text"] == "invoices" and actions[2]["keys"] == ["enter"]
+        else:
+            assert result.is_error and _err_details(result)["stop_reason"] == "unverified_target"
+            assert hits == ["# general"] and len(batches) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "request_text,plan,options",
     [
         ("Go to the general channel", {"actions": [_ROW_MISS, _ROW_MISS]}, {}),
