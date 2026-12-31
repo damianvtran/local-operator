@@ -408,6 +408,19 @@ INTERACTIVE_ADMISSION_WAIT_S = 2.0
 #: flag exactly as before.
 REMOTE_READ_FIRST_FRAME_GRACE_S = READ_ATTACH_BUDGET_S
 
+#: How long a local read attach that OUTRAN its grace keeps suspending it.
+#:
+#: The wake-up race is a property of the owner runtime, not of one click: a
+#: busy owner cannot deliver ``frontend_sync`` inside its own 100 ms on-loop
+#: bound ("missed the 100 ms on-loop grace"), so every warm-local open paid the
+#: full ``READ_FIRST_FRAME_GRACE_S`` and none landed. When a read attach
+#: expires its grace, the bridge remembers that for this long and starts the
+#: single-flight attempt with grace 0 -- the late landing still publishes its
+#: ``frontend.replace`` (:meth:`DesktopSessionBridge._read_attach_settled`), so
+#: the first frame is not worse and the open no longer waits out a grace known
+#: to be too short. Any landed attach clears the memory immediately.
+ADAPTIVE_ATTACH_GRACE_QUIET_S = 45.0
+
 #: How long ``POST /warm`` will wait for the owner to ANSWER before it declines
 #: to call the session warm (``DesktopSessionBridge.warm``).
 #:
@@ -3248,6 +3261,13 @@ class DesktopSessionBridge:
         #: dial in flight and its settle publishes no redundant cold
         #: ``frontend.replace``.
         self._read_attach_ownerless_task: asyncio.Task[bool] | None = None
+        #: Monotonic deadline until which a LOCAL warm open starts the read
+        #: attach with grace 0: armed when a read attach expires its grace
+        #: (``ADAPTIVE_ATTACH_GRACE_QUIET_S``), cleared by any landed attach
+        #: (see :meth:`_read_attach_settled`). A busy owner that cannot answer
+        #: inside the grace would otherwise make every open pay the full wait
+        #: for an attempt that never lands there.
+        self._read_attach_outran_until: float = 0.0
         #: Pending read-attach grace waits for opens that carry an
         #: ``OpenFrameTiming`` (the ``/events`` first frame). ``acquire`` starts
         #: the bounded wait as its own task and the open's first ``snapshot``
@@ -3913,11 +3933,17 @@ class DesktopSessionBridge:
                         # buys the whole transcript in the frame the click asked for,
                         # and a peer that does not answer inside it still gets the cold
                         # paint and its ``attaching`` flag exactly as before.
-                        grace = (
-                            REMOTE_READ_FIRST_FRAME_GRACE_S
-                            if self.remote_row is not None
-                            else READ_FIRST_FRAME_GRACE_S
-                        )
+                        if self.remote_row is not None:
+                            grace = REMOTE_READ_FIRST_FRAME_GRACE_S
+                        elif time.monotonic() < self._read_attach_outran_until:
+                            # A recent local read attach outran its grace: the
+                            # busy owner is known not to answer inside it, so
+                            # start the single-flight attempt and paint now.
+                            # The late landing still publishes its
+                            # ``frontend.replace`` (``_read_attach_settled``).
+                            grace = 0.0
+                        else:
+                            grace = READ_FIRST_FRAME_GRACE_S
                         # A COLD LOCAL FACADE WITH NO OWNER CLAIM MIRROR HAS
                         # NOTHING TO WAIT FOR. ``LocalOwner.locate`` answers
                         # ``(None, None)`` from the absent ``.session.pid``
@@ -4014,6 +4040,10 @@ class DesktopSessionBridge:
                                 open_timing.attach_landed = attach_landed
                             if not done:
                                 self.read_attach_outran.add(task)
+                                if self.remote_row is None:
+                                    self._read_attach_outran_until = (
+                                        time.monotonic() + ADAPTIVE_ATTACH_GRACE_QUIET_S
+                                    )
                     if open_timing is not None and not deferred_grace:
                         open_timing.attach_s = time.monotonic() - timing_attach_at
                 elif not control_only:
@@ -4160,6 +4190,10 @@ class DesktopSessionBridge:
             landed = bool(done)
             if not done:
                 self.read_attach_outran.add(task)
+                if self.remote_row is None:
+                    self._read_attach_outran_until = (
+                        time.monotonic() + ADAPTIVE_ATTACH_GRACE_QUIET_S
+                    )
         except asyncio.CancelledError:
             # The bridge detached (or the loop is closing): its teardown already
             # cancelled the attach attempt and cleared the outran ledger.
@@ -4228,6 +4262,10 @@ class DesktopSessionBridge:
             # ``attach_existing`` absorbs every failure in read mode; anything
             # that still escapes is a bug to log, never a crash of the loop.
             logger.debug("read attach for %s failed", self.session_id, exc_info=task.exception())
+        landed = task.exception() is None and bool(task.result())
+        if landed:
+            # The owner answered: stop suspending the next open's grace.
+            self._read_attach_outran_until = 0.0
         # Membership is THIS attempt's own fact: a later attempt cannot clear it
         # (see ``read_attach_outran``), and discarding it here is what makes the
         # correction exactly once per attempt.
@@ -4236,7 +4274,7 @@ class DesktopSessionBridge:
         ownerless = self._read_attach_ownerless_task is task
         if ownerless:
             self._read_attach_ownerless_task = None
-            attached = task.exception() is None and bool(task.result())
+            attached = landed
             # A skipped ownerless read attach (no claim mirror at acquire) did
             # not bind the facade. A LIVE facade at settle time is therefore a
             # rollover this attempt did not cause, which the owner's own update
@@ -5157,6 +5195,7 @@ class DesktopSessionBridge:
                 gate.cancel()
         self.read_attach_outran.clear()
         self._read_attach_ownerless_task = None
+        self._read_attach_outran_until = 0.0
         # BEFORE `dispose()`, and suppressing the task's own failure as well as
         # the cancellation: an engage that lands after the facade is gone would
         # otherwise hold a freshly spawned runtime resident with no viewer to

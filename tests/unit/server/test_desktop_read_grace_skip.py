@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -310,3 +311,75 @@ async def test_ownerless_settle_with_a_classified_cold_reason_still_corrects(
     _args, kwargs = scheduled[0]
     assert kwargs.get("emit_replace") is True
     await bridge.release()
+
+
+@pytest.mark.asyncio
+async def test_an_outrun_attach_suspends_the_next_grace_until_one_lands(
+    make_bridge, monkeypatch
+) -> None:
+    """Adaptive local grace: outrun -> next open waits 0 -> landed clears -> restored.
+
+    A busy owner runtime misses its on-loop bind grace, so the read attach
+    outruns the first frame's grace every time. Remembering that lets the next
+    open start the same single-flight attempt without paying the grace again;
+    the late landing still publishes its ``frontend.replace`` and clears the
+    memory, restoring the full grace for the following open.
+    """
+    gate = asyncio.Event()
+
+    async def attach(**_: Any) -> bool:
+        await gate.wait()
+        return True
+
+    bridge, remote = make_bridge(attach=attach, marker=True)
+    waits: list[float] = []
+    monkeypatch.setattr(module, "asyncio", _AsyncioProxy(asyncio.wait, waits))
+    published: list[int] = []
+    monkeypatch.setattr(bridge, "publish_frontend_replace", lambda: published.append(1))
+
+    # 1. The first warm-local open pays the grace and its attempt outruns it.
+    await asyncio.wait_for(bridge.acquire(read=True), timeout=5.0)
+    assert waits == [module.READ_FIRST_FRAME_GRACE_S]
+    task = bridge.read_attach_task
+    assert task is not None and not task.done()
+    assert bridge._read_attach_outran_until > time.monotonic()
+
+    # 2. While remembered, the next open joins the same single-flight attempt
+    #    but waits grace 0 for it.
+    acquired = await asyncio.wait_for(bridge.acquire(read=True), timeout=5.0)
+    assert acquired is remote
+    assert waits == [module.READ_FIRST_FRAME_GRACE_S, 0.0]
+    assert bridge.read_attach_task is task, "the attempt was not single-flight"
+    assert not task.done()
+
+    # 3. The late landing publishes the replace and clears the memory.
+    gate.set()
+    assert await asyncio.wait_for(task, timeout=5.0) is True
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert published == [1], "the late landing did not publish its replace"
+    assert bridge._read_attach_outran_until == 0.0
+
+    # 4. With the memory cleared the next cold attempt gets the full grace again.
+    new_gate = asyncio.Event()
+
+    async def attach_again(**_: Any) -> bool:
+        await new_gate.wait()
+        return True
+
+    monkeypatch.setattr(remote, "attach_existing", attach_again)
+    await asyncio.wait_for(bridge.acquire(read=True), timeout=5.0)
+    assert waits == [
+        module.READ_FIRST_FRAME_GRACE_S,
+        0.0,
+        module.READ_FIRST_FRAME_GRACE_S,
+    ]
+    new_task = bridge.read_attach_task
+    assert new_task is not None and new_task is not task and not new_task.done()
+    new_gate.set()
+    assert await asyncio.wait_for(new_task, timeout=5.0) is True
+    for _ in range(5):
+        await asyncio.sleep(0)
+    for _ in range(3):
+        await bridge.release()
+    assert bridge.users == 0

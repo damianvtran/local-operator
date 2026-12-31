@@ -6713,25 +6713,39 @@ def _clear_interactive_open() -> None:
 
 
 def interactive_open_remaining(window_s: float | None = None) -> float:
-    """Seconds left in the trailing interactive-open window (0.0 when clear).
+    """Seconds left in the interactive-open window (0.0 when clear).
 
     A stamp made by a paint hold that is already older than
     :data:`_YIELD_HOLD_STALE_S` reads as clear: it is not an interactive open
     still being painted (same staleness rule as :func:`_young_hold_besides`).
-    ``_PAINT_HOLD_SINCE.get`` is one C-level read, safe from worker threads
-    like the other hold-table reads.
+    While that hold is STILL LIVE in ``_PAINT_HOLDS`` and younger than the
+    staleness cap the open is in flight -- not only the trailing window after
+    its last take/release stamp -- so the remaining time runs to the staleness
+    cap: an open whose first frame takes 300-800 ms does not lose deferral for
+    its middle (the trailing stamp alone covered only 0.3 s). Callers stay
+    bounded per call by their own deferral budget
+    (:data:`_INTERACTIVE_DEFER_BUDGET_S`).
+    ``_PAINT_HOLD_SINCE.get``/``_PAINT_HOLDS.get`` are one C-level read each,
+    safe from worker threads like the other hold-table reads.
     """
-    at = _INTERACTIVE_AT
-    if at <= 0.0:
-        return 0.0
+    now = time.monotonic()
     key = _INTERACTIVE_KEY
+    remaining = 0.0
     if key is not None:
         since = _PAINT_HOLD_SINCE.get(key)
-        if since is not None and time.monotonic() - since > _YIELD_HOLD_STALE_S:
-            return 0.0
-    if window_s is None:
-        window_s = _INTERACTIVE_WINDOW_S
-    remaining = at + window_s - time.monotonic()
+        if since is not None:
+            hold_left = since + _YIELD_HOLD_STALE_S - now
+            if hold_left <= 0.0:
+                return 0.0
+            if _PAINT_HOLDS.get(key):
+                remaining = hold_left
+    at = _INTERACTIVE_AT
+    if at > 0.0:
+        if window_s is None:
+            window_s = _INTERACTIVE_WINDOW_S
+        trailing = at + window_s - now
+        if trailing > remaining:
+            remaining = trailing
     return remaining if remaining > 0.0 else 0.0
 
 
