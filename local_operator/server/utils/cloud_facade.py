@@ -933,14 +933,28 @@ class CloudSessionFacade:
 
     @property
     def model(self) -> ModelSpec:
-        model_id = ""
+        # The summary's model IS the Radient Pass /v1/models id, and those ids carry
+        # slashes of their own (deepseek/deepseek-v4-pro). Splitting on the first "/"
+        # turned it into "deepseek-v4-pro" and a `/new cloud` typed in the adopted
+        # session inherited that leaf (or radient/<leaf>), which the server stores
+        # verbatim and every turn fails on a provider 500 (E2E-P6). The provider is
+        # already "radient", so the id is kept whole. A value an older build wrote
+        # with OUR namespace in front ("radient/<leaf>") is not a catalogue id and
+        # degrades to the placeholder like any other unreadable summary, so a create
+        # derived from it falls back to the server default instead of re-sending it.
+        from local_operator.remote_compute.hosting import (
+            CLOUD_MODEL_UNKNOWN,
+            is_radient_namespaced,
+            radient_model_id,
+        )
+
+        raw = ""
         if self._summary is not None and self._summary.model:
-            model_id = str(self._summary.model)
-        if "/" in model_id:
-            model_id = model_id.split("/", 1)[1]
+            raw = str(self._summary.model).strip()
+        model_id = "" if is_radient_namespaced(raw) else radient_model_id(raw)
         return ModelSpec(
             provider="radient",
-            model_id=model_id or "radient-cloud",
+            model_id=model_id or CLOUD_MODEL_UNKNOWN,
             supports_images=False,
             supports_images_stated=True,
         )

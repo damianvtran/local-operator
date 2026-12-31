@@ -21300,14 +21300,22 @@ class OperatorApp(App[None]):
         self._start_new_local_session(notice)
 
     def _cmd_new_cloud(self, tail: str, notice: NoticeFn) -> None:
-        """`/new cloud [cheap|fast] [prompt]` — start a Radient Cloud conversation.
+        """`/new cloud [cheap|fast] [model <id>] [prompt]` — start a Radient Cloud conversation.
 
         Default compute speed is `cheap` (`Cheaper`) on desktop/CLI per RFC §7.2
-        and §7.4; `fast` (`Faster`) selects on-demand. Account-scoped client uses
-        local Radient OAuth (never mesh, never local daemon required).
+        and §7.4; `fast` (`Faster`) selects on-demand. `model <id>` is the model
+        choice RFC §6.2/§7.2 keeps orthogonal to the speed: a Radient Pass
+        /v1/models id, reserved only in that slot so a prompt opening with
+        "model" stays a prompt. Omitted, the session's own model is carried over
+        when it IS a Radient Pass one and the server default applies otherwise —
+        the local `provider/model_id` of any other provider is a local selector,
+        not a catalogue id, and a cloud session created with it failed every
+        turn on a provider 500 (E2E-P6). Account-scoped client uses local Radient
+        OAuth (never mesh, never local daemon required).
         """
         clean = tail.strip()
         mode = "cheap"
+        model = ""
         first_word = clean.split(maxsplit=1)[0].casefold() if clean else ""
         if first_word in ("cheap", "cheaper"):
             mode = "cheap"
@@ -21315,7 +21323,21 @@ class OperatorApp(App[None]):
         elif first_word in ("fast", "faster"):
             mode = "fast"
             clean = clean[len(first_word) :].lstrip()
-        self._run_session_transition(self._create_and_open_cloud(mode, clean, notice))
+        pieces = clean.split(maxsplit=1)
+        if pieces and pieces[0].casefold() == "model":
+            choice = pieces[1].split(maxsplit=1) if len(pieces) > 1 else []
+            if not choice:
+                notice(
+                    "Name the Radient Pass model after `model`: "
+                    "/new cloud model <id> [prompt].",
+                    "error",
+                )
+                return
+            model = choice[0]
+            clean = choice[1] if len(choice) > 1 else ""
+        self._run_session_transition(
+            self._create_and_open_cloud(mode, clean, notice, model=model)
+        )
 
     def _cmd_network_cloud(self, arg: str, notice: NoticeFn) -> None:
         """`/network cloud [cheap|fast|new cheap|fast] [prompt]` — cloud destination in `/network`.
@@ -21329,7 +21351,7 @@ class OperatorApp(App[None]):
         if tail in ("--help", "-h"):
             help_text = (
                 "Use /network cloud to list cloud sessions, or /network cloud "
-                "[new] [cheap|fast] [prompt] to start one."
+                "[new] [cheap|fast] [model <id>] [prompt] to start one."
             )
             self._system_notice(help_text, "info")
             return
@@ -21396,8 +21418,19 @@ class OperatorApp(App[None]):
         # `/network cloud <prompt>` defaults to Cheaper with tail as prompt.
         self._cmd_new_cloud(tail, notice)
 
-    async def _create_and_open_cloud(self, mode: str, prompt: str, notice: NoticeFn) -> None:
-        """Create cloud session via `CloudComputeClient` then adopt its cloud facade."""
+    async def _create_and_open_cloud(
+        self, mode: str, prompt: str, notice: NoticeFn, *, model: str = ""
+    ) -> None:
+        """Create cloud session via `CloudComputeClient` then adopt its cloud facade.
+
+        `model` is the explicit Radient Pass choice from `model <id>`. Empty means
+        no explicit choice: `cloud_session_model` carries the session's own model
+        over only when it IS a Radient Pass /v1/models id and otherwise omits the
+        field for the server default (`auto`). Never the local session's
+        `provider/model_id` for any other provider — that string is a local
+        selector, not a catalogue id, and every turn on such a session answered
+        provider HTTP 500 (E2E-P6).
+        """
         import uuid as _uuid
 
         from local_operator.i18n.keys import tui_session_sidebar as _ss_keys
@@ -21411,22 +21444,23 @@ class OperatorApp(App[None]):
             cloud_refusal_copy_text,
             truncate_words,
         )
+        from local_operator.remote_compute.hosting import cloud_session_model
 
         _t_ss_local = _tr_i18n("tui.session_sidebar")  # i18n: ignore i18n namespace identifier
         from local_operator.remote_compute.errors import RemoteComputeError
         from local_operator.server.utils.cloud_facade import open_cloud_facade
         from local_operator.tunnels.errors import LoginRequired
 
-        model = "default"
         m = getattr(self._session, "model", None)
-        m_provider = getattr(m, "provider", None) if m is not None else None
-        m_model_id = getattr(m, "model_id", None) if m is not None else None
-        if m_provider and m_model_id:
-            model = f"{m_provider}/{m_model_id}"
+        create_model = cloud_session_model(
+            chosen=model,
+            provider=getattr(m, "provider", None) if m is not None else None,
+            model_id=getattr(m, "model_id", None) if m is not None else None,
+        )
         client = CloudComputeClient()
         try:
             res = await client.create_session(
-                model=model,
+                model=create_model,
                 compute_mode=mode,
                 prompt=prompt or None,
                 client_request_id=str(_uuid.uuid4()),
