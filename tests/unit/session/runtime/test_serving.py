@@ -1814,6 +1814,51 @@ async def test_topicless_opener_waits_for_new_material(during_call: bool) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_call", [True, False], ids=["in-flight", "backoff"])
+async def test_topicless_retry_preserves_next_prompt(during_call: bool) -> None:
+    handle, session = make_handle()
+    session.prompt_release.set()
+    opener = "Hey how's it going"
+    request = "Review the quarterly ledger"
+    release = asyncio.Event()
+    prompts: list[str] = []
+
+    async def complete(system: str, prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            await release.wait()
+            raise RuntimeError("429 rate limited")
+        if len(prompts) == 2:
+            return "<title/>"
+        return "<title>Ledger review</title>"
+
+    session.complete_once = complete  # type: ignore[method-assign]
+    try:
+        await handle.prompt(opener, wait_complete=True)
+        if during_call:
+            await handle.prompt(request, wait_complete=True)
+        first = handle._name_task
+        assert first is not None
+        release.set()
+        await asyncio.wait({first})  # after the worker's timer-arming callback
+        assert handle._name_retry_timer is not None
+        if during_call:
+            handle._retry_naming_after_route_change()
+        else:
+            await handle.prompt(request, wait_complete=True)
+        while task := handle._name_task:
+            await asyncio.wait({task})
+            task.result()
+        assert session.conversation_name == "Ledger review"
+        assert all(opener in prompt for prompt in prompts[:2])
+        assert len(prompts) >= 3 and all(request in prompt for prompt in prompts[2:])
+        assert handle._name_retry_timer is None
+        assert not handle._next_name_candidate
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_topicless_heal_keeps_fallback_without_further_retries() -> None:
     handle, session = make_handle()
     opener = "recover the stale PR work"

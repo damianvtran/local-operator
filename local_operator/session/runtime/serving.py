@@ -7045,20 +7045,27 @@ class ServingSessionHandle(SessionHandle):
             logger.warning("conversation naming retry timer failed", exc_info=error)
 
     def _on_name_task_done(self, task: asyncio.Task[None]) -> None:
-        if self._name_task is task:
-            self._name_task = None
-            self._next_name_candidate = ""
+        error = None if task.cancelled() else task.exception()
+        if error is not None:
+            logger.warning("conversation naming task raised", exc_info=error)
+        if self._name_task is not task:
+            # A new prompt or route change already spent the retry. Only the
+            # current worker owns the opener's retry state.
+            return
+        self._name_task = None
         if task.cancelled():
+            self._next_name_candidate = ""
             # Teardown/external cancellation never reschedules a retry.
             self._name_requested = False
             return
-        error = task.exception()
         if error is not None:
-            logger.warning("conversation naming task raised", exc_info=error)
             self._name_requested = False
         if getattr(self, "_disposing", False):
             return
         self._reschedule_name_retries()
+        if not self._pending_name_text:
+            # Keep the candidate across attempts, not past a settled opener.
+            self._next_name_candidate = ""
 
     def _reschedule_name_retries(self) -> None:
         """Arm (or retire) the single retry timer from post-attempt state.
@@ -7190,11 +7197,16 @@ class ServingSessionHandle(SessionHandle):
                     )
             except Exception:  # noqa: BLE001 — analytics is best-effort
                 logger.debug("analytics: provisional name mirror failed", exc_info=True)
-        if self._name_in_flight():
-            if text != self._name_opener_text and not self._next_name_candidate:
-                self._next_name_candidate = text
-            return
-        if self._name_requested:
+        # During backoff the arriving prompt itself spends the retry below.
+        # Save it first in case the retried opener turns out to have no topic.
+        in_flight = self._name_in_flight()
+        if (
+            (in_flight or self._pending_name_text)
+            and text != self._name_opener_text
+            and not self._next_name_candidate
+        ):
+            self._next_name_candidate = text
+        if in_flight or self._name_requested:
             return
         if self._pending_name_text:
             # A later substantive human prompt is also an immediate retry trigger.
@@ -7216,7 +7228,6 @@ class ServingSessionHandle(SessionHandle):
             return
         if not heal:
             self._name_requested = True
-        self._next_name_candidate = ""
         task = asyncio.create_task(self._name_conversation_worker(text, heal=heal))
         self._name_task = task
         task.add_done_callback(self._on_name_task_done)
@@ -7303,9 +7314,10 @@ class ServingSessionHandle(SessionHandle):
             self._name_requested = False
             self._pending_name_text = self._name_opener_text = ""
             self._name_attempts = 0
-            if self._next_name_candidate:
+            candidate, self._next_name_candidate = self._next_name_candidate, ""
+            if candidate:
                 # Re-enter only after this worker has released its in-flight slot.
-                self._loop.call_soon(self._maybe_name_conversation, self._next_name_candidate)
+                self._loop.call_soon(self._maybe_name_conversation, candidate)
             return
         title = acceptance.title or ""
         opener = self._name_opener_text or text
@@ -7331,7 +7343,7 @@ class ServingSessionHandle(SessionHandle):
             self._name_attempts = 0
             self._name_requested = True
             return
-        # Failed/empty/declined first-name attempt: release latch and schedule
+        # Failed/empty first-name attempt: release latch and schedule
         # a bounded retry (timer, turn-settled, prompt or route change).
         self._name_requested = False
         self._pending_name_text = opener
