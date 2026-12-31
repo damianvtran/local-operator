@@ -23,12 +23,12 @@ Stdlib plus :mod:`local_operator.buildwatch` (stdlib only) at module scope.
 
 from __future__ import annotations
 
-import glob
 import importlib
 import logging
 import os
 import re
 import sys
+import threading
 
 from local_operator.buildwatch import update_pair_text
 
@@ -38,6 +38,27 @@ logger = logging.getLogger(__name__)
 _REPORTED = False
 
 _DIST_INFO_RE = re.compile(r"^local_operator-([^-]+)\.dist-info$")
+
+#: Stat tuple guarding cached ``installed_versions`` scans.
+_DirStamp = tuple[int, int, int, int, int]
+_CACHE_LOCK = threading.Lock()
+#: Per-prefix stat-keyed cache: ``root -> (lib_stamp, ((dir_path, stamp), ...), versions)``.
+#: Invalidates immediately whenever ``lib/``, ``lib/python*/``, or ``site-packages/``
+#: moves (pipx/uv install in place) while turning steady-state turns into 2-3 stat calls
+#: instead of ``importlib.invalidate_caches()`` + scanning hundreds of ``*.dist-info`` dirs.
+_INSTALLED_CACHE: dict[
+    str,
+    tuple[_DirStamp, tuple[tuple[str, _DirStamp | None], ...], tuple[str, ...]],
+] = {}
+_INSTALLED_CACHE_MAX = 32
+
+
+def _dir_stamp(path: str) -> _DirStamp | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink, st.st_size)
 
 
 def loaded_version() -> str:
@@ -59,14 +80,58 @@ def loaded_version() -> str:
 def installed_versions(prefix: str | None = None) -> list[str]:
     """Versions of every ``local_operator`` dist-info under ``prefix`` right now."""
     root = prefix or os.environ.get("LOP_BUILD_PREFIX") or sys.prefix
+    lib_dir = os.path.join(root, "lib")
+    lib_stamp = _dir_stamp(lib_dir)
+    if lib_stamp is None:
+        with _CACHE_LOCK:
+            _INSTALLED_CACHE.pop(root, None)
+        return []
+    with _CACHE_LOCK:
+        cached = _INSTALLED_CACHE.get(root)
+    if cached is not None:
+        cached_lib_stamp, cached_watched, cached_versions = cached
+        if cached_lib_stamp == lib_stamp and all(
+            _dir_stamp(watched_path) == watched_stamp
+            for watched_path, watched_stamp in cached_watched
+        ):
+            return list(cached_versions)
+
+    # First check or on-disk directory change: clear finder caches and scan fresh.
     importlib.invalidate_caches()
     found: list[str] = []
-    pattern = os.path.join(glob.escape(root), "lib", "python*", "site-packages", "*.dist-info")
-    for path in glob.glob(pattern):
-        match = _DIST_INFO_RE.match(os.path.basename(path))
-        if match:
-            found.append(match.group(1))
-    return sorted(found)
+    watched: list[tuple[str, _DirStamp | None]] = []
+    try:
+        with os.scandir(lib_dir) as lib_entries:
+            py_dirs = sorted(
+                entry.path
+                for entry in lib_entries
+                if entry.name.startswith("python") and entry.is_dir(follow_symlinks=True)
+            )
+    except OSError:
+        return []
+    for py_dir in py_dirs:
+        watched.append((py_dir, _dir_stamp(py_dir)))
+        site_dir = os.path.join(py_dir, "site-packages")
+        site_stamp = _dir_stamp(site_dir)
+        watched.append((site_dir, site_stamp))
+        if site_stamp is None:
+            continue
+        try:
+            with os.scandir(site_dir) as site_entries:
+                for entry in site_entries:
+                    if not entry.name.endswith(".dist-info"):
+                        continue
+                    match = _DIST_INFO_RE.match(entry.name)
+                    if match:
+                        found.append(match.group(1))
+        except OSError:
+            continue
+    result = sorted(found)
+    with _CACHE_LOCK:
+        if len(_INSTALLED_CACHE) >= _INSTALLED_CACHE_MAX and root not in _INSTALLED_CACHE:
+            _INSTALLED_CACHE.clear()
+        _INSTALLED_CACHE[root] = (lib_stamp, tuple(watched), tuple(result))
+    return result
 
 
 def _key(version: str) -> tuple[int, ...]:
@@ -88,8 +153,9 @@ def skew_text(loaded: str, installed: str) -> str:
 def check_install_skew(prefix: str | None = None) -> str | None:
     """The skew incident text the FIRST time it is seen in this process, else ``None``."""
     global _REPORTED
-    if _REPORTED:
-        return None
+    with _CACHE_LOCK:
+        if _REPORTED:
+            return None
     loaded = loaded_version()
     if not loaded:
         return None
@@ -100,7 +166,10 @@ def check_install_skew(prefix: str | None = None) -> str | None:
         return None
     if not installed or loaded in installed:
         return None
-    _REPORTED = True
+    with _CACHE_LOCK:
+        if _REPORTED:
+            return None
+        _REPORTED = True
     return skew_text(loaded, installed[-1])
 
 
@@ -124,7 +193,9 @@ def store_skew_text(exc: BaseException) -> str:
 
 def _reset_for_tests() -> None:
     global _REPORTED
-    _REPORTED = False
+    with _CACHE_LOCK:
+        _REPORTED = False
+        _INSTALLED_CACHE.clear()
 
 
 __all__ = [

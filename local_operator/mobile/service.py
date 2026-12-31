@@ -26,6 +26,38 @@ from local_operator.procstate import install_loop_signal_handlers
 
 logger = logging.getLogger(__name__)
 
+#: Steady-state immutable modules imported before ``freeze_startup_heap()`` so
+#: their module/class/function/schema objects move into CPython's permanent
+#: generation instead of being traversed on every Gen-2 GC cycle. Mutable
+#: runtime caches (``SessionTable``, ``MobileDaemon``, ``SharedProjectRegistry``,
+#: ``models_memo``) are intentionally allocated AFTER the freeze.
+_STEADY_STATE_PREIMPORTS: tuple[str, ...] = (
+    "httpx",
+    "pydantic",
+    "uvicorn",
+    "local_operator.session.attention",
+    "local_operator.resume",
+    "local_operator.mobile.durable",
+    "local_operator.mobile.projection",
+    "local_operator.mobile.push_worker",
+    "local_operator.mobile.push_transport",
+    "local_operator.mobile.install",
+    "local_operator.tunnels.request_log",
+    "local_operator.notifications.items",
+    "local_operator.team_bridge.connector.install",
+)
+
+
+def _preimport_steady_state_modules() -> None:
+    """Import steady-state immutable modules before ``freeze_startup_heap()``."""
+    import importlib
+
+    for module_name in _STEADY_STATE_PREIMPORTS:
+        try:
+            importlib.import_module(module_name)
+        except Exception:  # noqa: BLE001 — optional module must never fail boot
+            logger.debug("mobile startup pre-import skipped for %s", module_name, exc_info=True)
+
 
 async def amain(port: int = DEFAULT_PORT) -> int:
     # The mobile daemon is another long-running serving loop: its request
@@ -111,6 +143,19 @@ async def amain(port: int = DEFAULT_PORT) -> int:
     # runs this instance as a read-only observer (list + durable routes only)
     # — the mode benchmark and diagnostic daemons use.
     dial = os.environ.get("LO_MOBILE_NO_DIAL", "").strip().lower() not in ("1", "true", "yes")
+    # Pre-import steady-state immutable modules (``AttentionStore``, ``resume``,
+    # ``durable``, ``projection``, ``push_worker``, ``pydantic``, ``httpx``,
+    # ``uvicorn``) and freeze them into CPython's permanent generation BEFORE
+    # allocating mutable runtime state (``SessionTable``, ``MobileDaemon``,
+    # ``SharedProjectRegistry``, ``models_memo``). See ``local_operator.gc_policy``.
+    _preimport_steady_state_modules()
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail boot
+        logger.debug("startup GC freeze unavailable", exc_info=True)
+
     # Push/ack-sync S7: arm the cloud push lane only when this machine has a
     # Radient tunnel — its login is the credential and its id the `computer`
     # handle (agent-server docs/SESSION-PUSH.md §1, §4.3). No tunnel → `None`,
@@ -175,15 +220,6 @@ async def amain(port: int = DEFAULT_PORT) -> int:
         timeout_keep_alive=75,
     )
     server = uvicorn.Server(config)
-    # Freeze the daemon's process-lifetime boot graph (imports, app, config)
-    # before serving; requests and session state stay collectable. See
-    # `local_operator.gc_policy`.
-    try:
-        from local_operator.gc_policy import freeze_startup_heap
-
-        freeze_startup_heap()
-    except Exception:  # noqa: BLE001 — collector policy must never fail boot
-        logger.debug("startup GC freeze unavailable", exc_info=True)
 
     scanner = asyncio.ensure_future(daemon.scan_loop())
     # Warm the shared project registry (matching ``lop serve``) and the model

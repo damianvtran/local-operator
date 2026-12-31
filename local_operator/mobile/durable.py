@@ -156,6 +156,12 @@ _TRANSCRIPT_LOOKUP_MAX_BYTES = 256 * 1024 * 1024
 #: also the rare ones — a typical session folds to well under a megabyte.
 MAX_DURABLE_FOLD_CACHE = 8
 
+#: Idle eviction TTL for cached durable folds, in seconds.
+#: Multi-MB folded transcripts stay hot during an active phone session, then
+#: drop out of Gen-2 when the phone app goes idle instead of sitting in the
+#: mobile daemon's heap all day.
+DURABLE_FOLD_IDLE_TTL_S = 1800.0
+
 
 @dataclass
 class _FileFingerprint:
@@ -316,6 +322,8 @@ class DurableFoldState:
     capped_opener_absent: bool = False
     roster_fingerprint: _FileFingerprint | None = None
     roster_rows: list[Any] | None = None
+    #: Monotonic timestamp of the most recent cache access, for idle TTL eviction.
+    last_accessed: float = field(default_factory=time.monotonic)
     #: Serializes rebuilds of THIS session; concurrent opens of one session pay
     #: one fold, not one per caller.
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -324,20 +332,44 @@ class DurableFoldState:
 class DurableFoldCache:
     """Bounded LRU of :class:`DurableFoldState`, keyed by session directory."""
 
-    def __init__(self, max_entries: int = MAX_DURABLE_FOLD_CACHE) -> None:
+    def __init__(
+        self,
+        max_entries: int = MAX_DURABLE_FOLD_CACHE,
+        *,
+        idle_ttl_s: float = DURABLE_FOLD_IDLE_TTL_S,
+    ) -> None:
         self._max_entries = max_entries
+        self._idle_ttl_s = max(0.0, float(idle_ttl_s))
         self._states: OrderedDict[str, DurableFoldState] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _evict_idle_locked(self, now: float) -> int:
+        ttl = self._idle_ttl_s
+        if ttl <= 0.0 or not self._states:
+            return 0
+        expired = [key for key, state in self._states.items() if (now - state.last_accessed) >= ttl]
+        for key in expired:
+            self._states.pop(key, None)
+        return len(expired)
+
+    def sweep_idle(self, *, now: float | None = None) -> int:
+        """Evict cached folds idle for at least ``idle_ttl_s`` seconds."""
+        stamp = time.monotonic() if now is None else now
+        with self._lock:
+            return self._evict_idle_locked(stamp)
 
     def get(self, directory: Path) -> DurableFoldState:
         """The fold state for ``directory``, LRU-touched and created if new."""
         key = str(directory)
+        now = time.monotonic()
         with self._lock:
+            self._evict_idle_locked(now)
             state = self._states.get(key)
             if state is not None:
+                state.last_accessed = now
                 self._states.move_to_end(key)
                 return state
-            state = DurableFoldState(directory=directory)
+            state = DurableFoldState(directory=directory, last_accessed=now)
             self._states[key] = state
             while len(self._states) > self._max_entries:
                 self._states.popitem(last=False)
