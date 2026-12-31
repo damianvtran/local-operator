@@ -202,6 +202,60 @@ def test_only_eligible_unpinned_routes_can_move(isolated_env: Path) -> None:
 
 
 @pytest.mark.asyncio()
+async def test_mini_promotion_preserves_lazy_classification_and_distinct_fallbacks(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_routes(isolated_env)
+    first, working = _TIERS.fast, _TIERS.fast_fallbacks[0]
+    assert first is not None
+    untried = TierTarget("test", "untried")
+    classified = TierTarget("test", "classified")
+    tiers = replace(
+        _TIERS,
+        fast_fallbacks=(),
+        mini=replace(first, reasoning_effort="low"),
+        mini_fallbacks=(working, untried),
+    )
+    forks: list[ResolvedModelTiers] = []
+
+    async def classify(resolved: ResolvedModelTiers) -> tuple[TierTarget, ...]:
+        forks.append(resolved)
+        return first, classified, working, untried
+
+    directory = isolated_env / "sessions" / "resumed"
+    directory.mkdir(parents=True)
+    session = ComputerSession(
+        transcript=Transcript(directory),
+        model=_TIERS.large.to_model_spec(),
+        stream_fn=lambda *_: pytest.fail("unexpected model call"),
+        tools=[],
+        system_blocks_provider=lambda *_: [],
+        cwd=str(isolated_env),
+    )
+    monkeypatch.setattr(session._tier_resolver, "resolve_reflex_candidates", classify)
+    try:
+        routes = session._ordered_reflex_candidates(tiers)
+        assert await anext(routes) == working
+        assert await anext(routes) == first
+        assert not forks
+        assert [t async for t in routes] == [classified, untried]
+        assert forks == [tiers]
+
+        monkeypatch.setattr(
+            "local_operator.computer_use.session.order_reflex_routes",
+            lambda *a, **kw: pytest.fail("consulted history before explicit selection"),
+        )
+        pinned = replace(first, source="effort_tier_override")
+        async with contextlib.aclosing(
+            session._ordered_reflex_candidates(replace(tiers, fast=pinned))
+        ) as routes:
+            assert await anext(routes) == pinned
+        assert forks == [tiers]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio()
 async def test_slow_catalogue_miss_cannot_launch_a_late_model_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

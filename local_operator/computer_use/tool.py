@@ -63,10 +63,11 @@ from local_operator.computer_use.backend import (
     host_supports_capability,
 )
 from local_operator.computer_use.navigation import (
+    Destination,
+    DirectControl,
     command_destination,
     destination_ax_target,
     destination_click,
-    title_matches,
 )
 from local_operator.computer_use.ocr_grounding import (
     format_ocr_blocks,
@@ -5374,18 +5375,32 @@ async def _command_capture_ax(
     return observation
 
 
+def _fresh_destination_observation(previous: Sequence[Observation], current: Observation) -> bool:
+    """Reject stale or replayed evidence, including the latest preflight."""
+    return (
+        current.target is not None
+        and current.target == previous[0].target
+        and not current.secure_input
+        and all(
+            current.observation_id != old.observation_id and current.captured_at > old.captured_at
+            for old in previous
+        )
+    )
+
+
 async def _command_ground_destination(
     oc: _OpContext,
     target: Target,
     *,
-    destination: str,
+    destination: Destination | DirectControl,
     action: Mapping[str, Any],
-    observed: Observation,
+    evidence: list[Observation],
     tree: Tree | None,
     digest: str,
     crop: Rect | None,
 ) -> tuple[dict[str, Any], dict[str, Any], Observation] | ToolResult:
     """Recheck the row after model latency. Only unmatched clicks pay for OCR."""
+    observed = evidence[0]
     frame = observed.frame
     if (
         frame is None
@@ -5393,10 +5408,14 @@ async def _command_ground_destination(
         or (target.window_id is not None and observed.target.window_id != target.window_id)
     ):
         raise TargetingError("The destination requires a window capture.")
-    ax = destination_ax_target(tree, destination)
+    ax = (
+        destination_ax_target(tree, destination.name)
+        if isinstance(destination, Destination)
+        else None
+    )
     projected = dict(action)
     binding = observed
-    if ax is not None:
+    if ax is not None and isinstance(destination, Destination):
         # An AX ref belongs to one observation. Re-match the exact name and
         # bounds, never carry the ref into a different snapshot by itself.
         if "ref" in action and action["ref"] != ax.ref:
@@ -5404,15 +5423,13 @@ async def _command_ground_destination(
         fresh = await _command_capture_ax(oc, target)
         if (
             fresh is None
-            or fresh.target != observed.target
-            or fresh.secure_input
-            or fresh.observation_id == observed.observation_id
-            or fresh.captured_at < observed.captured_at
+            or not _fresh_destination_observation(evidence, fresh)
             or (observed.window_title and fresh.window_title != observed.window_title)
         ):
             raise TargetingError("The destination window could not be revalidated.")
+        evidence.append(fresh)
         tree = fresh.tree
-        current = destination_ax_target(tree, destination)
+        current = destination_ax_target(tree, destination.name)
         if current is None or (current.bounds, current.role) != (ax.bounds, ax.role):
             raise TargetingError("The matching control changed during planning.")
         ax = current
@@ -5427,15 +5444,13 @@ async def _command_ground_destination(
         binding, raw, _ = shot
         if (
             binding.frame is None
-            or binding.target != observed.target
-            or binding.observation_id == observed.observation_id
-            or binding.captured_at < observed.captured_at
-            or binding.secure_input
+            or not _fresh_destination_observation(evidence, binding)
             or binding.frame.geometry != frame.geometry
             or binding.window_title != observed.window_title
             or _command_frame_digest(binding.frame, raw) != digest
         ):
             raise TargetingError("The destination window changed during planning.")
+        evidence.append(binding)
         projected.update(observation_id=binding.observation_id, frame_id=binding.frame.frame_id)
     grounded = destination_click(
         projected, destination, frame.geometry, tree, ax, binding.ocr_blocks or ()
@@ -5451,13 +5466,15 @@ async def _command_ground_destination(
     assert record is not None
     record["index"] = 0
     record["source"] = "destination_ax" if ax else "destination_ocr"
+    if isinstance(destination, DirectControl):
+        record["source"] = "control_ocr"
     if "x" in action and "y" in action:
         record["planned_frame_point"] = [action["x"], action["y"]]
     return resolved, record, binding
 
 
 async def _command_verify_destination(
-    oc: _OpContext, target: Target, observed: Observation, destination: str
+    oc: _OpContext, target: Target, evidence: list[Observation], destination: Destination
 ) -> bool:
     """A successful batch or pixel change says nothing about the selected item.
 
@@ -5470,16 +5487,10 @@ async def _command_verify_destination(
         if _command_interrupt_refusal(oc) is not None:
             break
         post = await _command_capture_ax(oc, target, title_only=True)
-        if (
-            post is None
-            or post.target != observed.target
-            or post.secure_input
-            or (post.captured_at < observed.captured_at)
-        ):
+        if post is None or not _fresh_destination_observation(evidence, post):
             break
-        if post.observation_id != observed.observation_id and title_matches(
-            post.window_title, destination
-        ):
+        evidence.append(post)
+        if destination.matches(post.window_title):
             return True
     return False
 
@@ -5769,14 +5780,20 @@ async def _op_command(oc: _OpContext) -> ToolResult:
 
         # Keep the AX structure current for the observation just captured.
         step_title = observation.window_title
+        evidence = [observation]
         if observation.tree is not None:
             ax_tree = observation.tree
             ax_tree_observation_id = observation.observation_id
             ax_stale = False
         elif (ax_stale or ax_tree is None) and not ax_unavailable:
             fetched = await _command_capture_ax(oc, target)
-            if fetched is not None and fetched.target == observation.target:
+            if fetched is not None and fetched.target != observation.target:
+                # Never present controls from a sibling window to the planner
+                # or use those controls as evidence of what this click hits.
+                fetched = None
+            if fetched is not None:
                 step_title = step_title or fetched.window_title
+                evidence.append(fetched)
             if fetched is not None and fetched.tree is not None:
                 ax_tree, ax_tree_observation_id = fetched.tree, fetched.observation_id
                 ax_stale = False
@@ -5888,23 +5905,28 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         grounded_click = None
         click_record: dict[str, Any] = {}
         try:
-            destination = command_destination(
+            check = command_destination(
                 command_text,
                 step_title,
-                plan.destination,
-                plan.actions,
+                plan,
                 ax_tree,
                 frame.geometry,
+                previously_verified=any(step.get("verified_by") for step in steps),
+                previously_completed=any(step.get("completed") for step in steps),
             )
-            if destination:
+            destination = check if isinstance(check, Destination) else None
+            if check:
+                if observation.target is None or (
+                    target.window_id is not None
+                    and observation.target.window_id != target.window_id
+                ):
+                    raise TargetingError("The destination requires the requested target window.")
                 if interrupt := _command_interrupt_refusal(oc):
                     stop_reason, stop_error = "interrupted", interrupt
                     break
                 async with asyncio.timeout(min(2.5, deadline - time.monotonic())):
-                    if not plan.actions or title_matches(step_title, destination):
-                        if not await _command_verify_destination(
-                            oc, target, observation, destination
-                        ):
+                    if destination and (not plan.actions or destination.matches(step_title)):
+                        if not await _command_verify_destination(oc, target, evidence, destination):
                             raise TargetingError("The requested view is not confirmed open.")
                         steps.append(
                             {
@@ -5923,9 +5945,9 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                         prepared = await _command_ground_destination(
                             oc,
                             target,
-                            destination=destination,
+                            destination=check,
                             action=plan.actions[0],
-                            observed=observation,
+                            evidence=evidence,
                             tree=ax_tree,
                             digest=shot_digest,
                             crop=active_crop,
@@ -6060,7 +6082,13 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         # The vision model chose WHAT; the observed AX structure refines WHERE
         # (element ref -> exact centre, a point -> the element it landed on).
         if grounded_click is not None:
-            resolved_actions, clicks, resolve_error = [grounded_click], [click_record], None
+            # The only permitted tail is passive waits. When OCR refreshed
+            # the click binding, bind the waits to that same observation too.
+            resolved_actions = [grounded_click] + [
+                dict(action, observation_id=grounded_click["observation_id"])
+                for action in plan.actions[1:]
+            ]
+            clicks, resolve_error = [click_record], None
         else:
             resolved_actions, clicks, resolve_error = _command_resolve_planned_actions(
                 plan.actions,
@@ -6172,9 +6200,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         if destination:
             try:
                 async with asyncio.timeout(min(1.5, deadline - time.monotonic())):
-                    verified = await _command_verify_destination(
-                        oc, target, observation, destination
-                    )
+                    verified = await _command_verify_destination(oc, target, evidence, destination)
             except TimeoutError:
                 verified = False
             if not verified:

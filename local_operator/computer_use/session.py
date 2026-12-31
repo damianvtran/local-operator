@@ -28,7 +28,7 @@ import logging
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -1895,31 +1895,40 @@ class ComputerSession(Session):
 
     async def _ordered_reflex_candidates(
         self, tiers: ResolvedModelTiers
-    ) -> AsyncIterator[TierTarget]:
+    ) -> AsyncGenerator[TierTarget, None]:
         """Only pay for the large-model classification fork on failover.
 
-        The metadata-ranked fast prefix is already health-filtered. The async
-        resolver prepends exactly that prefix to the classified and legacy
-        fallbacks. Calling it eagerly (formerly twice) delayed even a healthy
-        first candidate by a full background model request on a cold catalogue.
+        Both the metadata and legacy rosters are already health-filtered.
+        A provider without cached metadata may have served every recent
+        request from its legacy roster. Include it in the same local ranking
+        without calling the large model to classify any new candidates.
         """
         seen: set[tuple[str, str]] = set()
         if tiers.fast is not None:
-            candidates = (tiers.fast, *tiers.fast_fallbacks)
-            if tiers.fast_fallbacks:
+            if tiers.fast.source == "effort_tier_override":
+                # Try the user's choice before any history lookup.
+                seen.add((tiers.fast.provider, tiers.fast.model_id))
+                yield tiers.fast
+            fast = {(t.provider, t.model_id) for t in (tiers.fast, *tiers.fast_fallbacks)}
+            candidates = reflex_candidates(tiers)
+            if len(candidates) > 1 and fast - seen:
                 candidates = await asyncio.to_thread(
                     order_reflex_routes,
                     candidates,
                     config_dir=self._config_dir,
                     session_id=self._session_id,
                 )
-            for target in candidates:
+            # Only a proven route promoted into a fast slot can jump the
+            # classifier. Keep displaced fast routes available on failover.
+            for index, target in enumerate(candidates):
                 key = (target.provider, target.model_id)
-                if key not in seen:
+                if key not in seen and (index < len(fast) or key in fast):
                     seen.add(key)
                     yield target
         for target in await self._tier_resolver.resolve_reflex_candidates(tiers):
-            if (target.provider, target.model_id) not in seen:
+            key = (target.provider, target.model_id)
+            if key not in seen:
+                seen.add(key)
                 yield target
 
     async def _invoke_reflex_candidates(

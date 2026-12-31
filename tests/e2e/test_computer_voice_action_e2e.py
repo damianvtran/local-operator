@@ -39,10 +39,12 @@ from local_operator.harness.types import (
     StreamStartEvent,
     StreamTextDelta,
 )
+from local_operator.providers import model_fast_tier, model_tiers
 from local_operator.providers.model_tiers import (
     ProviderModelTierResolver,
     ResolvedModelTiers,
     TierTarget,
+    reflex_candidates,
 )
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -120,23 +122,48 @@ async def test_computer_audio_reaches_app_before_background_response(
     # In a fresh process the in-memory bench is empty. A resumed session
     # already tried this provider chain twice before it was detached.
     history = {
-        "unavailable": ("ProviderError", 718),
-        "unavailable2": ("ProviderError", 293),
-        "slow": ("CancelledError", 1501),
-        "fast": ("stop", 890),
+        "unavailable": ("openai", "ProviderError", 718),
+        "unavailable2": ("openai", "ProviderError", 293),
+        "slow": ("openai", "CancelledError", 1501),
+        "fast": ("openrouter", "stop", 890),
     }
-    routes = [
-        TierTarget("test", name, source="same_provider")
-        for name in (list(history) if case == "resumed" else ["fast"])
-    ]
-    tiers = ResolvedModelTiers(
-        large=TierTarget("test", "mock", source="session_default"),
-        fast=routes[0],
-        fast_fallbacks=tuple(routes[1:]),
-        mid=None,
-        mini=None,
-    )
-    monkeypatch.setattr(ComputerSession, "resolve_model_tiers", lambda _: tiers)
+    large = TierTarget("test", "mock", source="session_default")
+    if case == "resumed":
+        # Exercise the resolver with a cold aggregator catalogue. Its working
+        # route exists only on the eligible mini roster, which also overlaps
+        # the first provider's metadata. Never consult the host's accounts.
+        listing = tuple(
+            model_fast_tier.ModelMetadata(
+                provider=provider,
+                model_id=name,
+                supports_vision=True,
+                supports_tools=True,
+                tier_hint="fast" if name != "slow" else None,
+            )
+            for name, (provider, _, _) in history.items()
+            if provider == "openai"
+        )
+        monkeypatch.setattr(
+            model_fast_tier,
+            "provider_model_metadata",
+            lambda provider, **kw: listing if provider == "openai" else (),
+        )
+        monkeypatch.setattr(
+            model_tiers,
+            "MINI_TIER_ROSTER",
+            {"openai": (("slow", "low"),), "openrouter": (("fast", "none"),)},
+        )
+        monkeypatch.setattr(ProviderModelTierResolver, "_provider_credentials", lambda *_: [])
+        monkeypatch.setattr(
+            ProviderModelTierResolver,
+            "_has_env_or_secret",
+            lambda _, provider, memo: provider in {"openai", "openrouter"},
+        )
+    else:
+        tiers = ResolvedModelTiers(
+            large=large, fast=TierTarget("test", "fast"), mid=None, mini=None
+        )
+        monkeypatch.setattr(ComputerSession, "resolve_model_tiers", lambda _: tiers)
     monkeypatch.setattr(
         TierTarget, "to_model_spec", lambda t: ModelSpec(provider=t.provider, model_id=t.model_id)
     )
@@ -174,7 +201,8 @@ async def test_computer_audio_reaches_app_before_background_response(
             prompt = str(request.messages[-1].content)
             reflex_requests.append((time.perf_counter(), prompt))
             if case == "resumed":
-                outcome, duration = history[request.model.model_id]
+                provider, outcome, duration = history[request.model.model_id]
+                assert request.model.provider == provider
                 await asyncio.sleep(duration / 1000)
                 if outcome != "stop":
                     raise RuntimeError("model unavailable")
@@ -221,7 +249,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                 CallSnapshot(
                     ts_ms=time.time_ns() // 1_000_000 - age_ms,
                     session_id=sid,
-                    provider="test",
+                    provider=provider,
                     model_id=model_id,
                     purpose="computer_reflex",
                     outcome=outcome,
@@ -236,7 +264,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                     context_tokens=0,
                 )
                 for age_ms in (86_400_000, 3_600_000)
-                for model_id, (outcome, duration) in history.items()
+                for model_id, (provider, outcome, duration) in history.items()
             ]
             with contextlib.closing(AnalyticsStore(root / "analytics.db")) as store:
                 assert store.record_batch(calls) == len(calls)
@@ -253,7 +281,7 @@ async def test_computer_audio_reaches_app_before_background_response(
         assert tool is not None
         session = ComputerSession(
             transcript=Transcript(directory),
-            model=tiers.large.to_model_spec(),
+            model=large.to_model_spec(),
             stream_fn=stream,
             tools=[tool],
             system_blocks_provider=lambda *_: [],
@@ -336,7 +364,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                     assert APP_MAIL in reflex_requests[-1][1], reflex_requests
                 await asyncio.sleep(0.02)
         assert len(reflex_requests) == (2 if case == "steer" else 1)
-        assert ledger.reflex_route == "test/fast"
+        assert ledger.reflex_route == ("openrouter/fast" if case == "resumed" else "test/fast")
         foreground = (await host.status(session_id=sid)).frontmost_app_id
         if case == "missing_roster":
             # An admitted turn is not a switch. Unknown desktop facts require
@@ -357,6 +385,11 @@ async def test_computer_audio_reaches_app_before_background_response(
             [(target, landed)] = companion.focus_changes
             assert target == APP_MAIL
             if case == "resumed":
+                # Inspect only after dispatch: an extra resolver call before
+                # the take would prewarm more than the desktop actually does.
+                resolved = await asyncio.to_thread(session.resolve_model_tiers)
+                assert [t.model_id for t in reflex_candidates(resolved)] == list(history)
+                assert [t.model_id for t in resolved.mini_fallbacks] == ["fast"]
                 assert opened_after_focus and landed <= opened_after_focus[0]
                 assert not background_started.is_set()
             print(
