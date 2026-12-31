@@ -112,6 +112,9 @@ PENDING_ATTR = "serve_reload_pending"
 #: Loop-local admission, not a second install lock. Existing requests/tasks drain
 #: while new requests receive a retryable refusal; detached runtime turns and
 #: established replayable desktop relays are never treated as owned computation.
+#: Closed as LATE as the reload can: ``ReloadWatch.perform`` drains and smoke-checks
+#: the target build with admission still open (the old image keeps answering), and
+#: closes this only once the inventory is clear, just before the final verdict.
 ADMISSION_ATTR = "serve_reload_admission_closed"
 REQUESTS_ATTR = "serve_reload_owned_requests"
 FENCE_ATTR = "serve_reload_request_fence"
@@ -297,6 +300,18 @@ DRAIN_BUDGET_S = 10.0
 #: while it waited would stop the very handlers it is waiting for.
 DRAIN_POLL_S = 0.1
 
+#: The poll period once the admission fence is closed, waiting only for the
+#: requests already admitted to finish. Ten times tighter than ``DRAIN_POLL_S`` on
+#: purpose: every millisecond here is a 503 the desktop app did not need, while the
+#: pre-fence drains poll at ``DRAIN_POLL_S`` with requests still being served.
+FENCE_SETTLE_POLL_S = 0.01
+
+#: A drain that has waited this long says so at WARNING, naming its blocker.
+#: An operator move once spent 8.3 s behind one drain blocker and the daemon only
+#: logged it at INFO — below the desktop log's WARNING floor — so the window left
+#: no trace on the log an operator actually reads.
+DRAIN_WARN_S = 0.5
+
 #: How long the target build's CLI is given to prove it can start.
 #:
 #: Generous on purpose — a cold import of a CLI with a large dependency closure on
@@ -308,14 +323,17 @@ DRAIN_POLL_S = 0.1
 #: still an order of magnitude over the measured cold import, and an expiry is
 #: treated as "the check could not run" — see :func:`_smoke`.
 #:
-#: THE SUM THIS FITS INTO NOW CONTAINS TWO DRAINS, not one (serve-reload review
-#: round 4, R4-2, which the first version of this note narrowed but did not
-#: close):
+#: THE SUM THIS FITS INTO NOW CONTAINS THREE DRAINS, not one (serve-reload review
+#: round 4, R4-2, narrowed this note to two; closing admission late added the
+#: third):
 #: ``ReloadWatch.perform`` drains, smoke-checks, and drains AGAIN, because the
-#: smoke runs off the loop and a spawn can arrive during it. Worst honest sum is
-#: therefore 10 + 10 + 10 + ~2 s ≈ 32 s against ``RELOAD_WAIT_S``'s 45 s. Raising
-#: either budget has to redo that sum — the point of writing it down twice is that
-#: a reader of this file is the one who would raise it.
+#: smoke runs off the loop and a spawn can arrive during it; then it closes
+#: admission and drains once more for the requests admitted before the fence — a
+#: short settle in the ordinary case, still bounded by ``DRAIN_BUDGET_S``.
+#: Worst honest sum is therefore 10 + 10 + 10 + 10 + ~2 s ≈ 42 s against
+#: ``RELOAD_WAIT_S``'s 45 s. Raising either budget has to redo that sum — the point
+#: of writing it down twice is that a reader of this file is the one who would
+#: raise it.
 SMOKE_TIMEOUT_S = 10.0
 
 
@@ -462,7 +480,22 @@ class ReloadWatch:
             setattr(self.app.state, PENDING_ATTR, False)
 
     async def perform(self) -> None:
-        """Drain this daemon's own work, then replace the image without a kill."""
+        """Drain this daemon's own work, then replace the image without a kill.
+
+        ADMISSION CLOSES LAST, AND THAT ORDER IS THE LATENCY BUDGET. An operator
+        move whose drain waited 8.3 s for a runtime spawn held the admission fence
+        for that whole time, so every ordinary request in the window — the app
+        re-opening a conversation, a sidebar read — was answered 503, and the
+        first painted frame came 6.7-8.8 s after the click. Waiting for the spawn
+        is right (its handshake is the one thing an exec must not cut); refusing
+        read traffic for the wait was not. So the preparation below runs with
+        admission OPEN: ``drain`` waits out the terms an exec cannot recover,
+        ``_smoke`` proves the target build can start, and this image keeps
+        answering requests throughout. Only once the inventory is clear does
+        ``ADMISSION_ATTR`` close; from then on nothing new is admitted, the
+        requests already counted are waited for, and the final verdict is read
+        with NO await between it and ``_exec``.
+        """
         plan = self.plan()
         if rolling_contract(self.app) != ROLLING_CONTRACT:
             raise ReloadRefusal(
@@ -473,23 +506,45 @@ class ReloadWatch:
             raise ReloadRefusal("another daemon transition owns admission")
         scheduler = getattr(state, "scheduler_service", None)
         hub = state.hub_sync
-        setattr(state, ADMISSION_ATTR, True)
         try:
-            hub.begin_reload()
             if scheduler is not None:
+                # Pausing timer dispatch starts NOW because a schedule firing
+                # mid-drain would start an owned run the drain must then chase to
+                # the budget; no HTTP handler waits on this event, so it costs the
+                # serving half nothing (unlike the hub fence below).
                 scheduler.begin_reload()
-            await self.drain()
-            # Smoke may await a worker thread; the admission fence remains closed
-            # across it. Health and established replayable relays keep answering.
+            # Admission is still OPEN. ``count_requests=False``: an in-flight
+            # request is a client read that finishes on its own and is waited for
+            # after the fence, where nothing new can join it — counting it here
+            # would let steady traffic starve the drain to the budget.
+            await self.drain(count_requests=False)
+            # Smoke may await a worker thread; the daemon keeps serving across it,
+            # and the drain after it re-asks the inventory because a runtime spawn
+            # can arrive during it.
             await asyncio.to_thread(_smoke, plan.interpreter)
-            await self.drain()
+            await self.drain(count_requests=False)
             fresh = self.plan()
             if fresh.target_root != plan.target_root:
                 raise ReloadRefusal(
                     "current changed during reload preparation; retry its new target"
                 )
-            # No await after this FINAL verdict: tasks on the daemon loop cannot
-            # start new work in a sampled-predicate-to-exec gap.
+            # Close admission NOW: inventory clear, smoke passed, target
+            # unchanged. Every non-health request from here gets the retryable 503,
+            # and the requests already admitted still count.
+            setattr(state, ADMISSION_ATTR, True)
+            # Let the requests admitted before the fence finish. Nothing new can
+            # enter, so this converges; the tight poll keeps the fenced window at
+            # the remainder of one request rather than a full poll tick, and a
+            # settle that finds zero requests returns without yielding at all.
+            await self.drain(poll_s=FENCE_SETTLE_POLL_S)
+            # No await below: tasks on the daemon loop cannot start new work in a
+            # sampled-predicate-to-exec gap. The hub's new-dispatch fence closes
+            # in this same synchronous block, NOT earlier: desktop hub routes
+            # await ``run_exclusive``, which waits on that fence, so closing it
+            # while admission was still open would park such a request for the
+            # whole drain — and its admission would keep the request count above
+            # zero until the budget refused the reload.
+            hub.begin_reload()
             reason = self.blocker()
             if reason is not None:
                 raise ReloadRefusal(reason)
@@ -533,7 +588,7 @@ class ReloadWatch:
         """
         return plan_for(self.app, allow_same_build=allow_same_build)
 
-    async def drain(self) -> None:
+    async def drain(self, *, count_requests: bool = True, poll_s: float = DRAIN_POLL_S) -> None:
         """Wait for the narrow set of things a reload must not cut. Bounded.
 
         The predicate is the desktop pool's ``reload_blocker``, which is
@@ -542,24 +597,41 @@ class ReloadWatch:
         reconnect and both of which are held for as long as the app is open — so
         gating a reload on it would mean a reload that never happens on exactly
         the machine it exists for.
+
+        ``count_requests=False`` is the SERVING-phase drain, run while admission
+        is still open (see ``perform``): in-flight requests are the client's own
+        reads, they finish on their own, and they are waited for once, after the
+        fence, where no new one can join them.
+
+        A wait that outlives ``DRAIN_WARN_S`` names its blocker at WARNING, once
+        per drain: a multi-second blocker must leave a trace in the daemon log an
+        operator reads (WARNING), not only at INFO.
         """
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + DRAIN_BUDGET_S
+        started = loop.time()
+        deadline = started + DRAIN_BUDGET_S
+        named = False
         while True:
-            reason = self.blocker()
+            reason = self.blocker(count_requests=count_requests)
             if reason is None:
                 return
-            remaining = deadline - loop.time()
+            now = loop.time()
+            if not named and now - started >= DRAIN_WARN_S:
+                named = True
+                logger.warning(
+                    "serve reload: drain has waited %.1f s for %s", now - started, reason
+                )
+            remaining = deadline - now
             if remaining <= 0:
                 raise ReloadRefusal(
                     f"{reason} and it did not finish within {DRAIN_BUDGET_S:.0f}s; "
                     "still serving the loaded build, and the next request will retry"
                 )
-            await asyncio.sleep(min(DRAIN_POLL_S, remaining))
+            await asyncio.sleep(min(poll_s, remaining))
 
-    def blocker(self) -> str | None:
+    def blocker(self, *, count_requests: bool = True) -> str | None:
         """Positive local work inventory; unreadable/unsupported always defers."""
-        return work_blocker(self.app)
+        return work_blocker(self.app, count_requests=count_requests)
 
 
 def work_blocker(app: Any, *, count_requests: bool = True) -> str | None:
@@ -571,11 +643,15 @@ def work_blocker(app: Any, *, count_requests: bool = True) -> str | None:
     ``locked()``), so reading it off the loop can only see a slightly stale
     value — never mutate one — and the exec it gates re-reads nothing after.
 
-    ``count_requests=False`` is the watchdog's one exception, and only it uses
-    it: on a wedged loop the in-flight requests are the work that CANNOT finish,
-    so counting them would refuse the restart in exactly the state it exists
-    for. Everything unrecoverable (a runtime mid-spawn, scheduler runs, legacy
-    jobs, hub work, the Aida bootstrap) still blocks.
+    ``count_requests=False`` skips the in-flight request count, for two callers
+    that must not gate on it. The loop watchdog's emergency restart: on a wedged
+    loop the in-flight requests are the work that CANNOT finish, so counting them
+    would refuse the restart in exactly the state it exists for. And the reload's
+    SERVING-phase drain (``ReloadWatch.perform`` before the admission fence
+    closes): there the requests are still arriving and being answered, and they
+    are waited for after the fence instead. Everything unrecoverable (a runtime
+    mid-spawn, scheduler runs, legacy jobs, hub work, the Aida bootstrap) still
+    blocks in both.
     """
     state = getattr(app, "state", None)
     try:

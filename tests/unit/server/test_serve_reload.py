@@ -521,7 +521,7 @@ def test_a_spawn_that_arrives_during_the_smoke_is_still_waited_for(
     reloader = _watch(_capable_app(fd=19))
     answers = {"n": 0}
 
-    def blocker() -> str | None:
+    def blocker(*, count_requests: bool = True) -> str | None:
         answers["n"] += 1
         return None if answers["n"] == 1 else "a runtime is being spawned"
 
@@ -535,6 +535,200 @@ def test_a_spawn_that_arrives_during_the_smoke_is_still_waited_for(
     with pytest.raises(serve_reload.ReloadRefusal, match="being spawned"):
         asyncio.run(reloader.perform())
     assert answers["n"] >= 2
+
+
+def test_the_admission_fence_closes_only_after_the_drain_and_the_smoke(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fence covers the final verdict, not the wait.
+
+    Measured live: an operator move whose drain waited 8.3 s for a runtime spawn
+    held the admission fence for all 8.3 s, so every request in the window was
+    answered 503. The preparation (drain, smoke, drain) must run with admission
+    OPEN — the old image keeps serving — and the fence closes only once the
+    inventory is clear, immediately before the final verdict and the exec.
+    """
+    hub = FakeHubSync()
+    app = _capable_app(fd=19, hub=hub)
+    reloader = _watch(app)
+    events: list[tuple[str, bool]] = []
+
+    def closed() -> bool:
+        return bool(getattr(app.state, serve_reload.ADMISSION_ATTR, False))
+
+    def blocker(*, count_requests: bool = True) -> str | None:
+        events.append((f"blocker(count_requests={count_requests})", closed()))
+        return None
+
+    def smoke(interpreter: Path) -> None:
+        events.append(("smoke", closed()))
+
+    def begin_hub() -> None:
+        events.append(("hub.begin_reload", closed()))
+        hub.begun += 1
+
+    def fake_exec(plan: Any) -> None:
+        events.append(("exec", closed()))
+
+    monkeypatch.setattr(reloader, "blocker", blocker)
+    monkeypatch.setattr(hub, "begin_reload", begin_hub)
+    monkeypatch.setattr(serve_reload, "_smoke", smoke)
+    monkeypatch.setattr(serve_reload, "_exec", fake_exec)
+    asyncio.run(reloader.perform())
+
+    assert events == [
+        ("blocker(count_requests=False)", False),
+        ("smoke", False),
+        ("blocker(count_requests=False)", False),
+        ("blocker(count_requests=True)", True),
+        ("hub.begin_reload", True),
+        ("blocker(count_requests=True)", True),
+        ("exec", True),
+    ], "drain, smoke and the second drain run with admission open; the fence closes first"
+    assert hub.begun == 1
+    assert hub.ended == 1
+    assert not closed(), "a returning exec reopens admission for the still-serving daemon"
+
+
+def test_the_final_verdict_is_read_with_no_await_before_the_exec(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The anti-race guarantee survives a late fence: predicate to exec, no loop turn.
+
+    While the fence used to close first, the gap it had to cover was closed by
+    ordering alone. Now the fence closes last, so the gap between the FINAL
+    inventory read and ``_exec`` is the one that must not yield: a ``call_soon``
+    scheduled from that read is the earliest a task on this loop could run, and
+    it must not have run when exec is reached.
+    """
+    app = _capable_app(fd=19)
+    reloader = _watch(app)
+    events: list[str] = []
+    verdicts = {"read": 0}
+
+    def blocker(*, count_requests: bool = True) -> str | None:
+        if count_requests and getattr(app.state, serve_reload.ADMISSION_ATTR, False):
+            verdicts["read"] += 1
+            asyncio.get_running_loop().call_soon(events.append, "loop turn")
+        return None
+
+    def fake_exec(plan: Any) -> None:
+        events.append("exec")
+        assert verdicts["read"] >= 1, "exec was reached without a verdict after the fence"
+        assert "loop turn" not in events, "the loop ran between the final verdict and exec"
+
+    monkeypatch.setattr(reloader, "blocker", blocker)
+    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: None)
+    monkeypatch.setattr(serve_reload, "_exec", fake_exec)
+    asyncio.run(reloader.perform())
+    assert "exec" in events, "the stubbed exec ran; its own assertions are the proof"
+    if "loop turn" in events:
+        assert events.index("exec") < events.index("loop turn"), "no loop turn before exec"
+
+
+def test_a_blocked_drain_refuses_before_admission_ever_closes(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drain that cannot clear is still fail-closed — and never fenced at all.
+
+    The blocker never clears, so the reload aborts without exec'ing, as before. The
+    late fence means it also aborts with admission never closed: a refused reload
+    leaves no 503 window behind.
+    """
+    app = _capable_app(fd=19, pool=FakePool("a runtime being started for session abc"))
+    reloader = _watch(app)
+    seen: list[bool] = []
+
+    def blocker(*, count_requests: bool = True) -> str | None:
+        seen.append(bool(getattr(app.state, serve_reload.ADMISSION_ATTR, False)))
+        return "a runtime being started for session abc"
+
+    monkeypatch.setattr(reloader, "blocker", blocker)
+    monkeypatch.setattr(serve_reload, "DRAIN_BUDGET_S", 0.0)
+    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: None)
+    monkeypatch.setattr(serve_reload, "_exec", lambda plan: pytest.fail("exec'd while blocked"))
+    with pytest.raises(serve_reload.ReloadRefusal, match="a runtime being started"):
+        asyncio.run(reloader.perform())
+    assert seen and not any(seen), "admission closed across a reload that was refused"
+    assert not getattr(app.state, serve_reload.ADMISSION_ATTR)
+
+
+def test_a_request_admitted_before_the_fence_is_still_waited_for(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late fence moves the request count AFTER the fence, it does not drop it.
+
+    The serving-phase drains ignore in-flight requests on purpose (steady traffic
+    would otherwise starve them). The count is still checked, once, with the fence
+    closed — where nothing new can join the requests already admitted: one that
+    does not finish inside the budget still refuses the reload, and the refusal
+    reopens admission for the still-serving daemon.
+    """
+    app = _capable_app(fd=19)
+    reloader = _watch(app)
+    reads: list[tuple[bool, bool]] = []
+
+    def blocker(*, count_requests: bool = True) -> str | None:
+        closed = bool(getattr(app.state, serve_reload.ADMISSION_ATTR, False))
+        reads.append((count_requests, closed))
+        return "1 daemon-owned request(s)" if closed else None
+
+    monkeypatch.setattr(reloader, "blocker", blocker)
+    monkeypatch.setattr(serve_reload, "DRAIN_BUDGET_S", 0.0)
+    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: None)
+    monkeypatch.setattr(serve_reload, "_exec", lambda plan: pytest.fail("exec'd over a request"))
+    with pytest.raises(serve_reload.ReloadRefusal, match="1 daemon-owned request"):
+        asyncio.run(reloader.perform())
+    assert (True, True) in reads, "the request count is checked with the fence closed"
+    assert not getattr(app.state, serve_reload.ADMISSION_ATTR), "the refusal reopens admission"
+
+
+@pytest.mark.asyncio
+async def test_the_serving_phase_drain_ignores_requests_but_the_settle_drain_does_not(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``count_requests`` reaches the real inventory, in both directions."""
+    app = _capable_app(fd=19)
+    setattr(app.state, serve_reload.REQUESTS_ATTR, 3)
+    watch = _watch(app)
+    monkeypatch.setattr(serve_reload, "DRAIN_BUDGET_S", 0.0)
+    await watch.drain(count_requests=False)
+    with pytest.raises(serve_reload.ReloadRefusal, match="3 daemon-owned request"):
+        await watch.drain()
+
+
+@pytest.mark.asyncio
+async def test_a_drain_waiting_past_the_threshold_names_its_blocker_at_warning(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A multi-second blocker must leave a trace at WARNING, not only at INFO.
+
+    The 8.3 s window was logged at INFO — below the desktop log's WARNING floor —
+    so the operator log showed nothing while every request was being refused.
+    """
+    app = _capable_app(fd=19)
+    reloader = _watch(app)
+    calls = {"n": 0}
+
+    def blocker(*, count_requests: bool = True) -> str | None:
+        calls["n"] += 1
+        return "a runtime being started for session abc" if calls["n"] <= 8 else None
+
+    monkeypatch.setattr(reloader, "blocker", blocker)
+    monkeypatch.setattr(serve_reload, "DRAIN_WARN_S", 0.02)
+    monkeypatch.setattr(serve_reload, "DRAIN_POLL_S", 0.01)
+    with caplog.at_level("WARNING", logger="local_operator.server.reload"):
+        await reloader.drain()
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1, "one line per drain, not one per poll"
+    message = warnings[0].getMessage()
+    assert "drain" in message and "a runtime being started for session abc" in message
+
+    caplog.clear()
+    monkeypatch.setattr(reloader, "blocker", lambda **_: None)
+    with caplog.at_level("WARNING", logger="local_operator.server.reload"):
+        await reloader.drain()
+    assert not [r for r in caplog.records if r.levelname == "WARNING"], "a prompt drain is silent"
 
 
 def test_install_refuses_a_boot_with_no_listener(install: dict[str, Any]) -> None:

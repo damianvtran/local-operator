@@ -66,15 +66,16 @@ logger = logging.getLogger("local_operator.services")
 #: summed to 40 s, so the caller could give up while the daemon was still
 #: working and report a failure for a reload that then succeeded):
 #:
-#:   drain   up to ``reload.DRAIN_BUDGET_S``  = 10 s   (asked TWICE — see below)
+#:   drain   up to ``reload.DRAIN_BUDGET_S``  = 10 s   (asked THREE TIMES — see below)
 #:   smoke   up to ``reload.SMOKE_TIMEOUT_S`` = 10 s
 #:   start   interpreter + record publish     = ~1.5-2 s on the reporting host
 #:
-#: THE DRAIN IS PAID TWICE (serve-reload review round 4, R4-2: this and the reload's own
-#: comment both described one drain, which invites a future smoke bump that
-#: silently overruns the caller — a reload is drained, smoke-checked, and drained
-#: AGAIN, because the smoke is off the loop and a spawn can arrive during it).
-#: Worst honest sum ≈ 32 s against 45 s. A change to either budget has to re-do
+#: THE DRAIN IS PAID THREE TIMES (serve-reload review round 4, R4-2, fixed the
+#: "once" in this note; closing the admission fence late added the third): a
+#: reload is drained, smoke-checked, and drained AGAIN, because the smoke is off
+#: the loop and a spawn can arrive during it — and then admission closes and one
+#: more drain waits for the requests admitted before the fence to finish.
+#: Worst honest sum ≈ 42 s against 45 s. A change to either budget has to re-do
 #: that arithmetic rather than assume this number still covers it.
 #:
 #: 45 s is a margin over that sum rather than a restatement of it, and it is the
