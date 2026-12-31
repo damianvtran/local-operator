@@ -138,6 +138,9 @@ def test_sysctl_and_ps_give_identical_samples_for_live_and_zombie_pids() -> None
         by_sysctl = procstate._sysctl_samples(pids)
         assert by_sysctl is not None
         assert by_ps[corpse].zombie is True
+        assert by_sysctl[os.getpid()].real_uid == os.getuid()
+        assert by_sysctl[os.getpid()].effective_uid == os.geteuid()
+        assert by_ps[os.getpid()].real_uid is by_ps[os.getpid()].effective_uid is None
         assert by_sysctl == by_ps, "a token that differs from ps's reads as a dead writer"
 
 
