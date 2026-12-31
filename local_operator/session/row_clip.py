@@ -53,8 +53,10 @@ import json
 import json.encoder
 import math
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Callable, Final, Literal
+
+from local_operator.session import batched_json
 
 #: The per-row budget: a clipped row, its ``truncated`` marker included, is at
 #: most this many WIRE bytes (``wire_size``). The same figure as
@@ -142,6 +144,17 @@ def wire_json(value: Any) -> str:
 
 
 _DEFAULT_WIRE_JSON = wire_json
+
+
+def wire_json_chunks(value: Any) -> Iterator[str]:
+    """``wire_json(value)`` as pieces, concatenating to the same text.
+
+    Same compact ASCII spelling, written in ~``BATCH_BYTES`` calls so a
+    multi-MB snapshot frame hands the GIL to the threads waiting on it between
+    batches instead of holding it for the whole encode. Only the pieces differ:
+    ``"".join(wire_json_chunks(v)) == wire_json(v)`` (pinned by test).
+    """
+    yield from batched_json.encode_compact(value)
 
 
 def wire_size(row: Any) -> int:

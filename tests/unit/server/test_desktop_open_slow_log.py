@@ -69,6 +69,7 @@ _STAGE_FIELDS = {
     "history_assemble_ms",
     "history_stream_ms",
     "history_select_cpu_ms",
+    "history_assemble_cpu_ms",
     "history_select_retry",
     "gate_delay_ms",
     "gate_wait_ms",
@@ -94,6 +95,7 @@ _HISTORY_SUBSTAGES = {
     "history_assemble_ms",
     "history_stream_ms",
     "history_select_cpu_ms",
+    "history_assemble_cpu_ms",
     "history_select_retry",
 }
 
@@ -232,8 +234,9 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.history_size_s = 0.001
     timing.history_select_s = 0.0012
     timing.history_select_cpu_s = 0.0009
-    timing.history_select_retry = 1
     timing.history_assemble_s = 0.0006
+    timing.history_assemble_cpu_s = 0.0004
+    timing.history_select_retry = 1
     timing.history_stream_s = 0.0
     timing.condensed_state = "indexed"
     with caplog.at_level(logging.WARNING, logger=routes.logger.name):
@@ -253,7 +256,8 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     )
     assert (
         "history_select_ms=1.2 history_assemble_ms=0.6 history_stream_ms=0.0 "
-        "history_select_cpu_ms=0.9 history_select_retry=1 condensed_state=indexed"
+        "history_select_cpu_ms=0.9 history_assemble_cpu_ms=0.4 history_select_retry=1 "
+        "condensed_state=indexed"
     ) in message
     assert "gate_delay_ms=0.4 gate_wait_ms=1.6 attach_landed=1" in message
     # Existing fields stay at the original front of the line: byte-compatible.
@@ -287,6 +291,7 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "history_assemble_ms",
         "history_stream_ms",
         "history_select_cpu_ms",
+        "history_assemble_cpu_ms",
         "history_select_retry",
         "gate_delay_ms",
         "gate_wait_ms",

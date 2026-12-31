@@ -127,6 +127,26 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         3,
         "local heavy-command labels and memory-cap explanation, not mesh peer codes",
     ),
+    # The S4 cloud definitions profile (local-operator client half): none of these is a
+    # mesh peer's raw network reason token. ``definitions_status`` reads the local MCP
+    # credential-status word/sentence from ``mcp.credential_status.server_states`` (the
+    # ``reason`` column of ``lop cloud definitions status``) — a local credential-status
+    # sentence, not the network membership vocabulary this guard protects.
+    # ``cloud_definitions_command`` prints the local skip codes of
+    # ``build_definitions_profile`` (``invalid_name``, ``too_many``,
+    # ``too_many_servers``, ``stdio``, ``invalid_url``).
+    ("local_operator/remote_compute/definitions_profile.py", "definitions_status", "reason"): (
+        1,
+        "the local MCP credential-status reason column (server_states), not a peer token",
+    ),
+    (
+        "local_operator/remote_compute/definitions_profile.py",
+        "cloud_definitions_command",
+        "reason",
+    ): (
+        2,
+        "local build skip codes (invalid_name/too_many/stdio/...), never a peer code",
+    ),
     # Backfill parses this device's stored invite receipt to recover the minted
     # id; the coerced detail is regex input, never a rendered peer refusal.
     ("local_operator/network/operator_binding.py", "_invite_ids", "detail"): (

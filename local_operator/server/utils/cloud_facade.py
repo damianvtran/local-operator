@@ -988,6 +988,7 @@ class CloudSessionFacade:
         cloud_session_id: str,
         *,
         client: CloudComputeClient | None = None,
+        expected_login: CloudLogin | None = None,
         summary: CloudSessionSummary | Mapping[str, Any] | None = None,
         config_dir: Path | None = None,
         poll_interval_s: float = 2.0,
@@ -998,7 +999,9 @@ class CloudSessionFacade:
         self.session_id = cloud_row_id(self.cloud_session_id)
         self._client = client
         self._owns_client = client is None
-        self._login = cloud_login() if client is None else None
+        # A just-created SID and its provisional title belong to the login that
+        # made the POST. Do not reselect a different account for hydration/SSE.
+        self._login = expected_login or (cloud_login() if client is None else None)
         if summary is None:
             self._summary: CloudSessionSummary | None = None
         elif isinstance(summary, CloudSessionSummary):
@@ -1090,6 +1093,9 @@ class CloudSessionFacade:
         return self._client
 
     async def aclose(self) -> None:
+        # A switch during the last adoption await can leave the host holding
+        # this viewer. Expire its old title/history before dispose marks it closed.
+        self._current()
         await self.dispose()
 
     async def dispose(self) -> None:
@@ -2097,6 +2103,7 @@ async def open_cloud_facade(
     session_id: str,
     *,
     client: CloudComputeClient | None = None,
+    expected_login: CloudLogin | None = None,
     config_dir: Path | None = None,
     summary: CloudSessionSummary | Mapping[str, Any] | None = None,
 ) -> CloudSessionFacade:
@@ -2110,6 +2117,7 @@ async def open_cloud_facade(
     fac = CloudSessionFacade(
         bare,
         client=client,
+        expected_login=expected_login,
         summary=summary,
         config_dir=config_dir,
     )

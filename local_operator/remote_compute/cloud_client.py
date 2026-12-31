@@ -1367,6 +1367,165 @@ class CloudComputeClient:
             raise self._lease_disabled(exc) from None
         return payload if isinstance(payload, dict) else {}
 
+    # -- credential definitions profile + laptop→cloud session seed (§4.8/§4.9) --
+
+    async def put_credential_profile(self, *, profile: dict[str, Any]) -> dict[str, Any]:
+        """Publish the references-only definitions profile (design §4.8).
+
+        PUT /v1/remote-compute/cloud/credential-profile takes the profile object
+        itself (strict decode: mcp/skills/agents only, no envelope) and returns
+        the stored document with ``updated_at``. A dark lease service answers
+        404 ``credential_lease_unavailable``, named here like the lease routes.
+        """
+        try:
+            payload = await self._request("PUT", "/credential-profile", body=profile, timeout=30.0)
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def get_credential_profile(self) -> dict[str, Any]:
+        """Read this account's published definitions profile (or the empty profile)."""
+        try:
+            payload = await self._request("GET", "/credential-profile")
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def seed_session(
+        self,
+        *,
+        prior_daemon_session_id: str,
+        session_sha256: str,
+        session_size_bytes: int,
+        copy_trigger: str,
+        client_request_id: str | None = None,
+        idempotency_key: str | None = None,
+        title: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        compute_mode: str | None = None,
+        budget_usd: float | None = None,
+        idle_timeout_seconds: int | None = None,
+        allow_on_demand_fallback: bool | None = None,
+        copy_set: list[str] | None = None,
+        wakes: list[dict[str, Any]] | None = None,
+        monitors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Create a NEW cloud session in the seed-pending state (202).
+
+        Returns ``{session_id, status, compute_mode, pool, stream_url, seed:
+        {state, snapshot_id, upload_url, upload_expires_at}}``. The archive is
+        PUT to ``seed.upload_url`` (presigned, no bearer header) and then
+        confirmed with :meth:`complete_session_seed`.
+        """
+        if not (
+            isinstance(copy_trigger, str) and copy_trigger in ("laptop_offline", "user_requested")
+        ):
+            raise InvalidRequest(
+                "copy_trigger must be 'laptop_offline' or 'user_requested'.",
+                code="invalid_request",
+                status=400,
+            )
+        prior = str(prior_daemon_session_id or "").strip().lower()
+        if len(prior) != 12 or any(ch not in "0123456789abcdef" for ch in prior):
+            raise InvalidRequest(
+                "prior_daemon_session_id must be 12 hex chars.", code="invalid_request", status=400
+            )
+        sha = str(session_sha256 or "").strip().lower()
+        if len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+            raise InvalidRequest(
+                "session_sha256 must be 64 hex chars.", code="invalid_request", status=400
+            )
+        if (
+            isinstance(session_size_bytes, bool)
+            or not isinstance(session_size_bytes, int)
+            or not 0 < session_size_bytes <= 512 * 1024 * 1024
+        ):
+            raise InvalidRequest(
+                "session_size_bytes is out of bounds.", code="invalid_request", status=400
+            )
+        if compute_mode is not None and not is_valid_compute_mode(compute_mode):
+            raise InvalidRequest(
+                "compute_mode must be 'cheap' or 'fast'.", code="invalid_compute_mode", status=400
+            )
+        key = check_idempotency_key(idempotency_key or new_idempotency_key())
+        body: dict[str, Any] = {
+            "client_request_id": client_request_id or key,
+            "prior_daemon_session_id": prior,
+            "session_sha256": sha,
+            "session_size_bytes": session_size_bytes,
+            "copy_trigger": copy_trigger,
+        }
+        if title:
+            body["title"] = title
+        if model:
+            body["model"] = model
+        if effort:
+            body["effort"] = effort
+        if compute_mode:
+            body["compute_mode"] = compute_mode
+        if budget_usd is not None:
+            if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)):
+                raise InvalidRequest(
+                    "budget_usd must be a number.", code="invalid_request", status=400
+                )
+            if not math.isfinite(budget_usd) or budget_usd < 0:
+                raise InvalidRequest("budget_usd must be >= 0.", code="invalid_request", status=400)
+            body["budget_usd"] = budget_usd
+        if idle_timeout_seconds is not None:
+            _validate_idle_timeout(idle_timeout_seconds)
+            body["idle_timeout_seconds"] = idle_timeout_seconds
+        if allow_on_demand_fallback is not None:
+            if not isinstance(allow_on_demand_fallback, bool):
+                raise InvalidRequest(
+                    "allow_on_demand_fallback must be a boolean.",
+                    code="invalid_request",
+                    status=400,
+                )
+            body["allow_on_demand_fallback"] = allow_on_demand_fallback
+        if copy_set:
+            body["copy_set"] = list(copy_set)
+        if wakes:
+            body["wakes"] = wakes
+        if monitors:
+            body["monitors"] = monitors
+        try:
+            payload = await self._request(
+                "POST", "/sessions/seed", body=body, idempotency_key=key, timeout=30.0
+            )
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("session_id"), str):
+            raise RemoteComputeError("Radient returned a cloud seed response without session_id.")
+        return payload
+
+    async def complete_session_seed(
+        self,
+        session_id: str,
+        *,
+        snapshot_id: str,
+        sha256: str,
+        size_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Confirm the seeded archive upload; returns the session detail (200)."""
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise InvalidRequest("snapshot_id is required.", code="invalid_request", status=400)
+        if not isinstance(sha256, str) or len(sha256) != 64:
+            raise InvalidRequest("sha256 must be 64 hex chars.", code="invalid_request", status=400)
+        body: dict[str, Any] = {"snapshot_id": snapshot_id.strip(), "sha256": sha256}
+        if size_bytes is not None:
+            body["size_bytes"] = size_bytes
+        try:
+            payload = await self._request(
+                "POST",
+                f"/sessions{_session_path(session_id)}/seed/complete",
+                body=body,
+                timeout=60.0,
+            )
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
     # -- SSE stream ---------------------------------------------------------
 
     async def stream(

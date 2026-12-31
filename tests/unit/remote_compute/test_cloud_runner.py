@@ -2162,6 +2162,7 @@ def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
         "step3_probes",
         "step4_restore",
         "step4b_repo",
+        "step4c_profile",
         "step5_daemon",
         "step6_gateway",
         "step7_relay",

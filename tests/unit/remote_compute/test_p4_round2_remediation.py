@@ -963,6 +963,53 @@ def _notices_text(app: Any) -> str:
 
 
 @pytest.mark.asyncio
+async def test_cloud_picker_never_launches_for_a_replacement_login(monkeypatch, tmp_path):
+    from local_operator.network import peers
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(peers, "known_peers", lambda: [])
+    original = cf.CloudLogin(1, "a", "first", "https://a.invalid")
+    other = cf.CloudLogin(1, "b", "second", original.api_url)
+    switched_origin = cf.CloudLogin(1, "a", "first", "https://b.invalid")
+    login = original
+    monkeypatch.setattr(cf, "cloud_login", lambda: login)
+    create = AsyncMock(return_value={"session_id": "unexpected"})
+    monkeypatch.setattr(CloudComputeClient, "create_session", create)
+    app = _make_app()
+    adopt = AsyncMock()
+    monkeypatch.setattr(app, "_adopt_built_viewer", adopt)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _boot(pilot, app)
+        editor = app.query_one("Editor")
+        for command, row, replacement in (
+            ("/new c", "cloud cheap", other),
+            ("/new c", "cloud", other),
+            ("/network cloud ", "cloud fast", switched_origin),
+        ):
+            login = original
+            editor.text = ""
+            editor.focus()
+            await pilot.pause()
+            await _type(pilot, command)
+            await pilot.pause()
+            index = _offered_names(app).index(row)
+            for _ in range(index):
+                await pilot.press("down")
+            login = replacement
+            await pilot.press("enter")
+            if editor.text:
+                await pilot.press("enter")
+            transitions = [w for w in app.workers if w.group == "session"]
+            if transitions:
+                await app.workers.wait_for_complete(transitions)
+            await pilot.pause()
+            assert not editor.text and not app._session_transition_pending
+            create.assert_not_awaited()
+            adopt.assert_not_awaited()
+            assert not (tmp_path / "cloud-speed").exists()
+
+
+@pytest.mark.asyncio
 async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -976,7 +1023,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
         creates.append(kw)
         return {
             "session_id": "cs-newc1",
-            "compute_mode": kw.get("compute_mode", "cheap"),
+            "compute_mode": kw["compute_mode"],
             "status": "provisioning",
         }
 
@@ -989,7 +1036,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
                 "session_id": "cs-newc1",
                 "title": "Untitled conversation",
                 "status": "provisioning",
-                "compute_mode": "cheap",
+                "compute_mode": "fast",
             }
         ),
     )
@@ -1009,7 +1056,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
         assert "cloud" in offered, offered
 
         # First Enter completes to `/new cloud` (never runs mesh-invite notice);
-        # second Enter runs `/new cloud` (default Cheaper cloud create).
+        # second Enter runs `/new cloud` (Faster on first use).
         await pilot.press("enter")
         await pilot.pause()
         assert editor.text.startswith("/new cloud"), editor.text
@@ -1019,7 +1066,7 @@ async def test_new_c_autocomplete_offers_cloud_and_enters_cloud_not_mesh_notice(
             await pilot.pause(0.05)
             if creates:
                 break
-        assert creates and creates[0]["compute_mode"] == "cheap", creates
+        assert creates and creates[0]["compute_mode"] == "fast", creates
 
         # Also `/new ` with trailing space offers `Radient Cloud` rows.
         editor2 = app.query_one("Editor")

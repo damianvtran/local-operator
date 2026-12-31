@@ -799,6 +799,7 @@ class OpenFrameTiming:
         "history_select_cpu_s",
         "history_select_retry",
         "history_assemble_s",
+        "history_assemble_cpu_s",
         "history_stream_s",
     )
 
@@ -847,6 +848,11 @@ class OpenFrameTiming:
         self.history_select_cpu_s: float | None = None
         self.history_select_retry: int | None = None
         self.history_assemble_s: float | None = None
+        #: The assemble phase's own thread CPU time: ``history_assemble_s -
+        #: history_assemble_cpu_s`` is starvation of the assemble worker rather
+        #: than assemble work, so the log separates a slow assemble from a
+        #: starved one.
+        self.history_assemble_cpu_s: float | None = None
         self.history_stream_s: float | None = None
 
 
@@ -920,12 +926,14 @@ def _read_condensed_sized(
 ) -> tuple[Any, int | None]:
     """Read one condensed page in a worker and size it there for the page cache.
 
-    Sizing a page walks its reachable objects (milliseconds on a large page), so
-    keep it off the event loop just like ``page_cache._read_and_publish``.
+    Sizing a page used to walk its reachable objects (10-800 ms of foreground
+    Python on a large page, ``history_size_ms`` p90 89.6 / max 798.7); it now
+    uses the page's already-known wire-size bound (``size_condensed_page``), so
+    the worker hands the page back with an upper bound and no walk.
     ``read_condensed_page`` is resolved from this module's globals so a test spy
     patching it still observes the real call. ``phase_out`` (when given) gets
     one monotonic mark after the page read so the open's worker stage can split
-    the read itself from the cache-sizing walk that follows it; ``phases_out``
+    the read itself from the cache-sizing step that follows it; ``phases_out``
     receives the reader's select/assemble/stream split and answering state.
     """
     result = read_condensed_page(directory, **kwargs, phases_out=phases_out)
@@ -8544,6 +8552,7 @@ class DesktopSessionBridge:
                     open_timing.history_select_cpu_s = max(0.0, phases.select_cpu_s)
                     open_timing.history_select_retry = int(phases.select_retry)
                     open_timing.history_assemble_s = max(0.0, phases.assemble_s)
+                    open_timing.history_assemble_cpu_s = max(0.0, phases.assemble_cpu_s)
                     open_timing.history_stream_s = max(0.0, phases.stream_s)
                     if phases.state:
                         open_timing.condensed_state = phases.state

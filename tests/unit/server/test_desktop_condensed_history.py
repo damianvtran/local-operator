@@ -2348,6 +2348,7 @@ async def test_streaming_history_cached_by_witness_and_emits_read_size_split(
     # phase split (streaming page: the time is in the stream phase).
     assert timing.condensed_state == "streaming"
     assert timing.history_select_s is not None and timing.history_assemble_s is not None
+    assert timing.history_assemble_cpu_s is not None and timing.history_assemble_cpu_s >= 0
     assert timing.history_stream_s is not None and timing.history_stream_s >= 0
     assert (
         timing.history_select_s + timing.history_assemble_s + timing.history_stream_s
@@ -2452,6 +2453,7 @@ async def test_concurrent_identical_condensed_opens_share_one_worker_read(
             assert timing.offload_queue_s is not None and timing.offload_queue_s >= 0
             assert timing.condensed_state == "indexed"
             assert timing.history_select_s is not None and timing.history_assemble_s is not None
+            assert timing.history_assemble_cpu_s is not None and timing.history_assemble_cpu_s >= 0
             assert timing.history_stream_s is not None and timing.history_stream_s >= 0
         assert open_io._flights.get(asyncio.get_running_loop()) in (None, {})
         # A quiet re-open after the flight is a cache hit: no worker, no timings.
@@ -2743,3 +2745,30 @@ async def test_stale_publication_never_serves_the_moved_journals_old_page(
     third = await bridge.history(condensed=True, limit=12, journal_order=True)
     assert "ans-9" in [row["id"] for row in third["entries"]]
     assert third["entries"] == second["entries"]
+
+
+@pytest.mark.asyncio
+async def test_condensed_page_sizing_uses_the_wire_bound_without_a_retained_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The open path never walks the page's object graph to size the cache entry."""
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.session import condensed_page_cache, page_cache
+
+    sid = "c0de0000e0f1"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+
+    def no_walk(*_args: Any, **_kwargs: Any) -> int:
+        raise AssertionError("retained_bytes walked on the open path")
+
+    monkeypatch.setattr(page_cache, "retained_bytes", no_walk)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    timing = module.OpenFrameTiming(time.monotonic())
+    first = await bridge.history(condensed=True, limit=2, open_timing=timing)
+    assert first["condensed_state"] == "indexed"
+    assert timing.history_size_s is not None and timing.history_size_s >= 0
+    assert timing.history_assemble_cpu_s is not None and timing.history_assemble_cpu_s >= 0
+    second = await bridge.history(condensed=True, limit=2)
+    assert second["entries"] == first["entries"]
+    assert condensed_page_cache.condensed_page_cache().hits >= 1
