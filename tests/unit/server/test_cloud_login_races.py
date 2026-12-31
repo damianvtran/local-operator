@@ -202,6 +202,40 @@ async def test_stale_pin_never_installs_a_rollback_over_b(origin: Origin) -> Non
 
 
 @pytest.mark.asyncio
+async def test_expired_search_hit_survives_pending_refresh_and_cancelled_miss(origin, monkeypatch):
+    cache = cf.cloud_listing_cache()
+    assert await cache.alist() == ([origin.row], False)
+    listing = cache._listing
+    assert listing is not None
+    listing.checked_at -= 60
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    async def held(**kw):
+        nonlocal calls
+        calls += 1
+        started.set()
+        assert release.wait(timeout=5)
+        raise RemoteComputeError("unavailable", status=503)
+
+    monkeypatch.setattr(origin, "list_sessions", held)
+    miss = asyncio.create_task(cache.alist(query="unknown"))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        assert await cache.alist(query="cloud:old") == ([origin.row], True)
+        miss.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await miss
+        assert await cache.alist(query="title") == ([origin.row], True)
+        assert listing.refresh is not None and not listing.refresh.done()
+    finally:
+        release.set()
+    await asyncio.wrap_future(listing.refresh)
+    assert calls == 1 and cache.snapshot() == ([origin.row], True)
+
+
+@pytest.mark.asyncio
 async def test_picker_reuses_pin_replacement_and_cold_exact_search(origin: Origin, monkeypatch):
     cache = cf.cloud_listing_cache()
     started = threading.Event()
@@ -213,7 +247,7 @@ async def test_picker_reuses_pin_replacement_and_cold_exact_search(origin: Origi
         return CloudSessionPage([origin.row])
 
     monkeypatch.setattr(origin, "list_sessions", held)
-    search = asyncio.create_task(asyncio.to_thread(cache.list_sync, query="cloud:old"))
+    search = asyncio.create_task(cache.alist(query="cloud:old"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         assert cache.list_sync() == ([], True)

@@ -4427,7 +4427,7 @@ async def search_sessions(
             if _logged_in and not cancel.is_set():
                 try:
                     _cs, _cdeg = await asyncio.wait_for(
-                        asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit),
+                        _cloud_cache().alist(query=q, limit=limit),
                         timeout=3.0,
                     )
                 except Exception:  # noqa: BLE001 — cloud merge degrades to local rows

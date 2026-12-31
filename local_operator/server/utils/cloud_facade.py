@@ -502,6 +502,13 @@ class CloudListingCache:
         listing = await asyncio.to_thread(self._begin, force, client_factory)
         if listing is None:
             raise LoginRequired("radient_identity_changed")
+        if query.strip() and not force:
+            # Search is a one-shot request. Keep matching same-login rows visible
+            # during refresh; only a miss needs to await the shared HTTP read.
+            rows, degraded = await asyncio.to_thread(self._read, listing)
+            matches = self._filter(rows, query, limit)
+            if matches:
+                return matches, degraded
         if listing.refresh is not None:
             await asyncio.shield(asyncio.wrap_future(listing.refresh))
         rows, degraded = await asyncio.to_thread(self._read, listing)
@@ -520,9 +527,7 @@ class CloudListingCache:
             listing = self._begin(force, client_factory)
             if listing is None:
                 return [], False
-            # Search is a one-shot request, unlike the polling sidebar: returning
-            # a cold miss here would look authoritative. Its route bounds the wait.
-            if (force or query.strip()) and listing.refresh is not None:
+            if force and listing.refresh is not None:
                 try:
                     asyncio.get_running_loop()
                 except RuntimeError:  # Only an explicit worker read can wait.
