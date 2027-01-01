@@ -1106,6 +1106,49 @@ def test_services_await_relocations_and_update_serve_moves_detect_pid_changing_h
         pid=3003, before="", after="0.136.23", moved=False, instance="iid-other"
     )
 
+    # Phase 13A + 13B composition: when a new-PID successor is already live on
+    # (host, port) right at resignal_after_s while the incumbent is unpublishing,
+    # _await_relocations MUST NOT send a spurious retry SIGUSR1 to the incumbent.
+    now[0] = 0.0
+    resignals_overlap: list[int] = []
+    overlap_polls = iter([[old_rec, new_rec], [new_rec]])
+    out_overlap = lop_services._await_relocations(
+        [old_rec],
+        scan=lambda: next(overlap_polls, [new_rec]),
+        wait_s=5.0,
+        monotonic=_monotonic,
+        sleep=_sleep,
+        resignal=lambda rec: resignals_overlap.append(rec.pid) or True,
+        resignal_after_s=0.0,
+    )
+    assert len(out_overlap) == 1
+    assert out_overlap[0].warnings == ()
+    assert "(pid 2002)" in out_overlap[0].lines[0]
+    assert resignals_overlap == []
+
+    # Conversely, when the incumbent genuinely stayed on the old build past
+    # resignal_after_s with NO successor yet, resignal fires once and a
+    # subsequent PID-changing rollover settles immediately.
+    now[0] = 0.0
+    resignals_retry: list[int] = []
+
+    def _scan_after_resignal() -> list[Any]:
+        return [new_rec] if resignals_retry else [old_rec]
+
+    out_retry = lop_services._await_relocations(
+        [old_rec],
+        scan=_scan_after_resignal,
+        wait_s=5.0,
+        monotonic=_monotonic,
+        sleep=_sleep,
+        resignal=lambda rec: resignals_retry.append(rec.pid) or True,
+        resignal_after_s=0.1,
+    )
+    assert resignals_retry == [1001]
+    assert len(out_retry) == 1
+    assert out_retry[0].warnings == ()
+    assert "(pid 2002)" in out_retry[0].lines[0]
+
 
 @POSIX_ONLY
 def test_ack_timeout_rollback_closes_conn_and_reaps_successor_before_resuming(

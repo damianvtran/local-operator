@@ -20824,6 +20824,103 @@ def _dispatch_teams_cli(args: argparse.Namespace, base_dir: Path, parser: Any) -
     return 2
 
 
+def _fast_installed_version() -> str:
+    """Resolve the running build's version with stdlib only (no ``update.py`` import).
+
+    Mirrors :func:`local_operator.update.installed_version`: trusts an editable
+    checkout's ``pyproject.toml`` only when PEP 610 ``direct_url.json`` proves
+    this imported tree IS that editable install (scanning every distribution so
+    a leftover ``*.egg-info`` cannot shadow ``direct_url.json``), and otherwise
+    falls back to ``importlib.metadata.version("local-operator")``.
+
+    If ``local_operator.update`` is already imported (for example, an in-process
+    test monkeypatching ``update.installed_version``), delegates directly at
+    zero import cost.
+    """
+    loaded_update = sys.modules.get("local_operator.update")
+    if loaded_update is not None:
+        return str(loaded_update.installed_version())
+
+    import importlib.metadata as importlib_metadata
+    import json
+    from urllib.parse import unquote, urlparse
+
+    editable_root: Path | None = None
+    for dist in importlib_metadata.distributions(name="local-operator"):
+        text = dist.read_text("direct_url.json")
+        if not text:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        dir_info = data.get("dir_info")
+        editable = data.get("editable") is True or (
+            isinstance(dir_info, dict) and dir_info.get("editable") is True
+        )
+        url = data.get("url")
+        if editable and isinstance(url, str) and url.startswith("file:"):
+            try:
+                parsed = urlparse(url)
+                raw_path = unquote(parsed.path)
+                if os.name == "nt":
+                    from urllib.request import url2pathname
+
+                    raw_path = url2pathname(parsed.path)
+                editable_root = Path(raw_path).resolve()
+            except (OSError, ValueError):
+                editable_root = None
+        break
+
+    if editable_root is not None:
+        try:
+            import tomllib
+
+            root = Path(__file__).resolve().parent.parent
+            if root == editable_root:
+                pyproject = root / "pyproject.toml"
+                if pyproject.is_file():
+                    with pyproject.open("rb") as handle:
+                        project = tomllib.load(handle)["project"]
+                    if project.get("name") == "local-operator":
+                        return str(project["version"])
+        except Exception:  # noqa: BLE001 — version readout must never raise
+            pass
+
+    try:
+        return importlib_metadata.version("local-operator")
+    except importlib_metadata.PackageNotFoundError:
+        return ""
+
+
+#: Top-level boolean flags that take no argument and may precede a subcommand.
+_EARLY_NO_ARG_GLOBAL_FLAGS = frozenset(
+    {"--debug", "--train", "--temporary", "--yolo", "--no-tui", "--tui"}
+)
+
+
+def _should_prioritize_serve_early(argv: Sequence[str]) -> bool:
+    """True when ``argv`` launches a dedicated macOS ``lop serve`` daemon.
+
+    Called before parser construction and cold server imports so ``lop serve``
+    does not starve at PRI 31 under heavy host load. Excludes ``--reload``
+    (uvicorn runs the app in a child), ``--install-service`` (Linux unit
+    installer), help invocations, and other subcommands that happen to have a
+    ``serve`` child verb (e.g. ``lop mobile serve``, ``lop wake serve``).
+    """
+    if sys.platform != "darwin" or not argv:
+        return False
+    idx = 0
+    while idx < len(argv) and argv[idx] in _EARLY_NO_ARG_GLOBAL_FLAGS:
+        idx += 1
+    if idx >= len(argv) or argv[idx] != "serve":
+        return False
+    tail = argv[idx + 1 :]
+    return not any(flag in ("--reload", "--install-service", "-h", "--help") for flag in tail)
+
+
 def main() -> int:
     # FIRST: Windows binds stdout/stderr to the ANSI code page (cp1252), which
     # raises UnicodeEncodeError on the first arrow or non-Latin glyph any command
@@ -20839,6 +20936,28 @@ def main() -> int:
         from local_operator.windows_install import release_launcher
 
         release_launcher()
+
+    # Fast-path bare ``lop --version`` before logging setup, saver folding, or
+    # building the 50+ subcommand parser (which eagerly imports ``update.py``
+    # and renders every localized help string). Raises ``SystemExit(0)`` to
+    # match argparse's ``action="version"`` contract (including in-process
+    # callers such as Windows launcher tests).
+    if sys.argv[1:] == ["--version"]:
+        try:
+            print(f"v{_fast_installed_version()}")
+        except BrokenPipeError:
+            return _exit_quietly_on_broken_pipe()
+        raise SystemExit(0)
+
+    # Elevate macOS ``lop serve`` scheduling priority BEFORE parser construction,
+    # login-shell PATH probing, and cold FastAPI/uvicorn imports so startup does
+    # not starve at PRI 31 under heavy host load. ``prioritize_serve_loop``
+    # enforces its own ownership guard (``_relaunchable_argv()``), so in-process
+    # test calls to ``cli.main()`` remain a strict no-op.
+    if _should_prioritize_serve_early(sys.argv[1:]):
+        from local_operator.server.serve_qos import prioritize_serve_loop
+
+        prioritize_serve_loop()
 
     # FIRST, before anything else can log. `helpers.py` used to configure the
     # root logger as an import side effect; now the entry point owns it, which

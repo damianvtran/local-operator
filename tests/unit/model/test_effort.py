@@ -789,3 +789,156 @@ class TestGeminiHeliumOfflineLadder:
     ) -> None:
         assert supported_efforts("google/gemini-helium", hosting) == ()
         assert default_effort("google/gemini-helium", hosting) is None
+
+
+class TestXaiGrok:
+    """xAI Grok's per-model effort ladders, on both the API-key and OAuth routes.
+
+    Transcribed from https://docs.grok.com/developers/model-capabilities/text/reasoning
+    (read 2026-12-31) and probed live against ``api.x.ai/v1/chat/completions``
+    the same day (grok-4.7 low/high/xhigh 200 with reasoning tokens, bogus rung
+    400 "Invalid reasoning effort."). ``grok-4.20-0309-reasoning`` rejects the
+    parameter outright (HTTP 400), and pre-4.3 Grok has no named tier, so
+    neither may match any arm.
+    """
+
+    @pytest.mark.parametrize("provider", ["xai", "xai-oauth"])
+    @pytest.mark.parametrize(
+        ("model_id", "levels", "default"),
+        [
+            ("grok-4.7", ("low", "medium", "high", "xhigh"), "high"),
+            ("grok-4.6", ("low", "medium", "high", "xhigh"), "high"),
+            # Suffixed ids inherit their generation's ladder.
+            ("grok-4.7-build-fast", ("low", "medium", "high", "xhigh"), "high"),
+            ("grok-4.7-latest", ("low", "medium", "high", "xhigh"), "high"),
+            ("x-ai/grok-4.7", ("low", "medium", "high", "xhigh"), "high"),
+            ("grok-4.5", ("low", "medium", "high"), "high"),
+            ("grok-4.5-latest", ("low", "medium", "high"), "high"),
+            # `xhigh` is treated as `high` on 4.5, so it is NOT a rung there.
+            ("grok-4.3", ("none", "low", "medium"), "low"),
+            # Controls the agent count; the docs state no default.
+            ("grok-4.20-multi-agent-0309", ("low", "medium", "high", "xhigh"), None),
+            ("grok-4.20-multi-agent", ("low", "medium", "high", "xhigh"), None),
+            # Beta ladder, listed so an approved account gets its picker.
+            ("grok-5-beta", ("low", "medium", "high", "max"), "medium"),
+            ("grok-5", ("low", "medium", "high", "max"), "medium"),
+        ],
+    )
+    def test_each_grok_row_gets_its_documented_ladder(
+        self, provider: str, model_id: str, levels: tuple[str, ...], default: str | None
+    ) -> None:
+        assert supported_efforts(model_id, provider) == levels
+        assert default_effort(model_id, provider) == default
+
+    @pytest.mark.parametrize("provider", ["xai", "xai-oauth"])
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            # 400s on the parameter ("does not support parameter reasoningEffort").
+            "grok-4.20-0309-reasoning",
+            "grok-4.20-0309-non-reasoning",
+            # Pre-4.3 Grok: no named tier.
+            "grok-3",
+            "grok-3-latest",
+            "grok-2-vision-1212",
+            "grok-4",
+            "grok-4-fast-reasoning",
+            # A digit run after the generation is a different version, not a suffix.
+            "grok-4.30",
+            "grok-4.70",
+        ],
+    )
+    def test_rows_without_a_documented_knob_offer_nothing(
+        self, provider: str, model_id: str
+    ) -> None:
+        assert supported_efforts(model_id, provider) == ()
+        assert default_effort(model_id, provider) is None
+
+    @pytest.mark.parametrize("provider", ["xai-oauth", "xai"])
+    @pytest.mark.parametrize(
+        ("model_id", "levels", "effort"),
+        [
+            ("grok-4.7", ("low", "medium", "high", "xhigh"), "high"),
+            ("grok-4.6", ("low", "medium", "high", "xhigh"), "high"),
+            ("grok-4.7-build-fast", ("low", "medium", "high", "xhigh"), "high"),
+            ("grok-4.5", ("low", "medium", "high"), "high"),
+            ("grok-4.3", ("none", "low", "medium"), "low"),
+            ("grok-4.20-multi-agent-0309", ("low", "medium", "high", "xhigh"), None),
+            ("grok-4.20-0309-reasoning", (), None),
+            ("grok-5-beta", ("low", "medium", "high", "max"), "medium"),
+        ],
+    )
+    def test_the_spec_seeds_the_documented_default_on_the_direct_routes(
+        self,
+        provider: str,
+        model_id: str,
+        levels: tuple[str, ...],
+        effort: str | None,
+    ) -> None:
+        from local_operator.model.registry import ModelInfo
+
+        spec = build_model_spec(
+            provider,
+            model_id,
+            ModelInfo(id=model_id, name=model_id, description=""),
+        )
+        assert spec.reasoning_efforts == levels
+        assert spec.reasoning_effort == effort
+        assert spec.reasoning_default_effort == effort
+
+    @pytest.mark.parametrize("provider", ["xai-oauth", "xai"])
+    def test_the_reported_repro_now_builds_a_ladder_without_explicit_info(
+        self, provider: str
+    ) -> None:
+        # ``build_model_spec("xai-oauth", "grok-4.7").reasoning_efforts`` used to
+        # be ``()`` with no default; the registry row is complete, so this makes
+        # no listing request.
+        spec = build_model_spec(provider, "grok-4.7")
+        assert spec.reasoning_efforts == ("low", "medium", "high", "xhigh")
+        assert spec.reasoning_effort == "high"
+        assert spec.reasoning_default_effort == "high"
+
+    def test_a_listed_row_wins_over_the_table_and_the_seed_follows_the_ladder(self) -> None:
+        from local_operator.model import configure as configure_mod
+        from local_operator.model.configure import info_from_discovered_model
+        from local_operator.model.discovery import DiscoveredModel
+        from local_operator.model.registry import ModelInfo
+
+        fallback = ModelInfo(id="grok-4.7", name="Grok 4.7", description="")
+        row = DiscoveredModel(
+            id="grok-4.7",
+            reasoning_efforts=("low", "medium"),
+            reasoning_default_effort="medium",
+        )
+        try:
+            info = info_from_discovered_model("xai-oauth", "grok-4.7", row, fallback)
+            spec = build_model_spec("xai-oauth", "grok-4.7", info)
+        finally:
+            configure_mod._effort_memo.clear()
+        assert spec.reasoning_efforts == ("low", "medium")
+        # The listing's default does NOT seed by design (the memo carries the
+        # ladder only), and the table's `high` is not on the narrowed ladder, so
+        # the spec honestly boots on no level rather than an unreachable rung.
+        assert spec.reasoning_effort is None
+        assert spec.reasoning_default_effort is None
+
+    def test_a_listed_row_with_the_table_ladder_keeps_the_table_default(self) -> None:
+        from local_operator.model import configure as configure_mod
+        from local_operator.model.configure import info_from_discovered_model
+        from local_operator.model.discovery import DiscoveredModel
+        from local_operator.model.registry import ModelInfo
+
+        fallback = ModelInfo(id="grok-4.7", name="Grok 4.7", description="")
+        row = DiscoveredModel(
+            id="grok-4.7",
+            reasoning_efforts=("low", "medium", "high", "xhigh"),
+            reasoning_default_effort="high",
+        )
+        try:
+            info = info_from_discovered_model("xai-oauth", "grok-4.7", row, fallback)
+            spec = build_model_spec("xai-oauth", "grok-4.7", info)
+        finally:
+            configure_mod._effort_memo.clear()
+        assert spec.reasoning_efforts == ("low", "medium", "high", "xhigh")
+        assert spec.reasoning_effort == "high"
+        assert spec.reasoning_default_effort == "high"
