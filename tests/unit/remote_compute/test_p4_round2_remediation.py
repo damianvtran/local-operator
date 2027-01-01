@@ -102,13 +102,20 @@ def _cloud_default_mock_transport(monkeypatch: pytest.MonkeyPatch):
     orig_init = CloudComputeClient.__init__
 
     def _init(self: Any, client: Any = None, **kwargs: Any) -> None:
-        if client is None:
+        use_fixture_transport = client is None
+        if use_fixture_transport:
             client = httpx.AsyncClient(
                 transport=httpx.MockTransport(
                     lambda req: httpx.Response(503, json={"code": "capacity_unavailable"})
                 )
             )
         orig_init(self, client=client, **kwargs)
+        if use_fixture_transport:
+            # Attach also reads /requests. Pair the synthetic login with its
+            # offline transport: the empty test OAuth store would otherwise
+            # expire the viewer before the transport can return its 503.
+            # Stub only credential acquisition, not the client's login guards.
+            self._auth._headers = AsyncMock(return_value={})
         self._owns_client = True
 
     monkeypatch.setattr(CloudComputeClient, "__init__", _init)
@@ -846,6 +853,36 @@ def test_picker_cloud_rows_locality_in_id_col_and_local_rows_unchanged() -> None
             assert hex_val == muted_hex.lower(), (hex_val, muted_hex)
             assert hex_val != dim_hex.lower()
     assert _contrast_ratio(muted_hex, "#302a20") >= 4.5
+
+
+@pytest.mark.asyncio
+async def test_attach_request_discovery_distinguishes_unavailability_from_login_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = "cs-provisioning"
+    viewer = cf.CloudSessionFacade(
+        sid, summary={"session_id": sid, "title": "Provisional", "status": "provisioning"}
+    )
+    seen: list[tuple[str, str, int]] = []
+
+    async def record(response: httpx.Response) -> None:
+        req = response.request
+        seen.append((req.method, req.url.path, response.status_code))
+
+    try:
+        client = viewer._get_client()
+        client.client.event_hooks["response"].append(record)
+        await viewer.refresh_requests()
+        assert seen == [("GET", f"{cc_mod.CLOUD_BASE_PATH}/sessions/{sid}/requests", 503)]
+        assert viewer.conversation_name == "Provisional" and not viewer.cloud_requests.cards
+
+        # Losing local authorization must still clear the viewer before dispatch.
+        monkeypatch.setattr(client._auth, "_headers", AsyncMock(side_effect=LoginRequired("gone")))
+        await viewer.refresh_requests()
+        assert viewer.summary is None and not viewer.conversation_name
+        assert len(seen) == 1
+    finally:
+        await viewer.dispose()
 
 
 @pytest.mark.asyncio
