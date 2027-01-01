@@ -28,8 +28,9 @@ _SHA256 = "a" * 64
 
 @pytest.fixture(autouse=True)
 def _isolate_update_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Keep all unit tests isolated from host config, launchd, and services."""
+    """Keep all unit tests isolated from host config, generation root, launchd, and services."""
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(update_mod, "stable_root", lambda: tmp_path / "lop-stable")
     monkeypatch.setattr(update_mod, "_services_refusal", lambda *a, **k: None)
     monkeypatch.setattr(update_mod, "_repair_refusal", lambda *a, **k: None)
     monkeypatch.setattr(install_mod, "_supervised_pid", lambda: None)
@@ -653,3 +654,231 @@ def test_in_place_exact_upgrade_refuses_wrong_installed_dist_version(
             target_mode="exact",
             prefix=tmp_path,
         )
+
+
+def test_in_place_exact_upgrade_nonzero_exit_preserves_exit_error_and_withdraws_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Round 1 MAJOR: non-zero in-place exit keeps exit error and withdraws stops once."""
+    monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: False)
+    monkeypatch.setattr(update_mod, "stable_root", lambda: tmp_path / "stable")
+    monkeypatch.setattr(update_mod, "_admit_install", lambda: None)
+    monkeypatch.setattr(update_mod, "_refuse_unsafe_windows_installer", lambda _k: None)
+    monkeypatch.setattr(update_mod, "_run_installer", lambda *_a, **_k: 1)
+    monkeypatch.setattr(
+        update_mod,
+        "_distribution_at",
+        lambda _root: type("D", (), {"version": "0.136.36"})(),
+    )
+    monkeypatch.setattr(update_mod, "note_doomed_runtimes", lambda *_a, **_k: ("r1",))
+    withdrawn: list[tuple[Any, str]] = []
+    monkeypatch.setattr(
+        update_mod,
+        "withdraw_involuntary_stops",
+        lambda attested, *, mechanism: withdrawn.append((attested, mechanism)),
+    )
+
+    with pytest.raises(UpdateError, match=r"^installer exited 1$"):
+        perform_upgrade(
+            target="0.136.37",
+            kind=InstallKind.PIP,
+            target_mode="exact",
+            prefix=tmp_path,
+        )
+    assert len(withdrawn) == 1
+
+
+def test_target_version_trailing_zero_does_not_short_circuit_already_on_target(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Round 1 MINOR-1: ``0.136.36.0`` must not bypass PyPI when ``0.136.36`` is installed."""
+    with (
+        patch.object(update_mod, "installed_version", return_value="0.136.36"),
+        patch.object(update_mod, "install_kind", return_value=InstallKind.UV_TOOL),
+        patch.object(
+            update_mod,
+            "_pypi_release_document",
+            return_value=(None, "PyPI does not serve it"),
+        ) as pypi,
+        patch.object(update_mod, "_services_stage") as stage,
+        patch.object(update_mod, "perform_upgrade") as upgrade,
+    ):
+        rc = update_command(target_version="0.136.36.0")
+
+    assert rc == 1
+    pypi.assert_called_once_with("0.136.36.0", client=None)
+    stage.assert_not_called()
+    upgrade.assert_not_called()
+    report = _last_report(capsys.readouterr().out)
+    assert report["ok"] is False
+    assert report["install_version"] == "0.136.36"
+    assert report["target"] == "0.136.36.0"
+    assert report["failure"]["kind"] == "publication"
+
+
+def _seed_current_generation(stable: Path, version: str) -> Path:
+    """Create a minimal finished generation and point ``stable/current`` at it."""
+    gen = stable / "generations" / f"20270101T000000Z-{version}"
+    install_root = update_mod._generation_install_root(gen)
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    dist_info = (
+        install_root / "lib" / py_ver / "site-packages" / f"local_operator-{version}.dist-info"
+    )
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: local-operator\nVersion: {version}\n",
+        encoding="utf-8",
+    )
+    update_mod.write_source_marker(install_root, version=version)
+    update_mod.flip_pointer(gen)
+    return gen
+
+
+def _setup_real_generation_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    target_version: str,
+    installed_proc_version: str,
+) -> Path:
+    """Wire fake PyPI download + fake uv runner around the real generation pipeline."""
+    stable = tmp_path / "lop-stable"
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(update_mod, "_HOST_IS_MACOS", False)
+    monkeypatch.setattr(update_mod, "stable_root", lambda: stable)
+    monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+    monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.UV_TOOL)
+    monkeypatch.setattr(update_mod, "installed_version", lambda: installed_proc_version)
+    monkeypatch.setattr(update_mod, "is_git_snapshot", lambda: False)
+    monkeypatch.setattr(update_mod, "_verify_candidate_runtime", lambda _gen: None)
+    monkeypatch.setattr(update_mod, "_verify_signed_candidate", lambda _gen, _mode: None)
+    monkeypatch.setattr(update_mod, "ensure_daemon_image", lambda _gen=None: None)
+    monkeypatch.setattr(update_mod, "_publish_team_runtime", lambda *_a, **_k: None)
+    monkeypatch.setattr(update_mod, "_services_stage", lambda **_k: None)
+
+    wheel_bytes = f"fake-wheel-{target_version}".encode("utf-8")
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+    doc = _wheel_doc(target_version, macos_wheel=False, pure_wheel=True, digest=wheel_sha)
+
+    monkeypatch.setattr(
+        update_mod,
+        "_pypi_release_document",
+        lambda ver, *, client=None: (
+            (doc, "") if ver == target_version else (None, "PyPI does not serve it")
+        ),
+    )
+
+    def _fake_download(generation: Path, built: update_mod.PublicationEvidence) -> Path:
+        dest = update_mod._candidate_artifact(generation, built)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(wheel_bytes)
+        return dest
+
+    monkeypatch.setattr(update_mod, "_download_candidate_artifact", _fake_download)
+
+    def _fake_run_installer_env(argv: list[str], env: dict[str, str], on_output: Any = None) -> int:
+        tool_dir = Path(env["UV_TOOL_DIR"]) / "local-operator"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        dist_info = (
+            tool_dir
+            / "lib"
+            / py_ver
+            / "site-packages"
+            / f"local_operator-{target_version}.dist-info"
+        )
+        dist_info.mkdir(parents=True, exist_ok=True)
+        (dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: local-operator\nVersion: {target_version}\n",
+            encoding="utf-8",
+        )
+        artifact_path = Path(argv[argv.index("--from") + 1])
+        (dist_info / "direct_url.json").write_text(
+            json.dumps({"url": artifact_path.resolve().as_uri()}),
+            encoding="utf-8",
+        )
+        tool_bin = Path(env["UV_TOOL_BIN_DIR"])
+        tool_bin.mkdir(parents=True, exist_ok=True)
+        (tool_bin / "lop").write_text("#!/bin/sh\n", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(update_mod, "_run_installer_env", _fake_run_installer_env)
+    return stable
+
+
+def test_target_version_real_generation_downgrade_writes_downgrade_allowed_marker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Round 1 MINOR-3: real ``install_into_generation`` + ``_check_promotion`` downgrade."""
+    stable = _setup_real_generation_pipeline(
+        monkeypatch,
+        tmp_path,
+        target_version="0.136.35",
+        installed_proc_version="0.136.36",
+    )
+    _seed_current_generation(stable, "0.136.36")
+
+    rc = update_command(target_version="0.136.35", allow_downgrade=True)
+    assert rc == 0
+
+    promoted = update_mod.current_generation()
+    assert promoted is not None
+    assert update_mod.generation_version(promoted) == "0.136.35"
+    marker = (update_mod._generation_install_root(promoted) / ".lop-source").read_text(
+        encoding="utf-8"
+    )
+    assert f"pypi 0.136.35 {DOWNGRADE_NOTE}" in marker
+
+    captured = capsys.readouterr()
+    assert "warning: downgrading on purpose" in captured.err
+    report = _last_report(captured.out)
+    assert report["ok"] is True
+    assert report["install_version"] == "0.136.35"
+    assert report["target"] == "0.136.35"
+
+
+def test_target_version_downgrade_compares_against_current_generation_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Round 1 MINOR-2: superseded process binary (0.136.35) vs live ``current`` (0.136.37)."""
+    stable = _setup_real_generation_pipeline(
+        monkeypatch,
+        tmp_path,
+        target_version="0.136.36",
+        installed_proc_version="0.136.35",
+    )
+    _seed_current_generation(stable, "0.136.37")
+
+    # Without --allow-downgrade: refused against live pointer 0.136.37 before PyPI.
+    with patch.object(update_mod, "_pypi_release_document") as pypi:
+        rc_refused = update_command(target_version="0.136.36")
+    assert rc_refused == 1
+    pypi.assert_not_called()
+    refused_out = capsys.readouterr()
+    assert "refusing to downgrade from 0.136.37 to 0.136.36" in refused_out.err
+    refused_report = _last_report(refused_out.out)
+    assert refused_report["ok"] is False
+    assert refused_report["install_version"] == "0.136.37"
+    assert refused_report["failure"]["kind"] == "refused"
+
+    # With --allow-downgrade: propagates DOWNGRADE_NOTE so _check_promotion allows
+    # 0.136.37 -> 0.136.36.
+    rc_ok = update_command(target_version="0.136.36", allow_downgrade=True)
+    assert rc_ok == 0
+    promoted = update_mod.current_generation()
+    assert promoted is not None
+    assert update_mod.generation_version(promoted) == "0.136.36"
+    marker = (update_mod._generation_install_root(promoted) / ".lop-source").read_text(
+        encoding="utf-8"
+    )
+    assert f"pypi 0.136.36 {DOWNGRADE_NOTE}" in marker
+    ok_report = _last_report(capsys.readouterr().out)
+    assert ok_report["ok"] is True
+    assert ok_report["install_version"] == "0.136.36"
+    assert ok_report["target"] == "0.136.36"

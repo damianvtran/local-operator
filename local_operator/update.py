@@ -9239,10 +9239,10 @@ def perform_upgrade(
                         f"({_format_health_failure(health_report)}); "
                         "run `lop install repair` to recover"
                     )
-            if target_mode == "exact":
-                # Fail closed on exact-version requests: if the in-place
-                # installer landed anything other than the pinned target,
-                # never claim success.
+            if code == 0 and target_mode == "exact":
+                # Fail closed on exact-version requests: only verify after a
+                # successful installer exit so a non-zero exit keeps its own
+                # `installer exited <code>` error and single stop-withdrawal.
                 found = _distribution_at(root)
                 found_version = (
                     found.version if found is not None else "no local-operator distribution"
@@ -13298,6 +13298,24 @@ def _verify_target_publication(
     return evidence, "", ""
 
 
+def _active_installed_version(kind: InstallKind) -> str:
+    """The active on-disk install version to compare against a pinned target.
+
+    On generation-layout ``uv-tool`` installs, read the version pointed to by
+    ``current`` (:func:`current_generation`) — matching
+    :func:`classify_snapshot_downgrade` and :func:`_check_promotion` — so
+    invoking a superseded generation binary while ``current`` is newer still
+    classifies downgrades accurately and propagates :data:`DOWNGRADE_NOTE`.
+    Falls back to :func:`installed_version` when no generation pointer exists
+    yet (legacy ``uv-tool``, ``pip``, ``pipx``, or editable/unknown installs).
+    """
+    if upgrade_runs_in_generation(kind):
+        pointer_version = generation_version(current_generation())
+        if pointer_version:
+            return pointer_version
+    return installed_version()
+
+
 def _target_version_command(
     raw_target: str,
     *,
@@ -13325,7 +13343,8 @@ def _target_version_command(
         )
     canonical, target_parsed = parsed_target
 
-    installed_before = installed_version()
+    kind = install_kind()
+    installed_before = _active_installed_version(kind)
     _note_versions(install_version=installed_before, target=canonical)
 
     from packaging.version import InvalidVersion, Version
@@ -13347,10 +13366,13 @@ def _target_version_command(
             target=canonical,
         )
 
-    if installed_parsed is not None and target_parsed == installed_parsed:
+    if installed_before == canonical:
         # Match the default PyPI path's `not result.behind` contract: "already
         # on target" still runs the services tail so any daemon serving an
         # older generation rolls onto `canonical`, then emits `update_report`.
+        # Require exact canonical string equality (not PEP 440 numeric
+        # equivalence) so an unpublished trailing-zero spelling like
+        # `0.136.36.0` is never reported as already installed over `0.136.36`.
         print(f"local-operator {installed_before} is already at target {canonical}")
         _reach("services")
         stage = _run_services_tail(services=services)
@@ -13358,7 +13380,6 @@ def _target_version_command(
         _emit_update_report(install_version=installed_before, target=canonical, stage=stage)
         return 0
 
-    kind = install_kind()
     if kind is InstallKind.EDITABLE:
         return _fail("environment", "refused", editable_refusal(), target=canonical)
     if kind is InstallKind.UNKNOWN:
