@@ -8368,17 +8368,9 @@ class RuntimeServer:
         # ``_dispatch``) so ``operator_cert.device_id`` is trusted ONLY for a
         # signature-verified frame, never a body/cert field attached to a
         # capability-only frame.
-        capability = request_proof_ok(
-            supplied=frame.get("operator_cap"),
-            held=self._operator_cap,
-            client_nonce=conn.operator_nonce,
-            server_salt=conn.operator_salt,
-        )
-        if capability:
-            conn.daemon_location_authority = True
-            return True
-        if getattr(conn, "daemon_location_authority", False):
-            return True
+        # An explicit fix signature must verify even on an authenticated
+        # courier connection. Otherwise a bad digest or replay could fall
+        # through to the daemon's independent proof of transport custody.
         op = frame.get("op")
         if op == "location_provide" and frame.get("operator_sig") is not None:
             signature, _challenge = self._operator_signature_check(frame, conn)
@@ -8393,6 +8385,18 @@ class RuntimeServer:
                     )
                 )
                 return True
+            return False
+        capability = request_proof_ok(
+            supplied=frame.get("operator_cap"),
+            held=self._operator_cap,
+            client_nonce=conn.operator_nonce,
+            server_salt=conn.operator_salt,
+        )
+        if capability:
+            conn.daemon_location_authority = True
+            return True
+        if getattr(conn, "daemon_location_authority", False):
+            return True
         if self._location_courier_ok(frame, conn, str(frame.get("op") or "")):
             return True
         return False

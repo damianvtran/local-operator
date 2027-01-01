@@ -2007,15 +2007,21 @@ def draft_birth_selection(root: Path, session_id: str) -> ModelSpec | None:
         # back to the default", which is what every other unusable marker does.
         logger.info("draft birth model names a decision-only provider; using the default")
         return None
+    # Check the journal BEFORE the provider catalogue: when the journal already owns
+    # a selection this returns ``None`` regardless of whether the marker's model is
+    # still served, and the journal check is a memoised scan while
+    # ``offered_model_ids`` pays a first-call cost of ~114 ms in a fresh process
+    # (the lazy ``model.discovery`` import). The journal's precedence is the common
+    # case on the first open after a serve move, so it goes first.
+    from local_operator.session.model_selection import read_model_selection
+
+    if read_model_selection(root / "sessions" / session_id) is not None:
+        return None
     from local_operator.model.discovery import offered_model_ids
 
     known = offered_model_ids(provider)
     if known is not None and model_id not in known:
         logger.info("draft birth model is no longer served; using the default")
-        return None
-    from local_operator.session.model_selection import read_model_selection
-
-    if read_model_selection(root / "sessions" / session_id) is not None:
         return None
     from local_operator.model.configure import build_model_spec
 

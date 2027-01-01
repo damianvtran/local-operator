@@ -1056,6 +1056,7 @@ async def test_a_canonical_delta_resolves_its_references_too(tmp_path: Path) -> 
             },
         }
     )
+    remote._flush_frontend_applies()
 
     block = remote._frontend_store.state.live_events[0]["result"]["content"][0]
     assert block["data"] == stored
