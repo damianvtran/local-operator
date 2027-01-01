@@ -100,6 +100,7 @@ def _child_env(config_dir: Path, prefix: Path, session_id: str, **extra: str) ->
             "LOP_BUILD_PREFIX": str(prefix),
             # Fast enough to observe inside the watchdog, slow enough that a
             # marker written mid-test is not acted on before it is whole.
+            "LOP_BUILD_CHECK_S": "0.5",
             "LOP_BUILD_SETTLE_S": "0.5",
             "LOP_BUILD_STAGGER_S": "0.5",
             # A long grace so the QUIET exit can never be the thing that
@@ -755,6 +756,7 @@ async def test_a_watched_idle_runtime_refreshes_and_the_viewer_rebinds_silently(
     (prefix / ".lop-source").write_text(OLD_MARKER, encoding="utf-8")
     # The viewer's spawn path and its own skew check read the same prefix.
     monkeypatch.setenv("LOP_BUILD_PREFIX", str(prefix))
+    monkeypatch.setenv("LOP_BUILD_CHECK_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_SETTLE_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_STAGGER_S", "0.5")
     monkeypatch.setenv("LOP_SESSION_GRACE_S", "120")
@@ -889,6 +891,7 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
     prefix.mkdir()
     (prefix / ".lop-source").write_text(OLD_MARKER, encoding="utf-8")
     monkeypatch.setenv("LOP_BUILD_PREFIX", str(prefix))
+    monkeypatch.setenv("LOP_BUILD_CHECK_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_SETTLE_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_STAGGER_S", "0.5")
     monkeypatch.setenv("LOP_SESSION_GRACE_S", "120")
@@ -1047,6 +1050,7 @@ def test_an_unwatched_idle_runtime_retires_and_spawns_nothing(
     prefix.mkdir()
     (prefix / ".lop-source").write_text(OLD_MARKER, encoding="utf-8")
     monkeypatch.setenv("LOP_BUILD_PREFIX", str(prefix))
+    monkeypatch.setenv("LOP_BUILD_CHECK_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_SETTLE_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_STAGGER_S", "0.5")
     monkeypatch.setenv("LOP_SESSION_GRACE_S", "120")
@@ -1177,6 +1181,7 @@ async def test_a_busy_runtime_drains_at_the_bound_without_losing_its_turn(
     prefix.mkdir()
     (prefix / ".lop-source").write_text(OLD_MARKER, encoding="utf-8")
     monkeypatch.setenv("LOP_BUILD_PREFIX", str(prefix))
+    monkeypatch.setenv("LOP_BUILD_CHECK_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_SETTLE_S", "0.5")
     monkeypatch.setenv("LOP_BUILD_STAGGER_S", "0.5")
     monkeypatch.setenv("LOP_SESSION_GRACE_S", "120")

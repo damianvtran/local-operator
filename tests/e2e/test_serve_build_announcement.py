@@ -23,15 +23,16 @@ OLD = "1" * 40
 NEW = "2" * 40
 NEWER = "3" * 40
 
-#: Test-scoped overrides for ``LOP_BUILD_SETTLE_S`` / ``LOP_BUILD_STAGGER_S``
-#: (already supported by ``buildwatch`` for e2e budgets). With
-#: ``BUILD_CHECK_S = 5.0``, a 12.0 s survival window strictly exceeds
-#: settle (0.5 s) + two checks (10.0 s) + max stagger (0.5 s) = 11.0 s, so any
-#: buggy exit path would still fire while shaving ~95 s of pure sleep off the
-#: two parametrized arms. Real production defaults are pinned explicitly below.
+#: Test-scoped overrides for ``LOP_BUILD_CHECK_S`` / ``LOP_BUILD_SETTLE_S`` /
+#: ``LOP_BUILD_STAGGER_S`` (supported by ``buildwatch`` for e2e budgets). With
+#: ``LOP_BUILD_CHECK_S = 0.5``, a 3.0 s survival window strictly exceeds
+#: settle (0.5 s) + two checks (1.0 s) + max stagger (0.5 s) = 2.0 s, so any
+#: buggy exit path would still fire while trimming dead sleep across both
+#: parametrized arms. Real production defaults are pinned explicitly below.
+_E2E_BUILD_CHECK_S = 0.5
 _E2E_BUILD_SETTLE_S = 0.5
 _E2E_BUILD_STAGGER_S = 0.5
-_SURVIVAL_WINDOW_S = 12.0
+_SURVIVAL_WINDOW_S = 3.0
 
 
 def test_production_build_watch_defaults_are_unchanged() -> None:
@@ -102,6 +103,7 @@ def test_build_drift_keeps_production_daemon_serving(tmp_path: Path, scheduler: 
         LOCAL_OPERATOR_CONFIG_DIR=str(root),
         LOCAL_OPERATOR_DESKTOP_TOKEN=token,
         LOP_BUILD_PREFIX=str(prefix),
+        LOP_BUILD_CHECK_S=str(_E2E_BUILD_CHECK_S),
         LOP_BUILD_SETTLE_S=str(_E2E_BUILD_SETTLE_S),
         LOP_BUILD_STAGGER_S=str(_E2E_BUILD_STAGGER_S),
     )
@@ -138,10 +140,10 @@ def test_build_drift_keeps_production_daemon_serving(tmp_path: Path, scheduler: 
                 marker.write_text(f"{NEW} new-build\n")
                 started = time.monotonic()
                 statuses = set()
-                # Exceeds settle (0.5 s) + two BUILD_CHECK_S ticks (10 s) +
-                # max stagger (0.5 s) = 11 s so the real daemon still runs
+                # Exceeds settle (0.5 s) + two LOP_BUILD_CHECK_S ticks (1.0 s) +
+                # max stagger (0.5 s) = 2.0 s so the real daemon still runs
                 # through announcement and standing re-checks without idling
-                # 50 s per arm. Production defaults are pinned above.
+                # per arm. Production defaults are pinned above.
                 while time.monotonic() - started < _SURVIVAL_WINDOW_S:
                     if process.poll() is not None:
                         break

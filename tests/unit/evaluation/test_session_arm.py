@@ -5441,10 +5441,11 @@ class TestRetainedJoin:
             return await original_join(reason, timeout_s=timeout_s)
 
         monkeypatch.setattr(session, "shutdown_owned_work", controlled_join)
+        monkeypatch.setattr(session_arm_mod, "_OWNED_REJOIN_PACE_S", 0.05)
         task = asyncio.create_task(run())
-        # Hold past at least two paced attempts (the settle pace is 5 s), so
-        # "still held" is not merely "the first attempt has not returned".
-        await asyncio.sleep(6.5)
+        # Hold past multiple paced attempts (pace shortened from 5 s to 0.05 s),
+        # so "still held" is not merely "the first attempt has not returned".
+        await asyncio.sleep(0.2)
         assert not task.done(), "a settled canonical must not end the host"
         assert "cleanup" not in adapter.calls
         assert "close" not in adapter.calls

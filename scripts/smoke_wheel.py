@@ -117,6 +117,8 @@ PROPAGATION_ERRORS = (
     "could not find a version that satisfies",
     "404 client error",
     "not found for url",
+    "no version of local-operator",
+    "was not found in the package registry",
 )
 
 #: The base install's import probe. `clients.radient` is part of the base
@@ -185,8 +187,8 @@ def _clean_env(root: Path) -> dict[str, str]:
     """
     home = root / "home"
     config = root / "config"
-    home.mkdir()
-    config.mkdir()
+    home.mkdir(exist_ok=True)
+    config.mkdir(exist_ok=True)
     return {
         "PATH": os.defpath,
         "HOME": str(home),
@@ -291,9 +293,27 @@ def _install(
     cwd: Path,
     label: str,
 ) -> subprocess.CompletedProcess[str]:
-    if not from_index and os.environ.get("LOP_SMOKE_USE_UV") == "1":
-        uv_bin = shutil.which("uv")
-        if uv_bin:
+    uv_bin = shutil.which("uv") if os.environ.get("LOP_SMOKE_USE_UV") == "1" else None
+    if uv_bin:
+        if from_index:
+            command = [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--default-index",
+                INDEX_URL,
+                # `--reinstall-package` implies `--refresh-package` so newly
+                # published releases bypass stale index metadata while keeping
+                # dependency wheels cached across runs.
+                "--reinstall-package",
+                "local-operator",
+                spec,
+            ]
+            run_env = _uv_install_env(env)
+            run_label = f"{label} (uv)"
+        else:
             command = [
                 uv_bin,
                 "pip",
@@ -311,16 +331,27 @@ def _install(
                 timeout=INSTALL_TIMEOUT,
                 label=f"{label} (uv)",
             )
-    command = [str(python), "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check"]
+    else:
+        command = [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+        ]
+        if from_index:
+            command += ["--index-url", INDEX_URL, spec]
+        run_env = env
+        run_label = label
     if from_index:
-        command += ["--index-url", INDEX_URL, spec]
         deadline = time.monotonic() + index_wait
         while True:
             # PyPI propagation is eventually consistent: a release that the
             # upload job just published can 404 on the simple index for a
             # minute or two. Retry ONLY that class of failure — retrying a
             # broken dependency resolution would just delay an honest red.
-            last = _run(command, env=env, cwd=cwd, timeout=INSTALL_TIMEOUT, label=label)
+            last = _run(command, env=run_env, cwd=cwd, timeout=INSTALL_TIMEOUT, label=run_label)
             if last.returncode == 0:
                 return last
             combined = f"{last.stdout}\n{last.stderr}".lower()
@@ -328,13 +359,13 @@ def _install(
             if not retryable or time.monotonic() >= deadline:
                 return last
             print(
-                f"  pip has not seen {spec} yet; retrying for up to "
+                f"  installer has not seen {spec} yet; retrying for up to "
                 f"{index_wait:.0f}s (index propagation)",
                 flush=True,
             )
             time.sleep(10)
     command.append(spec)
-    return _run(command, env=env, cwd=cwd, timeout=INSTALL_TIMEOUT, label=label)
+    return _run(command, env=run_env, cwd=cwd, timeout=INSTALL_TIMEOUT, label=run_label)
 
 
 def _resolved_version(python: Path, env: dict[str, str], cwd: Path) -> str:
@@ -862,12 +893,11 @@ def _serve_check(
         _reap(proc)
 
 
-def _run_checks(args: argparse.Namespace, root: Path) -> None:
+def _run_checks(args: argparse.Namespace, root: Path, venv_dir: Path) -> None:
     expected = _expected_version(args)
     env = _clean_env(root)
     scratch = root / "scratch"
     scratch.mkdir()
-    venv_dir = root / "venv"
     bin_dir = venv_dir / "bin"
     python = bin_dir / "python"
     lop = bin_dir / "lop"
@@ -877,11 +907,7 @@ def _run_checks(args: argparse.Namespace, root: Path) -> None:
     # same variables a caller could have set for an unrelated interpreter are
     # removed for the duration of creation; `env` below is what every later
     # subprocess gets.
-    use_uv = (
-        not bool(args.index_version)
-        and os.environ.get("LOP_SMOKE_USE_UV") == "1"
-        and bool(shutil.which("uv"))
-    )
+    use_uv = os.environ.get("LOP_SMOKE_USE_UV") == "1" and bool(shutil.which("uv"))
     with _without_inherited_python_env():
         # `symlinks=True` matches the `python -m venv` CLI default on POSIX and
         # is not cosmetic: EnvBuilder defaults to COPYING the interpreter, and a
@@ -1038,27 +1064,37 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_INDEX_WAIT,
         help=f"seconds to retry a not-yet-propagated PyPI release (default {DEFAULT_INDEX_WAIT})",
     )
+    parser.add_argument(
+        "--keep-venv",
+        help="create the smoke venv at this path and preserve it on success for downstream reuse",
+    )
     args = parser.parse_args(argv)
     if args.expect_failure and not args.wheel:
         parser.error("--expect-failure requires --wheel")
 
     root = Path(tempfile.mkdtemp(prefix="local-operator-wheel-smoke-"))
+    venv_dir = Path(args.keep_venv).expanduser().resolve() if args.keep_venv else (root / "venv")
+    keep_venv = bool(args.keep_venv)
+    passed = False
     try:
-        _run_checks(args, root)
+        _run_checks(args, root, venv_dir)
     except SmokeError as exc:
         print(f"\nSMOKE FAILED\n{exc}", file=sys.stderr, flush=True)
-        print(f"venv: {root / 'venv'}", file=sys.stderr, flush=True)
+        print(f"venv: {venv_dir}", file=sys.stderr, flush=True)
         return 1
     except Exception:
         # Unexpected exceptions still get the cleanup and the venv location;
         # re-raised so the traceback names the defect.
-        print(f"venv: {root / 'venv'}", file=sys.stderr, flush=True)
+        print(f"venv: {venv_dir}", file=sys.stderr, flush=True)
         raise
     else:
+        passed = True
         print("\nWHEEL SMOKE PASSED", flush=True)
         return 0
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        if keep_venv and not passed:
+            shutil.rmtree(venv_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -252,19 +252,35 @@ def test_literal_source_matrix_is_read_without_evaluating_expressions(count: int
 
 
 @pytest.mark.parametrize(
-    "expr",
+    ("expr", "expected"),
     [
-        "${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+        (
+            "${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+            [0, 1, 2, 3, 4, 5],
+        ),
         (
             "${{ fromJSON(needs.precondition.outputs.shards_json || "
-            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
+            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+            [0, 1, 2, 3, 4, 5],
+        ),
+        (
+            "${{ fromJSON(needs.precondition.outputs.shards_json || "
+            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]') }}",
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        ),
+        (
+            "${{ fromJSON(needs.precondition.outputs.shards_json || "
+            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') }}",
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         ),
     ],
 )
-def test_dynamic_shard_fallback_expression_reads_literal_full_matrix(expr: str) -> None:
+def test_dynamic_shard_fallback_expression_reads_literal_full_matrix(
+    expr: str, expected: list[int]
+) -> None:
     for raw_line in (f'        shard: "{expr}"\n', f"        shard: {expr}\n"):
         workflow = "jobs:\n  test:\n    strategy:\n      matrix:\n" + raw_line
-        assert generator._workflow_shards(workflow) == [0, 1, 2, 3, 4, 5]
+        assert generator._workflow_shards(workflow) == expected
 
 
 MERGE_SHA = "a" * 40
@@ -914,3 +930,60 @@ def test_a_313_leg_reads_only_its_own_jobs_and_artifacts(
     assert provenance["python"] == "3.13"
     assert [s["artifact_id"] for s in provenance["shards"]] == [1010, 1011]
     assert [s["job_id"] for s in provenance["shards"]] == [110, 111]
+
+
+def test_ci_run_sorts_two_digit_shards_numerically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """12-shard runs include `10` and `11`, which must not sort before `2`."""
+    expected_shards = list(range(12))
+    monkeypatch.setattr(generator, "_source_matrix", lambda *_: (expected_shards, {}))
+    # Deliver jobs in reverse order so sorting is load-bearing.
+    jobs = [
+        {
+            "id": 200 + shard,
+            "name": f"test (3.13, {shard})",
+            "conclusion": "success",
+            "started_at": "2026-11-01T01:00:00Z",
+            "completed_at": "2026-11-01T02:00:00Z",
+        }
+        for shard in reversed(expected_shards)
+    ]
+    artifacts = [
+        {
+            "id": 2000 + shard,
+            "name": f"junit-timings-3.13-{shard}-attempt-1",
+            "created_at": "2026-11-01T01:30:00Z",
+            "expired": False,
+        }
+        for shard in expected_shards
+    ]
+    responses = iter(
+        [
+            {
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": "abc",
+                "path": ".github/workflows/full-suite.yml",
+            },
+            {"jobs": jobs},
+            {"total_count": len(artifacts), "artifacts": artifacts},
+        ]
+    )
+    monkeypatch.setattr(generator, "_gh_json", lambda _: next(responses))
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zipped:
+        for shard in expected_shards:
+            zipped.writestr(
+                f"junit-3.13-{shard}.xml",
+                '<testsuite><testcase classname="tests.unit.test_paths" time="1"/></testsuite>',
+            )
+        zipped.writestr(
+            "junit-serial-controls-3.13-0.xml",
+            '<testsuite><testcase classname="tests.unit.test_paths" time="1"/></testsuite>',
+        )
+    monkeypatch.setattr(generator.subprocess, "check_output", Mock(return_value=archive.getvalue()))
+    totals, provenance = generator.ci_run(456, 1, tmp_path, "3.13")
+    assert totals == {"tests/unit/test_paths.py": 13.0}
+    assert [s["shard"] for s in provenance["shards"]] == expected_shards
+    assert [s["job_id"] for s in provenance["shards"]] == [200 + s for s in expected_shards]

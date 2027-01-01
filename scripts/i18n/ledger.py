@@ -66,18 +66,40 @@ def _members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _safe(path: Path, root: Path) -> None:
-    """Reject symlinks at every component, including dangling links."""
-    relative = path.absolute().relative_to(root.absolute())
-    current = root.absolute()
-    for part in (".", *relative.parts):
-        current = current / part
+def _safe(path: Path, root: Path, *, verified_dirs: set[Path] | None = None) -> None:
+    """Reject symlinks at every component, including dangling links.
+
+    When ``verified_dirs`` is supplied (scoped to one traversal), already-checked
+    ancestor directories are skipped so loading thousands of shard/suffix files
+    checks each directory once instead of repeating ~26k ``lstat`` calls.
+    """
+    abs_root = root.absolute()
+    abs_path = path.absolute()
+    relative = abs_path.relative_to(abs_root)
+    if verified_dirs is not None and abs_path.parent in verified_dirs:
+        if abs_path.is_symlink():
+            raise ValueError(f"symlink audit path refused: {path}")
+        return
+    current = abs_root
+    if verified_dirs is None or current not in verified_dirs:
         if current.is_symlink():
             raise ValueError(f"symlink audit path refused: {path}")
+        if verified_dirs is not None:
+            verified_dirs.add(current)
+    parts = relative.parts
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        current = current / part
+        if verified_dirs is not None and idx < last_idx and current in verified_dirs:
+            continue
+        if current.is_symlink():
+            raise ValueError(f"symlink audit path refused: {path}")
+        if verified_dirs is not None and idx < last_idx:
+            verified_dirs.add(current)
 
 
-def _read(path: Path, root: Path) -> Any:
-    _safe(path, root)
+def _read(path: Path, root: Path, *, verified_dirs: set[Path] | None = None) -> Any:
+    _safe(path, root, verified_dirs=verified_dirs)
     try:
         return json.loads(
             path.read_text(encoding="utf-8"),
@@ -155,14 +177,16 @@ def _group(rows: list[Row]) -> dict[Key, list[Row]]:
     return dict(grouped)
 
 
-def _shard_paths(root: Path) -> list[Path]:
+def _shard_paths(root: Path, *, verified_dirs: set[Path] | None = None) -> list[Path]:
     directory = root / SHARDS
-    _safe(directory, root)
+    _safe(directory, root, verified_dirs=verified_dirs)
     if not directory.exists():
         return []
+    if verified_dirs is not None:
+        verified_dirs.add(directory.absolute())
     paths = sorted(directory.iterdir())
     for path in paths:
-        _safe(path, root)
+        _safe(path, root, verified_dirs=verified_dirs)
         if not path.is_file() or path.suffix != ".json":
             raise ValueError(f"unexpected legacy shard path: {path}")
         _component(path.stem)
@@ -170,19 +194,23 @@ def _shard_paths(root: Path) -> list[Path]:
 
 
 def _legacy(
-    root: Path, *, allow_stranded: bool = False, require_agreement: bool = False
+    root: Path,
+    *,
+    allow_stranded: bool = False,
+    require_agreement: bool = False,
+    verified_dirs: set[Path] | None = None,
 ) -> tuple[list[Row], dict[str, str]]:
-    paths = _shard_paths(root)
+    paths = _shard_paths(root, verified_dirs=verified_dirs)
     aggregate = root / AGGREGATE
     inventory: dict[str, str] = {}
     if aggregate.exists() or aggregate.is_symlink():
-        aggregate_rows = _rows(_read(aggregate, root))
+        aggregate_rows = _rows(_read(aggregate, root, verified_dirs=verified_dirs))
         inventory[AGGREGATE] = hashlib.sha256(aggregate.read_bytes()).hexdigest()
     else:
         aggregate_rows = []
     rows: list[Row] = []
     for path in paths:
-        rows.extend(_rows(_read(path, root), locale=path.stem))
+        rows.extend(_rows(_read(path, root, verified_dirs=verified_dirs), locale=path.stem))
         inventory[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     if not paths:
         rows = aggregate_rows
@@ -207,19 +235,23 @@ def _legacy(
     return rows, inventory
 
 
-def _suffix_paths(root: Path) -> list[Path]:
+def _suffix_paths(root: Path, *, verified_dirs: set[Path] | None = None) -> list[Path]:
     directory = root / HISTORY
-    _safe(directory, root)
+    _safe(directory, root, verified_dirs=verified_dirs)
     if not directory.exists():
         return []
+    if verified_dirs is not None:
+        verified_dirs.add(directory.absolute())
     result: list[Path] = []
     for locale in sorted(directory.iterdir()):
-        _safe(locale, root)
+        _safe(locale, root, verified_dirs=verified_dirs)
         _component(locale.name)
         if not locale.is_dir():
             raise ValueError(f"unexpected audit locale path: {locale}")
+        if verified_dirs is not None:
+            verified_dirs.add(locale.absolute())
         for path in sorted(locale.iterdir()):
-            _safe(path, root)
+            _safe(path, root, verified_dirs=verified_dirs)
             if not path.is_file() or path.suffix != ".json":
                 raise ValueError(f"unexpected audit history path: {path}")
             _component(path.stem)
@@ -227,20 +259,21 @@ def _suffix_paths(root: Path) -> list[Path]:
     return result
 
 
-def migrated(root: Path) -> bool:
+def migrated(root: Path, *, verified_dirs: set[Path] | None = None) -> bool:
     path = root / MARKER
-    _safe(path, root)
+    _safe(path, root, verified_dirs=verified_dirs)
     return path.exists()
 
 
 def load_entries(root: Path, *, allow_stranded: bool = False) -> list[Row]:
     root = Path(root)
-    suffixes = _suffix_paths(root)
-    if not migrated(root):
+    verified_dirs: set[Path] = set()
+    suffixes = _suffix_paths(root, verified_dirs=verified_dirs)
+    if not migrated(root, verified_dirs=verified_dirs):
         if suffixes:
             raise ValueError("audit history exists without its migration marker")
-        return _legacy(root, allow_stranded=allow_stranded)[0]
-    marker = _read(root / MARKER, root)
+        return _legacy(root, allow_stranded=allow_stranded, verified_dirs=verified_dirs)[0]
+    marker = _read(root / MARKER, root, verified_dirs=verified_dirs)
     if (
         not isinstance(marker, dict)
         or type(marker.get("schema")) is not int
@@ -257,23 +290,26 @@ def load_entries(root: Path, *, allow_stranded: bool = False) -> list[Row]:
         )
     ):
         raise ValueError("invalid audit baseline inventory")
-    actual_paths = {AGGREGATE, *(p.relative_to(root).as_posix() for p in _shard_paths(root))}
+    actual_paths = {
+        AGGREGATE,
+        *(p.relative_to(root).as_posix() for p in _shard_paths(root, verified_dirs=verified_dirs)),
+    }
     if set(expected) != actual_paths:
         raise ValueError(
             "audit baseline inventory mismatch; use import-legacy with a detached source"
         )
     for relative, digest in expected.items():
         path = root / relative
-        _safe(path, root)
+        _safe(path, root, verified_dirs=verified_dirs)
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError(
                 f"stale audit baseline {relative}; use import-legacy with a detached source"
             )
-    rows, _ = _legacy(root, require_agreement=True)
+    rows, _ = _legacy(root, require_agreement=True, verified_dirs=verified_dirs)
     grouped = _group(rows)
     for path in suffixes:
         key = (path.parent.name, path.stem)
-        payload = _read(path, root)
+        payload = _read(path, root, verified_dirs=verified_dirs)
         added = _rows(payload, locale=key[0], namespace=key[1])
         if payload.get("locale") != key[0] or payload.get("namespace") != key[1] or not added:
             raise ValueError(f"wrong embedded key or empty suffix: {path}")
@@ -520,7 +556,56 @@ def import_legacy(root: Path, source: Path, format: str, *, apply: bool = False)
         return result
 
 
-def validate_base(root: Path, ref: str) -> None:
+def _read_git_blobs_batch(root: Path, oids: list[str], ref: str) -> list[bytes]:
+    """Read many blobs in ONE ``git cat-file --batch`` subprocess instead of N spawns."""
+    if not oids:
+        return []
+    proc = subprocess.Popen(
+        ["git", "-C", str(root), "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    payload = ("\n".join(oids) + "\n").encode("ascii")
+    try:
+        # Communicate avoids stdin/stdout pipe deadlocks when thousands of blobs
+        # fill OS pipe buffers simultaneously.
+        raw_out, raw_err = proc.communicate(payload)
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    if proc.returncode != 0:
+        raise ValueError(
+            f"audit base {ref!r} is unreadable: {raw_err.decode(errors='replace').strip()}"
+        )
+    blobs: list[bytes] = []
+    view = memoryview(raw_out)
+    pos = 0
+    total = len(raw_out)
+    for oid in oids:
+        nl = raw_out.find(b"\n", pos)
+        if nl < 0:
+            raise ValueError(f"audit base {ref!r} is unreadable: truncated batch header for {oid}")
+        header = raw_out[pos:nl].decode("ascii", errors="replace").split()
+        pos = nl + 1
+        if len(header) != 3 or header[1] != "blob":
+            raise ValueError(f"audit base {ref!r} is unreadable: unexpected object {header!r}")
+        size = int(header[2])
+        if size < 0:
+            raise ValueError(f"audit base {ref!r} is unreadable: negative blob size for {oid}")
+        end = pos + size
+        if end >= total or raw_out[end : end + 1] != b"\n":
+            raise ValueError(f"audit base {ref!r} is unreadable: truncated blob body for {oid}")
+        blobs.append(bytes(view[pos:end]))
+        pos = end + 1
+    if pos != total:
+        raise ValueError(f"audit base {ref!r} is unreadable: unexpected trailing batch output")
+    return blobs
+
+
+def validate_base(root: Path, ref: str, *, current_entries: list[Row] | None = None) -> None:
     """Compare to committed authority, not a recomputable head-only checksum.
 
     Materialize ONLY the small audit storage tree, never executable archives or
@@ -538,21 +623,64 @@ def validate_base(root: Path, ref: str) -> None:
 
     git("rev-parse", "--verify", f"{ref}^{{commit}}")
     listing = git("ls-tree", "-rz", ref, "--", AGGREGATE, SHARDS, MARKER, HISTORY)
+    base_items: list[tuple[str, str]] = []
+    for record in listing.split(b"\0"):
+        if not record:
+            continue
+        metadata, name = record.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        relative = name.decode("utf-8")
+        if mode != b"100644" or kind != b"blob":
+            raise ValueError(f"unsupported audit base file mode: {relative}")
+        base_items.append((relative, oid.decode("ascii")))
+
+    new_entries = load_entries(root) if current_entries is None else current_entries
+
+    # Fast path: when every tracked file under the four audit paths matches
+    # `ref` byte-for-byte AND the on-disk file set matches `ref`'s tree exactly
+    # (no untracked additions), `base` is byte-identical to `root`, which
+    # `load_entries(root)` has already verified structurally.
+    verified_dirs: set[Path] = set()
+    root_paths: set[str] = set()
+    if (root / AGGREGATE).exists():
+        root_paths.add(AGGREGATE)
+    if (root / MARKER).exists():
+        root_paths.add(MARKER)
+    for p in _shard_paths(root, verified_dirs=verified_dirs):
+        root_paths.add(p.relative_to(root).as_posix())
+    for p in _suffix_paths(root, verified_dirs=verified_dirs):
+        root_paths.add(p.relative_to(root).as_posix())
+    if root_paths == {rel for rel, _ in base_items}:
+        diff = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                ref,
+                "--",
+                AGGREGATE,
+                SHARDS,
+                MARKER,
+                HISTORY,
+            ],
+            capture_output=True,
+        )
+        if diff.returncode == 0:
+            return
+
+    blobs = _read_git_blobs_batch(root, [oid for _, oid in base_items], ref)
     with tempfile.TemporaryDirectory(prefix="audit-base-") as temporary:
         base = Path(temporary)
-        for record in listing.split(b"\0"):
-            if not record:
-                continue
-            metadata, name = record.split(b"\t", 1)
-            mode, kind, oid = metadata.split()
-            relative = name.decode("utf-8")
-            if mode != b"100644" or kind != b"blob":
-                raise ValueError(f"unsupported audit base file mode: {relative}")
+        for (relative, _oid), content in zip(base_items, blobs):
             path = base / relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(git("cat-file", "blob", oid.decode()))
+            path.write_bytes(content)
         old = _group(load_entries(base))
-        new = _group(load_entries(root))
+        new = _group(new_entries)
         if migrated(base):
             if not migrated(root):
                 raise ValueError("audit migration marker removal is forbidden")

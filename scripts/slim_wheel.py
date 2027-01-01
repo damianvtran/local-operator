@@ -108,10 +108,12 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import concurrent.futures
 import hashlib
 import io
 import json
 import os
+import pickle
 import re
 import sys
 import tempfile
@@ -332,6 +334,41 @@ def _record_row(path: str, data: bytes) -> tuple[str, str, str]:
     return path, f"sha256={digest}", str(len(data))
 
 
+#: Minimum transformable member count before spawning a worker pool; small
+#: wheels (including unit-test fixtures) stay strictly in-process.
+_PARALLEL_MIN_ITEMS = 32
+
+
+def _slim_member(task: tuple[str, str, bytes]) -> bytes:
+    """Transform one wheel member in a worker process or sequentially."""
+    kind, name, data = task
+    if kind == "py":
+        return slim_module(name, data)
+    if kind == "cat":
+        return minify_catalogue(name, data)
+    if kind == "tcss":
+        return slim_tcss(name, data)
+    return data
+
+
+def _transform_members(tasks: list[tuple[str, str, bytes]]) -> list[bytes]:
+    """Run member transforms in parallel across CPU cores, preserving order.
+
+    Falls back cleanly to sequential execution for small wheels, single-core
+    hosts, ``runpy.run_path`` invocations (not picklable under ``spawn``), or
+    restricted multiprocessing environments.
+    """
+    workers = os.cpu_count() or 1
+    if len(tasks) < _PARALLEL_MIN_ITEMS or workers <= 1 or __name__ == "<run_path>":
+        return [_slim_member(task) for task in tasks]
+    chunksize = max(1, len(tasks) // (workers * 4))
+    try:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_slim_member, tasks, chunksize=chunksize))
+    except (OSError, RuntimeError, pickle.PicklingError, AttributeError):
+        return [_slim_member(task) for task in tasks]
+
+
 def slim_wheel(wheel: Path) -> tuple[int, int]:
     """Rewrite ``wheel`` in place; return its (before, after) size in bytes.
 
@@ -350,18 +387,30 @@ def slim_wheel(wheel: Path) -> tuple[int, int]:
             raise SlimError(f"{wheel.name} has no .dist-info/RECORD")
         dropped = {i.filename for i in web_inputs_to_drop(infos)}
         dropped_bytes = sum(i.compress_size for i in infos if i.filename in dropped)
-        written: list[tuple[zipfile.ZipInfo, bytes]] = []
+        kept: list[tuple[zipfile.ZipInfo, bytes]] = []
+        work_positions: list[int] = []
+        work_tasks: list[tuple[str, str, bytes]] = []
         for info in infos:
             if info.filename == record_name or info.is_dir() or info.filename in dropped:
                 continue
             data = src.read(info)
+            kind = ""
             if info.filename.endswith(".py"):
-                data = slim_module(info.filename, data)
+                kind = "py"
             elif is_catalogue(info.filename):
-                data = minify_catalogue(info.filename, data)
+                kind = "cat"
             elif is_stylesheet(info.filename):
-                data = slim_tcss(info.filename, data)
-            written.append((info, data))
+                kind = "tcss"
+            if kind:
+                work_positions.append(len(kept))
+                work_tasks.append((kind, info.filename, data))
+            kept.append((info, data))
+
+    if work_tasks:
+        transformed = _transform_members(work_tasks)
+        for pos, new_data in zip(work_positions, transformed):
+            kept[pos] = (kept[pos][0], new_data)
+    written = kept
 
     if dropped:
         print(

@@ -65,6 +65,26 @@ _IMPORT_LINE_RE = re.compile(
     re.MULTILINE,
 )
 
+# Zero-wildcard trigger regex: jumps directly to lines containing triple quotes
+# or `import` at C speed, skipping ~95% of non-import Python source lines.
+_IMPORT_TRIGGER_RE = re.compile(r'"""|\'\'\'|\bimport\b')
+_IMPORT_LINE_TOK_RE = re.compile(
+    r"#[^\n]*"
+    r'|(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])(?="""|\'\'\'|"|\')'
+    r'|"""|\'\'\''
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|'(?:[^'\\\n]|\\.)*'"
+    r"""|["']"""
+    r"|(?:^|[;:])[ \t]*("
+    r"from(?:(?:[ \t]|\\\r?\n)*\.+[A-Za-z0-9_.]*(?:[ \t]|\\\r?\n)+"
+    r"|(?:[ \t]|\\\r?\n)*\.+"
+    r"|(?:[ \t]|\\\r?\n)+[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]|\\\r?\n)+)"
+    r"import(?:(?:[ \t]|\\\r?\n)+|(?=[(*]))"
+    r"|import(?:[ \t]|\\\r?\n)+"
+    r")",
+    re.MULTILINE,
+)
+
 
 @dataclass(frozen=True)
 class PyrightScope:
@@ -211,28 +231,146 @@ def _regex_imported_modules(text: str) -> set[str]:
     return modules
 
 
-def direct_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
-    """Return dotted module names directly imported by Python source ``text``.
+def _find_triple_end(text: str, quote: str, pos: int) -> int:
+    """Return index immediately after closing triple quote, or ``len(text)``."""
+    n = len(text)
+    while pos < n:
+        idx = text.find(quote, pos)
+        if idx < 0:
+            return n
+        bs = 0
+        k = idx - 1
+        while k >= 0 and text[k] == "\\":
+            bs += 1
+            k -= 1
+        if bs % 2 == 0:
+            end = idx + 3
+            while end < n and text[end] == quote[0]:
+                end += 1
+            if (end - idx) in (4, 5):
+                return end
+            return idx + 3
+        pos = idx + 1
+    return n
 
-    Uses ``ast.parse`` so multiline parenthesized ``from pkg import (...)``,
-    ``if TYPE_CHECKING:`` blocks, lazy function-local imports, and relative
-    imports (``from .store import ...``, ``from ..pkg import ...``, resolved
-    against ``rel``) are all captured accurately. Shared with
-    ``scripts/merge_gate_plan.py`` (stdlib-only so both scripts remain runnable
-    standalone when extracted from trusted ``HEAD^1``).
+
+def _read_import_stmt(text: str, start: int, after_kw: int) -> tuple[str, int]:
+    """Slice one import statement from ``start`` across parens/backslashes."""
+    n = len(text)
+    pos = after_kw
+    depth = 0
+    while pos < n:
+        ch = text[pos]
+        if ch == "#":
+            nl = text.find("\n", pos)
+            pos = n if nl < 0 else nl
+            continue
+        if ch == "(":
+            depth += 1
+            pos += 1
+            continue
+        if ch == ")":
+            if depth > 0:
+                depth -= 1
+            pos += 1
+            continue
+        if ch == "\\":
+            if pos + 1 < n and text[pos + 1] == "\n":
+                pos += 2
+                continue
+            if pos + 2 < n and text[pos + 1 : pos + 3] == "\r\n":
+                pos += 3
+                continue
+            pos += 1
+            continue
+        if ch == "\n" or (ch == ";" and depth == 0):
+            if depth == 0:
+                # Keep `;` unconsumed so `_IMPORT_LINE_TOK_RE` sees the statement
+                # boundary before any semicolon-chained follow-up import.
+                return text[start:pos], pos if ch == ";" else pos + 1
+            pos += 1
+            continue
+        pos += 1
+    return text[start:n], n
+
+
+def _extract_import_statements(text: str) -> list[str] | None:
+    """Extract only import statements from ``text`` without parsing the full AST.
+
+    Returns ``None`` if a preceding backslash continuation makes line-level
+    skipping ambiguous, letting the caller fall back cleanly to full ``ast.parse``.
     """
-    try:
-        tree = ast.parse(text)
-    except (SyntaxError, ValueError):
-        return _regex_imported_modules(text)
+    if "import" not in text:
+        return []
+    stmts: list[str] = []
+    pos = 0
+    n = len(text)
+    trig_search = _IMPORT_TRIGGER_RE.search
+    tok_search = _IMPORT_LINE_TOK_RE.search
+    while pos < n:
+        tm0 = trig_search(text, pos)
+        if tm0 is None:
+            break
+        hit = tm0.start()
+        line_start = text.rfind("\n", 0, hit) + 1
+        nl = text.find("\n", hit)
+        line_end = n if nl < 0 else nl
+        if line_start >= 2 and (
+            text[line_start - 2] == "\\"
+            or (line_start >= 3 and text[line_start - 2] == "\r" and text[line_start - 3] == "\\")
+        ):
+            return None
+        lpos = max(pos, line_start)
+        jumped = False
+        while lpos < line_end:
+            tm = tok_search(text, lpos, line_end)
+            if tm is None:
+                break
+            kw = tm.group(1)
+            if kw is not None:
+                stmt, next_pos = _read_import_stmt(text, tm.start(1), tm.end(1))
+                stmts.append(stmt)
+                pos = next_pos
+                if pos > line_end:
+                    jumped = True
+                    break
+                lpos = pos
+                continue
+            tok = tm.group(0)
+            if tok[0] in "fFrR":
+                # Python 3.12+ PEP 701 allows arbitrary quotes and newlines inside
+                # f-string `{...}` expressions; fall back to full `ast.parse` on any
+                # triple-quoted f-string or interpolated f-string on a triggered line.
+                if "{" in text[tm.end() : line_end] or text.startswith(('"""', "'''"), tm.end()):
+                    return None
+                lpos = tm.end()
+                continue
+            if tok == '"""' or tok == "'''":
+                next_pos = _find_triple_end(text, tok, tm.end())
+                if next_pos > line_end:
+                    pos = next_pos
+                    jumped = True
+                    break
+                lpos = next_pos
+                continue
+            if tok in ('"', "'"):
+                # Unclosed or unpaired quote (e.g. closing half of a multiline
+                # PEP 701 f-string); fall back to full `ast.parse`.
+                return None
+            lpos = tm.end()
+        if not jumped:
+            pos = line_end + 1
+    return stmts
 
+
+def _modules_from_import_nodes(nodes: Sequence[ast.AST], *, rel: str | None) -> set[str]:
     pkg_parts: list[str] | None = None
     if rel:
         norm_rel = rel.replace("\\", "/").removeprefix("./")
         pkg_parts = norm_rel.split("/")[:-1]
 
     modules: set[str] = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name:
@@ -261,6 +399,35 @@ def direct_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
                     if alias.name and alias.name != "*":
                         modules.add(alias.name)
     return modules
+
+
+def direct_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
+    """Return dotted module names directly imported by Python source ``text``.
+
+    Extracts only import statements (preserving multiline parenthesized imports,
+    backslash continuations, ``if TYPE_CHECKING:`` blocks, lazy function-local
+    imports, and relative imports resolved against ``rel`` while skipping
+    strings and comments) and parses that compact block with ``ast.parse``,
+    falling back to full-file ``ast.parse`` on any ambiguity or syntax error.
+    Shared with ``scripts/merge_gate_plan.py`` (stdlib-only so both scripts
+    remain runnable standalone when extracted from trusted ``HEAD^1``).
+    """
+    stmts = _extract_import_statements(text)
+    if stmts is not None:
+        if not stmts:
+            return set()
+        try:
+            tree = ast.parse("\n".join(stmts))
+        except (SyntaxError, ValueError):
+            pass
+        else:
+            return _modules_from_import_nodes(tree.body, rel=rel)
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return _regex_imported_modules(text)
+    return _modules_from_import_nodes(list(ast.walk(tree)), rel=rel)
 
 
 def _direct_imported_modules(text: str, *, rel: str | None = None) -> set[str]:

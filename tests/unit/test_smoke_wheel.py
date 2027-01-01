@@ -284,3 +284,39 @@ def test_the_wheel_scan_refuses_an_empty_or_absent_package_tree(smoke, tmp_path:
     empty.mkdir()
     with pytest.raises(smoke["SmokeError"], match="no Python files"):
         smoke["missing_import_targets"](empty / "local_operator")
+
+
+def test_uv_index_install_uses_valid_reinstall_package_flag(
+    smoke, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: `uv pip install` has no `--no-cache-package` flag (rc=2)."""
+    seen: list[list[str]] = []
+
+    def fake_run(
+        command: list[str], *, env: dict[str, str], cwd: Path, timeout: float, label: str
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append(list(command))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("LOP_SMOKE_USE_UV", "1")
+    monkeypatch.setattr(smoke["shutil"], "which", lambda name: "/usr/bin/uv")
+    monkeypatch.setitem(smoke["_install"].__globals__, "_run", fake_run)
+
+    res = smoke["_install"](
+        tmp_path / "python",
+        "local-operator==0.136.20",
+        from_index=True,
+        index_wait=0,
+        env={"PATH": "/usr/bin"},
+        cwd=tmp_path,
+        label="index install",
+    )
+    assert res.returncode == 0
+    assert len(seen) == 1
+    argv = seen[0]
+    assert argv[:3] == ["/usr/bin/uv", "pip", "install"]
+    assert "--no-cache-package" not in argv
+    assert "--reinstall-package" in argv
+    assert argv[argv.index("--reinstall-package") + 1] == "local-operator"
+    assert "--default-index" in argv
+    assert argv[-1] == "local-operator==0.136.20"

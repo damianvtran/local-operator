@@ -423,3 +423,96 @@ def test_self_modification_of_pyright_scope_falls_back_to_full(tmp_path: Path) -
     res = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
     assert res.mode == "full"
     assert "scripts/pyright_scope.py" in res.reason
+
+
+def test_fast_import_extractor_matches_full_ast_on_tricky_syntax() -> None:
+    """Fast pre-extraction must stay exact on compact/multiline/quoted edge cases."""
+    import ast
+
+    source = (
+        '"""Fake docstring:\n'
+        "import fake_docstring_mod\n"
+        "from fake_pkg import fake_item\n"
+        '"""\n'
+        's = \'"""\'; import semi_mod\n'
+        "from .import compact_rel\n"
+        "from local_operator.pkg import(a_mod, b_mod)\n"
+        "from . import(\n"
+        "    nested_rel,\n"
+        ")\n"
+        "if True:\n"
+        "    from ..up_pkg import \\\n"
+        "        continued_mod\n"
+        "# import commented_out\n"
+        "def fn(): import inline_colon_mod\n"
+    )
+    rel = "local_operator/pkg/sub/mod.py"
+    expected = pyright_scope._modules_from_import_nodes(
+        list(ast.walk(ast.parse(source))),
+        rel=rel,
+    )
+    actual = pyright_scope.direct_imported_modules(source, rel=rel)
+    assert actual == expected
+    assert "fake_docstring_mod" not in actual
+    assert "commented_out" not in actual
+    assert {
+        "semi_mod",
+        "local_operator.pkg.sub.compact_rel",
+        "local_operator.pkg.a_mod",
+        "local_operator.pkg.b_mod",
+        "local_operator.pkg.sub.nested_rel",
+        "local_operator.pkg.up_pkg.continued_mod",
+        "inline_colon_mod",
+    } <= actual
+
+
+def test_fast_import_extractor_handles_semicolons_compact_forms_and_pep701() -> None:
+    """Wave-1 regressions: semicolon chains, compact relative/star, PEP 701 f-strings."""
+    import ast
+
+    cases = [
+        # (a) Semicolon-chained imports (top-level, after `:`, and after multiline parens).
+        (
+            "import alpha_mod; import beta_mod\n"
+            "if True: import gamma_mod; import delta_mod\n"
+            "from local_operator.pkg import (\n"
+            "    eps_mod,\n"
+            "); import zeta_mod\n",
+            {
+                "alpha_mod",
+                "beta_mod",
+                "gamma_mod",
+                "delta_mod",
+                "local_operator.pkg.eps_mod",
+                "zeta_mod",
+            },
+        ),
+        # (b) Compact relative and star imports without spaces.
+        (
+            "from.sibling import item_a\n"
+            "from..parent_mod import item_b\n"
+            "from local_operator.star_pkg import*\n"
+            "from.import*\n",
+            {
+                "local_operator.pkg.sub.sibling",
+                "local_operator.pkg.parent_mod",
+                "local_operator.star_pkg",
+            },
+        ),
+        # (c) Python 3.12+ PEP 701 f-strings with nested triple quotes and multiline `{...}`.
+        (
+            'x = f"a {"""\nb\n"""} c"\n'
+            "import after_nested_triple\n"
+            'y = f"start {\n    1 + 2\n} end"; import after_multiline_fstring\n',
+            {"after_nested_triple", "after_multiline_fstring"},
+        ),
+    ]
+    rel = "local_operator/pkg/sub/mod.py"
+    for source, required in cases:
+        expected = pyright_scope._modules_from_import_nodes(
+            list(ast.walk(ast.parse(source))),
+            rel=rel,
+        )
+        actual = pyright_scope.direct_imported_modules(source, rel=rel)
+        assert actual == expected, (source, expected, actual)
+        assert required <= actual

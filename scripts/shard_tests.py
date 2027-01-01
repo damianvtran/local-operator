@@ -210,11 +210,11 @@ TREES: dict[str, Tree] = {
         name="unit",
         glob="tests/unit/**/test_*.py",
         manifest=REPO / "tests" / "durations.json",
-        default_shards=6,
+        default_shards=12,
         # The full-suite workflow runs a serial step only on shard 0. Reserve
-        # its entire 120 s wall-time ceiling in the scheduler's test-seconds
+        # its entire 60 s wall-time ceiling in the scheduler's test-seconds
         # (four xdist workers). The CI hygiene guard checks both workflow inputs.
-        shard_zero_fixed_load_seconds=120 * 4,
+        shard_zero_fixed_load_seconds=60 * 4,
     ),
     # `tests/e2e` is globbed with `**` like the unit tree even though it is
     # flat today, so a future subdirectory is collected rather than silently
@@ -223,7 +223,7 @@ TREES: dict[str, Tree] = {
         name="e2e",
         glob="tests/e2e/**/test_*.py",
         manifest=REPO / "tests" / "durations-e2e.json",
-        default_shards=2,
+        default_shards=4,
     ),
 }
 DEFAULT_TREE = "unit"

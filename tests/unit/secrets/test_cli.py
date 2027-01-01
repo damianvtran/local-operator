@@ -15,6 +15,8 @@ mangling a non-ASCII value.
 
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import os
 import pty
@@ -25,26 +27,33 @@ from pathlib import Path
 
 import pytest
 
+from local_operator.secrets import cli as secrets_cli
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.fixture
-def cli(tmp_path: Path):
-    """Run ``lop secret ...`` in a fully isolated config dir.
+def _make_secret_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="lop")
+    subparsers = parser.add_subparsers(dest="subcommand")
+    secrets_cli.add_parser(subparsers)
+    return parser
 
-    Both ``HOME`` and ``LOCAL_OPERATOR_CONFIG_DIR`` are redirected per
-    `AGENTS.md`: the config override alone does not redirect the cache root,
-    and a test that writes into the operator's real home while believing it is
-    sandboxed is the documented hazard here.
 
-    ``CMUX_*`` is scrubbed for the reason the team's QA rules give: an
-    inherited ``CMUX_WORKSPACE_ID`` has previously let a headless test rename
-    the operator's real workspaces.
-    """
+_SECRET_PARSER = _make_secret_parser()
+
+
+class _NonClosingBytesIO(io.BytesIO):
+    """BytesIO that stays readable after TextIOWrapper detaches or closes."""
+
+    def close(self) -> None:  # pragma: no cover - defensive
+        pass
+
+
+def _make_subprocess_cli(tmp_path: Path):
     home = tmp_path / "home"
     config = tmp_path / "config"
-    home.mkdir()
-    config.mkdir()
+    home.mkdir(exist_ok=True)
+    config.mkdir(exist_ok=True)
 
     def run(
         *arguments: str,
@@ -81,7 +90,88 @@ def cli(tmp_path: Path):
             input=stdin,
             capture_output=True,
             env=environment,
+            start_new_session=True,
             timeout=120,
+        )
+
+    run.config = config  # type: ignore[attr-defined]
+    return run
+
+
+@pytest.fixture
+def cli_subproc(tmp_path: Path):
+    """Real subprocess runner for stdout-purity, pipe, shell, and hardened-broker tests."""
+    return _make_subprocess_cli(tmp_path)
+
+
+@pytest.fixture
+def cli(tmp_path: Path, capfdbinary: pytest.CaptureFixture[bytes]):
+    """Run ``lop secret ...`` in-process against an isolated config dir.
+
+    Inherits ``_TEST_SCRYPT_N`` from ``secrets/conftest.py`` and avoids
+    ~1.2 s Python subprocess startup on pure subcommand-logic tests while
+    capturing exact raw bytes on OS fd 1/2 (so ``run``/``file`` child commands
+    are captured identically to stdout writes). Real stdout/pipe/PTY/broker
+    purity tests use ``cli_subproc`` (and ``_typed_cli``) directly.
+    """
+    home = tmp_path / "home"
+    config = tmp_path / "config"
+    home.mkdir(exist_ok=True)
+    config.mkdir(exist_ok=True)
+
+    def run(
+        *arguments: str,
+        stdin: bytes | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        saved_env = dict(os.environ)
+        saved_stdin = sys.stdin
+        in_buf = _NonClosingBytesIO(stdin or b"")
+        in_wrap = io.TextIOWrapper(in_buf, encoding="utf-8", errors="surrogateescape")
+        argv = [sys.executable, "-m", "local_operator.cli", "secret", *arguments]
+        returncode = 0
+        sys.stdout.flush()
+        sys.stderr.flush()
+        capfdbinary.readouterr()
+        try:
+            for key in list(os.environ):
+                if key.startswith("CMUX_"):
+                    os.environ.pop(key, None)
+            os.environ.pop("NO_COLOR", None)
+            os.environ.update(
+                HOME=str(home),
+                LOCAL_OPERATOR_CONFIG_DIR=str(config),
+                PYTHONPATH=str(REPO_ROOT),
+                TERM="xterm-256color",
+                LOCAL_OPERATOR_SESSION_ID="synthetic-cli-test-session",
+            )
+            if extra_env:
+                os.environ.update(extra_env)
+            sys.stdin = in_wrap
+            try:
+                parsed = _SECRET_PARSER.parse_args(["secret", *arguments])
+                rc = secrets_cli.main(parsed)
+                returncode = int(rc) if rc is not None else 0
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    sys.stderr.write(f"{exc.code}\n")
+                    returncode = 1
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            captured = capfdbinary.readouterr()
+            sys.stdin = saved_stdin
+            os.environ.clear()
+            os.environ.update(saved_env)
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=returncode,
+            stdout=captured.out,
+            stderr=captured.err,
         )
 
     run.config = config  # type: ignore[attr-defined]
@@ -101,52 +191,52 @@ def cli(tmp_path: Path):
         pytest.param(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", id="pem"),
     ],
 )
-def test_get_writes_exactly_the_value_and_nothing_else(cli, value: bytes) -> None:
+def test_get_writes_exactly_the_value_and_nothing_else(cli, cli_subproc, value: bytes) -> None:
     stored = cli("set", "TOKEN", stdin=value + b"\n")
     assert stored.returncode == 0, stored.stderr
 
-    got = cli("get", "TOKEN")
+    got = cli_subproc("get", "TOKEN")
     assert got.returncode == 0, got.stderr
     assert got.stdout == value, f"stdout was {got.stdout!r}, expected {value!r}"
 
 
-def test_get_adds_no_trailing_newline(cli) -> None:
+def test_get_adds_no_trailing_newline(cli_subproc) -> None:
     """The single most likely corruption, called out explicitly.
 
     ``$( )`` happens to strip a trailing newline, which is exactly why this is
     easy to ship broken — every other consumer (``subprocess.check_output``, a
     file redirect, a here-string) keeps it.
     """
-    cli("set", "TOKEN", stdin=b"value\n")
-    got = cli("get", "TOKEN")
+    cli_subproc("set", "TOKEN", stdin=b"value\n")
+    got = cli_subproc("get", "TOKEN")
     assert got.stdout == b"value"
     assert not got.stdout.endswith(b"\n")
 
 
-def test_get_emits_no_ansi_escapes_on_a_colour_terminal(cli) -> None:
-    cli("set", "TOKEN", stdin=b"value\n")
-    got = cli("get", "TOKEN")
+def test_get_emits_no_ansi_escapes_on_a_colour_terminal(cli_subproc) -> None:
+    cli_subproc("set", "TOKEN", stdin=b"value\n")
+    got = cli_subproc("get", "TOKEN")
     assert b"\x1b" not in got.stdout
 
 
-def test_a_100kb_value_survives_the_pipe(cli) -> None:
+def test_a_100kb_value_survives_the_pipe(cli_subproc) -> None:
     """Large values cross pipe buffer boundaries; a partial write would truncate."""
     value = bytes(range(256)) * 400
     # Only bytes that survive being written to stdin as-is; the CLI reads the
     # raw buffer, so this is a genuine binary round trip through two pipes.
-    cli("set", "BIG", stdin=value + b"\n")
-    got = cli("get", "BIG")
+    cli_subproc("set", "BIG", stdin=value + b"\n")
+    got = cli_subproc("get", "BIG")
     assert len(got.stdout) == 102_400
     assert got.stdout == value
 
 
-def test_command_substitution_yields_the_value(cli, tmp_path: Path) -> None:
+def test_command_substitution_yields_the_value(cli_subproc, tmp_path: Path) -> None:
     """The documented usage, exercised through a real shell.
 
     This is the assertion that matches how an agent actually calls it — the
     whole feature is `$(lop secret get NAME)` interpolated into a command.
     """
-    cli("set", "GITHUB_TOKEN", stdin=b"ghp_realtoken\n")
+    cli_subproc("set", "GITHUB_TOKEN", stdin=b"ghp_realtoken\n")
     script = (
         f'value="$({sys.executable} -m local_operator.cli secret get GITHUB_TOKEN)"; '
         'printf "[%s]" "$value"'
@@ -154,7 +244,7 @@ def test_command_substitution_yields_the_value(cli, tmp_path: Path) -> None:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("CMUX_")}
     environment.update(
         HOME=str(tmp_path / "home"),
-        LOCAL_OPERATOR_CONFIG_DIR=str(cli.config),
+        LOCAL_OPERATOR_CONFIG_DIR=str(cli_subproc.config),
         PYTHONPATH=str(REPO_ROOT),
     )
     result = subprocess.run(
@@ -862,14 +952,14 @@ def test_unlock_refuses_a_store_that_is_not_hardened(cli) -> None:
     assert result.stdout == b""
 
 
-def test_harden_refuses_without_a_terminal_rather_than_reading_a_flag(cli) -> None:
+def test_harden_refuses_without_a_terminal_rather_than_reading_a_flag(cli, cli_subproc) -> None:
     """A passphrase never comes from argv; argv is readable by any same-uid process.
 
     With stdin not a terminal ``getpass`` cannot prompt, and the CLI must fail
     with that explanation instead of inventing a ``--passphrase`` flag.
     """
     cli("set", "API_KEY", stdin=b"key-value\n")
-    result = cli("harden", stdin=b"")
+    result = cli_subproc("harden", stdin=b"")
     assert result.returncode == 2
     assert result.stdout == b""
     assert b"terminal" in result.stderr or b"passphrase" in result.stderr
@@ -932,6 +1022,7 @@ def _typed_cli(
     return os.waitstatus_to_exitcode(status), captured.decode(errors="replace")
 
 
+@pytest.mark.allow_secret_broker
 def test_harden_restart_unlock_get_round_trip(cli) -> None:
     """The passphrase tier must be enterable AND usable (QA Q2).
 
@@ -1034,6 +1125,7 @@ def test_harden_restart_unlock_get_round_trip(cli) -> None:
         cli("broker", "stop")
 
 
+@pytest.mark.allow_secret_broker
 def test_rotate_on_a_hardened_store_keeps_every_secret(cli) -> None:
     """QA Q10, as reported: one rotation, exit 0, and the store was destroyed.
 
@@ -1079,6 +1171,7 @@ def test_rotate_on_a_hardened_store_keeps_every_secret(cli) -> None:
         cli("broker", "stop")
 
 
+@pytest.mark.allow_secret_broker
 def test_harden_repairs_a_store_a_pre_fix_rotate_damaged(cli) -> None:
     """An operator who already hit Q10 has a CLI way out (QA Q10, recovery).
 

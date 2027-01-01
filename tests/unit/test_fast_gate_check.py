@@ -11,7 +11,10 @@ HTTP server that serves canned JSON; nothing touches the network or `gh`.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -21,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from scripts import fast_gate_check as _fgc
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "fast_gate_check.py"
 REPO = "o/r"
@@ -68,8 +73,8 @@ class Resp:
         self.body, self.link = body, link
 
 
-class Api:
-    """Longest-prefix route table; unknown paths answer 404 and are recorded."""
+class HttpApi:
+    """Real loopback HTTP server for end-to-end CLI subprocess smoke tests."""
 
     def __init__(self, routes: dict[str, Any]):
         self.routes, self.seen = routes, []
@@ -111,7 +116,37 @@ class Api:
         self.server.server_close()
 
 
-def cli(api: Api, tmp_path: Path, *args: str) -> tuple[int, str, dict[str, str]]:
+class Api:
+    """In-memory longest-prefix route table matching :class:`HttpApi` semantics."""
+
+    def __init__(self, routes: dict[str, Any]):
+        self.routes, self.seen = routes, []
+        self.url = "http://127.0.0.1:1"
+
+    def fetch(self, path: str, headers_out: dict[str, str] | None = None) -> Any:
+        self.seen.append(path)
+        hits = [
+            k
+            for k in self.routes
+            if path.split("?")[0] == k.split("?")[0] and all(q in path for q in k.split("?")[1:])
+        ]
+        body = self.routes[max(hits, key=len)] if hits else None
+        link = ""
+        if isinstance(body, Resp):
+            body, link = body.body, body.link.replace("{api}", self.url)
+        code = 404 if body is None else (body if isinstance(body, int) else 200)
+        if code != 200:
+            raise _fgc.ApiError(f"HTTP {code} for {path}")
+        if headers_out is not None:
+            headers_out["link"] = link
+        # Round-trip through JSON so mutations cannot bleed back into route fixtures.
+        return json.loads(json.dumps(body))
+
+    def close(self) -> None:
+        pass
+
+
+def cli_subprocess(api: HttpApi, tmp_path: Path, *args: str) -> tuple[int, str, dict[str, str]]:
     out = tmp_path / "out"
     out.write_text("")
     env = {"PATH": "/usr/bin:/bin", "GITHUB_TOKEN": "synthetic"}
@@ -137,6 +172,38 @@ def cli(api: Api, tmp_path: Path, *args: str) -> tuple[int, str, dict[str, str]]
     )
     outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
     return proc.returncode, proc.stdout + proc.stderr, outputs
+
+
+def cli(api: Api, tmp_path: Path, *args: str) -> tuple[int, str, dict[str, str]]:
+    out = tmp_path / "out"
+    out.write_text("")
+    argv = [
+        "--repo",
+        REPO,
+        "--api-url",
+        api.url,
+        "--github-output",
+        str(out),
+        "--summary",
+        str(tmp_path / "sum"),
+        *args,
+    ]
+    buf = io.StringIO()
+    old_token = os.environ.get("GITHUB_TOKEN")
+    os.environ["GITHUB_TOKEN"] = "synthetic"
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                code = _fgc.main(argv, fetch=api.fetch)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        if old_token is None:
+            os.environ.pop("GITHUB_TOKEN", None)
+        else:
+            os.environ["GITHUB_TOKEN"] = old_token
+    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+    return code, buf.getvalue(), outputs
 
 
 WF = f"/repos/{REPO}/actions/workflows/ci.yml/runs"
@@ -288,7 +355,7 @@ def test_pagination_overflow_fails_closed(serve, tmp_path):
     assert code == 3 and "refusing to guess" in out
 
 
-def test_fake_api_log_message_accepts_the_base_class_keyword_form(serve):
+def test_fake_api_log_message_accepts_the_base_class_keyword_form():
     """The fake's override keeps `format` keyword-capable like the stdlib base.
 
     A position-only `*a` override failed pyright (reportIncompatibleMethodOverride);
@@ -296,11 +363,26 @@ def test_fake_api_log_message_accepts_the_base_class_keyword_form(serve):
     """
     import inspect
 
-    handler = serve({}).server.RequestHandlerClass
-    params = inspect.signature(handler.log_message).parameters
-    assert params["format"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-    assert next(iter(params.values())).name == "self"
-    assert [p.kind for p in params.values()][-1] is inspect.Parameter.VAR_POSITIONAL
+    api = HttpApi({})
+    try:
+        handler = api.server.RequestHandlerClass
+        assert isinstance(handler, type) and issubclass(handler, BaseHTTPRequestHandler)
+        params = inspect.signature(handler.log_message).parameters
+        assert params["format"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert next(iter(params.values())).name == "self"
+        assert [p.kind for p in params.values()][-1] is inspect.Parameter.VAR_POSITIONAL
+    finally:
+        api.close()
+
+
+def test_cli_subprocess_smoke_passes_green_pr_and_writes_outputs(tmp_path):
+    """Real CLI subprocess + loopback HTTP server smoke covering argv, env, and outputs."""
+    api = HttpApi({WF: {"workflow_runs": [run_obj(1)]}, **gate_jobs(1, 1, "success")})
+    try:
+        code, out, outputs = cli_subprocess(api, tmp_path, *PR_ARGS)
+        assert code == 0 and outputs["ok"] == "true" and "FAST-CI OK" in out
+    finally:
+        api.close()
 
 
 DISPATCH = ("--event", "workflow_dispatch", "--ref-name", "train/t1", "--sha", SHA)
@@ -495,18 +577,12 @@ NON_BUMP_RELEASE_COMMIT = {
     "files": [{"filename": "CHANGELOG.md", "patch": "@@ -1 +1 @@\n-a\n+b"}],
 }
 
-#: Live 6-shard 3.13 + 2-shard Linux push (full batch fallback, in progress).
+#: Live 12-shard 3.13 + 4-shard Linux push (full batch fallback, in progress).
 IN_FLIGHT_FULL_BATCH = jobs(
     ("changes", "success"),
     ("precondition", "success"),
-    ("test (3.13, 0)", None),
-    ("test (3.13, 1)", None),
-    ("test (3.13, 2)", None),
-    ("test (3.13, 3)", None),
-    ("test (3.13, 4)", None),
-    ("test (3.13, 5)", None),
-    ("tui-e2e (ubuntu-latest, 0)", None),
-    ("tui-e2e (ubuntu-latest, 1)", None),
+    *(("test (3.13, " + str(i) + ")", None) for i in range(12)),
+    *(("tui-e2e (ubuntu-latest, " + str(i) + ")", None) for i in range(4)),
 )
 
 
@@ -868,9 +944,8 @@ BUMP_PATCH = '@@ -5,3 +5,3 @@\n-version = "0.113.27"\n+version = "0.113.28"'
 GREEN_BATCH = jobs(
     ("changes", "success"),
     ("precondition", "success"),
-    *(("test (3.13, " + str(i) + ")", "success") for i in range(6)),
-    ("tui-e2e (ubuntu-latest, 0)", "success"),
-    ("tui-e2e (ubuntu-latest, 1)", "success"),
+    *(("test (3.13, " + str(i) + ")", "success") for i in range(12)),
+    *(("tui-e2e (ubuntu-latest, " + str(i) + ")", "success") for i in range(4)),
     ("Merge gate (full suite)", "success"),
 )
 

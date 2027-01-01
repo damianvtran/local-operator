@@ -480,6 +480,54 @@ def _en_sha(namespace: str) -> str | None:
         return None
 
 
+def _shipped_locales_from(entries: list[dict[str, Any]]) -> list[str]:
+    shipped: set[str] = {"en"}
+    if not entries:
+        return [loc for loc in SUPPORTED_LOCALES if loc in shipped]
+    by_locale: dict[str, dict[str, dict[str, Any]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        locale = entry.get("locale")
+        namespace = entry.get("namespace")
+        if isinstance(locale, str) and isinstance(namespace, str):
+            by_locale.setdefault(locale, {})[namespace] = entry
+    en_shas: dict[str, str | None] = {}
+
+    def _cached_en_sha(namespace: str) -> str | None:
+        if namespace not in en_shas:
+            en_shas[namespace] = _en_sha(namespace)
+        return en_shas[namespace]
+
+    for locale in SUPPORTED_LOCALES:
+        if locale == "en" or locale in SECURITY_HELD_LOCALES:
+            continue
+        record = by_locale.get(locale)
+        if not record:
+            continue
+        try:
+            carried = catalogues.namespaces(locale)
+        except catalogues.CatalogueNotFound:
+            continue
+        if not carried:
+            continue
+        if all(
+            (entry := record.get(namespace)) is not None and entry.get("status") == "passed"
+            # `en_sha is not None` is LOAD-BEARING, not belt-and-braces: the
+            # entry is read with `.get`, so a `passed` entry that OMITS
+            # `source_sha256` yields None too — and None == None would then read
+            # a carried namespace with no `en` counterpart as FRESH (round-1
+            # minor M1, reproduced: locale ships with an unverifiable
+            # namespace). Requiring a real `en` hash first keeps the docstring's
+            # promise structural instead of incidental.
+            and (en_sha := _cached_en_sha(namespace)) is not None
+            and entry.get("source_sha256") == en_sha
+            for namespace in carried
+        ):
+            shipped.add(locale)
+    return [loc for loc in SUPPORTED_LOCALES if loc in shipped]
+
+
 def _shipped_locales() -> list[str]:
     """The shipped set: en, plus locales with complete, fresh ledger passes.
 
@@ -502,48 +550,15 @@ def _shipped_locales() -> list[str]:
     adds a namespace (measured 2026-10-11: one new en namespace dropped the
     generated set es/fr → en only).
     """
-    shipped: set[str] = {"en"}
-    entries = _ledger_entries()
-    if not entries:
-        return [loc for loc in SUPPORTED_LOCALES if loc in shipped]
-    by_locale: dict[str, dict[str, dict[str, Any]]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        locale = entry.get("locale")
-        namespace = entry.get("namespace")
-        if isinstance(locale, str) and isinstance(namespace, str):
-            by_locale.setdefault(locale, {})[namespace] = entry
-    for locale in SUPPORTED_LOCALES:
-        if locale == "en" or locale in SECURITY_HELD_LOCALES:
-            continue
-        record = by_locale.get(locale)
-        if not record:
-            continue
-        try:
-            carried = catalogues.namespaces(locale)
-        except catalogues.CatalogueNotFound:
-            continue
-        if not carried:
-            continue
-        if all(
-            (entry := record.get(namespace)) is not None and entry.get("status") == "passed"
-            # `en_sha is not None` is LOAD-BEARING, not belt-and-braces: the
-            # entry is read with `.get`, so a `passed` entry that OMITS
-            # `source_sha256` yields None too — and None == None would then read
-            # a carried namespace with no `en` counterpart as FRESH (round-1
-            # minor M1, reproduced: locale ships with an unverifiable
-            # namespace). Requiring a real `en` hash first keeps the docstring's
-            # promise structural instead of incidental.
-            and (en_sha := _en_sha(namespace)) is not None and entry.get("source_sha256") == en_sha
-            for namespace in carried
-        ):
-            shipped.add(locale)
-    return [loc for loc in SUPPORTED_LOCALES if loc in shipped]
+    return _shipped_locales_from(_ledger_entries())
 
 
-def _render_shipped() -> str:
-    payload = {"schema": 1, "locales": _shipped_locales()}
+_DEFAULT_SHIPPED_LOCALES = _shipped_locales
+
+
+def _render_shipped(shipped: list[str] | None = None) -> str:
+    locales = _shipped_locales() if shipped is None else shipped
+    payload = {"schema": 1, "locales": list(locales)}
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
@@ -698,12 +713,20 @@ def _render_ts_key_map(namespaces: dict[str, dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def _planned_files(emitted: Path) -> dict[Path, str]:
+def _planned_files(
+    emitted: Path, *, entries: list[dict[str, Any]] | None = None
+) -> dict[Path, str]:
     """Everything generation should produce: path -> content (strings)."""
+    # Compute the shipped locale set ONCE per generation pass instead of
+    # re-reading and verifying the full audit ledger for every owned namespace.
+    if entries is not None and _shipped_locales is _DEFAULT_SHIPPED_LOCALES:
+        shipped = _shipped_locales_from(entries)
+    else:
+        shipped = list(_shipped_locales())
     planned: dict[Path, str] = {
         DATA_DIR / "plural_rules.json": (emitted / "plural_rules.json").read_text(encoding="utf-8"),
         DATA_DIR / "formats.json": (emitted / "formats.json").read_text(encoding="utf-8"),
-        DATA_DIR / "shipped.json": _render_shipped(),
+        DATA_DIR / "shipped.json": _render_shipped(shipped),
     }
     # Only legacy roots mirror shards. Migrated aggregates are pinned snapshots;
     # planning it here makes `--check` fail when a contributor edits only one
@@ -750,7 +773,7 @@ def _planned_files(emitted: Path) -> dict[Path, str]:
         if not en_path.is_file():
             continue
         english = _read_json(en_path)
-        for locale in _shipped_locales():
+        for locale in shipped:
             path = zh / locale / f"{namespace}.json"
             if not path.is_file():
                 continue
@@ -834,11 +857,12 @@ def main(argv: list[str] | None = None) -> int:
     global _ALLOW_STRANDED
     _ALLOW_STRANDED = args.accept_stranded
 
+    entries: list[dict[str, Any]] | None = None
     try:
         is_migrated = audit_ledger.migrated(LEDGER.parent.parent)
         if is_migrated or (LEDGER.parent / "audit-history").exists():
-            _ledger_entries()
-        stranded = _aggregate_rows_missing_from_shards()
+            entries = _ledger_entries()
+        stranded = [] if is_migrated else _aggregate_rows_missing_from_shards()
     except ValueError as exc:
         print(
             # i18n: ignore developer-only diagnostic; i18n tooling owns this while checkout-only
@@ -872,19 +896,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    try:
-        _ledger_entries()
-    except ValueError as exc:
-        print(
-            # i18n: ignore developer-only diagnostic; i18n tooling owns this while checkout-only
-            f"generate.py: {exc}",
-            file=sys.stderr,
-        )
-        return 2
+    if entries is None:
+        try:
+            entries = _ledger_entries()
+        except ValueError as exc:
+            print(
+                # i18n: ignore developer-only diagnostic; i18n tooling owns this while checkout-only
+                f"generate.py: {exc}",
+                file=sys.stderr,
+            )
+            return 2
     with tempfile.TemporaryDirectory(prefix="i18n-emit-") as td:
         emitted = Path(td)
         _run_emitter(emitted)
-        planned = _planned_files(emitted)
+        planned = _planned_files(emitted, entries=entries)
         if args.check:
             return _check(planned)
         for path, content in planned.items():

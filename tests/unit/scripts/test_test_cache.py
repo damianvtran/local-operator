@@ -1680,13 +1680,43 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
             "EVENT": "push",
             "TIER": "full",
             "LANE": "full",
+            "RELEASE_BUMP_BATCH": "true",
             "RECORD_TEST_CACHE": "true",
-            "SHARDS_JSON": "[0, 1, 2, 3, 4, 5]",
+            "SHARDS_JSON": "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
         }
     )
     assert out_push["lookup"] == "false"
     assert out_push["record"] == "true"
     assert out_push["rebalance"] == "false"
+
+    # (f) Tiered release-bump push on main enables lookup + rebalance (never records);
+    #     non-release-bump pushes keep lookup disabled.
+    out_bump_tiered, _ = _run_prep(
+        {
+            "EVENT": "push",
+            "TIER": "2",
+            "LANE": "release_bump_tiered",
+            "RELEASE_BUMP_BATCH": "true",
+            "RECORD_TEST_CACHE": "false",
+            "SHARDS_JSON": "[0, 1]",
+        }
+    )
+    assert out_bump_tiered["lookup"] == "true"
+    assert out_bump_tiered["rebalance"] == "true"
+    assert out_bump_tiered["record"] == "false"
+
+    out_non_bump_push, _ = _run_prep(
+        {
+            "EVENT": "push",
+            "TIER": "2",
+            "LANE": "tiered",
+            "RELEASE_BUMP_BATCH": "false",
+            "RECORD_TEST_CACHE": "false",
+            "SHARDS_JSON": "[0, 1]",
+        }
+    )
+    assert out_non_bump_push["lookup"] == "false"
+    assert out_non_bump_push["rebalance"] == "false"
 
     # 5. `update-test-cache` job invariants & live env-key agreement check.
     upd = jobs["update-test-cache"]

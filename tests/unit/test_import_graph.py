@@ -18,7 +18,9 @@ the assertion would pass on a real regression.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -36,8 +38,44 @@ importlib.import_module(sys.argv[1])
 print(json.dumps(sorted(sys.modules)))
 """
 
+# Every read-only virgin-interpreter target probed by this module. Prewarmed in
+# parallel under a ThreadPoolExecutor when multiple tests from this file run so
+# `--dist loadfile` executes ~25 independent subprocesses concurrently instead
+# of serially.
+_PREWARM_TARGETS: tuple[str, ...] = (
+    "local_operator.cli",
+    "local_operator.session_factory",
+    "local_operator.model.configure",
+    "local_operator.tui.app",
+    "local_operator.web_defaults",
+    "local_operator.install_defaults",
+    "local_operator.memory_arguments",
+    "local_operator.harness.wake_limits",
+    "local_operator.server.utils.desktop_sessions",
+    "local_operator.tui.sidebar_pins",
+    "local_operator.tools.registry",
+    "local_operator.asks.store",
+    "local_operator.asks.dismiss",
+    "local_operator.wakes.store",
+    "local_operator.wakes.spooled",
+    "local_operator.wakes.triggers",
+    "local_operator.wakes.triggers.sources",
+    "local_operator.wakes.deliveries",
+    "local_operator.monitors.store",
+    "local_operator.monitors.state",
+    "local_operator.server.app",
+    "local_operator.session.runtime.rescue",
+    "local_operator.session.subagent_ledger",
+    "local_operator.session",
+    "local_operator.session.delegated_retention",
+    "local_operator.remote_compute",
+    "local_operator.web_search",
+)
 
-def _imported_modules(target: str) -> set[str]:
+_PROBE_CACHE: dict[str, frozenset[str]] = {}
+
+
+def _probe_target(target: str) -> frozenset[str]:
     proc = subprocess.run(
         [sys.executable, "-c", _PROBE, target],
         capture_output=True,
@@ -45,7 +83,41 @@ def _imported_modules(target: str) -> set[str]:
         cwd=str(REPO),
     )
     assert proc.returncode == 0, f"importing {target} failed:\n{proc.stderr[-3000:]}"
-    return set(json.loads(proc.stdout.strip().splitlines()[-1]))
+    return frozenset(json.loads(proc.stdout.strip().splitlines()[-1]))
+
+
+def _probe_target_safe(target: str) -> tuple[str, frozenset[str] | None]:
+    try:
+        return target, _probe_target(target)
+    except Exception:
+        # Leave uncached so the owning test runs `_probe_target` directly and
+        # reports the exact failure on that test rather than poisoning module setup.
+        return target, None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _prewarm_import_probes(request: pytest.FixtureRequest) -> None:
+    """Spawn independent virgin-python probes concurrently when running the file."""
+    mod = sys.modules[__name__]
+    mod_items = [item for item in request.session.items if getattr(item, "module", None) is mod]
+    if len(mod_items) <= 2:
+        return
+    missing = [target for target in _PREWARM_TARGETS if target not in _PROBE_CACHE]
+    if not missing:
+        return
+    workers = min(4, os.cpu_count() or 2, len(missing))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for target, loaded in pool.map(_probe_target_safe, missing):
+            if loaded is not None:
+                _PROBE_CACHE[target] = loaded
+
+
+def _imported_modules(target: str) -> set[str]:
+    cached = _PROBE_CACHE.get(target)
+    if cached is None:
+        cached = _probe_target(target)
+        _PROBE_CACHE[target] = cached
+    return set(cached)
 
 
 @pytest.fixture(scope="module")

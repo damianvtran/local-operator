@@ -356,19 +356,25 @@ def positive_seconds(raw: str, default: float) -> float:
     """``raw`` as a positive float, else ``default``.
 
     The build-watch timings are constants in production and only the e2e stage
-    shortens them (``LOP_BUILD_SETTLE_S``, ``LOP_BUILD_STAGGER_S``), so a
-    malformed or non-positive value falls back to the constant rather than
-    disabling the protection it names. ``0`` is deliberately NOT accepted for
-    the settle: a zero settle is the torn-tree race this constant exists to
-    prevent, and a test that wants "fast" can say ``0.1``. The two readers
-    below spell their variable names out as literals so the
-    ambient-environment audit (``test_ambient_env_isolation``) can see them.
+    shortens them (``LOP_BUILD_CHECK_S``, ``LOP_BUILD_SETTLE_S``,
+    ``LOP_BUILD_STAGGER_S``), so a malformed or non-positive value falls back
+    to the constant rather than disabling the protection it names. ``0`` is
+    deliberately NOT accepted for the settle: a zero settle is the torn-tree
+    race this constant exists to prevent, and a test that wants "fast" can say
+    ``0.1``. The readers below spell their variable names out as literals so
+    the ambient-environment audit (``test_ambient_env_isolation``) can see them.
     """
     try:
         value = float(raw)
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def build_check_seconds(default: float | None = None) -> float:
+    """``LOP_BUILD_CHECK_S`` (test-only) or ``default`` (defaults to :data:`BUILD_CHECK_S`)."""
+    base = BUILD_CHECK_S if default is None else default
+    return positive_seconds(os.environ.get("LOP_BUILD_CHECK_S", ""), base)
 
 
 def build_settle_seconds() -> float:

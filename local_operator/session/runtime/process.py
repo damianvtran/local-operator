@@ -260,6 +260,7 @@ _monitor_within_window = _buildwatch.monitor_within_window
 _build_changed = _buildwatch.build_changed
 _build_pair = _buildwatch.build_pair
 _build_prefix = _buildwatch.build_prefix
+_build_check_seconds = _buildwatch.build_check_seconds
 _build_settle_seconds = _buildwatch.build_settle_seconds
 _build_stagger_seconds = _buildwatch.build_stagger_seconds
 #: Added with the exit-time build pair (2026-09-17): the same reading the drain
@@ -2152,7 +2153,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
     boot: BuildStamp | None = getattr(runtime, "_boot_build", None)
     watch = _BuildWatch(boot)
     read_build = _buildwatch.OffLoopBuildRead("session runtime")
-    next_build_check = time.monotonic() + BUILD_CHECK_S
+    next_build_check = time.monotonic() + _build_check_seconds(BUILD_CHECK_S)
     #: Set once this runtime has committed to leaving for the build on disk.
     #: Non-local to the tick: the exit is re-attempted on both loop levels.
     drain: _Drain | None = None
@@ -2176,7 +2177,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
         if time.monotonic() < next_build_check and (hurried or not needed):
             return False
         hurried = hurried or needed
-        next_build_check = time.monotonic() + BUILD_CHECK_S
+        next_build_check = time.monotonic() + _build_check_seconds(BUILD_CHECK_S)
         newer = await read_build(_build_changed, watch.boot)
         _buildwatch.note_session_build(watch.boot, newer, settled=True)
         unread = newer is _buildwatch.READ_UNKNOWN
