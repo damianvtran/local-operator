@@ -118,6 +118,12 @@ def test_the_narrow_predicate_still_means_patience_only():
 #: ``scheduled_rows``/``is_internal_wake_row``, or it reads the raw list for one
 #: of the reasons below and says so.
 _SCHEDULES_READERS: dict[str, dict[str, str]] = {
+    "local_operator/session/runtime/cloud_idle.py": {
+        "_quiet": (
+            "an engine reader: every armed or held wake, including hidden internal timers, "
+            "vetoes Cloud hibernation; it renders nothing"
+        ),
+    },
     "local_operator/session/runtime/serving.py": {
         "_wake_slash": "a MUTATION path: it rebuilds the whole list to edit one row",
         "next_wake_due_at": "the supervisor's due-time read: hidden rows must still fire",

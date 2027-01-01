@@ -24,6 +24,7 @@ from local_operator.asks.surfaces import weakest_surface
 from local_operator.harness.approval import GATE_SPECS, ApprovalUnavailableError
 from local_operator.remote_compute import runner_request_wire as wire
 from local_operator.remote_compute.runner_request_wire import Refused
+from local_operator.session.runtime.cloud_idle import OwnerIdle
 
 # The full set can exceed both the existing mobile projection and the relay's
 # HTTP budget. The first page rides SSE; the same revision fences every cursor.
@@ -104,6 +105,7 @@ class LiveRequests:
         self, handle: Any, session_id: str, generation: int, segment_cutoff_ns: int
     ) -> None:
         self.handle = handle
+        self.idle = OwnerIdle()
         self._segment_cutoff_ns = segment_cutoff_ns
         self.session_id = session_id
         self.generation = generation
@@ -123,6 +125,7 @@ class LiveRequests:
 
     def disconnect(self) -> None:
         self._disconnected = True
+        self.idle.disconnect(self.handle)
         for review in self._authorities.values():
             review.authority.disconnect(self.incarnation)
         self._authorities.clear()
@@ -367,6 +370,8 @@ class LiveRequests:
         )
         if not force and inputs == self._last_inputs:
             return
+        if pending or projection.asks_open or projection.location_prompt or h._pending_futures:
+            self.idle.invalidate()
         if not self._live():
             raise Refused("session_not_running")
         gates = self._gates(pending)

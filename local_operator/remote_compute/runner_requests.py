@@ -48,9 +48,23 @@ class RequestSegment:
 
     @classmethod
     def from_bootstrap(
-        cls, bootstrap: Mapping[str, Any], *, started_ns: int | None, roll_lead: float
+        cls,
+        bootstrap: Mapping[str, Any],
+        *,
+        started_ns: int | None,
+        roll_lead: float,
+        idle: bool = False,
     ) -> RequestSegment | None:
         segment = bootstrap.get("segment_run_id")
+        if idle:
+            # A read-only runner has no request segment. It still needs its
+            # own bounded lease; never substitute one capability for the other.
+            idle_id = bootstrap.get("idle_segment_run_id")
+            if bootstrap.get("idle_protocol") != "quiet-v1" or started_ns is None:
+                return None
+            if segment is not None and segment != idle_id:
+                return None
+            segment = idle_id
         if not isinstance(segment, str) or not re.fullmatch("[0-9a-f]{32}", segment):
             return None
         try:
@@ -80,9 +94,15 @@ class _Channel:
         self.sock = sock
         self.sock.setblocking(False)
         self.lock = asyncio.Lock()
+        self.idle_reader: asyncio.Task[dict[str, Any]] | None = None
         self.exited: asyncio.Future[int] | None = None
         self.start: asyncio.Task[int] | None = None
         self.pid: int | None = None
+
+    def close(self) -> None:
+        if self.idle_reader is not None:
+            self.idle_reader.cancel()
+        self.sock.close()
 
     @staticmethod
     def frame(data: dict[str, Any]) -> bytes:
@@ -164,7 +184,11 @@ async def serve_owner(sock: socket.socket, live: Any) -> None:
             operation = await channel.read()
             try:
                 ident = operation.get("id")
-                if "challenge" in operation:
+                if "idle" in operation:
+                    # Only this inherited socket carries the reservation; HTTP
+                    # routes construct their own closed set of operations.
+                    result = live.idle.exchange(live, operation)
+                elif "challenge" in operation:
                     result = live.challenge(ident, operation["challenge"])
                 elif "answer" in operation:
                     result = await live.answer(ident, operation["answer"], commit)
@@ -205,11 +229,13 @@ class RunnerRequests:
         target: Callable[[], str | None],
         control: Any,
         pending_restore: str | None = None,
+        idle_segment: RequestSegment | None = None,
     ) -> None:
         self.session_id = session_id
         self.generation = generation
         self.tunnel_version = tunnel_version
         self.segment = segment
+        self.idle_segment = idle_segment
         self.gateway_cutoff = gateway_cutoff
         self._stopping = False
         self._exchanges: set[asyncio.Task[dict[str, Any]]] = set()
@@ -247,6 +273,93 @@ class RunnerRequests:
             and channel.start.exception() is None
             and channel.start.result() == pid
         )
+
+    async def idle(self, sid: str, pid: int, action: str, **proof: str) -> dict[str, Any]:
+        """Only the exact ready owner, on the same unexpired private channel."""
+        channel = self._channels.get(sid)
+        segment = self.idle_segment
+        # The matched private reader checks this same monotonic bound after
+        # socket queuing. A lapsed proof must not prevent undo after abort.
+        cutoff = 0
+        if segment and action != "release":
+            cutoff = min(segment.cutoff(), self.gateway_cutoff())
+
+        def current() -> bool:
+            if type(pid) is not int or pid <= 0 or not self.owns(sid, pid):
+                return False
+            if self._channels.get(sid) is not channel:
+                return False
+            return action == "release" or (
+                segment is not None
+                and self.idle_segment is segment
+                and not self._exchanges
+                and time.monotonic_ns() < min(cutoff, segment.cutoff(), self.gateway_cutoff())
+            )
+
+        if channel is None or not current():
+            return {}
+        if channel.idle_reader is not None and not channel.idle_reader.done():
+            return {}  # One outstanding frame; never queue observations.
+        self._check_live(sid, channel)
+        request = {
+            **proof,
+            "idle": action,
+            "sid": sid,
+            "pid": pid,
+            "cloud": self.session_id,
+            "generation": self.generation,
+            "idle_cutoff_ns": cutoff,
+        }
+        abandoned = asyncio.Event()
+
+        async def exchange() -> dict[str, Any]:
+            # An idle timeout is NOT a channel failure. Keep the one reader
+            # through the whole frame, even a split length prefix. An answer
+            # still has its own original deadline while waiting for this lock.
+            async with channel.lock:
+                self._check_live(sid, channel)
+                if action != "release" and (abandoned.is_set() or not current()):
+                    return {}
+                try:
+                    await channel.send(request)
+                    frame = await channel.read()
+                    if abandoned.is_set() and action in ("reserve", "seal"):
+                        # No proof reached the caller, so no commit could have
+                        # been sent. Undo before anyone can reuse the channel.
+                        await channel.send({**request, "idle": "release"})
+                        await channel.read()
+                        return {}
+                    result = frame.get("result")
+                    return result if isinstance(result, dict) else {}
+                except (OSError, EOFError, Refused):
+                    # A broken transport or invalid frame cannot be reused.
+                    # A slow reply alone never reaches this branch.
+                    channel.sock.close()
+                    raise
+
+        reader = channel.idle_reader = asyncio.create_task(exchange())
+
+        def finished(done: asyncio.Task[dict[str, Any]]) -> None:
+            if channel.idle_reader is done:
+                channel.idle_reader = None
+            if not done.cancelled():
+                done.exception()  # the heartbeat may already have returned
+
+        reader.add_done_callback(finished)
+        try:
+            async with asyncio.timeout(wire.RPC_SECONDS):
+                result = await asyncio.shield(reader)
+            return result if current() else {}
+        except TimeoutError:
+            return {}
+        except asyncio.CancelledError:
+            # Losing the matched owner must not cancel the heartbeat loop.
+            caller = asyncio.current_task()
+            if reader.cancelled() and caller is not None and not caller.cancelling():
+                return {}
+            raise
+        finally:
+            abandoned.set()
 
     async def confirm_restore(self, sid: str, pid: int) -> None:
         """Early /resume only admits construction. Join that constructor, never respawn."""
@@ -327,26 +440,33 @@ class RunnerRequests:
             return
         old = self._channels.get(sid)
         if old:
-            old.sock.close()
+            old.close()
         channel = self._channels[sid] = _Channel(parent)
         channel.exited = exited
 
         def close(_: Any) -> None:
             if self._channels.get(sid) is channel:
                 del self._channels[sid]
-            parent.close()
+            channel.close()
 
         exited.add_done_callback(close)
 
     def close(self) -> None:
         for channel in self._channels.values():
-            channel.sock.close()
+            channel.close()
         self._channels.clear()
 
     async def quiesce(self) -> None:
         # Refuse new reservations immediately. A last positive acknowledgement
         # already on the socket owns the fence through the owner's final reply.
         self._stopping = True
+        # An idle observation is never an admission or a settlement. Stop
+        # must not join a stalled owner to drain an obsolete observation.
+        readers = [c.idle_reader for c in self._channels.values() if c.idle_reader is not None]
+        for reader in readers:
+            reader.cancel()
+        if readers:
+            await asyncio.gather(*readers, return_exceptions=True)
         if self._exchanges:
             await asyncio.gather(
                 *(asyncio.shield(t) for t in self._exchanges), return_exceptions=True

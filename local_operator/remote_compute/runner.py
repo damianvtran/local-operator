@@ -50,12 +50,14 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, Any
 
 import httpx
 
+from local_operator.remote_compute.runner_idle import RunnerIdle
 from local_operator.tunnels.errors import RequestFailed
 
 if TYPE_CHECKING:
@@ -2217,6 +2219,7 @@ class CloudRunnerSupervisor:
         self._skip_bootstrap_env = skip_bootstrap_env
 
         self.state = SupervisorState()
+        self._idle: RunnerIdle | None = None
         self._mirror_seq: int = 0
         self._seen_turn_end_keys: set[str] = set()
         # Whether the current active_turn has shown `streaming: true` on a
@@ -2766,6 +2769,12 @@ class CloudRunnerSupervisor:
                 generation=self.state.active_generation,
                 tunnel_version=tunnel["version"],
                 segment=segment,
+                idle_segment=RequestSegment.from_bootstrap(
+                    bootstrap,
+                    started_ns=self._bootstrap_started_ns,
+                    roll_lead=ROLL_DRAIN_BEFORE_DEADLINE_S,
+                    idle=True,
+                ),
                 gateway_cutoff=gateway_cutoff,
                 hosts=frozenset(
                     h["hostname"] for h in tunnel.get("harnesses", ()) if h.get("enabled")
@@ -3043,6 +3052,10 @@ class CloudRunnerSupervisor:
         if not 200 <= status < 300:
             raise RunnerBootError(f"Ready sync refused (HTTP {status}).")
         self.state.delivered_pending_ack.clear()
+        # The old server strictly rejects unknown JSON fields. Never infer
+        # support from the image, an environment variable or a heartbeat.
+        if bootstrap.get("idle_protocol") == "quiet-v1":
+            self._idle = RunnerIdle(self, pid)
         self.state.session_status = "running"
         self.state.last_activity_unix = int(time.time())
         if self._daemon is not None and hasattr(self._daemon, "cloud_team_target"):
@@ -3075,7 +3088,7 @@ class CloudRunnerSupervisor:
         if not 200 <= status < 300:
             logger.warning("Restore refusal not acknowledged (HTTP %s)", status)
 
-    async def _post_sync(self, body: dict[str, Any]) -> int:
+    async def _post_sync(self, body: dict[str, Any], *, idle_offer: str = "") -> int:
         """POST `/sync` filtered to exact `CloudRunnerSyncRequest` wire keys and types."""
         if self.control is None:
             return 0
@@ -3148,9 +3161,22 @@ class CloudRunnerSupervisor:
         if body.get("messages_tail") and "messages_tail" not in clean:
             # A single oversize result must not acknowledge an empty mirror.
             return 413
-        status, _, _ = await self.control.post("sync", clean, timeout=25.0)
+        if idle_offer:
+            if not self._idle or self._idle.offer != idle_offer:
+                return 0
+            # Bind both the final history mirror and its paired checkpoint.
+            clean["idle_offer"] = idle_offer
+        status, receipt, _ = await self.control.post("sync", clean, timeout=25.0)
         if status == 401:
             self._revoke_now()
+        elif idle_offer and not (
+            status == 200
+            and isinstance(receipt, dict)
+            and receipt.get("ok") is True
+            and receipt.get("accepted") is True
+            and receipt.get("mirror_committed") is True
+        ):
+            return 0
         return int(status)
 
     def _revoke_now(self) -> None:
@@ -3361,7 +3387,7 @@ class CloudRunnerSupervisor:
             return None
         return snapshot_id
 
-    async def _upload_snapshot_pair(self, *, force: bool = False) -> bool:
+    async def _upload_snapshot_pair(self, *, force: bool = False, idle_offer: str = "") -> bool:
         """Build + upload dirty snapshot pair inside a temp dir; sync pointer on success."""
         import tempfile as _tf
 
@@ -3411,6 +3437,12 @@ class CloudRunnerSupervisor:
 
                     has_turns = session_activity(session_dir) is not None
 
+            if idle_offer and (
+                not has_turns
+                or session_dir is None
+                or not await asyncio.to_thread(_checkpoint_has_history, session_dir)
+            ):
+                return False
             if not (dsid and has_turns and is_hex_session_id(dsid)):
                 new_ss_id = None
                 new_ss_sha = None
@@ -3453,14 +3485,22 @@ class CloudRunnerSupervisor:
             )
         if isinstance(self.state.last_mirror_cursor, int):
             sync_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
-        st_code = await self._post_sync(sync_body)
+        if idle_offer and not (
+            _snapshot_binding(new_ws_id, new_ws_sha)
+            and _snapshot_binding(new_ss_id, new_ss_sha)
+            and new_ws_id != ws_id
+            and new_ss_id != ss_id
+            and new_ws_id != new_ss_id
+        ):
+            return False
+        st_code = await self._post_sync(sync_body, idle_offer=idle_offer)
         if 200 <= st_code < 300:
             self.state.latest_snapshot_pair = pair
             self.state.snapshot_dirty = False
             return True
         return False
 
-    async def _post_turn_mirror(self, *, final: bool = False) -> bool:
+    async def _post_turn_mirror(self, *, final: bool = False, idle_offer: str = "") -> bool:
         """Mirror passive `messages_tail` from loopback history on turn end.
 
         Passive sync (no `status` key so P3 takes the mirror branch); `mirror_committed`
@@ -3510,7 +3550,7 @@ class CloudRunnerSupervisor:
         }
         if self.state.title:
             payload["title"] = self.state.title
-        status = await self._post_sync(payload)
+        status = await self._post_sync(payload, idle_offer=idle_offer)
         ok = bool(200 <= status < 300)
         if ok:
             # Snapshot pointers must never jump past a failed history sync.
@@ -3857,10 +3897,17 @@ class CloudRunnerSupervisor:
             "restore_state": self.state.restore_state,
             "snapshot_dirty": bool(self.state.snapshot_dirty),
         }
+        if self._idle is not None:
+            await self._idle.heartbeat(body)
+        else:
+            await self._send_heartbeat(body)
+
+    async def _send_heartbeat(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        assert self.control is not None
         status, payload, _ = await self.control.post("heartbeat", body, timeout=10.0)
         if status == 401:
             self._revoke_now()
-            return
+            return None
         if 200 <= status < 300:
             if (
                 self.gateway is not None
@@ -3870,10 +3917,21 @@ class CloudRunnerSupervisor:
             ):
                 self.gateway.authorize()
             if isinstance(payload, dict):
-                if payload.get("should_drain_for_roll"):
+                if self._idle:
+                    # Terminal receipts belong only to _decide, never to a
+                    # new sample or a different offer. Stop outranks rotation.
+                    if status != 200 or "idle_result" in payload:
+                        return None
+                    if payload.get("should_hibernate") is True:
+                        self.state.begin_drain("server_hibernate")
+                    elif payload.get("should_drain_for_roll") is True:
+                        self.state.begin_drain("server_roll")
+                elif payload.get("should_drain_for_roll"):
                     self.state.begin_drain("server_roll")
                 elif payload.get("should_hibernate"):
                     self.state.begin_drain("server_hibernate")
+                return payload if status == 200 else None
+        return None
 
     async def _heartbeat_loop(self) -> None:
         while not self.state.supervisor_stopping and not self.state.drain_event.is_set():
@@ -3929,8 +3987,11 @@ class CloudRunnerSupervisor:
         while not self.state.supervisor_stopping:
             try:
                 await asyncio.sleep(DIRTY_SNAPSHOT_INTERVAL_S)
-                if not self.state.supervisor_stopping and self._workspace_dirty():
-                    await self._upload_snapshot_pair()
+                async with self._idle.checkpoint if self._idle else nullcontext():
+                    if self._idle and self._idle.offer:
+                        continue
+                    if not self.state.supervisor_stopping and self._workspace_dirty():
+                        await self._upload_snapshot_pair()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -4109,15 +4170,20 @@ class CloudRunnerSupervisor:
                     self._seen_turn_end_keys.discard(oldest)
                 self.state.turn_counter += 1
                 self.state.snapshot_dirty = True
-                committed = await self._post_turn_mirror()
-                if not committed and not self.state.supervisor_stopping:
-                    # The durable history can lag a fast terminal projection.
-                    # Retry once, interruptibly, without delaying healthy runs
-                    # or waiting for another turn that might never arrive.
-                    await self._interruptible_sleep(0.25)
-                    await self._post_turn_mirror()
-                if not self.state.supervisor_stopping and self._workspace_dirty():
-                    await self._upload_snapshot_pair()
+                # The final pair and its mirror have a single writer. A late
+                # SSE boundary invalidates that attempt via turn_counter.
+                if self._idle and self._idle.offer:
+                    await self._idle.released.wait()
+                async with self._idle.checkpoint if self._idle else nullcontext():
+                    committed = await self._post_turn_mirror()
+                    if not committed and not self.state.supervisor_stopping:
+                        # The durable history can lag a fast terminal projection.
+                        # Retry once, interruptibly, without delaying healthy runs
+                        # or waiting for another turn that might never arrive.
+                        await self._interruptible_sleep(0.25)
+                        await self._post_turn_mirror()
+                    if not self.state.supervisor_stopping and self._workspace_dirty():
+                        await self._upload_snapshot_pair()
 
     async def _roll_watchdog_loop(self) -> None:
         while not self.state.supervisor_stopping:
@@ -4129,6 +4195,10 @@ class CloudRunnerSupervisor:
                     if isinstance(ev, asyncio.Event) and ev.is_set():
                         self._revoke_now()
                         return
+                if self._idle and self._idle.committing:
+                    # Reconcile before a roll; an unknown CAS is not permission
+                    # to start a paid replacement.
+                    continue
                 if self.segment_deadline_unix and (
                     time.time() >= self.segment_deadline_unix - ROLL_DRAIN_BEFORE_DEADLINE_S
                 ):
@@ -4161,6 +4231,24 @@ class CloudRunnerSupervisor:
             return 1
 
         dsid = self.state.daemon_session_id or None
+        if self._idle and self._idle.committing:
+            # Never emit bare `draining` (which rolls) or replace the pair
+            # bound by the service CAS. Unknown remains fenced even on SIGTERM.
+            if not self._idle.committed or self.control is None:
+                return 1
+            status, _, _ = await self.control.post(
+                "drain-complete",
+                {
+                    "cloud_session_id": self.state.cloud_session_id,
+                    "active_generation": self.state.active_generation,
+                    "daemon_session_id": dsid,
+                    "roll_ready": False,
+                    "mirror_committed": True,
+                    "snapshot_committed": True,
+                },
+                timeout=10.0,
+            )
+            return 0 if status == 200 else 1
         drain_sync_body: dict[str, Any] = {
             "status": "draining",
             "cloud_session_id": self.state.cloud_session_id,
@@ -4640,7 +4728,11 @@ class RunnerControlClient:
                 conflict = None
             if isinstance(conflict, dict) and conflict.get("code") == "snapshot_incomplete":
                 raise _IncompleteCheckpoint("Cloud checkpoint is incomplete.")
-        if 200 <= status < 300 and endpoint == "requests/commit":
+        if 200 <= status < 300 and (
+            endpoint == "requests/commit"
+            or (endpoint == "heartbeat" and body and "idle_quiet" in body)
+            or (endpoint == "sync" and body and "idle_offer" in body)
+        ):
             # This receipt is one authorization to settle. Unlike bootstrap,
             # never accept a nested envelope, duplicate keys or a clipped body.
             from local_operator.remote_compute.runner_request_wire import (
