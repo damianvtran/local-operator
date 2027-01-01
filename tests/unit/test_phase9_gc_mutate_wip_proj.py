@@ -187,8 +187,8 @@ async def test_runtime_process_warms_before_freeze_on_cold_and_skips_warm_on_sta
         events: list[tuple[str, Any]] = []
         monkeypatch.setattr(session_factory, "_SESSION_IMPORTS_WARMED", already_warmed)
 
-        def fake_warm() -> None:
-            events.append(("warm", None))
+        def fake_warm(*, defer_mcp_sdk: bool = False) -> None:
+            events.append(("warm", defer_mcp_sdk))
             session_factory.mark_session_imports_warmed()
 
         def fake_freeze(
@@ -219,7 +219,7 @@ async def test_runtime_process_warms_before_freeze_on_cold_and_skips_warm_on_sta
             ]
         else:
             assert events == [
-                ("warm", None),
+                ("warm", True),  # The SDK belongs to post-publication wiring.
                 ("freeze", gc_policy.RUNTIME_GC_THRESHOLDS),
                 ("spawn", None),
             ]
