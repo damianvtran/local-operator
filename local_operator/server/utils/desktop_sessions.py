@@ -11351,27 +11351,13 @@ class DesktopSessionBridge:
             }
         return await transcript_find.find_view(self.root, self.session_id, query=query, limit=limit)
 
-    async def watch(
-        self,
-        subscription_id: str,
-        *,
-        visible: bool,
-        can_notify: bool,
-        sync: bool = True,
-    ) -> None:
+    async def watch(self, subscription_id: str, *, visible: bool, can_notify: bool) -> None:
         sub = self.subscribers.get(subscription_id)
         if sub is None or sub.overflow:
             raise KeyError("This event subscription is no longer connected")
         sub.visible, sub.can_notify = visible, can_notify
         sub.expires = time.monotonic() + WATCH_TTL
-        if sync:
-            await self.refresh_watch()
-        else:
-            # HTTP ``POST /watch`` heartbeats update local lease state and
-            # coalesce the runtime RPC off the request path so a slow or
-            # restarting owner cannot stall HTTP 200 behind the 5 s watch-ack
-            # envelope.
-            self.schedule_refresh_watch()
+        await self.refresh_watch()
         if self.watch_task is None or self.watch_task.done():
             self.watch_task = asyncio.create_task(self._expire_watches())
 

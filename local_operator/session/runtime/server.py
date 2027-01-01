@@ -1814,12 +1814,11 @@ def _is_switch_frame(frame: Any) -> bool:
 #: ``watch`` and ``watch_job`` families are here for the daemon and child-page
 #: dials that send them, not for that reconnect.
 #:
-#: Their ``_dispatch`` push exemption is what makes them a MIRROR of an existing
-#: decision rather than a second one, and it covers ``watch``, ``unwatch``,
-#: ``watch_job``, ``unwatch_job``, ``event_mute`` and ``event_unmute`` — every
-#: member of this set except ``desktop_watch`` and ``viewer_watch``, which are
-#: exempt from nothing there because they answer with a receipt rather than a
-#: repaint.
+#: Their post-ack refresh/push exemption is what makes them a MIRROR of an
+#: existing decision rather than a second one, and it covers ``watch``,
+#: ``unwatch``, ``watch_job``, ``unwatch_job``, ``desktop_watch``,
+#: ``desktop_withdraw``, ``event_mute`` and ``event_unmute`` — every member of
+#: this set except ``viewer_watch`` and ``activity``.
 _SYNC_LOCAL_OPS = frozenset(
     {
         "watch",
@@ -7237,7 +7236,7 @@ class RuntimeServer:
                     wait_set.add(dep)
         elif presence:
             previous = conn.presence_chain
-            if previous is not None:
+            if previous is not None and not previous.done():
                 wait_set.add(previous)
         elif chained:
             previous = conn.op_chain

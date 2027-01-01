@@ -9434,12 +9434,7 @@ async def watch(session_id: str, body: Watch, request: Request):
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
     ):
-        await bridge.watch(
-            body.subscription_id,
-            visible=body.visible,
-            can_notify=body.can_notify,
-            sync=False,
-        )
+        await bridge.watch(body.subscription_id, visible=body.visible, can_notify=body.can_notify)
         return reply({"lease_seconds": 45})
 
 
