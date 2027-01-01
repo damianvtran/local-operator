@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -42,6 +43,7 @@ from local_operator.remote_compute.runner import (
     build_reexec_env,
     build_runner_config_values,
     load_initial_run_token,
+    read_prctl_int,
     run_image_probes_strict,
     run_isolation_probes,
     safe_extract_archive,
@@ -127,7 +129,25 @@ def test_prctl_constants_match_linux_uapi():
     assert PR_GET_NO_NEW_PRIVS == 39
 
 
+@pytest.fixture
+def _isolated_boot_hardening(monkeypatch: pytest.MonkeyPatch):
+    # The real runner owns its process; these boots share a pytest worker.
+    # Non-dumpable workers disappear from lsof's cwd table, and no_new_privs
+    # cannot be undone. Exercise the real syscalls in a disposable child.
+    flags = (PR_GET_DUMPABLE, PR_GET_NO_NEW_PRIVS)
+    before = tuple(read_prctl_int(flag) for flag in flags)
+    harden = Mock(wraps=_harden_child)
+    monkeypatch.setattr(runner_mod, "apply_prctl_hardening", harden)
+    yield
+    harden.assert_called_once_with()
+    assert tuple(read_prctl_int(flag) for flag in flags) == before
+
+
 def test_prctl_hardening_child_subprocess():
+    _harden_child()
+
+
+def _harden_child() -> None:
     """Run real prctl syscalls in a child so parent pytest process is untouched."""
     code = (
         "import json; from local_operator.remote_compute.runner "
@@ -1093,6 +1113,7 @@ def test_run_isolation_probes_readable_proc_self_environ_leak_still_fails_closed
         )
 
 
+@pytest.mark.usefixtures("_isolated_boot_hardening")
 def test_supervisor_boot_exits_nonzero_before_daemon_when_task_role_unchecked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1334,19 +1355,35 @@ print("RESULT:" + json.dumps(out))
     }
 
 
-def test_step5_exports_cloud_workspace_root_for_the_spawn_gate(tmp_path, monkeypatch):
-    """The daemon's spawn gate admits HOME + TMPDIR; in the cloud task those are
-    /workspace/home and /workspace/tmp while the desktop starts sessions in the
-    runner's workspace root. Step 5 must export LOP_CLOUD_WORKSPACE with the
-    supervisor's own workspace_root BEFORE the daemon factory builds the app."""
-    for key in (
+@pytest.fixture
+def _isolated_daemon_env(tmp_path: Path):
+    keys = (
         "TMPDIR",
         "LOCAL_OPERATOR_CONFIG_DIR",
         "RADIENT_API_BASE_URL",
         "RADIENT_API_KEY",
         "LOP_CLOUD_WORKSPACE",
-    ):
-        monkeypatch.setenv(key, "")
+    )
+    # Step 5 exports to the real process even with an injected supervisor env.
+    # Depend on tmp_path so we restore after the test's own cleanup assertions
+    # but before pytest deletes the workspace that TMPDIR now points into.
+    before = {key: os.environ.get(key) for key in keys}
+    with pytest.MonkeyPatch.context() as env:
+        for key, value in before.items():
+            # A bare delenv on an absent key records no undo for later exports.
+            env.setenv(key, value or "")
+            if value is None:
+                env.delenv(key)
+        yield
+    assert not [key for key, value in before.items() if os.environ.get(key) != value]
+
+
+@pytest.mark.usefixtures("_isolated_daemon_env")
+def test_step5_exports_cloud_workspace_root_for_the_spawn_gate(tmp_path):
+    """The daemon's spawn gate admits HOME + TMPDIR; in the cloud task those are
+    /workspace/home and /workspace/tmp while the desktop starts sessions in the
+    runner's workspace root. Step 5 must export LOP_CLOUD_WORKSPACE with the
+    supervisor's own workspace_root BEFORE the daemon factory builds the app."""
 
     workspace = tmp_path / "workspace"
     seen: dict[str, Any] = {}
@@ -2025,6 +2062,7 @@ def test_first_prompt_ack_and_effort_on_ready(tmp_path, connected):
     asyncio.run(go())
 
 
+@pytest.mark.usefixtures("_isolated_boot_hardening", "_isolated_daemon_env")
 def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
@@ -2173,6 +2211,7 @@ def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
     assert "run-token-abcdefghijklmnop" not in caplog.text
 
 
+@pytest.mark.usefixtures("_isolated_boot_hardening")
 def test_probe_failure_aborts_before_daemon_or_session_or_relay(tmp_path: Path):
     captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
     daemon_app = _make_daemon_asgi(captured)
@@ -2334,6 +2373,7 @@ def _lease_supervisor(tmp_path: Path, control: Any = None) -> CloudRunnerSupervi
     )
 
 
+@pytest.mark.usefixtures("_isolated_boot_hardening", "_isolated_daemon_env")
 def test_credential_lease_404_does_not_fail_boot(tmp_path: Path):
     captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
     daemon_app = _make_daemon_asgi(captured)
