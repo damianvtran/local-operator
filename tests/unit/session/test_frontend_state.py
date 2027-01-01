@@ -4225,7 +4225,7 @@ def test_folded_cache_overwrite_and_concurrent_put_never_leak_registrations() ->
     # Deterministic overwrite: every put replaces the previous weakref and must
     # unregister it, so the registry never outgrows the cache.
     for _ in range(5):
-        fs._put_cached_folded_usage(usage, {"input_tokens": 1})
+        fs._put_cached_folded_usage(cast(Any, usage), {"input_tokens": 1})
         fs._put_cached_folded_descendants(
             tuple(id(item) for item in descendants), cast(Any, descendants), [{"input_tokens": 1}]
         )
@@ -4235,12 +4235,15 @@ def test_folded_cache_overwrite_and_concurrent_put_never_leak_registrations() ->
     )
 
     # Concurrent folding of one frozen job (the reviewer's 4 x 400 repro shape).
+    # The holder keeps the row reachable for the closure without binding a
+    # local that the later `del` would drop under the closure's name.
+    holder = [job]
     errors: list[BaseException] = []
 
     def fold() -> None:
         try:
             for _ in range(400):
-                fs._job_summary(job, fold_usage=True)
+                fs._job_summary(holder[0], fold_usage=True)
         except BaseException as exc:  # pragma: no cover - failure path
             errors.append(exc)
 
@@ -4257,6 +4260,7 @@ def test_folded_cache_overwrite_and_concurrent_put_never_leak_registrations() ->
 
     usage_id = id(usage)
     desc_key = tuple(id(item) for item in descendants)
+    holder.clear()
     del job, usage, descendants
     gc.collect()
     assert usage_id not in fs._FOLDED_USAGE_CACHE

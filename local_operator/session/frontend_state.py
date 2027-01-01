@@ -4461,7 +4461,7 @@ def _freeze_detached_usage(value: Usage) -> _FrozenUsage:
 
 
 def _slim_frozen_usage_extra(value: Any) -> Any:
-    """Drop the empty ``__pydantic_extra__`` dict Pydantic materialises for ``extra='allow'`` shells."""
+    """Drop the empty ``__pydantic_extra__`` dict of an ``extra='allow'`` frozen shell."""
     if not getattr(value, "__pydantic_extra__", None):
         object.__setattr__(value, "__pydantic_extra__", None)
     return value
@@ -7332,7 +7332,7 @@ def _drop_folded_usage_entry(key: int) -> None:
 
 
 def _drop_folded_descendant_entry(key: tuple[int, ...]) -> None:
-    """Remove one descendant cache entry and its weakref-key registrations. Caller holds the lock."""
+    """Remove one descendant cache entry and its weakref-key registrations (lock held)."""
     entry = _FOLDED_DESCENDANT_CACHE.pop(key, None)
     if entry is not None:
         for ref in entry[0]:
