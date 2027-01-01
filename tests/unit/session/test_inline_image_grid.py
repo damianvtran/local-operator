@@ -120,6 +120,23 @@ def test_grid_items_source_normalizes_before_projection_and_pinning() -> None:
     assert titled["inline_ui"]["widgets"][0]["payload"]["title"] == "Author"
 
 
+def test_grid_items_preserves_slash_punctuation_in_caption_title() -> None:
+    images = [
+        {"src": "/tmp/b.png", "label": "Before / Desktop"},
+        {"src": "/tmp/a.png", "label": "After / Desktop"},
+    ]
+    result = project_inline_ui(
+        _fence({"type": "image_grid", "items": images}),
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
+    )
+    assert "inline_ui" in result
+    (grid,) = result["inline_ui"]["widgets"]
+    assert grid["payload"]["title"] == "Before / Desktop · After / Desktop"
+    assert grid["payload"]["images"] == images
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -135,6 +152,9 @@ def test_grid_items_source_normalizes_before_projection_and_pinning() -> None:
         {"images": [{"src": "/tmp/other.png"}]},
         {"items": [{"src": "/tmp/a.png"}]},
         {"items": [{"src": "/tmp/a.png", "label": "/tmp/a.png"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "~/screens/a.png"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "Before / /tmp/a.png"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "folder/a.png"}]},
         {"title": ""},
         {"title": None},
         {"title": 123},

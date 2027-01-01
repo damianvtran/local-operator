@@ -47,9 +47,14 @@ def _project(
         source_version=1,
         capabilities=frozenset(capabilities),
     )
-    if stored_text is not None and projection["text"] != stored_text:
-        # A pre-compatibility reader kept items-only grids as literal code.
-        # Never rebase a placement onto edited or truncated prose.
+    # Old writers kept items-only grids literal, but could turn conflicting
+    # arrays into Markdown. Either basis can be the one with the literal fence.
+    # Don't reinterpret unrelated source-only projections.
+    if (
+        stored_text is not None
+        and projection["text"] != stored_text
+        and ("lop-ui" in stored_text or "lop-ui" in projection["text"])
+    ):
         old = _project_parts(
             _parts(text, streaming=False, old_grid_basis=True), frozenset(capabilities)
         )
@@ -385,14 +390,17 @@ def journal_inline_ui(
         blocks = entry.inline_ui_source_blocks
         if blocks:
             source = "".join(text for _, text in blocks)
-            # Only a literal fence surviving in the public row can require
-            # an old basis. Do not assume a particular JSON spelling in it.
-            content = getattr(entry, "payload", {}).get("content", [])
-            stored = "".join(b["text"] for b in content if isinstance(b, dict) and is_text_block(b))
+            # Source-only callers have no persisted payload to compare.
+            content = getattr(entry, "payload", {}).get("content")
+            stored = None
+            if isinstance(content, list):
+                stored = "".join(
+                    b["text"] for b in content if isinstance(b, dict) and is_text_block(b)
+                )
             projection = _project(
                 source,
                 streaming=False,
-                stored_text=stored if "lop-ui" in stored else None,
+                stored_text=stored,
                 sidecars=True,
                 provider_login=provider_login,
                 image_grid=image_grid,

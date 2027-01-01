@@ -575,10 +575,9 @@ def _decode(source: str, *, old_fence: str | None = None) -> _Widget | None:
             labels = [
                 label
                 for item in images
-                if isinstance(item, dict)
-                and (label := _grid_label_text(item.get("label")))
-                and "/" not in label
-                and "\\" not in label
+                if isinstance(item, dict) and (label := _grid_label_text(item.get("label")))
+                # A standalone slash separates captions, not path components.
+                and not re.search(r"(?<!\s)/|/(?!\s)|\\", label)
             ]
             if not labels:
                 return None
@@ -900,7 +899,9 @@ def _cap_utf16(value: str, limit: int) -> str:
     return value.encode("utf-16-le")[: limit * 2].decode("utf-16-le", "ignore")
 
 
-def _invalid_image_grid_replacement(raw_content: str, literal_fence: str) -> str | None:
+def _invalid_image_grid_replacement(
+    raw_content: str, literal_fence: str, *, old_grid_basis: bool = False
+) -> str | None:
     """Recover fallback ``F`` (or literal fence) for a rejected ``image_grid``.
 
     ``image_grid`` is assistant text, so a rejected grid gives the model no tool
@@ -916,9 +917,14 @@ def _invalid_image_grid_replacement(raw_content: str, literal_fence: str) -> str
     if not isinstance(value, dict) or value.get("type") != "image_grid":
         return None
     if "items" in value:
-        # Never salvage a rejected alias or guess between conflicting arrays:
-        # Markdown images would cause file loads despite the failed validation.
-        return literal_fence.strip("\r\n")
+        if not old_grid_basis:
+            # Never introduce Markdown image loads for a rejected alias.
+            return literal_fence.strip("\r\n")
+        # Older writers ignored `items`. Reconstruct only the existing prose,
+        # never a placement for a conflicting grid. A valid `images` fallback
+        # had block padding; invalid ones used the unpadded salvage below.
+        if _utf16_length(raw_content) <= _MAX_SOURCE and (grid := _validate_widget(value)):
+            return "\n\n" + grid["terminal"] + "\n\n"
 
     images = value.get("images")
     markdown_images: list[str] = []
@@ -1499,7 +1505,9 @@ def _parts(
             # Invalid image_grid fences degrade to fallback F (or literal fence)
             # in basis text for ALL viewers, so `overlay.text == text` and
             # capability-independent `text` stay intact with zero placements.
-            salvage = _invalid_image_grid_replacement(token.content, source[low:high])
+            salvage = _invalid_image_grid_replacement(
+                token.content, source[low:high], old_grid_basis=old_grid_basis
+            )
             if salvage is not None:
                 yield salvage
         yield separator
