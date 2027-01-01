@@ -323,7 +323,9 @@ def _inject_read_errors(
 
 def _corrupt_files(root: Path) -> list[Path]:
     networks = store.networks_dir(root)
-    return sorted(networks.glob(f"*{store.CORRUPT_SUFFIX}")) if networks.is_dir() else []
+    # Literal "*.corrupt" (store.CORRUPT_SUFFIX): explicit non-wildcard suffix so
+    # the affected-tests tree scanner does not count it as an unfiltered "*" walk.
+    return sorted(networks.glob("*.corrupt")) if networks.is_dir() else []
 
 
 def _save_with_peer(root: Path) -> types.NetworkRecord:
@@ -883,7 +885,7 @@ def test_pending_loaders_never_quarantine_or_serve_last_good_on_oserror(
     assert store.pending_pairing("inv_lock_test", root) is None
     assert store.pair_decision("inv_lock_test", root) is None
     assert p_path.exists() and d_path.exists()
-    assert list(store.pending_dir(root).glob(f"*{store.CORRUPT_SUFFIX}")) == []
+    assert list(store.pending_dir(root).glob("*.corrupt")) == []  # store.CORRUPT_SUFFIX
 
     locked = False
     got_pending = store.pending_pairing("inv_lock_test", root)

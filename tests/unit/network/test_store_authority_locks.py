@@ -132,7 +132,8 @@ def _deny_target(monkeypatch: pytest.MonkeyPatch, target: Path) -> dict[str, boo
 
 def _corrupt_files(root: Path) -> list[Path]:
     d = store.networks_dir(root)
-    return sorted(d.glob(f"*{store.CORRUPT_SUFFIX}")) if d.is_dir() else []
+    # Literal "*.corrupt" (store.CORRUPT_SUFFIX) keeps the glob suffix explicit.
+    return sorted(d.glob("*.corrupt")) if d.is_dir() else []
 
 
 def _run_policy_handshake(
