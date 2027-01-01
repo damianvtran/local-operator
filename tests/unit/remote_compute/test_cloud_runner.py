@@ -1334,19 +1334,35 @@ print("RESULT:" + json.dumps(out))
     }
 
 
-def test_step5_exports_cloud_workspace_root_for_the_spawn_gate(tmp_path, monkeypatch):
-    """The daemon's spawn gate admits HOME + TMPDIR; in the cloud task those are
-    /workspace/home and /workspace/tmp while the desktop starts sessions in the
-    runner's workspace root. Step 5 must export LOP_CLOUD_WORKSPACE with the
-    supervisor's own workspace_root BEFORE the daemon factory builds the app."""
-    for key in (
+@pytest.fixture
+def _isolated_daemon_env(tmp_path: Path):
+    keys = (
         "TMPDIR",
         "LOCAL_OPERATOR_CONFIG_DIR",
         "RADIENT_API_BASE_URL",
         "RADIENT_API_KEY",
         "LOP_CLOUD_WORKSPACE",
-    ):
-        monkeypatch.setenv(key, "")
+    )
+    # Step 5 exports to the real process even with an injected supervisor env.
+    # Depend on tmp_path so we restore after the test's own cleanup assertions
+    # but before pytest deletes the workspace that TMPDIR now points into.
+    before = {key: os.environ.get(key) for key in keys}
+    with pytest.MonkeyPatch.context() as env:
+        for key, value in before.items():
+            # A bare delenv on an absent key records no undo for later exports.
+            env.setenv(key, value or "")
+            if value is None:
+                env.delenv(key)
+        yield
+    assert not [key for key, value in before.items() if os.environ.get(key) != value]
+
+
+@pytest.mark.usefixtures("_isolated_daemon_env")
+def test_step5_exports_cloud_workspace_root_for_the_spawn_gate(tmp_path):
+    """The daemon's spawn gate admits HOME + TMPDIR; in the cloud task those are
+    /workspace/home and /workspace/tmp while the desktop starts sessions in the
+    runner's workspace root. Step 5 must export LOP_CLOUD_WORKSPACE with the
+    supervisor's own workspace_root BEFORE the daemon factory builds the app."""
 
     workspace = tmp_path / "workspace"
     seen: dict[str, Any] = {}
@@ -2025,6 +2041,7 @@ def test_first_prompt_ack_and_effort_on_ready(tmp_path, connected):
     asyncio.run(go())
 
 
+@pytest.mark.usefixtures("_isolated_daemon_env")
 def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
@@ -2334,6 +2351,7 @@ def _lease_supervisor(tmp_path: Path, control: Any = None) -> CloudRunnerSupervi
     )
 
 
+@pytest.mark.usefixtures("_isolated_daemon_env")
 def test_credential_lease_404_does_not_fail_boot(tmp_path: Path):
     captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
     daemon_app = _make_daemon_asgi(captured)
