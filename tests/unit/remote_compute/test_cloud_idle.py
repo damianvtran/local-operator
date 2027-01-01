@@ -26,7 +26,7 @@ ABORTED = {**NORMAL, "idle_offer": OFFER, "idle_result": "aborted"}
 
 
 @asynccontextmanager
-async def owner(tmp_path, monkeypatch, *, protocol="quiet-v1", matched=True):
+async def owner(tmp_path, monkeypatch, *, protocol: str | None = "quiet-v1", matched=True):
     async with supervised(
         tmp_path, monkeypatch, changes={"idle_protocol": protocol}, pid=os.getpid()
     ) as (_, h, _, _, sup):
@@ -56,11 +56,14 @@ async def test_old_server_cannot_tell_quiet_from_waiting(tmp_path, monkeypatch):
     async with owner(tmp_path, monkeypatch, protocol=None) as (sup, h):
         now = 1_800_000_000
         monkeypatch.setattr("local_operator.remote_compute.runner.time.time", lambda: now)
-        last = now
+        passive = {}
         for _ in range(460):
             now += 15
             passive = await beat(sup)
-            assert not any(k.startswith("idle_") for k in passive)
+            assert set(passive) == {
+                "active_turn", "tool_processes", "queue_depth", "last_activity_unix",
+                "session_status", "restore_state", "snapshot_dirty",
+            }
             # agent-server RunnerHeartbeat clamps a positive stamp, then writes
             # last_activity_at even with zero turn/tool/queue counts.
             last = max(now - 120, min(now, passive["last_activity_unix"]))
@@ -139,15 +142,18 @@ async def test_quiet_clock_then_manual_stop(tmp_path, monkeypatch):
         start = time.time()
         monkeypatch.setattr(time, "time", lambda: entry.record.heartbeat_at)
         initial = await beat(sup)
+        assert initial["daemon_session_id"] == DAEMON and initial["idle_seq"] == 1
         for tick in range(1, 41):
             entry.record = replace(entry.record, heartbeat_at=start + 15 * tick)
             sample = await beat(sup)
-            assert sample == initial and sample["idle_quiet"] is True
+            assert sample == {**initial, "idle_seq": tick + 1}
+            assert sample["idle_quiet"] is True
         assert entry.record.heartbeat_at - start == 600
         assert not sup.state.drain_event.is_set()  # samples alone never retire an owner
 
         async def stop(endpoint, body, *, timeout):
             assert endpoint == "heartbeat" and not body["idle_quiet"]
+            assert body["daemon_session_id"] == DAEMON and body["idle_seq"] == 42
             return 200, {**NORMAL, "should_hibernate": True}, None
 
         monkeypatch.setattr(sup.control, "post", stop)
@@ -198,9 +204,9 @@ async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
         if h._completion_task:
             await h._completion_task
         sup.state.turn_counter = 1
-        sup._loopback_client = _HistoryLoopback()
+        monkeypatch.setattr(sup, "_loopback_client", _HistoryLoopback())
         ctl = sup.control
-        ctl.posts.clear()
+        posts = []
         saved = {}
 
         async def put(url, path, size):
@@ -208,7 +214,7 @@ async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
             return path.stat().st_size == size
 
         async def post(path, body, *, timeout):
-            ctl.posts.append((path, dict(body)))
+            posts.append((path, dict(body)))
             if path == "heartbeat":
                 assert body["cloud_session_id"] == SID and body["active_generation"] == 3
                 if "idle_action" in body:
@@ -225,8 +231,10 @@ async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
             if path == "snapshot-complete":
                 assert saved[body["snapshot_id"]] == body["sha256"]
                 return 200, {"snapshot_id": body["snapshot_id"], "recorded": True}, None
+            if path == "sync":
+                assert body["idle_offer"] == OFFER and body["daemon_session_id"] == DAEMON
             if path == "sync" and "latest_snapshot" in body:
-                assert body["idle_offer"] == OFFER and len(saved) == 2
+                assert len(saved) == 2
                 if failure == "pair":
                     return 200, {"accepted": False}, None
                 if failure == "wake":
@@ -236,7 +244,7 @@ async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
         monkeypatch.setattr(ctl, "post", post)
         monkeypatch.setattr(sup, "_put_presigned_bytes", put)
         try:
-            yield sup, h, ctl.posts
+            yield sup, h, posts
         finally:
             recorder.get_recorder().close()
 
@@ -274,6 +282,10 @@ async def test_known_checkpoint_only_and_lost_commit(tmp_path, monkeypatch, resu
         with pytest.raises(RuntimeRetiring):
             await h.prompt("late prompt", command_id=str(uuid.uuid4()), wait_complete=True)
         await sup._heartbeat_once()
+        beats = [body for path, body in posts if path == "heartbeat"]
+        assert [b.get("idle_action") for b in beats] == [None, "commit", "abort", "abort"]
+        assert [b["idle_seq"] for b in beats] == [1, 2, 3, 4]
+        assert all(b["daemon_session_id"] == DAEMON for b in beats)
         if result == COMMITTED:
             assert sup.state.drain_kind == "idle_hibernate"
             assert await sup._perform_drain() == 0

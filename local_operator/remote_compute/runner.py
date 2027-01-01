@@ -3123,8 +3123,8 @@ class CloudRunnerSupervisor:
         if idle_offer:
             if not self._idle or self._idle.offer != idle_offer:
                 return 0
-            if "latest_snapshot" in clean:
-                clean["idle_offer"] = idle_offer
+            # Bind both the final history mirror and its paired checkpoint.
+            clean["idle_offer"] = idle_offer
         status, receipt, _ = await self.control.post("sync", clean, timeout=25.0)
         if status == 401:
             self._revoke_now()
