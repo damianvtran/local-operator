@@ -87,6 +87,7 @@ from local_operator.server.utils.attention_coordinator import (
     AUTHORITATIVE_INTERVAL_S,
     AttentionCoordinator,
 )
+from local_operator.server.utils.desktop_widget_recovery import recover_widgets
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
@@ -247,6 +248,7 @@ from local_operator.session.retention import (
 )
 from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 from local_operator.session.row_clip import (
+    HISTORY_MAX_BYTES,
     bound_history_entries,
     canonical_row_bytes,
     clip_row,
@@ -1657,7 +1659,26 @@ def _open_io_lane(method: _F) -> _F:
     async def on_lane(self: "DesktopSessionBridge", /, *args: Any, **kwargs: Any) -> Any:
         worker = self._open_worker if self.remote_row is None else None
         with open_io.use_worker(worker):
-            return await method(self, *args, **kwargs)
+            page = await method(self, *args, **kwargs)
+            # Before this boundary pages can be shared, stripped and clipped.
+            # Repair only the exact bytes this local viewer was admitted to see.
+            if self.remote_row is not None or not kwargs.get("inline_ui"):
+                return page
+            budget = kwargs.get(
+                "max_bytes", OPEN_FRAME_MAX_BYTES if kwargs.get("open_frame") else HISTORY_MAX_BYTES
+            )
+            if kwargs.get("condensed"):
+                budget = (
+                    CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                    if kwargs.get("snapshot_budget")
+                    else CONDENSED_HISTORY_MAX_WIRE_BYTES
+                )
+            return await recover_widgets(
+                self.root / "sessions" / self.session_id,
+                page,
+                image_grid=bool(kwargs.get("inline_ui_image_grid")),
+                budget=budget,
+            )
 
     return cast(_F, on_lane)
 
@@ -7853,6 +7874,13 @@ class DesktopSessionBridge:
                     else:
                         opening_cut.appended_size = new_offset
                         history = spliced
+                        if inline_ui and new_entries:
+                            history = await recover_widgets(
+                                self.root / "sessions" / self.session_id,
+                                history,
+                                image_grid=inline_ui_image_grid,
+                                budget=OPEN_FRAME_MAX_BYTES,
+                            )
         else:
             state = await wire_state(capture)
             # THE STREAM ENDED WHILE THIS WAS BEING READ. Every await above is a
@@ -12434,8 +12462,29 @@ class DesktopSessionBridge:
             # Replay receipts BEFORE the authoritative snapshot so cumulative
             # record updates cannot repaint newer snapshot text with old deltas.
             # The open frame is metadata, NOT permission to skip this replay.
+
+            async def settled_frame(frame: dict[str, Any]) -> dict[str, Any]:
+                # Never project tentative deltas or mutate a shared PreEncodedFrame.
+                # A stale owner's authoritative end can precede the next page read.
+                if self.remote_row is not None or not sub.inline_ui or frame.get("type") != "event":
+                    return frame
+                data = frame["payload"]
+                if data.get("type") not in ("message_end", "agent_end", "history_delta"):
+                    return frame
+                recovered = await recover_widgets(
+                    self.root / "sessions" / self.session_id,
+                    data,
+                    image_grid=self._sub_image_grid_capable(sub),
+                    budget=REPLAY_BYTES,
+                    live=frame["seq"] > cutoff,
+                )
+                if recovered is data:
+                    return frame
+                replacement = PreEncodedFrame({**frame, "payload": recovered})
+                return replacement if replacement.byte_len <= REPLAY_BYTES else frame
+
             for frame in replay:
-                yield frame
+                yield await settled_frame(frame)
             if snapshot is not None:
                 if open_trace.enabled():
                     open_trace.mark(
@@ -12454,12 +12503,13 @@ class DesktopSessionBridge:
                 while outbox:
                     frame = outbox.popleft()
                     if frame.get("type") != RESYNC_MARKER:
-                        yield _inline_ui_frame_for_subscription(
+                        variant = _inline_ui_frame_for_subscription(
                             frame,
                             sub,
                             provider_login_capable=self._sub_provider_login_capable(sub),
                             image_grid_capable=self._sub_image_grid_capable(sub),
                         )
+                        yield await settled_frame(variant)
                         continue
                     # IN-BAND RESYNC (see ``RESYNC_MARKER``): a frame no queue
                     # could carry was published here. Mark the break, then cut a

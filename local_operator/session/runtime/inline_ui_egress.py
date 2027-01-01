@@ -767,10 +767,39 @@ def filter_provider_carrier(value: Any, *, capable: bool = False) -> Any:
     return _filter_typed_carrier(value, capable=capable, payload_filter=filter_provider_login)
 
 
+class RecoveredGridRow(dict[str, Any]):
+    """Retain the original row only in memory, until last-mile negotiation."""
+
+    def __init__(self, overlay: dict[str, Any], literal: dict[str, Any]) -> None:
+        super().__init__(overlay)
+        self.literal = literal
+
+
+def _restore_literal_grids(payload: dict[str, Any]) -> dict[str, Any]:
+    # Unlike an advertised grid, a recovered grid was *code* for a viewer
+    # without grid support. A downgrade must not enable Markdown file loads.
+    overlay = payload.get("inline_ui")
+    if not isinstance(overlay, dict) or not isinstance(rows := overlay.get("messages"), dict):
+        return payload
+    originals = {mid: row.literal for mid, row in rows.items() if isinstance(row, RecoveredGridRow)}
+    if not originals:
+        return payload
+    key = "entries" if "entries" in payload else "messages"
+    if "message" in payload:
+        key = "message"
+        body = originals.get(payload[key]["id"], payload[key])
+    else:
+        body = [originals.get(row.get("id"), row) for row in payload[key]]
+    remaining = {mid: row for mid, row in rows.items() if mid not in originals}
+    return {**payload, key: body, "inline_ui": {**overlay, "messages": remaining}}
+
+
 def filter_image_grid(payload: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
     """Filter only image_grid placements in one event/history payload, copy-on-write."""
     if "inline_ui" not in payload:
         return payload
+    if not capable:
+        payload = _restore_literal_grids(payload)
     envelope, changed = _filter_typed_envelope(
         payload["inline_ui"],
         capable=capable,
