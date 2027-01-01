@@ -23,47 +23,112 @@ def _questions_clear(h: Any) -> bool:
     except FileNotFoundError:
         return not q.records()
     events = store.read_complete_events(q.session_dir)
-    return events is not None and all(
-        r["status"] != store.STATUS_OPEN and r["delivered"] is True
-        for r in q._fold_events(events, q._now())
-    )
+    if events is None:
+        return False
+    for row in q._fold_events(events, q._now()):
+        if store.is_outstanding(row["status"]):
+            return False
+        # A local withdrawal never injects a row. Relay settlement still
+        # owes its own note, and dismissal may owe a response or a notice.
+        if row["delivered"] is not True:
+            if "relay" in row or store.expected_row_ids(row):
+                return False
+            if row["status"] not in (
+                store.STATUS_WITHDRAWN,
+                store.STATUS_DISMISSED,
+                store.STATUS_EXPIRED,
+            ):
+                return False
+    return True
 
 
 def _quiet(live: Any) -> bool:
     h = live.handle
     s = h._session
     wake, monitor, jobs = s.wake_scheduler, s.monitor_scheduler, s.jobs
+    now = monitor._now()
     # is_busy is a veto, not evidence: the normal reaper expressly tolerates
     # distant schedules and the job manager settles before delivering results.
     if (
-        h.is_busy() is not False or h._fold.pending_requests() or h._pending_futures
-        or h._pending_question_ids or live.protected_blocking or live._unavailable
-        or live._lock.locked() or h._name_in_flight() or h._command_reservations._commands
-        or h._steer_admission_lock.locked() or h._prompt_queue or s.queued_steering()
-        or s._turn_lock.locked() or s._journal_lock.locked() or s._checkpoint_pending
-        or s.is_streaming or s._in_turn_active_tools or s._compacting or s._pending_compaction
-        or s._compaction_pass_in_flight or s._idle_committing or s._advisor_in_flight
-        or s._idle_timer is not None or s._owned_work_closing or s._pending_site_requests
-        or s._pending_shell_records or s._pending_body_turn or s._pending_body_followup_again
-        or s._descendant_cleanup_failures or s._profile_result_waiters
+        h.is_busy() is not False
+        or h._fold.pending_requests()
+        or h._pending_futures
+        # Unavailable cards are retained receipts, not pending decisions.
+        or h._pending_question_ids
+        or live.protected_blocking
+        or live._lock.locked()
+        or h._name_in_flight()
+        or h._command_reservations._commands
+        or h._steer_admission_lock.locked()
+        or h._prompt_queue
+        or s.queued_steering()
+        or s._turn_lock.locked()
+        or s._journal_lock.locked()
+        or s._checkpoint_pending
+        or s.is_streaming
+        or s._in_turn_active_tools
+        or s._compacting
+        or s._pending_compaction
+        or s._compaction_pass_in_flight
+        or s._idle_committing
+        or s._advisor_in_flight
+        or s._idle_timer is not None
+        or s._owned_work_closing
+        or s._pending_site_requests
+        or s._pending_shell_records
+        or s._pending_body_turn
+        or s._pending_body_followup_again
+        or s._descendant_cleanup_failures
+        or s._profile_result_waiters
         or getattr(s._stream_fn, "child_model_requests_in_flight", False)
-        or s._holding_job_results or s._held_job_receipt_lock.locked() or s._held_for_this_runtime
-        or s._deferred_job_results or s._tracked_held_job_results or s._pending_held_job_stops
-        or jobs.queued_ids() or jobs.unresolved_scope_ids() or jobs.turn_holds()
-        or jobs._deliveries_in_flight or jobs._pending_cleanups
+        or s._holding_job_results
+        or s._held_job_receipt_lock.locked()
+        or s._held_for_this_runtime
+        or s._deferred_job_results
+        or s._tracked_held_job_results
+        or s._pending_held_job_stops
+        or jobs.queued_ids()
+        or jobs.unresolved_scope_ids()
+        or jobs.turn_holds()
+        or jobs._deliveries_in_flight
+        or jobs._pending_cleanups
         or any(j.status not in ("completed", "cancelled", "failed") for j in jobs.list())
-        or s._schedules_deferred or wake.disposed or wake.schedules or wake.pending_ids()
-        or wake._write_lock.locked() or wake._missed or s._live_final_wakes or s._parked_wakes
-        or s._missed_wake_occurrences or s._resume_catchup_entries or s._resume_catchup_text
-        or monitor.disposed or monitor.monitors or monitor._inflight
-        or monitor._write_lock.locked() or monitor._classify_lock.locked()
+        or s._schedules_deferred
+        or wake.disposed
+        or wake.schedules
+        or wake.pending_ids()
+        or wake._write_lock.locked()
+        or wake._missed
+        or s._live_final_wakes
+        or s._parked_wakes
+        or s._missed_wake_occurrences
+        or s._resume_catchup_entries
+        or s._resume_catchup_text
+        or monitor.disposed
+        or monitor._inflight
+        # Use the scheduler's active rule, not next_due_at: a missing next
+        # tick on an unexpired monitor is not proof that it has retired.
+        or any(monitor._is_active(entry, now) for entry in monitor._entries.values())
+        or monitor._write_lock.locked()
+        or monitor._classify_lock.locked()
     ):
         return False
     tasks = (
-        *s._background_tasks, *h._background_tasks, *jobs._tasks.values(), *wake._tick_tasks,
-        *monitor._tick_tasks, *monitor._check_tasks, s._turn_task, s._keepalive_fire_task,
-        s._compaction_pass_task, s._idle_task, s._parked_wake_task, s._pending_body_followup_task,
-        h._prompt_drain_task, h._completion_task, s._subagent_roster_writer,
+        *s._background_tasks,
+        *h._background_tasks,
+        *jobs._tasks.values(),
+        *wake._tick_tasks,
+        *monitor._tick_tasks,
+        *monitor._check_tasks,
+        s._turn_task,
+        s._keepalive_fire_task,
+        s._compaction_pass_task,
+        s._idle_task,
+        s._parked_wake_task,
+        s._pending_body_followup_task,
+        h._prompt_drain_task,
+        h._completion_task,
+        s._subagent_roster_writer,
     )
     return all(task is None or task.done() for task in tasks) and _questions_clear(h)
 
@@ -77,6 +142,7 @@ class OwnerIdle:
         self._revision: tuple[int, ...] | None = None
         self._epoch: str | None = None
         self._offer: str | None = None
+        self._released: str | None = None
         self._sealed = False
 
     def invalidate(self) -> None:
@@ -102,41 +168,61 @@ class OwnerIdle:
         h = live.handle
         s = h._session
         if (
-            op.get("pid") != os.getpid() or op.get("sid") != s.session_id
-            or op.get("cloud") != live.session_id or op.get("generation") != live.generation
-            or h._cloud_requests is not live or asyncio.get_running_loop() is not h._loop
+            op.get("pid") != os.getpid()
+            or op.get("sid") != s.session_id
+            or op.get("cloud") != live.session_id
+            or op.get("generation") != live.generation
+            or h._cloud_requests is not live
+            or asyncio.get_running_loop() is not h._loop
         ):
             return {}
         action, offer = op["idle"], op.get("offer")
         with self._lock:
             if action == "release":
+                # A terminal server abort can outlive its local release reply.
+                # Reissue that receipt only, never reopen another reservation.
+                if offer and offer == self._released and not self._offer:
+                    return {"released": offer}
                 if (
-                    offer and offer == self._offer and h._retiring_cause == "cloud-idle"
+                    offer
+                    and offer == self._offer
+                    and h._retiring_cause == "cloud-idle"
                     and h.end_retire()
                 ):
                     self._offer = self._epoch = None
                     self._sealed = False
+                    self._released = offer
                     return {"released": offer}
                 return {}
             try:
                 held = (
-                    self._offer and self._offer == offer and h._exit_committed
-                    and h._retiring_cause == "cloud-idle" and not h._draining
-                    and not h._disposing and not h._updating and not h._gates_closed_for_exit
+                    self._offer
+                    and self._offer == offer
+                    and h._exit_committed
+                    and h._retiring_cause == "cloud-idle"
+                    and not h._draining
+                    and not h._disposing
+                    and not h._updating
+                    and not h._gates_closed_for_exit
                 )
                 # This private deadline is independent of the request-write
                 # preamble, which stays zero for a read-only session. Release
                 # above remains possible after expiry to undo a reservation.
                 cutoff = op.get("idle_cutoff_ns")
                 if (
-                    type(cutoff) is not int or time.monotonic_ns() >= cutoff
-                    or self._admissions or live._disconnected
-                    or not (held if action == "seal" else live._live()) or not _quiet(live)
+                    type(cutoff) is not int
+                    or time.monotonic_ns() >= cutoff
+                    or self._admissions
+                    or live._disconnected
+                    or not (held if action == "seal" else live._live())
+                    or not _quiet(live)
                 ):
                     self._epoch = None
                     return {}
                 revision = (
-                    s._owner_turn_admission, s._turn_generation, live._epoch,
+                    s._owner_turn_admission,
+                    s._turn_generation,
+                    live._epoch,
                     s.jobs._projection_revision.value,
                 )
                 if self._revision != revision or not self._epoch:

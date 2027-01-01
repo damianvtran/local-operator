@@ -3135,8 +3135,11 @@ class CloudRunnerSupervisor:
         if status == 401:
             self._revoke_now()
         elif idle_offer and not (
-            status == 200 and isinstance(receipt, dict) and receipt.get("ok") is True
-            and receipt.get("accepted") is True and receipt.get("mirror_committed") is True
+            status == 200
+            and isinstance(receipt, dict)
+            and receipt.get("ok") is True
+            and receipt.get("accepted") is True
+            and receipt.get("mirror_committed") is True
         ):
             return 0
         return int(status)
@@ -3400,7 +3403,8 @@ class CloudRunnerSupervisor:
                     has_turns = session_activity(session_dir) is not None
 
             if idle_offer and (
-                not has_turns or session_dir is None
+                not has_turns
+                or session_dir is None
                 or not await asyncio.to_thread(_checkpoint_has_history, session_dir)
             ):
                 return False
@@ -3447,8 +3451,11 @@ class CloudRunnerSupervisor:
         if isinstance(self.state.last_mirror_cursor, int):
             sync_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
         if idle_offer and not (
-            _snapshot_binding(new_ws_id, new_ws_sha) and _snapshot_binding(new_ss_id, new_ss_sha)
-            and new_ws_id != ws_id and new_ss_id != ss_id and new_ws_id != new_ss_id
+            _snapshot_binding(new_ws_id, new_ws_sha)
+            and _snapshot_binding(new_ss_id, new_ss_sha)
+            and new_ws_id != ws_id
+            and new_ss_id != ss_id
+            and new_ws_id != new_ss_id
         ):
             return False
         st_code = await self._post_sync(sync_body, idle_offer=idle_offer)
@@ -4194,12 +4201,18 @@ class CloudRunnerSupervisor:
             # bound by the service CAS. Unknown remains fenced even on SIGTERM.
             if not self._idle.committed or self.control is None:
                 return 1
-            status, _, _ = await self.control.post("drain-complete", {
-                "cloud_session_id": self.state.cloud_session_id,
-                "active_generation": self.state.active_generation,
-                "daemon_session_id": dsid, "roll_ready": False,
-                "mirror_committed": True, "snapshot_committed": True,
-            }, timeout=10.0)
+            status, _, _ = await self.control.post(
+                "drain-complete",
+                {
+                    "cloud_session_id": self.state.cloud_session_id,
+                    "active_generation": self.state.active_generation,
+                    "daemon_session_id": dsid,
+                    "roll_ready": False,
+                    "mirror_committed": True,
+                    "snapshot_committed": True,
+                },
+                timeout=10.0,
+            )
             return 0 if status == 200 else 1
         drain_sync_body: dict[str, Any] = {
             "status": "draining",

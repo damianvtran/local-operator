@@ -9307,7 +9307,13 @@ class RuntimeServer:
             # remain independent; new mutation ops are fenced by default.
             live = getattr(self._handle, "_cloud_requests", None)
             if live is not None and op not in (
-                "ping", "snapshot", "watch", "unwatch", "history_page", "abort", "stop"
+                "ping",
+                "snapshot",
+                "watch",
+                "unwatch",
+                "history_page",
+                "abort",
+                "stop",
             ):
                 live.idle.enter()
                 cloud_admission = live.idle

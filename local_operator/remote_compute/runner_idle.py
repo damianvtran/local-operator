@@ -36,9 +36,15 @@ class RunnerIdle:
     def _clear(self) -> bool:
         s = self.runner.state
         return (
-            s.session_status == "running" and not s.active_turn and not s.tool_processes
-            and not s.queue_depth and not s.delivered_pending_ack and not s.supervisor_stopping
-            and not s.drain_event.is_set() and not s.terminal and not self.checkpoint.locked()
+            s.session_status == "running"
+            and not s.active_turn
+            and not s.tool_processes
+            and not s.queue_depth
+            and not s.delivered_pending_ack
+            and not s.supervisor_stopping
+            and not s.drain_event.is_set()
+            and not s.terminal
+            and not self.checkpoint.locked()
         )
 
     def _matched(self) -> bool:
@@ -53,8 +59,11 @@ class RunnerIdle:
             return False
         record = entry.record
         return (
-            record.pid == self.pid and not record.leaving and not record.pending
-            and not record.pending_queued and not record.busy
+            record.pid == self.pid
+            and not record.leaving
+            and not record.pending
+            and not record.pending_queued
+            and not record.busy
             and 0 <= time.time() - record.heartbeat_at <= registry.HEARTBEAT_TIMEOUT_S
         )
 
@@ -76,8 +85,10 @@ class RunnerIdle:
         self._seq += 1
         s = self.runner.state
         body.update(
-            cloud_session_id=s.cloud_session_id, active_generation=s.active_generation,
-            daemon_session_id=s.daemon_session_id, idle_seq=self._seq,
+            cloud_session_id=s.cloud_session_id,
+            active_generation=s.active_generation,
+            daemon_session_id=s.daemon_session_id,
+            idle_seq=self._seq,
         )
 
     async def heartbeat(self, body: dict[str, Any]) -> None:
@@ -98,7 +109,9 @@ class RunnerIdle:
             return
         offer = payload.get("idle_offer")
         if (
-            not isinstance(offer, str) or not _ID.fullmatch(offer) or "idle_result" in payload
+            not isinstance(offer, str)
+            or not _ID.fullmatch(offer)
+            or "idle_result" in payload
             or payload.get("should_hibernate") is not False
             or payload.get("should_drain_for_roll") is not False
         ):
@@ -134,14 +147,21 @@ class RunnerIdle:
     async def _decide(self, body: dict[str, Any], *, snapshot: str | None = None) -> None:
         r = self.runner
         decision = dict(
-            body, idle_offer=self.offer, idle_action="abort", idle_quiet=False,
+            body,
+            idle_offer=self.offer,
+            idle_action="abort",
+            idle_quiet=False,
             last_activity_unix=int(time.time()),
         )
         decision.pop("idle_epoch", None)
         if snapshot:
             decision.update(
-                idle_action="commit", idle_epoch=body["idle_epoch"], idle_quiet=True,
-                last_activity_unix=0, idle_snapshot_id=snapshot, snapshot_dirty=False,
+                idle_action="commit",
+                idle_epoch=body["idle_epoch"],
+                idle_quiet=True,
+                last_activity_unix=0,
+                idle_snapshot_id=snapshot,
+                snapshot_dirty=False,
             )
         self._stamp(decision)
         status, reply, _ = await r.control.post("heartbeat", decision, timeout=10.0)
@@ -149,7 +169,9 @@ class RunnerIdle:
             r._revoke_now()
             return
         if (
-            status != 200 or not isinstance(reply, dict) or reply.get("idle_offer") != self.offer
+            status != 200
+            or not isinstance(reply, dict)
+            or reply.get("idle_offer") != self.offer
             or reply.get("should_drain_for_roll") is not False
         ):
             return
