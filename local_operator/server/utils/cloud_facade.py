@@ -1307,11 +1307,13 @@ class CloudSessionFacade:
             # describes pending work, and it is always read-only.
             return
 
-    def _refresh_requests_soon(self, first: dict[str, Any] | None = None) -> None:
-        # An SSE prefix supersedes a concurrent initial GET. Coalescing it
-        # with that now-fenced read would strand the cursor forever.
+    def _refresh_requests_soon(
+        self, first: dict[str, Any] | None = None, *, rebind: bool = False
+    ) -> None:
+        # A new runner or SSE prefix supersedes a concurrent initial GET.
+        # Coalescing with that now-fenced read would strand the new view.
         if self._request_read is not None and not self._request_read.done():
-            if first is None:
+            if first is None and not rebind:
                 return
             self._request_read.cancel()
         self._request_read = asyncio.create_task(
@@ -1898,9 +1900,19 @@ class CloudSessionFacade:
                     if not isinstance(status, str) or status not in CLOUD_SESSION_STATUSES:
                         continue
                     if status == "running" and previous_status not in (None, "running"):
-                        await stream_iter.aclose()
-                        reattach = True
-                        break
+                        # Only the ready frame can confirm a bind on this stream.
+                        # Never probe a legacy socket by waiting for another read.
+                        if (
+                            previous_status != "provisioning"
+                            or kind != "session_status"
+                            or ev.data.get("runner_stream") is not True
+                        ):
+                            await stream_iter.aclose()
+                            reattach = True
+                            break
+                        # Keep the same request authority fence as a fresh attach.
+                        self.cloud_requests.invalidate()
+                        self._refresh_requests_soon(rebind=True)
                     previous_status = status
                 if reattach:
                     continue

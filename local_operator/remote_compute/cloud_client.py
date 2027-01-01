@@ -1536,6 +1536,9 @@ class CloudComputeClient:
         self.check_login()
         headers["Accept"] = "text/event-stream"
         headers["Cache-Control"] = "no-cache"
+        # An opt-in, not proof: older servers ignore it. Only a marked ready
+        # frame tells the viewer that this socket owns the runner handoff.
+        headers["X-Radient-Runner-Stream"] = "1"
         if cursor:
             headers["Last-Event-ID"] = cursor
         timeout = httpx.Timeout(connect=10.0, read=65.0, write=30.0, pool=10.0)

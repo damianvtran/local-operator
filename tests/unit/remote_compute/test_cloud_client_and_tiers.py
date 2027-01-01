@@ -261,6 +261,7 @@ def test_sse_stream_yields_snapshot_and_delta_events():
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Radient-Runner-Stream"] == "1"
         return httpx.Response(200, content=sse_bytes, headers={"Content-Type": "text/event-stream"})
 
     c = _client(handler)
