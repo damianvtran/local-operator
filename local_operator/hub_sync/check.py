@@ -500,6 +500,27 @@ def check_hub_agents(
             # mapping (an older client or a test stub) is the result itself.
             inner = fetched.get("result")
             detail_payload = inner if isinstance(inner, Mapping) else fetched
+        if detail_payload is not None and detail_payload.get("archived_at"):
+            # ARCHIVED ON THE HUB: detail reads stay authorized and carry
+            # ``archived_at`` while lists exclude the row. Surface it as its own
+            # class (not a failed read): the remedy is restore, and a push would
+            # be refused 409 item_archived.
+            checks.append(
+                ItemCheck(
+                    "agent",
+                    agent.id,
+                    name,
+                    hub_id,
+                    tenant,
+                    "unavailable",
+                    local_fp=local_fp,
+                    local=local,
+                    reason="archived",
+                    detail="this agent is archived on the hub; restore it before syncing",
+                    served_by=_served_by(client),
+                )
+            )
+            continue
         if detail_payload is not None and isinstance(detail_payload.get("instructions"), str):
             remote = _agent_fields(
                 str(detail_payload.get("instructions") or ""),
@@ -859,6 +880,23 @@ def check_hub_teams(
             )
             continue
         owner = str(document.get("tenant_id") or "")
+        if document.get("archived_at"):
+            checks.append(
+                ItemCheck(
+                    "team",
+                    meta.id,
+                    meta.name,
+                    record.hub_id,
+                    tenant,
+                    "unavailable",
+                    local_fp=local_fp,
+                    local=local,
+                    reason="archived",
+                    detail="this team is archived on the hub; restore it before syncing",
+                    served_by=_served_by(client),
+                )
+            )
+            continue
         if tenant and owner and owner != tenant:
             # Same rule as the pull route's 409: never store under the wrong tenant.
             checks.append(
@@ -1106,6 +1144,25 @@ def check_hub_skills(
                     reason=reason,
                     reason_subclass=subclass,
                     detail=detail,
+                    link_id=record.identity.link_id if record.identity is not None else None,
+                    served_by=_served_by(client),
+                    content_state=record.content_state,
+                )
+            )
+            continue
+        if not conditional_match and isinstance(document, Mapping) and document.get("archived_at"):
+            checks.append(
+                ItemCheck(
+                    "skill",
+                    record.local_id,
+                    alias,
+                    record.hub_id,
+                    tenant,
+                    "unavailable",
+                    local_fp=local_fp,
+                    local=local,
+                    reason="archived",
+                    detail="this skill is archived on the hub; restore it before syncing",
                     link_id=record.identity.link_id if record.identity is not None else None,
                     served_by=_served_by(client),
                     content_state=record.content_state,

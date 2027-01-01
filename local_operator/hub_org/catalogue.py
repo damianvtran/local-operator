@@ -148,11 +148,12 @@ def resolve_reference(
 # -- listing ---------------------------------------------------------------------------
 
 
-def _list_agents(client: Any, tenant: str) -> list[dict[str, Any]]:
+def _list_agents(client: Any, tenant: str, archived: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     page = 1
     while page <= _AGENT_MAX_PAGES:
-        envelope = client.list_org_agents(tenant, page=page, per_page=_AGENT_PAGE)
+        extra = {"archived": True} if archived else {}
+        envelope = client.list_org_agents(tenant, page=page, per_page=_AGENT_PAGE, **extra)
         records = envelope.get("records") if isinstance(envelope, dict) else None
         rows.extend(r for r in (records or []) if isinstance(r, dict))
         try:
@@ -165,12 +166,15 @@ def _list_agents(client: Any, tenant: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _remote_rows(client: Any, tenant: str, kind: Kind) -> list[dict[str, Any]]:
+def _remote_rows(
+    client: Any, tenant: str, kind: Kind, archived: bool = False
+) -> list[dict[str, Any]]:
     if kind == "agent":
-        return _list_agents(client, tenant)
+        return _list_agents(client, tenant, archived)
+    extra = {"archived": True} if archived else {}
     if kind == "team":
-        return [r for r in client.list_org_teams(tenant) if isinstance(r, dict)]
-    return [r for r in client.list_org_skills(tenant) if isinstance(r, dict)]
+        return [r for r in client.list_org_teams(tenant, **extra) if isinstance(r, dict)]
+    return [r for r in client.list_org_skills(tenant, **extra) if isinstance(r, dict)]
 
 
 # -- the local index -------------------------------------------------------------------
@@ -331,12 +335,14 @@ def list_catalogue(
     config_dir: Path | None = None,
     agent_registry: Any = None,
     team_registry: Any = None,
+    archived: bool = False,
 ) -> list[CatalogueItem]:
     """The org's items of ``kinds`` with their local state (design §2 contract).
 
     ``config_dir`` defaults to the active config root. A kind whose list GET
     fails raises. Use :func:`catalogue_result` for the per-kind error report
-    the multi-kind surfaces render.
+    the multi-kind surfaces render. ``archived=True`` asks each family for its
+    archived-only page (opt-in; the default stays the active catalogue).
     """
 
     result = catalogue_result(
@@ -347,6 +353,7 @@ def list_catalogue(
         agent_registry=agent_registry,
         team_registry=team_registry,
         raise_errors=True,
+        archived=archived,
     )
     return list(result.items)
 
@@ -360,6 +367,7 @@ def catalogue_result(
     agent_registry: Any = None,
     team_registry: Any = None,
     raise_errors: bool = False,
+    archived: bool = False,
 ) -> CatalogueResult:
     if config_dir is None:
         from local_operator.paths import config_dir as _active
@@ -374,7 +382,7 @@ def catalogue_result(
         if kind not in kinds:
             continue
         try:
-            rows = _remote_rows(client, tenant, kind)
+            rows = _remote_rows(client, tenant, kind, archived)
         except Exception as error:  # noqa: BLE001 - one kind's failure never hides the rest
             if raise_errors:
                 raise
