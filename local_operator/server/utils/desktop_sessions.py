@@ -16476,7 +16476,7 @@ class DesktopSessions:
         from local_operator.remote_files import precache
 
         try:
-            precache.for_root(self.root).opened_session(
+            await precache.for_root(self.root).opened_session(
                 session_id,
                 {
                     "id": session_id,
@@ -17210,7 +17210,7 @@ class DesktopSessions:
             # in the background (bounded, one pull per owner, never on this request).
             from local_operator.remote_files import precache
 
-            precache.for_root(self.root).observe(remote)
+            await precache.for_root(self.root).observe(remote)
         return copied
 
     async def search(
