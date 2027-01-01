@@ -47,18 +47,24 @@ def _project(
         source_version=1,
         capabilities=frozenset(capabilities),
     )
-    # Old writers kept items-only grids literal, but could turn conflicting
-    # arrays into Markdown. Either basis can be the one with the literal fence.
-    # Don't reinterpret unrelated source-only projections.
+    # Old writers kept items-only grids literal, but turned untitled images
+    # or conflicting arrays into Markdown. Reconstruct that exact basis before
+    # placing siblings; never guess offsets against an edited stored row.
     if (
         stored_text is not None
         and projection["text"] != stored_text
-        and ("lop-ui" in stored_text or "lop-ui" in projection["text"])
+        and ("image_grid" in text or "lop-ui" in stored_text or "lop-ui" in projection["text"])
     ):
-        old = _project_parts(
-            _parts(text, streaming=False, old_grid_basis=True), frozenset(capabilities)
-        )
-        return old if old["text"] == stored_text else {"text": stored_text}
+        # The intermediate writer already normalized `items`, but still
+        # salvaged untitled `images`. Match one whole historical projection,
+        # never mix spans from different generations or accept edited prose.
+        for basis in ("alias", "literal"):
+            old = _project_parts(
+                _parts(text, streaming=False, grid_basis=basis), frozenset(capabilities)
+            )
+            if old["text"] == stored_text:
+                return old
+        return {"text": stored_text}
     return projection
 
 

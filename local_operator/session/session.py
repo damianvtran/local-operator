@@ -20400,6 +20400,10 @@ class Session:
                 # double-write. Deliberately NOT counted as courtesy: a
                 # ``now=True`` send is an explicit mid-turn steer, so it must
                 # stay urgent for ``_has_urgent_steering`` like a typed steer.
+                # A busy steer and a record-only mailbox delivery otherwise
+                # serialize identically. Persist the receiver's decision (not
+                # advisory sender metadata) for readers tracking the driver.
+                message.details["peer_delivery"] = "steer"
                 self._steering_queue.put_nowait(message)
                 self.refresh_frontend_state()
                 await self._emit_peer_receipt(message, sender)
@@ -20458,7 +20462,9 @@ class Session:
         # while writing the transcript now, so the record-only guarantee holds:
         # the human sees the row immediately, and the parked append lands
         # before the next turn reads context. On the idle path it appends
-        # straight through, matching the prior behaviour.
+        # straight through, matching the prior behaviour. Preserve the
+        # distinction from a steer even without a pending tool batch.
+        message.details["peer_delivery"] = "mailbox"
         await self._transcript.append_message(message)
         # MAJOR R1 (PR #2378): THIS arm persists a bridge row WITHOUT going
         # through _append_injected_message, so the live hook never ran for it

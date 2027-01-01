@@ -173,6 +173,7 @@ async def test_record_only_while_busy_parks_to_the_turn_boundary(tmp_path):
     )
     # But the transcript row is written NOW (durably), exactly once.
     assert len(_peer_rows(session)) == 1
+    assert _peer_rows(session)[0].payload["details"]["peer_delivery"] == "mailbox"
 
     release_tool.set()
     await prompt_task
@@ -269,6 +270,7 @@ async def test_steer_while_busy_routes_through_the_steer_queue(tmp_path):
     rows = _peer_rows(session)
     assert len(rows) == 1
     assert rows[0].payload["details"]["body"] == "redirect now"
+    assert rows[0].payload["details"]["peer_delivery"] == "steer"
     assert rows[0].payload["details"]["sender"]["pid"] == 3
     plain_user_rows = [
         e

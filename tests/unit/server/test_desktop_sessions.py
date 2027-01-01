@@ -12678,6 +12678,22 @@ async def test_desktop_keeps_chart_offsets_after_historical_conflicting_grid(mov
                 inline_ui_source_blocks=((0, source),),
             )
         )
+    # The intermediate writer normalized the alias but still emitted an
+    # unpadded Markdown image for an untitled `images` sibling.
+    alias = '```lop-ui\n{"type":"image_grid","items":[{"src":"/tmp/a.png","label":"First"}]}\n```'
+    source = lead + alias + "\n\n" + alias.replace("items", "images") + "\n\n" + bar + "\n\nEnd."
+    first = "\n\n**First**\n\n" + image + "\n\n"
+    stored = lead + first + "\n\n" + image + "\n\n\n\nEnd."
+    rows.append(
+        TranscriptEntry(
+            "mixed",
+            time.time(),
+            ENTRY_MESSAGE,
+            {"role": "assistant", "content": [{"text": stored}]},
+            inline_ui_source_version=1,
+            inline_ui_source_blocks=((0, source),),
+        )
+    )
     with path.open("a", encoding="utf-8") as file:
         for entry in rows:
             file.write(entry.to_json() + "\n")
@@ -12692,6 +12708,14 @@ async def test_desktop_keeps_chart_offsets_after_historical_conflicting_grid(mov
             page = response.json()["result"]
             overlays = page["inline_ui"]["messages"]
             assert "stale" not in overlays
+            mixed = overlays["mixed"]
+            assert mixed["text"] == stored
+            kinds = [w["payload"]["type"] for w in mixed["widgets"]]
+            assert kinds == (["image_grid", "bar"] if grid else ["bar"])
+            assert mixed["widgets"][-1]["offset"] == _utf16_length(stored.removesuffix("\n\nEnd."))
+            if grid:
+                assert mixed["widgets"][0]["offset"] == _utf16_length(lead)
+                assert mixed["widgets"][0]["span"] == _utf16_length(first)
             for entry in rows[:2]:
                 body = next(row["payload"] for row in page["entries"] if row["id"] == entry.id)
                 text = body["content"][0]["text"]
@@ -12913,6 +12937,138 @@ async def test_desktop_legacy_recovery_rechecks_steer_admission_and_fold(tmp_pat
     cut = TranscriptEntry("cut", time.time(), "compaction", {"first_kept_entry_id": None})
     folded = [_fold_pre_cut_message_entry(e)[0] for e in journal.entries()] + [cut]
     (root / TRANSCRIPT_FILENAME).write_text("".join(e.to_json() + "\n" for e in folded))
+    await check()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.session.transcript import _fold_pre_cut_message_entry
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    directory = root / "sessions" / sid
+    journal = Transcript(directory)
+    receipts = DesktopReceipts(root)
+    grid = (
+        '```lop-ui\n{"type":"image_grid","columns":1,"images":'
+        '[{"src":"/tmp/a.png","label":"Before"},{"src":"/tmp/b.png","label":"After"}]}\n```'
+    )
+
+    async def driver(
+        *, enabled=True, mode: Literal["prompt", "steer"] = "prompt", origin="desktop"
+    ):
+        async def accept(enabled):
+            return {"accepted": True}
+
+        rid = str(uuid.uuid4())
+        request = Prompt(request_id=rid, text="Compare.", mode=mode, inline_ui=enabled)
+        await receipts.run_prompt(sid + ":" + rid, request.model_dump(), accept)
+        await journal.append_message(
+            Message.user(request.text, provider_payload={"lop_input_surface": origin}),
+            producer_command_id=rid,
+        )
+
+    async def run(
+        opener="monitor", *, trigger=None, bad=False, peer=None, stamp: int | None = 1000
+    ):
+        await journal.append_custom("attention_started", {"opener": opener})
+        result = _legacy_widget_answer(grid, progress=True)
+        assert result.provider_payload is not None and result.usage is not None
+        result.provider_payload["id"] = "response-" + result.id
+        result.usage.at_ms = stamp
+        if bad:
+            result.provider_payload["native_replay"]["visible"] = "changed"
+        kind = trigger or ("monitor_prompt" if opener == "monitor" else "wake_prompt")
+        await journal.append_messages(
+            [
+                CustomMessage(custom_type=kind, attribution="user", details={"text": "check"}),
+                Message.user("internal", provider_payload={"harness_injected": True}),
+                *(
+                    [CustomMessage(custom_type="peer_message", attribution="user", details=peer)]
+                    if peer is not None
+                    else []
+                ),
+                result,
+            ]
+        )
+        return result.id
+
+    await driver()
+    # The response was already issued before this peer arrived during
+    # a pending tool batch. This legacy mailbox append is not a steer.
+    expected = [await run(peer={"text": "mail"})]
+    await journal.append_custom("completion_attention", {"eligible": False})
+    expected.append(await run(peer={"text": "note", "peer_delivery": "mailbox"}))
+    await driver()
+    denied = [await run(peer={"text": "new task", "peer_delivery": "steer"}), await run()]
+    # An older producer drained a peer steer during the original human run
+    # but recorded no delivery mode. Desktop origin on completion is not
+    # evidence that the following monitor belongs to the human task.
+    await driver()
+    await journal.append_messages(
+        [
+            CustomMessage(
+                custom_type="peer_message", attribution="user", details={"text": "redirect"}
+            ),
+            Message.assistant("Peer task complete.", stop_reason="stop"),
+        ]
+    )
+    await journal.append_custom("completion_attention", {"kind": "complete", "origin": "desktop"})
+    denied.append(await run())
+    await driver(mode="steer")
+    await journal.append_custom("completion_attention", {"kind": "complete", "origin": "desktop"})
+    # In contrast, a record-only idle inbox append cannot steer a closed run.
+    await journal.append_message(
+        CustomMessage(custom_type="peer_message", attribution="user", details={"text": "inbox"})
+    )
+    expected.append(await run("resume_catchup"))
+    # The driver is outside the page, but a post-cut native mismatch never
+    # becomes a valid folded receipt. Nor can a new task borrow the last run.
+    await journal.append_custom("completion_attention", {"kind": "closed"})
+    rejected = [*denied, await run()]
+    await driver()
+    rejected.extend([await run(peer={"text": "ambiguous"}, stamp=None), await run()])
+    await driver(enabled=False)
+    rejected.append(await run())
+    await driver(origin="mobile")
+    rejected.append(await run())
+    await driver(mode="steer", enabled=False)
+    rejected.append(await run())
+    await driver()
+    rejected.extend([await run("peer"), await run()])
+    await driver()
+    rejected.append(await run(trigger="wake_prompt"))
+    await driver()
+    rejected.append(await run(bad=True))
+    receipts.close()
+    url = f"/v1/desktop/sessions/{sid}/history"
+    opts = {"inline_ui": 1, "inline_ui_image_grid": 1, "open_frame": 1}
+
+    async def check():
+        page = (await client.get(url, params=opts)).json()["result"]
+        overlays = page["inline_ui"]["messages"]
+        assert set(overlays) == set(expected)
+        texts = {
+            e["id"]: e["payload"]["content"][0]["text"]
+            for e in page["entries"]
+            if e["id"] in expected + rejected
+        }
+        for mid in expected:
+            widget = overlays[mid]["widgets"][0]["payload"]
+            assert widget["columns"] == 1 and widget["title"] == "Before · After"
+            assert "lop-ui" not in texts[mid]
+        assert all(texts[mid] == grid for mid in rejected)
+
+    await check()
+    cut = TranscriptEntry("cut", time.time(), "compaction", {"first_kept_entry_id": expected[-1]})
+    folded = [
+        _fold_pre_cut_message_entry(e)[0] if e.id in expected[:2] + denied else e
+        for e in journal.entries()
+    ]
+    (directory / TRANSCRIPT_FILENAME).write_text(
+        "".join(e.to_json() + "\n" for e in [*folded, cut])
+    )
     await check()
 
 
@@ -13505,8 +13661,65 @@ async def test_desktop_legacy_recovery_indexes_one_generation_and_honors_replace
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("items", [False, True])
-async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: bool) -> None:
+async def test_desktop_pending_markdown_is_lossless_across_replay_and_seeds(tmp_path):
+    from local_operator.harness.types import MessageUpdateEvent
+    from local_operator.server.utils.desktop_sessions import REPLAY_COUNT
+
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    shell = Message(role="assistant")
+    intro = "````md\n```lop-ui\n{}\n```\n````\n\nBefore.\n```lop-ui\n"
+    parts = ["    "] * (REPLAY_COUNT + 1)
+    tail = '{"type":"image_grid"}\n```\nAfter.\n```python\nprint(42)\n```'
+    try:
+        async with pool.session(sid, read=True) as bridge:
+
+            def stream(cursor):
+                return bridge.events(
+                    bridge.subscribe(inline_ui=True, inline_ui_image_grid=True),
+                    epoch=bridge.epoch,
+                    after_seq=cursor,
+                    inline_ui=True,
+                    delta_resume=True,
+                )
+
+            async with contextlib.aclosing(stream(bridge.sequence)) as live:
+                assert (await anext(live))["type"] == "open"
+                text = ""
+                for part in [intro, *parts]:
+                    bridge._event(MessageUpdateEvent(message=shell, delta=part))
+                    frame = await anext(live)
+                    if frame["type"] == "snapshot":
+                        frame = await anext(live)
+                    text += frame["payload"]["delta"]
+                assert text == intro + "".join(parts)
+                cursor = bridge.sequence
+                bridge._event(MessageUpdateEvent(message=shell, delta=tail))
+                assert (await anext(live))["payload"]["delta"] == tail
+                async with contextlib.aclosing(stream(cursor)) as resumed:
+                    assert (await anext(resumed))["payload"]["gap"] is False
+                    replay = await anext(resumed)
+                    assert text + replay["payload"]["delta"] == intro + "".join(parts) + tail
+                seed = MessageUpdateEvent(message=Message.assistant(intro, id=shell.id)).model_dump(
+                    mode="json"
+                )
+                state = {"live_events": [seed]}
+                for kind, payload in (
+                    ("frontend.update", {"changes": state}),
+                    ("frontend.replace", {"frontend": {"snapshot": state}}),
+                    ("event", seed),
+                ):
+                    bridge.publish(kind, payload)
+                    assert (await anext(live))["payload"] == payload
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items", [False, True, None])
+async def test_legacy_widget_live_end_replay_and_catchup(
+    tmp_path: Path, items: bool | None
+) -> None:
     from local_operator.harness.types import (
         AgentEndEvent,
         CustomMessage,
@@ -13514,6 +13727,7 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: 
         MessageEndEvent,
         MessageUpdateEvent,
     )
+    from local_operator.server.utils import desktop_widget_recovery as repair
     from local_operator.session.attached import deserialize_event
     from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
 
@@ -13527,7 +13741,23 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: 
     answer = CustomMessage(
         custom_type="ask_response", attribution="user", details={"status": "answered"}
     )
-    await journal.append_messages([user, control, answer])
+    if items is None:
+
+        async def accept(enabled):
+            return {"accepted": True}
+
+        rid = str(uuid.uuid4())
+        receipts = DesktopReceipts(tmp_path)
+        request = Prompt(request_id=rid, text=user.text, inline_ui=True)
+        await receipts.run_prompt(sid + ":" + rid, request.model_dump(), accept)
+        receipts.close()
+        await journal.append_message(user, producer_command_id=rid)
+        await journal.append_custom("attention_started", {"opener": "resume_catchup"})
+        await journal.append_message(
+            CustomMessage(custom_type="wake_prompt", attribution="user", details={"text": "check"})
+        )
+    else:
+        await journal.append_messages([user, control, answer])
     if items:
         grid = (
             '```lop-ui\n{"type":"image_grid","columns":2,"items":'
@@ -13576,9 +13806,45 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: 
                 if delta["type"] == "snapshot":
                     delta = await anext(stream)
                 assert "inline_ui" not in delta["payload"]
+                assert delta["payload"]["delta"] == "Look.\n\n```lop-ui"
+                mid_cursor = bridge.sequence
+                bridge._event(MessageUpdateEvent(message=progress, delta=grid[len("```lop-ui") :]))
+                pending = (await anext(stream))["payload"]
+                assert delta["payload"]["delta"] + pending["delta"] == progress.text
+                assert pending["message"]["content"][0]["text"] == progress.text
+                assert "inline_ui" not in pending
                 cursor = bridge.sequence
                 bridge._event(deserialize_event(end))
                 check(await anext(stream))
+                # The tool batch has not committed the reply yet. Evict the
+                # original journal from the shared index while the same frame
+                # remains in the bridge's replay ring. Revalidate from disk.
+                path = journal.directory / TRANSCRIPT_FILENAME
+                original = repair._journal(path, journal.directory)
+                for i in range(repair._journal.cache_info().maxsize or 0):
+                    other = tmp_path / str(i)
+                    repair._journal(other / TRANSCRIPT_FILENAME, other)
+                assert repair._journal(path, journal.directory) is not original
+                await journal.append_custom("session_state", {"text": "tool still running"})
+                async with contextlib.aclosing(events(cursor)) as resumed:
+                    await anext(resumed)
+                    check(await anext(resumed))
+                # Neither a new epoch nor a different sequence may use the
+                # retained frame's proof, even with the same native witness.
+                retained = bridge.replay[-1][0]
+                assert isinstance(retained, module.PreEncodedFrame)
+                for key in ((bridge.epoch, cursor + 2), ("another-epoch", cursor + 1)):
+                    assert (
+                        await repair.recover_widgets(
+                            journal.directory,
+                            end,
+                            image_grid=True,
+                            budget=65536,
+                            frame_id=key,
+                            retained=retained.pending_widget_end,
+                        )
+                        is end
+                    )
                 await journal.append_message(progress)
                 for event in (
                     AgentEndEvent(messages=[progress]),
@@ -13586,6 +13852,11 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: 
                 ):
                     bridge._event(deserialize_event(owner.dump(event)))
                     check(await anext(stream))
+            async with contextlib.aclosing(events(mid_cursor)) as stream:
+                await anext(stream)
+                replayed = (await anext(stream))["payload"]
+                assert replayed == pending
+                check(await anext(stream))
             async with contextlib.aclosing(events(cursor)) as stream:
                 await anext(stream)
                 check(await anext(stream))

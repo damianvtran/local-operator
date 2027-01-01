@@ -552,7 +552,9 @@ class _Widget(TypedDict):
     literal_grid: NotRequired[str]  # Old marked journal basis only; never a wire field.
 
 
-def _decode(source: str, *, old_fence: str | None = None) -> _Widget | None:
+def _decode(
+    source: str, *, old_fence: str | None = None, caption_titles: bool = True
+) -> _Widget | None:
     if len(source) > _MAX_SOURCE or _utf16_length(source) > _MAX_SOURCE:
         return None
     try:
@@ -562,10 +564,18 @@ def _decode(source: str, *, old_fence: str | None = None) -> _Widget | None:
     # Older authoring guidance called the images “items”. Normalize that
     # spelling only in model-authored fences, never in a wire placement. Both
     # projection and raster pinning must see the same canonical payload.
-    if isinstance(value, dict) and value.get("type") == "image_grid" and "items" in value:
-        if set(value) - {"type", "title", "columns", "items"}:
+    if (
+        isinstance(value, dict)
+        and value.get("type") == "image_grid"
+        and ("items" in value or ("title" not in value and caption_titles))
+    ):
+        # A captioned grid can omit its title with either spelling. Old writers
+        # salvaged untitled `images` as prose, not a literal `items` fence; let
+        # the old-basis pass reconstruct that prose for later sibling offsets.
+        key = "items" if "items" in value else "images"
+        if set(value) - {"type", "title", "columns", key}:
             return None  # In particular, never choose between two image arrays.
-        images = value.pop("items")
+        images = value.pop(key, None)
         if not isinstance(images, list) or not 1 <= len(images) <= _MAX_GRID_IMAGES:
             return None
         value["images"] = images
@@ -1420,7 +1430,11 @@ def _widget(
 
 
 def _parts(
-    source: str, *, streaming: bool, passive_only: bool = False, old_grid_basis: bool = False
+    source: str,
+    *,
+    streaming: bool,
+    passive_only: bool = False,
+    grid_basis: Literal["current", "alias", "literal"] = "current",
 ) -> Iterator[str | _Widget]:
     """Yield prose and complete validated widgets in source order."""
     if "`" not in source and "~" not in source:
@@ -1478,7 +1492,11 @@ def _parts(
         # can append a non-whitespace character and make it ordinary content.
         confirmed = not streaming or end < len(starts)
         widget = (
-            _decode(token.content, old_fence=source[low:high] if old_grid_basis else None)
+            _decode(
+                token.content,
+                old_fence=source[low:high] if grid_basis == "literal" else None,
+                caption_titles=grid_basis == "current",
+            )
             if closed and confirmed and info == _TAG
             else None
         )
@@ -1506,7 +1524,7 @@ def _parts(
             # in basis text for ALL viewers, so `overlay.text == text` and
             # capability-independent `text` stay intact with zero placements.
             salvage = _invalid_image_grid_replacement(
-                token.content, source[low:high], old_grid_basis=old_grid_basis
+                token.content, source[low:high], old_grid_basis=grid_basis == "literal"
             )
             if salvage is not None:
                 yield salvage

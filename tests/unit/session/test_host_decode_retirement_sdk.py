@@ -64,6 +64,7 @@ class _TimeProxy:
 def offline_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """An isolated root, a pinned model row, a fake clock and a network tripwire."""
     from local_operator import agent_shell
+    from local_operator.compaction import tokens
     from local_operator.sdk import SessionRoots
     from local_operator.skills import api as skills_api
     from local_operator.skills.embeddings import LocalEmbedder
@@ -122,6 +123,12 @@ def offline_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     import local_operator.analytics as analytics
 
     monkeypatch.setattr(analytics, "record_call", lambda snapshot: None)
+
+    # Request measurement runs in a worker thread. On a cold machine a BPE
+    # fetch there hits the tripwire below, silently arming the process-wide
+    # tokenizer backoff for the next test. Use the normal offline estimator
+    # only in this fixture; retirement uses the provider's reported usage.
+    monkeypatch.setattr(tokens, "_get_encoding", lambda: None)
 
     attempts: list[str] = []
 
