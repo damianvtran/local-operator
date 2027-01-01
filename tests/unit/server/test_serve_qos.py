@@ -173,8 +173,11 @@ def test_prioritize_worker_thread_boundary_caching_and_error_safety(
     assert serve_qos.prioritize_serve_loop() is False
     assert serve_qos._SERVE_QOS_ACTIVE is False
     monkeypatch.setattr(serve_qos, "_apply_policy", lambda lib, task: True)
-    assert serve_qos.prioritize_serve_loop() is True
-    assert serve_qos._SERVE_QOS_ACTIVE is True
+    try:
+        assert serve_qos.prioritize_serve_loop() is True
+        assert serve_qos._SERVE_QOS_ACTIVE is True
+    finally:
+        serve_qos._uninstall_thread_bootstrap_hook()
     cdll_spy.reset_mock()
 
     # 2. Non-darwin even if active -> complete no-op (zero ctypes calls).

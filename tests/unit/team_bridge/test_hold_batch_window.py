@@ -1084,6 +1084,42 @@ def test_hold_release_off_refuses_before_prompt(se_api) -> None:
     assert _count(root, "owner_releases") == 0
 
 
+@pytest.mark.parametrize("size", [1, 4])
+def test_release_preflight_and_targeted_wakes_have_constant_open_count(
+    se_api, monkeypatch, size
+) -> None:
+    root, store, owner, call, env = se_api
+    ids = sorted(_seed_holds(root, owner, size + 1))
+    for mid in ids:
+        assert store.park_holds_for_message(owner, mid) > 0
+    listed = {i["message_id"]: i for i in _listed_items(call, owner)}
+    frozen = _frozen_items([listed[mid] for mid in ids[:-1]], store, owner)
+    opens = []
+    connect = sqlite3.connect
+
+    def counted(database, *args, **kwargs):
+        if state_db_path(root).name in str(database):
+            opens.append(str(database))
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counted)
+    prepared = holds.prepare_batch(
+        root, owner, word="deliver", account_id=owner.account_id, items=frozen
+    )
+    assert isinstance(prepared, holds.PreparedBatch)
+    # One read handle plus the policy accessor, never three opens per member.
+    assert len(opens) <= 2
+    signed = holds.sign_prepared_batch(root, owner, prepared)
+    assert len(env.main_messages) == 1
+    opens.clear()
+    result = holds.commit_batch(root, owner, *signed)
+    assert len(opens) == 1  # the same transaction publishes releases and wakes
+    assert len(result["receipts"]) == size
+    assert all(r["outcome"] == "pending" for r in result["receipts"])
+    due = store.due_screening_holds(owner, now=time.time())
+    assert {r["message_id"] for r in due} == set(ids[:-1])
+
+
 def test_batch_deliver_and_expired_deliver_refusals(se_api) -> None:
     root, store, owner, call, env = se_api
     bodies = _seed_holds(root, owner, 2)

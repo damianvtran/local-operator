@@ -1284,6 +1284,7 @@ class TestMonitorBandOnTheViewerHost:
                 changes={"monitors": [_monitor_state("m1", "watch the queue").model_dump()]},
             ).model_dump(mode="json")
         )
+        viewer._flush_frontend_applies()
         displayed, out = await _paint_host(viewer)
         assert displayed is True
         assert "m1" in out, out

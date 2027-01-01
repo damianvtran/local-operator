@@ -1914,7 +1914,8 @@ def test_a_serve_that_does_not_move_reads_stale_with_the_remedy(
     detail = meshupdate.update_peer(server_b, server_a.identity.device_id)
 
     assert detail["state"] == "done", detail
-    assert fleet.signals == [537864]
+    # Initial SIGUSR1 plus one bounded retry after RELOAD_RESIGNAL_AFTER_S.
+    assert fleet.signals == [537864, 537864]
     serve = detail["serve"]
     assert serve["state"] == "stale" and serve["moved"] == [], serve
     assert serve["stale"] == [{"pid": 537864, "version": "0.91.1"}], serve

@@ -49,7 +49,6 @@ from local_operator.providers.model_tiers import (
 from local_operator.session.runtime.inbox import SPOOL_RECEIPT_LIVE, peek_inbox
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
-from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.stt import AudioPath, SttOutcome
 from scripts.bench_computer_live import (
@@ -275,7 +274,8 @@ async def test_computer_audio_reaches_app_before_background_response(
         assert created.status_code == 200, created.text
         sid = created.json()["result"]["session_id"]
         if resumed:
-            # Exercise the real store with the resumed session's provider history.
+            # Exercise the real store and pre-turn metadata refresh. Holding
+            # only the slow stream open would hide an admission-time stall.
             calls = [
                 CallSnapshot(
                     ts_ms=time.time_ns() // 1_000_000 - age_ms,
@@ -300,17 +300,8 @@ async def test_computer_audio_reaches_app_before_background_response(
             with contextlib.closing(AnalyticsStore(root / "analytics.db")) as store:
                 assert store.record_batch(calls) == len(calls)
 
-            # Stall the real turn before durable admission. Context metadata
-            # refresh can run after the ACK and cannot exercise inbox fallback.
-            # Keep ComputerSession's real reflex-dispatch head start intact.
-            run_turn = Session._run_turn_pipeline
-
-            async def wait_at_turn_open(self: Session, *args: Any, **kwargs: Any) -> None:
-                if self is not session:
-                    return await run_turn(self, *args, **kwargs)
+            async def wait_at_turn_open(model: ModelSpec) -> None:
                 async with asyncio.timeout(6):
-                    if case == "resumed":
-                        await queued.wait()
                     # In the confirmed case S1 must finish the receipt before
                     # the turn opens. In the pending case only the foreground
                     # has changed, so S2 may start before S1 can preempt it.
@@ -321,9 +312,8 @@ async def test_computer_audio_reaches_app_before_background_response(
                         await asyncio.sleep(0.01)
                 opened_after_focus.append(time.perf_counter())
                 turn_opened.set()
-                return await run_turn(self, *args, **kwargs)
 
-            monkeypatch.setattr(Session, "_run_turn_pipeline", wait_at_turn_open)
+            monkeypatch.setattr(stream, "resolve_context_model", wait_at_turn_open, raising=False)
         directory = root / "sessions" / sid
         tool = build_computer_tool(None)
         assert tool is not None
@@ -335,6 +325,23 @@ async def test_computer_audio_reaches_app_before_background_response(
             system_blocks_provider=lambda *_: [],
             cwd=str(workspace),
         )
+        if case == "resumed":
+            # PR #6210 moved ``_refresh_context_metadata`` (``resolve_context_model``)
+            # past ``admitted.set_result(None)`` so send(200) never blocks on
+            # metadata refresh. Hold ``_open_owed_reply_run`` (which runs before
+            # admission completes) on the first turn so the 500ms live ack
+            # timeout expires and exercises the spool + live-inbox drain path.
+            original_open = session._open_owed_reply_run
+            held_admission = False
+
+            async def hold_before_admission() -> None:
+                nonlocal held_admission
+                if not held_admission:
+                    held_admission = True
+                    await asyncio.wait_for(queued.wait(), timeout=6)
+                await original_open()
+
+            monkeypatch.setattr(session, "_open_owed_reply_run", hold_before_admission)
         session.subscribe(on_event)
         session._tier_resolver = ProviderModelTierResolver(config_dir=root)
         session.set_conversation_name("Computer voice", user_set=True)
@@ -453,7 +460,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                 await asyncio.sleep(0.02)
             if resumed:
                 # We can see the receipt before the independently scheduled
-                # turn pipeline has recorded the opening time.
+                # metadata hook has recorded the opening time.
                 await turn_opened.wait()
         assert len(reflex_requests) == (2 if case == "steer" else 1)
         assert ledger.reflex_route == ("openrouter/fast" if resumed else "test/fast")

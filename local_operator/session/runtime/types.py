@@ -1815,6 +1815,25 @@ class SessionRecord(_Publication):
     #: and folding it in would inflate "what is running right now".
     subagents_queued: int | None = None
 
+    #: The runtime's OS parent pid when it published this record; 0 when
+    #: unknown (an older writer, a non-POSIX host that cannot read it, or a
+    #: malformed value in someone else's file). ADDITIVE and optional.
+    #:
+    #: A LOOKUP HINT ONLY, NEVER AUTHORITY. A spawner remembers the capability
+    #: it minted under the pid its ``Popen`` returned. On POSIX that pid IS the
+    #: runtime, so the record's own ``pid`` finds it. On Windows a real venv's
+    #: ``Scripts\\python.exe`` is a two-process redirector: the ``Popen`` pid is
+    #: the launcher, which spawns the real interpreter as its CHILD, and the
+    #: runtime publishes this record under the child's own pid. The launcher is
+    #: the runtime's OS parent, so this field lets the spawning process try the
+    #: other key it might have registered. A client only selects a CANDIDATE
+    #: from its own in-memory table with it; the welcome handshake proof over
+    #: that value is still what makes a connection authority-bearing, so a
+    #: rewritten record naming another process's pid or parent selects a value
+    #: the endpoint cannot prove and stays unverified (fail-closed). No
+    #: capability value, and nothing derived from one, belongs in this record.
+    parent_pid: int = 0
+
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -1850,6 +1869,12 @@ class SessionRecord(_Publication):
             # A malformed advertisement is unknown, never an empty authoritative
             # provider set that would reject otherwise compatible conversations.
             fields["native_provider_ids"] = None
+        # The parent pid is a lookup hint, so a malformed one is "no hint" --
+        # never a reason to fail reading a record, and never a non-int value
+        # reaching the capability table lookup.
+        parent_hint = fields.get("parent_pid", 0)
+        if isinstance(parent_hint, bool) or not isinstance(parent_hint, int) or parent_hint < 0:
+            fields["parent_pid"] = 0
         if "started" not in data:
             fields["started"] = True
         record = SessionRecord(**fields)

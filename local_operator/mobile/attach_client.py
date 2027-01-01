@@ -64,7 +64,7 @@ from local_operator.harness.approval import (
     handshake_proof,
     handshake_proof_ok,
     is_wire_hex,
-    operator_cap_for,
+    operator_cap_for_runtime,
     operator_nonce,
     request_proof,
     signature_target,
@@ -1377,7 +1377,7 @@ class AttachClient:
         #: The operator capability for the runtime this connection dials, or
         #: ``None`` when ANOTHER process started it (issue #1310). Resolved at
         #: ``connect`` from the record's pid against the capabilities THIS
-        #: process minted (`harness/approval.operator_cap_for`) — which is what
+        #: process minted (`harness/approval.operator_cap_for_runtime`) -- which is what
         #: makes "works iff this process started the session" the rule rather
         #: than a per-surface special case. It rides the frame only for the ops
         #: that increase authority; every ordinary op is byte-identical to what
@@ -1590,13 +1590,19 @@ class AttachClient:
             raise ConnectionError(f"owner runs protocol v{record.protocol}; attach needs >= 2")
         self._session_id = session_id
         self.received_after_welcome = False
-        # THE CAPABILITY IS RESOLVED PER DIAL, from the pid in the record being
-        # dialled, because "may I loosen this session's gate" is a property of
-        # the pairing (this process, that runtime) and not of this client. A
-        # reconnect to a SUCCESSOR runtime re-resolves it: a successor this
-        # process spawned carries its own capability, and a successor someone
-        # else started resolves to ``None``, which is the honest answer.
-        self._operator_cap = operator_cap_for(record.pid)
+        # THE CAPABILITY IS RESOLVED PER DIAL, from the record being dialled,
+        # because "may I loosen this session's gate" is a property of the
+        # pairing (this process, that runtime) and not of this client. On
+        # Windows the record's own pid is the real interpreter while this
+        # process's Popen pid is the venv redirector that spawned it as a
+        # child, so the record's OS-parent hint is tried as a second key when
+        # the pid finds nothing (``operator_cap_for_runtime``); on POSIX the
+        # first lookup already answers. Either hit is only a candidate -- the
+        # welcome handshake below still has to prove possession. A reconnect
+        # to a SUCCESSOR runtime re-resolves it: a successor this process
+        # spawned carries its own capability, and a successor someone else
+        # started resolves to ``None``, which is the honest answer.
+        self._operator_cap = operator_cap_for_runtime(record.pid, getattr(record, "parent_pid", 0))
         # THE HANDSHAKE'S FIRST HALF. A nonce is not a secret, and it is offered
         # only when this process actually holds a capability for the runtime
         # behind this record: it exists so the runtime can prove, in its
@@ -2186,7 +2192,7 @@ class AttachClient:
         Exactly the condition under which :meth:`authority_proof` returns a
         proof for an ask op with ``operator_ask=True``: this process holds the
         runtime's operator capability (it started that runtime,
-        ``harness.approval.operator_cap_for``) AND the runtime proved it holds
+        ``harness.approval.operator_cap_for_runtime``) AND the runtime proved it holds
         the same one at handshake. The runtime stamps a trusted answer surface
         only then; otherwise it stamps ``unverified`` (``asks.surfaces``).
 

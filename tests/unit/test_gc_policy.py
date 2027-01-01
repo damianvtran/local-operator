@@ -223,3 +223,148 @@ def test_slow_gc_callback_logs_warning_above_threshold(
         and "320.0ms" in rec.message
         for rec in caplog.records
     )
+
+
+def test_slow_gc_stop_callback_uses_cheap_counters_never_get_objects(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import logging
+    import threading
+
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
+    get_objects_calls = 0
+
+    def forbidden_get_objects(*args: object, **kwargs: object) -> list[object]:
+        nonlocal get_objects_calls
+        get_objects_calls += 1
+        raise AssertionError("gc.get_objects() ran inside the GC stop callback")
+
+    monkeypatch.setattr(gc_policy.gc, "get_objects", forbidden_get_objects)
+    spawns: list[tuple[float, object, int]] = []
+    monkeypatch.setattr(
+        gc_policy,
+        "_spawn_heap_histogram",
+        lambda elapsed_ms, generation, tid: spawns.append((elapsed_ms, generation, tid)),
+    )
+    real_get_count = gc.get_count
+    seen_counts: list[tuple[int, int, int]] = []
+
+    def spy_get_count() -> tuple[int, int, int]:
+        counts = real_get_count()
+        seen_counts.append(counts)
+        return counts
+
+    monkeypatch.setattr(gc_policy.gc, "get_count", spy_get_count)
+    ticks = iter([1_000_000_000, 1_450_000_000])  # 450 ms: slow, below the 1 s histogram floor
+    monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._slow_gc_callback("start", {"generation": 2})
+        gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 7, "uncollectable": 0})
+    assert get_objects_calls == 0
+    assert spawns == []
+    assert seen_counts, "the pause line must carry gc.get_count()"
+    [record] = [rec for rec in caplog.records if "slow GC pause" in rec.getMessage()]
+    message = record.getMessage()
+    counts = seen_counts[-1]
+    assert "generation=2" in message
+    assert f"tid={threading.get_ident()}" in message
+    assert f"counts={counts[0]}/{counts[1]}/{counts[2]}" in message
+    assert "frozen=" in message
+    assert "tracked=" not in message
+
+
+def test_a_multi_second_pause_spawns_the_heap_histogram_off_the_callback(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    import threading
+
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
+    done = threading.Event()
+    spawned: list[tuple[float, object, int]] = []
+    real_spawn = gc_policy._spawn_heap_histogram
+
+    def recording_spawn(elapsed_ms: float, generation: object, tid: int) -> None:
+        spawned.append((elapsed_ms, generation, tid))
+        real_spawn(elapsed_ms, generation, tid)
+
+    def fake_histogram(elapsed_ms: float, generation: object, tid: int) -> None:
+        # Runs on the spawned daemon thread, never inside the stop callback.
+        spawned.append((-elapsed_ms, generation, threading.get_ident()))
+        done.set()
+
+    main_ident = threading.get_ident()
+    monkeypatch.setattr(gc_policy, "_spawn_heap_histogram", recording_spawn)
+    monkeypatch.setattr(gc_policy, "_log_heap_histogram", fake_histogram)
+    ticks = iter([1_000_000_000, 2_200_000_000])  # 1 200 ms: crosses the histogram floor
+    monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._slow_gc_callback("start", {"generation": 2})
+        gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 3, "uncollectable": 0})
+    assert done.wait(timeout=5.0), "the spawn never ran the histogram thread"
+    assert spawned[0][1:] == (2, main_ident)
+    assert spawned[0][0] == pytest.approx(1200.0, abs=10.0)
+    assert spawned[1][0] < 0
+    assert spawned[1][0] == pytest.approx(-spawned[0][0])
+    assert spawned[1][2] != main_ident, "the histogram walk ran inline in the GC stop callback"
+
+
+def test_heap_histogram_logs_tracked_count_and_top_types(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    class Synthetic:
+        pass
+
+    monkeypatch.setattr(gc_policy.gc, "get_objects", lambda: [Synthetic(), Synthetic(), 1, "x"])
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._log_heap_histogram(1500.0, 2, 77)
+    [record] = caplog.records
+    message = record.getMessage()
+    assert "slow GC heap histogram" in message
+    assert "generation=2" in message
+    assert "elapsed=1500.0ms" in message
+    assert "tid=77" in message
+    assert "tracked=4" in message
+    assert "Synthetic=2" in message
+
+
+def test_slow_gc_warnings_land_in_a_durable_log_file_off_the_callback(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    import logging.handlers
+    import os
+    import time
+
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0) is True
+    # The producer side is a queue handler: the file write/flush/rollover runs
+    # on the listener thread, never in the GC stop callback.
+    assert isinstance(gc_policy._file_handler, logging.handlers.QueueHandler)
+    assert gc_policy._file_listener is not None and gc_policy._file_sink is not None
+    log_file = gc_policy.gc_log_path()
+    assert log_file.name == f"gc-pauses-{os.getpid()}.log"
+    # delay=True: tuned but no slow pause recorded yet -> no file created.
+    assert not log_file.exists()
+    ticks = iter([1_000_000_000, 1_320_000_000])
+    monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._slow_gc_callback("start", {"generation": 1})
+        gc_policy._slow_gc_callback("stop", {"generation": 1, "collected": 0, "uncollectable": 0})
+    deadline = time.monotonic() + 5.0
+    text = ""
+    while time.monotonic() < deadline:
+        if log_file.exists():
+            text = log_file.read_text(encoding="utf-8")
+            if "slow GC pause" in text:
+                break
+        time.sleep(0.01)
+    assert "slow GC pause" in text
+    assert "generation=1" in text
+    assert "counts=" in text
+    gc_policy.reset_for_tests()
+    assert gc_policy._file_handler is None
+    assert gc_policy._file_listener is None
+    assert gc_policy._file_sink is None

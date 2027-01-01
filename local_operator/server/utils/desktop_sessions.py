@@ -87,6 +87,7 @@ from local_operator.server.utils.attention_coordinator import (
     AUTHORITATIVE_INTERVAL_S,
     AttentionCoordinator,
 )
+from local_operator.server.utils.desktop_widget_recovery import recover_widgets
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
@@ -247,6 +248,7 @@ from local_operator.session.retention import (
 )
 from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 from local_operator.session.row_clip import (
+    HISTORY_MAX_BYTES,
     bound_history_entries,
     canonical_row_bytes,
     clip_row,
@@ -765,6 +767,14 @@ class OpenFrameTiming:
     ``offload_queue_s`` (page-read submission -> worker start),
     ``history_worker_s`` (worker execution) and ``history_resume_s`` (worker
     completion -> coroutine resume on the loop).
+
+    THE FACADE BUILD SPLIT IS ALWAYS ON. ``bridge_lock_s`` is ALSO the acquire
+    lock wait (the trace row's ``lock_wait_ms``), and ``lock_held_s`` is the
+    bridge lock held (the trace row's ``lock_held_ms``, both lock sections).
+    When this open awaited a facade build (``facade_built`` - cold OR joined),
+    ``facade_s`` is that await and the build's own split is filled by
+    ``_ensure_facade``: ``birth_await_s`` (``run_open_meta``) and ``cold_s``
+    (``AttachedSession.cold``). None of it requires ``LOP_OPEN_TRACE``.
     """
 
     __slots__ = (
@@ -781,6 +791,10 @@ class OpenFrameTiming:
         "bridge_lock_s",
         "facade_s",
         "facade_cold_open",
+        "facade_built",
+        "lock_held_s",
+        "birth_await_s",
+        "cold_s",
         "attach_s",
         "gate_delay_s",
         "gate_wait_s",
@@ -820,6 +834,18 @@ class OpenFrameTiming:
         #: the route can queue the cold-click follow-up prewarm. Not a wire or
         #: ``[open-slow]`` field: internal decision input only.
         self.facade_cold_open: bool = False
+        #: True when this open WAITED on a facade build (started it cold or
+        #: joined another caller's single-flight build) - the switch row's
+        #: gate for emitting the facade-build sub-phase breakdown.
+        self.facade_built: bool = False
+        #: Bridge lock held inside ``acquire`` (both lock sections), the
+        #: trace row's ``lock_held_ms`` - always on.
+        self.lock_held_s: float | None = None
+        #: ``_ensure_facade``'s own sub-phases of the awaited build:
+        #: ``run_open_meta`` and ``AttachedSession.cold`` (None when they did
+        #: not run, e.g. a peer-viewer facade or a stubbed build).
+        self.birth_await_s: float | None = None
+        self.cold_s: float | None = None
         self.attach_s: float | None = None
         #: The read-attach grace split into the delay before the wait ran and
         #: the bounded wait itself, whether the wait ended because the attach
@@ -1633,7 +1659,26 @@ def _open_io_lane(method: _F) -> _F:
     async def on_lane(self: "DesktopSessionBridge", /, *args: Any, **kwargs: Any) -> Any:
         worker = self._open_worker if self.remote_row is None else None
         with open_io.use_worker(worker):
-            return await method(self, *args, **kwargs)
+            page = await method(self, *args, **kwargs)
+            # Before this boundary pages can be shared, stripped and clipped.
+            # Repair only the exact bytes this local viewer was admitted to see.
+            if self.remote_row is not None or not kwargs.get("inline_ui"):
+                return page
+            budget = kwargs.get(
+                "max_bytes", OPEN_FRAME_MAX_BYTES if kwargs.get("open_frame") else HISTORY_MAX_BYTES
+            )
+            if kwargs.get("condensed"):
+                budget = (
+                    CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                    if kwargs.get("snapshot_budget")
+                    else CONDENSED_HISTORY_MAX_WIRE_BYTES
+                )
+            return await recover_widgets(
+                self.root / "sessions" / self.session_id,
+                page,
+                image_grid=bool(kwargs.get("inline_ui_image_grid")),
+                budget=budget,
+            )
 
     return cast(_F, on_lane)
 
@@ -3194,6 +3239,17 @@ class DesktopSessionBridge:
         #: same-session open arriving during the build joins the build instead of
         #: queueing behind the bridge lock every other operation needs.
         self._facade_task: asyncio.Task[AttachedSession] | None = None
+        #: (id of the build task, sub-phase seconds) for the most recent facade
+        #: build, written by ``_ensure_facade`` and cleared on detach. It
+        #: stores the task's ``id()`` (an int), NOT the task: a completed
+        #: asyncio.Task keeps its result (the AttachedSession) alive in
+        #: ``_result``, so holding the task here would pin every detached
+        #: facade on a pooled bridge until the next build/eviction. The waiter
+        #: holds ``facade_task`` alive across the compare, so a live task's id
+        #: cannot belong to another object. Single slot by design: a rare
+        #: concurrent rebuild can overwrite it between build and resume, which
+        #: fails safe to ``-1.0`` attribution and never mis-attributes.
+        self._facade_build_marks: tuple[int, dict[str, float]] | None = None
         #: Teardowns currently running OUTSIDE ``self.lock`` (see
         #: :meth:`_start_detach_locked`). Tracked so :meth:`close` can await any
         #: teardown still in flight, including one for an earlier facade generation.
@@ -3736,8 +3792,14 @@ class DesktopSessionBridge:
         attach_landed: bool | None = None
         completed = False
         try:
-            lock_wait_at = time.monotonic() if phases is not None else 0.0
-            timing_lock_at = time.monotonic() if open_timing is not None else 0.0
+            # The always-on OpenFrameTiming carrier gets the same lock phases
+            # the LOP_OPEN_TRACE row records (`lock_wait_ms` here,
+            # `lock_held_ms` below) so the switch row can show them without
+            # enabling full tracing: one monotonic read covers both carriers.
+            timing_lock_at = (
+                time.monotonic() if (phases is not None or open_timing is not None) else 0.0
+            )
+            lock_wait_at = timing_lock_at
             facade_task: asyncio.Task[AttachedSession] | None = None
             remote: AttachedSession | None = None
             built_facade_here = False
@@ -3746,9 +3808,11 @@ class DesktopSessionBridge:
             joined_prewarm = False
             session_missing = False
             async with self.lock:
+                lock_at = (
+                    time.monotonic() if (phases is not None or open_timing is not None) else 0.0
+                )
                 if open_timing is not None:
-                    open_timing.bridge_lock_s = time.monotonic() - timing_lock_at
-                lock_at = time.monotonic() if phases is not None else 0.0
+                    open_timing.bridge_lock_s = lock_at - timing_lock_at
                 if phases is not None:
                     phases["lock_wait_ms"] = (lock_at - lock_wait_at) * 1000
                 # A TEARDOWN NEVER HOLDS THIS LOCK. Its state mark already ran
@@ -3809,8 +3873,12 @@ class DesktopSessionBridge:
                     )
                 else:
                     remote = self.remote
-                if phases is not None:
-                    phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
+                if phases is not None or open_timing is not None:
+                    lock_held_s = time.monotonic() - lock_at
+                    if open_timing is not None:
+                        open_timing.lock_held_s = lock_held_s
+                    if phases is not None:
+                        phases["lock_held_ms"] = lock_held_s * 1000
             try:
                 if session_missing:
                     raise KeyError("Unknown session")
@@ -3822,6 +3890,15 @@ class DesktopSessionBridge:
                         phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
                     if open_timing is not None:
                         open_timing.facade_s = time.monotonic() - timing_facade_at
+                        # The build's own split (birth_await/cold) recorded by
+                        # `_ensure_facade` on the bridge under the build task's
+                        # id: always on and cheap, so the switch row names WHERE
+                        # a slow cold open spent its facade_ms without tracing.
+                        open_timing.facade_built = True
+                        recorded = self._facade_build_marks
+                        if recorded is not None and recorded[0] == id(facade_task):
+                            open_timing.birth_await_s = recorded[1].get("birth_await_s")
+                            open_timing.cold_s = recorded[1].get("cold_s")
                 elif warm_hit:
                     # A prewarmed facade answered this open: the build happened
                     # ahead of the click, so the open's own facade stage is the
@@ -3904,7 +3981,11 @@ class DesktopSessionBridge:
                     # read-attach task (``_start_read_attach`` needs the lock so
                     # two readers cannot both find none).
                     async with self.lock:
-                        attach_lock_at = time.monotonic() if phases is not None else 0.0
+                        attach_lock_at = (
+                            time.monotonic()
+                            if (phases is not None or open_timing is not None)
+                            else 0.0
+                        )
                         if owner_lookup_trace is not None:
                             # Materialization can clear this marker after we yield
                             # to the flight; report the bridge scope at scheduling.
@@ -3914,11 +3995,16 @@ class DesktopSessionBridge:
                             )
                         else:
                             task = self._start_read_attach(remote)
-                        if phases is not None:
-                            phases["lock_held_ms"] = (
-                                phases.get("lock_held_ms", 0.0)
-                                + (time.monotonic() - attach_lock_at) * 1000
-                            )
+                        if phases is not None or open_timing is not None:
+                            attach_lock_s = time.monotonic() - attach_lock_at
+                            if phases is not None:
+                                phases["lock_held_ms"] = (
+                                    phases.get("lock_held_ms", 0.0) + attach_lock_s * 1000
+                                )
+                            if open_timing is not None:
+                                open_timing.lock_held_s = (
+                                    open_timing.lock_held_s or 0.0
+                                ) + attach_lock_s
                 if read:
                     if task is not None:
                         # ``asyncio.wait`` rather than ``wait_for``: this caller stops
@@ -4692,16 +4778,23 @@ class DesktopSessionBridge:
                 # ``session_id`` here instead would birth the first turn on the
                 # configured default — the one outcome the draft's model pick
                 # exists to avoid.
-                birth_at = time.monotonic() if phase_times is not None else 0.0
+                # Always measured (four monotonic reads per cold build: birth
+                # start/end and cold start/end): the bridge publishes this split
+                # on `_facade_build_marks` under the id of the task running this
+                # build, so the open's always-on OpenFrameTiming can carry
+                # birth_await_ms/cold_ms on the switch row without
+                # LOP_OPEN_TRACE. `phase_times` (trace) gets the same numbers.
+                birth_at = time.monotonic()
                 if self.draft is not None:
                     birth = self.draft.model
                 else:
                     birth = await run_open_meta(
                         self._executors, draft_birth_selection, self.root, self.session_id
                     )
+                birth_await_s = time.monotonic() - birth_at
                 if phase_times is not None:
-                    phase_times["birth_await_ms"] = (time.monotonic() - birth_at) * 1000
-                cold_at = time.monotonic() if phase_times is not None else 0.0
+                    phase_times["birth_await_ms"] = birth_await_s * 1000
+                cold_at = time.monotonic()
                 remote = await AttachedSession.cold(
                     self.session_id,
                     config_dir=self.root,
@@ -4733,8 +4826,14 @@ class DesktopSessionBridge:
                     skip_local_history_replay=True,
                     _trace_span=trace_span,
                 )
+                cold_s = time.monotonic() - cold_at
                 if phase_times is not None:
-                    phase_times["cold_ms"] = (time.monotonic() - cold_at) * 1000
+                    phase_times["cold_ms"] = cold_s * 1000
+                build_task = asyncio.current_task()
+                self._facade_build_marks = (
+                    id(build_task) if build_task is not None else 0,
+                    {"birth_await_s": birth_await_s, "cold_s": cold_s},
+                )
             self.remote = remote
             # A detached interval has no receipt feed. A new epoch makes
             # that gap explicit even when the runtime itself never died.
@@ -5129,6 +5228,10 @@ class DesktopSessionBridge:
         # mark and its facade is the captured ``self.remote`` below.
         facade_task = self._facade_task
         self._facade_task = None
+        # The build-mark record dies with the facade generation it describes
+        # (it holds only an int + floats; cleared so a detached bridge carries
+        # nothing from the old build).
+        self._facade_build_marks = None
         current = asyncio.current_task()
         if facade_task is not None and not facade_task.done() and facade_task is not current:
             facade_task.cancel()
@@ -7771,6 +7874,13 @@ class DesktopSessionBridge:
                     else:
                         opening_cut.appended_size = new_offset
                         history = spliced
+                        if inline_ui and new_entries:
+                            history = await recover_widgets(
+                                self.root / "sessions" / self.session_id,
+                                history,
+                                image_grid=inline_ui_image_grid,
+                                budget=OPEN_FRAME_MAX_BYTES,
+                            )
         else:
             state = await wire_state(capture)
             # THE STREAM ENDED WHILE THIS WAS BEING READ. Every await above is a
@@ -12352,8 +12462,29 @@ class DesktopSessionBridge:
             # Replay receipts BEFORE the authoritative snapshot so cumulative
             # record updates cannot repaint newer snapshot text with old deltas.
             # The open frame is metadata, NOT permission to skip this replay.
+
+            async def settled_frame(frame: dict[str, Any]) -> dict[str, Any]:
+                # Never project tentative deltas or mutate a shared PreEncodedFrame.
+                # A stale owner's authoritative end can precede the next page read.
+                if self.remote_row is not None or not sub.inline_ui or frame.get("type") != "event":
+                    return frame
+                data = frame["payload"]
+                if data.get("type") not in ("message_end", "agent_end", "history_delta"):
+                    return frame
+                recovered = await recover_widgets(
+                    self.root / "sessions" / self.session_id,
+                    data,
+                    image_grid=self._sub_image_grid_capable(sub),
+                    budget=REPLAY_BYTES,
+                    live=frame["seq"] > cutoff,
+                )
+                if recovered is data:
+                    return frame
+                replacement = PreEncodedFrame({**frame, "payload": recovered})
+                return replacement if replacement.byte_len <= REPLAY_BYTES else frame
+
             for frame in replay:
-                yield frame
+                yield await settled_frame(frame)
             if snapshot is not None:
                 if open_trace.enabled():
                     open_trace.mark(
@@ -12372,12 +12503,13 @@ class DesktopSessionBridge:
                 while outbox:
                     frame = outbox.popleft()
                     if frame.get("type") != RESYNC_MARKER:
-                        yield _inline_ui_frame_for_subscription(
+                        variant = _inline_ui_frame_for_subscription(
                             frame,
                             sub,
                             provider_login_capable=self._sub_provider_login_capable(sub),
                             image_grid_capable=self._sub_image_grid_capable(sub),
                         )
+                        yield await settled_frame(variant)
                         continue
                     # IN-BAND RESYNC (see ``RESYNC_MARKER``): a frame no queue
                     # could carry was published here. Mark the break, then cut a
