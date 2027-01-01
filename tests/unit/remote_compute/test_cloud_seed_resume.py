@@ -185,6 +185,71 @@ async def test_compacted_seed_keeps_the_cut_and_user_provenance(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rows", ["absent", "cleared", "current"])
+async def test_paired_checkpoint_never_backfills_from_the_laptop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: str
+) -> None:
+    # Both services keep returning the original copy metadata after Cloud has
+    # checkpointed. In particular, deleting the last row removes the index.
+    boot = _bootstrap()
+    del boot["session_config"]["seed"]["session_only_snapshot_id"]
+    boot["active_generation"] = 2
+    session = tmp_path / "cloud" / PRIOR
+    history = Transcript(session)
+    await history.append_message(Message.user("cloud history"))
+    if rows != "absent":
+        await history.append_custom(
+            "wake_schedules",
+            {"schedules": [{"id": "w2", "message": "next", "next_due_at": 4102444800000}]},
+        )
+        monitor = {
+            "id": "m2",
+            "name": "new",
+            "tool": "offline",
+            "cwd": "/home/laptop-only/missing-project",
+            "arguments": {},
+            "every_ms": 60000,
+        }
+        await history.append_custom("monitor_schedules", {"monitors": [monitor]})
+    if rows == "cleared":
+        await history.append_custom("wake_schedules", {"schedules": []})
+        await history.append_custom("monitor_schedules", {"monitors": []})
+    history.flush()
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    archives = {
+        "workspace": runner.build_workspace_archive(workspace, tmp_path / "ws"),
+        "session": runner.build_session_archive(session.parent, PRIOR, tmp_path / "ss"),
+    }
+    for kind, archive in archives.items():
+        boot["latest_snapshot"][kind + "_snapshot_id"] = str(uuid.uuid4())
+        boot["latest_snapshot"][kind + "_sha256"] = archive.sha256
+
+    async def download(*, kind: str, **kwargs: Any) -> Path:
+        return archives[kind].path
+
+    supervisor = runner.CloudRunnerSupervisor(
+        workspace_root=tmp_path / "workspace", config_dir=tmp_path / "cfg", start_servers=False
+    )
+    monkeypatch.setattr(supervisor, "_download_snapshot_archive", download)
+    assert await supervisor._step4_restore_snapshots(boot) == "restored"
+    supervisor._apply_seed_indexes(boot)
+    restored = Transcript(supervisor.config_dir / "sessions" / PRIOR, read_only=True)
+    (message,) = restored.build_llm_history()
+    assert isinstance(message, Message) and message.text == "cloud history"
+    for kind, key, current in (("wakes", "schedules", "w2"), ("monitors", "monitors", "m2")):
+        index = supervisor.config_dir / kind / f"{PRIOR}.json"
+        if rows == "current":
+            entry = json.loads(index.read_bytes())
+            assert [row["id"] for row in entry[key]] == [current]
+            if kind == "monitors":
+                assert entry[key][0]["cwd"] == entry["cwd"]
+                assert entry[key][0]["next_due_at"] is None  # cold baseline, not a fired check
+        else:
+            assert not index.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["missing", "wrong", "unavailable", "timeout"])
 async def test_no_second_start_when_original_resume_is_unconfirmed(outcome: str) -> None:
     calls = []
@@ -218,6 +283,7 @@ async def test_no_second_start_when_original_resume_is_unconfirmed(outcome: str)
         "original",
         "offline_copy",
         "unmarked",
+        "unmarked_partial",
         "replaced",
         "url_missing_id",
         "url_changed_id",
@@ -269,8 +335,10 @@ async def test_seed_resume_uses_only_verified_passive_history(
     workspace_bytes = b"wrong workspace"
     if case == "offline_copy":
         seed["copy_trigger"] = "laptop_offline"
-    elif case == "unmarked":
+    elif case in ("unmarked", "unmarked_partial"):
         del seed["session_only_snapshot_id"]
+        if case == "unmarked_partial":
+            latest.update(workspace_snapshot_id=REPLACEMENT, workspace_sha256="0" * 64)
     elif case == "replaced":
         latest["session_snapshot_id"] = REPLACEMENT
     elif case == "wrong_sha":
@@ -332,6 +400,16 @@ async def test_seed_resume_uses_only_verified_passive_history(
             supervisor.validate_bootstrap(boot, 1)
             state = await supervisor._step4_restore_snapshots(boot)
             supervisor._apply_seed_indexes(boot)
+            if case in ("unmarked", "unmarked_partial"):
+                # The recovery service has no marker. Even a dormant journal
+                # must not arm the laptop schedules when opened by the daemon.
+                dormant = Transcript(supervisor.config_dir / "sessions" / PRIOR, read_only=True)
+                question, reply = dormant.build_llm_history()
+                assert isinstance(question, Message) and question.text == "original question"
+                assert isinstance(reply, Message) and reply.text == "original reply"
+                for kind in ("wake", "monitor"):
+                    assert dormant.latest_custom(kind + "_schedules") is None
+                    assert not (supervisor.config_dir / (kind + "s") / f"{PRIOR}.json").exists()
             active = await supervisor._step8_start_session_and_drain(boot)
             assert control.posts[-1][1]["daemon_session_id"] == active
             assert not captured["commands"]

@@ -9,8 +9,8 @@ using the server's real shapes (agent-server docs/REMOTE_COMPUTE_CREDENTIAL_LEAS
   only, URL-based MCP servers only) and the ``PUT/GET /credential-profile``
   wire shape;
 * the runner materialising ``session_config.profile`` into ``mcp.json`` with
-  ``${NAME}`` references and seeding/rebuilding its wake/monitor indexes from
-  ``session_config.seed`` / the restored transcript;
+  ``${NAME}`` references and rebuilding wake/monitor indexes only from a
+  restored Cloud checkpoint, never from historical laptop metadata;
 * the laptop→cloud seed: ``POST /sessions/seed`` → PUT archive to the presigned
   URL → ``POST /sessions/:sid/seed/complete``.
 
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -488,52 +487,27 @@ def test_runner_rebuilds_restored_indexes_from_the_transcript(tmp_path: Path) ->
     assert not (sup.config_dir / "wakes" / f"{other}.json").exists()
 
 
-def test_runner_writes_carried_seed_rows_when_no_index_exists(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["fresh", "history_only"])
+@pytest.mark.parametrize("trigger", ["user_requested", "laptop_offline"])
+def test_legacy_seed_metadata_cannot_arm_laptop_indexes(
+    tmp_path: Path, state: str, trigger: str
+) -> None:
     sup = _supervisor(tmp_path)
-    sup.state.restore_state = "fresh"
+    sup.state.restore_state = state
     bootstrap = {
         "session_config": {
             "prior_daemon_session_id": SESSION_ID,
             "seed": {
                 "source_daemon_session_id": SESSION_ID,
-                "copy_trigger": "user_requested",
+                "copy_trigger": trigger,
                 "wakes": [{"id": "w1", "kind": "wake", "next_due_at": 1893456000000}],
                 "monitors": [{"id": "m1", "every_ms": 60000}],
             },
         }
     }
     sup._apply_seed_indexes(bootstrap)
-    wakes_entry = json.loads((sup.config_dir / "wakes" / f"{SESSION_ID}.json").read_text())
-    monitors_entry = json.loads((sup.config_dir / "monitors" / f"{SESSION_ID}.json").read_text())
-    assert wakes_entry["schedules"] == [{"id": "w1", "kind": "wake", "next_due_at": 1893456000000}]
-    assert monitors_entry["monitors"] == [{"id": "m1", "every_ms": 60000}]
-
-
-def test_runner_translates_carried_seed_cwd_off_the_laptop_path(tmp_path: Path) -> None:
-    sup = _supervisor(tmp_path)
-    sup.state.restore_state = "fresh"
-    session_dir = sup.config_dir / "sessions" / SESSION_ID
-    session_dir.mkdir(parents=True, exist_ok=True)
-    (session_dir / "desktop.json").write_text(
-        json.dumps({"cwd": "/Users/someone/work/proj"}), encoding="utf-8"
-    )
-    bootstrap = {
-        "session_config": {
-            "prior_daemon_session_id": SESSION_ID,
-            "seed": {
-                "source_daemon_session_id": SESSION_ID,
-                "copy_trigger": "user_requested",
-                "wakes": [{"id": "w1", "kind": "wake", "next_due_at": 1893456000000}],
-                "monitors": [{"id": "m1", "every_ms": 60000}],
-            },
-        }
-    }
-    sup._apply_seed_indexes(bootstrap)
-    wakes_entry = json.loads((sup.config_dir / "wakes" / f"{SESSION_ID}.json").read_text())
-    monitors_entry = json.loads((sup.config_dir / "monitors" / f"{SESSION_ID}.json").read_text())
-    for entry in (wakes_entry, monitors_entry):
-        assert entry["cwd"] != "/Users/someone/work/proj"
-        assert entry["cwd"] == os.path.expanduser("~")
+    for kind in ("wakes", "monitors"):
+        assert not (sup.config_dir / kind / f"{SESSION_ID}.json").exists()
 
 
 # ---------------------------------------------------------------------------
