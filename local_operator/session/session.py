@@ -8937,6 +8937,11 @@ class Session:
         #: ``voice.summary_always`` setting asks for. Read by ``_with_voice_note``
         #: beside the id, and cleared with it.
         self._voice_note_kind: str | None = None
+        #: Deferred voice-note eligibility tuple ``(message_id, check_dictated,
+        #: check_summary_always)`` armed in ``prompt()`` and resolved off-loop
+        #: right after ``admitted.set_result(None)`` inside ``_run_turn`` so
+        #: ``send(200)`` never blocks on voice-slot or ``config.toml`` disk I/O.
+        self._pending_voice_note_check: tuple[str, bool, bool] | None = None
         #: Id of the user message whose turn is an ON-SCREEN turn (admitted from
         #: Local Operator Computer's own surface — see ``ON_SCREEN_TURN_KEY``).
         #: Armed on the admitted message, so it rides that turn only:
@@ -18281,31 +18286,16 @@ class Session:
             # copy (``_compose_transform_context``), keyed by this message's id.
             # Both reads are small and off the session loop, so a prompt that earns
             # neither costs nothing.
-            from local_operator.voice.summary_note import (
-                always_summary_eligible,
-                summary_always_enabled,
-            )
+            from local_operator.voice.summary_note import always_summary_eligible
 
-            wants_voice_note = False
-            voice_note_kind: str | None = None
-            if input_mode == "dictated" and not harness_injected:
-                from local_operator.voice import slot as voice_slot
-
-                wants_voice_note = await asyncio.to_thread(
-                    voice_slot.is_voice_session, self._config_dir, self._session_id
-                )
-                if wants_voice_note:
-                    voice_note_kind = "dictated"
-            if not wants_voice_note and always_summary_eligible(
+            check_dictated = input_mode == "dictated" and not harness_injected
+            check_summary_always = always_summary_eligible(
                 person_host=self._owner_prompt_consent,
                 harness_injected=harness_injected,
                 machine_input=machine_input,
                 input_surface=input_surface,
                 subagent=self._is_subagent_session(),
-            ):
-                if await asyncio.to_thread(summary_always_enabled, self._config_dir):
-                    wants_voice_note = True
-                    voice_note_kind = "summary_always"
+            )
             if audio:
                 # The audio door is DAEMON-DERIVED, never client-asserted (the
                 # vocabulary's own rule): the blocks are on the message this
@@ -18326,10 +18316,19 @@ class Session:
             delegated_prompt = self._delegated_prompts.pop(user.id, None)
             if delegated_prompt is not None:
                 user._delegated_input = delegated_prompt
-            # Every other prompt disarms: only this message id is asked to carry it.
-            self._voice_note_for = user.id if wants_voice_note else None
-            self._voice_note_kind = voice_note_kind if wants_voice_note else None
-            voice_note_armed = wants_voice_note
+            # Clear any earlier turn's arm now; the off-loop disk reads
+            # (``voice_slot.is_voice_session`` / ``summary_always_enabled``)
+            # run inside ``_run_turn`` right AFTER ``admitted.set_result(None)``
+            # since ``_with_voice_note`` only reads these fields when composing
+            # provider requests inside ``_loop.run()``.
+            self._voice_note_for = None
+            self._voice_note_kind = None
+            self._pending_voice_note_check = (
+                (user.id, check_dictated, check_summary_always)
+                if (check_dictated or check_summary_always)
+                else None
+            )
+            voice_note_armed = True
             if not harness_injected:
                 self._file_owner().bind(user.id, _file_capture)
                 if producer_command_id:
@@ -18443,6 +18442,7 @@ class Session:
             # that opens the next turn must not inherit it, because none of
             # them add a user message that would displace the id.
             if voice_note_armed:
+                self._pending_voice_note_check = None
                 self._voice_note_for = None
                 self._voice_note_kind = None
             # Same lifetime for the on-screen turn's directive and withheld
@@ -31051,11 +31051,9 @@ class Session:
                         item.recoveries = 0
                         self._owed_reply.append(item)
         await self._sync_owed_reply_marker()
-        from local_operator.session.runtime import build_skew
-
-        skew = build_skew.check_install_skew()
-        if skew:
-            await self.journal_incident("build skew", rendered=skew)
+        # Install-skew detection (``build_skew.check_install_skew``) runs
+        # off-loop inside ``_run_turn`` right AFTER ``admitted.set_result(None)``
+        # so ``send(200)`` never blocks on site-packages stat/scan work.
 
     async def _persist_owed_reply_marker(self) -> None:
         """Write an open owed-reply debt to the transcript so a respawn rebuilds it.
@@ -34453,7 +34451,10 @@ class Session:
                     await durable
         finally:
             restart_fence.release_shared(admission)
-        await self._refresh_context_metadata()
+        # ``_refresh_context_metadata()`` runs inside ``_run_turn`` right AFTER
+        # ``admitted.set_result(None)`` (still under ``_turn_lock``, before
+        # ``_loop.run()``): context-window metadata emission is not needed to
+        # persist the durable user row.
         # Flip the discovery record's ``started`` bit the first time a REAL
         # turn runs. This is the single choke point every spawn path funnels
         # through — the user's ``prompt()``, wake deliveries
@@ -35841,21 +35842,9 @@ class Session:
         # earns a fresh notice.
         self._pre_aborted_drops = 0
         self._pre_abort_notified = False
-        if self._wake.needs_rearm:
-            # HC-20: the scheduler could not arm without a running loop at
-            # construction; the first turn (with a loop) re-arms via pump().
-            self._handle_missed_wakes()
-            await self._wake.pump()
-        if self._monitors.needs_rearm:
-            # The monitor twin of HC-20: constructed without a running loop,
-            # re-armed by the first turn's pump (a separate condition — one
-            # scheduler being armed says nothing about the other).
-            await self._monitors.pump()
-            # The re-arm path can also be the FIRST place a hosted session sees
-            # an adopted disable (a session built without a running loop skips
-            # the async_init announcement), so it is announced here too. The
-            # latch makes the second call a no-op in the common case.
-            await self._monitors.announce_unannounced_disables()
+        # First-turn scheduler/monitor re-arm (HC-20 ``_wake.pump`` /
+        # ``_monitors.pump``) is deferred below ``admitted.set_result(None)`` so
+        # timer re-arm I/O never sits on the ``send(200)`` admission path.
         self._is_streaming = True
         # Any turn supersedes a pending idle pass: it re-reads the warm cache
         # itself, and its own turn end re-arms the check on the new context.
@@ -35898,9 +35887,16 @@ class Session:
         _guard_turn_settled_normally = False
         new_messages: list[AgentMessage] = []
         try:
-            # A pre-engaged desktop draft predates the initial recorded
-            # attachment. Adopt it once, before pinning or staging any input.
-            # A later restore/selection must never confer retroactive authority.
+            # Pre-append safety invariant: BOTH calls below MUST precede
+            # ``append_batch`` / ``admitted.set_result(None)``:
+            # - ``_adopt_stored_attachment`` adopts a pre-engaged desktop draft
+            #   before pinning or staging any input (a later restore must never
+            #   confer retroactive authority);
+            # - ``_friction.begin`` verifies the transcript contains no prior
+            #   message rows and subscribes to transcript commits BEFORE the
+            #   first user row is written, or its empty-transcript invariant
+            #   permanently disqualifies the root (and on turn 2+ it is a single
+            #   integer increment).
             self._adopt_stored_attachment()
             _friction.begin(self)
             # Imported HERE, once per real turn, rather than at module scope:
@@ -36087,6 +36083,52 @@ class Session:
                         if self._note_admitted_user_message(message):
                             self._turn_admitted_operator = True
                         await self._emit(MessageStartEvent(message=message))
+                # Resolve deferred voice-note eligibility (voice slot /
+                # ``voice.summary_always``) off-loop here, after admission and
+                # before the provider request transform reads ``_voice_note_for``.
+                pending_voice_note = getattr(self, "_pending_voice_note_check", None)
+                if pending_voice_note is not None:
+                    self._pending_voice_note_check = None
+                    note_msg_id, check_dictated, check_summary_always = pending_voice_note
+                    wants_voice_note = False
+                    voice_note_kind: str | None = None
+                    if check_dictated:
+                        from local_operator.voice import slot as voice_slot
+
+                        wants_voice_note = await asyncio.to_thread(
+                            voice_slot.is_voice_session, self._config_dir, self._session_id
+                        )
+                        if wants_voice_note:
+                            voice_note_kind = "dictated"
+                    if not wants_voice_note and check_summary_always:
+                        from local_operator.voice.summary_note import (
+                            summary_always_enabled,
+                        )
+
+                        if await asyncio.to_thread(summary_always_enabled, self._config_dir):
+                            wants_voice_note = True
+                            voice_note_kind = "summary_always"
+                    self._voice_note_for = note_msg_id if wants_voice_note else None
+                    self._voice_note_kind = voice_note_kind if wants_voice_note else None
+                # Non-admission turn setup deferred past ``admitted.set_result(None)``
+                # while still inside ``_turn_lock`` and strictly before
+                # ``_loop.run()``: none of these affect durable user-row persistence.
+                await self._refresh_context_metadata()
+                if self._wake.needs_rearm:
+                    # HC-20: the scheduler could not arm without a running loop
+                    # at construction; the first turn (with a loop) re-arms here.
+                    self._handle_missed_wakes()
+                    await self._wake.pump()
+                if self._monitors.needs_rearm:
+                    # The monitor twin of HC-20: constructed without a running
+                    # loop, re-armed by the first turn's pump.
+                    await self._monitors.pump()
+                    await self._monitors.announce_unannounced_disables()
+                from local_operator.session.runtime import build_skew
+
+                skew = await asyncio.to_thread(build_skew.check_install_skew)
+                if skew:
+                    await self.journal_incident("build skew", rendered=skew)
                 await self._ensure_selected_model()
                 await self._sweep_before_run()
             except Exception as exc:

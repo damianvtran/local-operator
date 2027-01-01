@@ -2704,6 +2704,57 @@ _COLD_QUEUE_WARM_STOP_POLL_S = 5.0
 #: Strong references to detached hold tasks so asyncio's weak task registry never
 #: garbage-collects an active warm hold mid-flight.
 _COLD_QUEUE_WARM_TASKS: set[asyncio.Task[None]] = set()
+#: Per-config-root single-flight background tasks that nudge the wake supervisor
+#: (``wakes.spooled._raise_reader``) off the HTTP ``POST /messages`` path.
+_RAISE_READER_TASKS: dict[str, asyncio.Task[None]] = {}
+#: Trailing ``(root, session_id)`` rerun request coalesced while a nudge task is
+#: already in flight for the same config root.
+_RAISE_READER_RERUN: dict[str, tuple[pathlib.Path, str]] = {}
+
+
+def _schedule_raise_spool_reader(root: pathlib.Path, session_id: str) -> asyncio.Task[None] | None:
+    """Coalesce best-effort wake-supervisor nudges off the HTTP send path.
+
+    ``wakes.spooled._raise_reader`` invokes ``launchctl`` (up to 15 s worst
+    case). By the time this runs, the inbox row and its owed-turn obligation
+    are already durable on disk, so blocking ``POST /messages`` on ``launchctl``
+    stalls sends behind OS service supervision. Mirrors
+    ``serving._schedule_raise_successor_reader_on`` with one in-flight task per
+    config root plus at most one trailing rerun.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    key = str(root)
+    existing = _RAISE_READER_TASKS.get(key)
+    if existing is not None and not existing.done() and existing.get_loop() is loop:
+        _RAISE_READER_RERUN[key] = (root, session_id)
+        return existing
+
+    async def _runner(initial_root: pathlib.Path, initial_session_id: str) -> None:
+        from local_operator.wakes import spooled as spooled_module
+
+        next_target: tuple[pathlib.Path, str] | None = (initial_root, initial_session_id)
+        try:
+            while next_target is not None:
+                target_root, target_sid = next_target
+                _RAISE_READER_RERUN.pop(key, None)
+                try:
+                    await asyncio.to_thread(spooled_module._raise_reader, target_root, target_sid)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — raising the wake supervisor is best-effort
+                    logger.debug("desktop: background spool reader nudge failed", exc_info=True)
+                next_target = _RAISE_READER_RERUN.pop(key, None)
+        finally:
+            if _RAISE_READER_TASKS.get(key) is asyncio.current_task():
+                _RAISE_READER_TASKS.pop(key, None)
+                _RAISE_READER_RERUN.pop(key, None)
+
+    task = loop.create_task(_runner(root, session_id), name=f"spool-raise-reader-{session_id[:8]}")
+    _RAISE_READER_TASKS[key] = task
+    return task
 
 
 def _cold_queue_conversation_evidence(
@@ -3045,7 +3096,8 @@ async def _queue_cold_first_prompt(
     busy queue's ``"queued"``).
 
     A local cold-facade send writes the inbox row + owed-turn obligation
-    (``raise_reader=True`` as a backstop) and hands ONE extra bridge reference
+    (``raise_reader=False``, scheduling the wake-supervisor nudge off-loop via
+    :func:`_schedule_raise_spool_reader`) and hands ONE extra bridge reference
     (acquired BEFORE the row is committed) to ``_hold_warm_for_queued_rows`` so
     ``bridge.warm()`` survives request release even when no SSE viewer is open.
     Receipt caching inside ``receipts.run_prompt`` replays ``request_id`` retries
@@ -3128,7 +3180,7 @@ async def _queue_cold_first_prompt(
             root,
             directory,
             line,
-            raise_reader=True,
+            raise_reader=False,
             cwd=str(getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""),
         )
     except Exception:  # noqa: BLE001 — spool failure falls through to direct admission
@@ -3138,6 +3190,9 @@ async def _queue_cold_first_prompt(
     if not written:
         await _give_up()
         return None
+    # The prompt row + owed-turn obligation are durable on disk; nudge the wake
+    # supervisor off the HTTP response path so ``launchctl`` never stalls send(200).
+    _schedule_raise_spool_reader(root, session_id)
 
     # Bind the dictation spend receipt to this session once, AFTER the durable
     # row landed and inside the non-replayed receipt callback (replays never
@@ -3187,8 +3242,10 @@ async def _queue_or_refuse(
     for a runtime seconds away from draining its boot inbox. When the facade is
     not a warm attached non-draining owner, the bridge is local, the session is
     not explicitly stopped, and a runtime record/owner pid exists (or the
-    bridge is cold / warm in flight), write the row with ``raise_reader=True``,
-    schedule ``bridge.warm()`` and answer ``queued``. At-most-once is preserved
+    bridge is cold / warm in flight), write the row with ``raise_reader=False``,
+    coalesce the wake-supervisor nudge off-loop via
+    :func:`_schedule_raise_spool_reader`, schedule ``bridge.warm()`` and answer
+    ``queued``. At-most-once is preserved
     by ``command_id=body.request_id`` and the receipt journal, exactly as above.
 
     Refusals kept unchanged in ALL branches: pinned ``delivery`` in
@@ -3272,7 +3329,7 @@ async def _queue_or_refuse(
             raise error
 
     try:
-        spool_kwargs: dict[str, Any] = {"raise_reader": boot_transition}
+        spool_kwargs: dict[str, Any] = {"raise_reader": False}
         if boot_transition:
             spool_kwargs["cwd"] = str(
                 getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""
@@ -3297,6 +3354,7 @@ async def _queue_or_refuse(
         raise error
 
     if boot_transition:
+        _schedule_raise_spool_reader(root, session_id)
         if boot_held and bridge is not None:
             _start_held_warm(
                 bridge,
@@ -7062,6 +7120,10 @@ async def prompt(session_id: str, body: Prompt, request: Request):
         #: acknowledgement resolves through the turn's own frames instead.
         admitted = False
         bridge: Any | None = None
+        acquire_ms: float | None = None
+        admit_ms: float | None = None
+        receipt_ms: float | None = None
+        cold_queued_flag = 0
         try:
             try:
                 # Ordinary local prompts take the inbox-first cold queue or
@@ -7078,6 +7140,7 @@ async def prompt(session_id: str, body: Prompt, request: Request):
 
                 pool = host(request)
                 root = store_root(request)
+                t_acquire = time.monotonic()
                 # Compute ONCE before pool.session(...) and use for BOTH door
                 # acquisition mode and _queue_cold_first_prompt so door and
                 # helper can never drift. Non-empty follow-ups and pre-binding /
@@ -7104,182 +7167,209 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                     if isinstance(pool, DesktopSessions)
                     else pool.session(session_id)
                 )
-                async with session_cm as bridge:
+                try:
+                    async with session_cm as bridge:
+                        acquire_ms = round((time.monotonic() - t_acquire) * 1000.0, 1)
+                        admit_callback_ms = 0.0
 
-                    async def admit(inline_ui: bool):
-                        nonlocal admitted
-                        assert bridge.remote is not None
-                        # A BRAND-NEW EMPTY LOCAL CHAT'S FIRST PROMPT IS MADE
-                        # DURABLE HERE, NOT HELD ACROSS THE COLD BOOT. The
-                        # blocking admit below awaits the full engage/sync
-                        # envelope; on a loaded host that outlasts the client's
-                        # deadline and loses the message (and its screenshot).
-                        # This narrow path writes the same inbox row the busy
-                        # path writes, warms in the background and answers
-                        # "queued" immediately. Anything not exactly this shape
-                        # — and any staging/spool failure — returns None and
-                        # falls through to today's admission unchanged.
-                        cold_queued = await _queue_cold_first_prompt(
-                            request,
-                            session_id,
-                            body,
-                            bridge,
-                            inline_ui=inline_ui,
-                            cold_eligible_conversation=cold_eligible_conversation,
-                        )
-                        if cold_queued is not None:
-                            # A durable row + owed turn is the owner's from here,
-                            # exactly like an admitted/queued busy message: do
-                            # not publish ``admission.failed`` for it.
-                            admitted = True
-                            if isinstance(admission_outcome, dict):
-                                admission_outcome["admitted"] = True
-                            return cold_queued
-                        # A PEER'S CONVERSATION KEEPS ITS PICTURES VISIBLE HERE: the
-                        # owner externalises the payload into ITS store, so the row
-                        # carries a digest this device could not resolve (§§2.2).
-                        # ``prepare_peer_images`` bounds each image exactly as the
-                        # owner will, stages THOSE bytes, and returns the list to
-                        # admit — the owner journals what it receives, so sending
-                        # anything else is the defect. Local sessions are untouched.
-                        raw_images = [image.model_dump() for image in body.images]
-                        if (
-                            raw_images
-                            and getattr(bridge, "remote_row", None) is not None
-                            and any(
-                                img.get("digest") and not img.get("data_b64") for img in raw_images
-                            )
-                        ):
-                            from local_operator.session.attached import (
-                                _hydrate_image_refs_inline,
-                            )
-
-                            raw_images = await _hydrate_image_refs_inline(
-                                raw_images, root=store_root(request)
-                            )
-                        images = await bridge.prepare_peer_images(raw_images)
-                        detail, duplicate = await bridge.remote.admit_prompt(
-                            body.text,
-                            command_id=body.request_id,
-                            images=images,
-                            # Documents ride as REFERENCES and are resolved by the
-                            # OWNER (its store holds them for a local session).
-                            # A peer owner is refused on this side before the frame
-                            # is sent — ``admit_prompt`` raises
-                            # ``RemoteDocumentUnsupported`` (contract amendment 2).
-                            files=[reference.model_dump() for reference in body.files],
-                            # Recordings travel UNSTAGED, deliberately: the peer
-                            # image stage exists so the SENDER's viewer can resolve
-                            # the digest the owner journals, and v1 has no audio
-                            # rendering surface on either side of a peer send —
-                            # `prepare_peer_audio` would stage bytes nothing reads.
-                            # The owner's own ingest sniffs and externalises them
-                            # exactly as it does for a local send.
-                            audio=[block.model_dump() for block in body.audio],
-                            steer=body.mode == "steer",
-                            # Silent input metadata, omitted from the attach frame
-                            # when absent (``admit_prompt`` drops the None keys), so
-                            # a legacy-sender frame stays byte-identical and an
-                            # owner from before the carriage never sees the keys.
-                            input_mode=body.input_mode,
-                            input_path=body.input_path,
-                            # On-screen turn: True only for an admission from
-                            # Local Operator Computer's own surface (the
-                            # Option+Space HUD's live voice loopback); omitted
-                            # from the frame when False like the keys above.
-                            on_screen=body.on_screen,
-                            # Busy-send delivery mode, omitted from the attach frame
-                            # when absent/``steer`` (``admit_prompt`` drops it), so a
-                            # legacy-sender frame stays byte-identical and an owner
-                            # from before the modes never sees the key.
-                            delivery=body.delivery,
-                            **inline_ui_opt_in(inline_ui),
-                            # Live voice's short owner-ACK budget: a per-request
-                            # override only ``desktop_voice._admit`` sets (and
-                            # always clears) around THIS admission. Absent for
-                            # every other caller, who keep the generic 15 s
-                            # ``attach_client.ACK_TIMEOUT_S``; never a frame key.
-                            **admission_ack_budget(request),
-                        )
-                        admitted = True
-                        if isinstance(admission_outcome, dict):
-                            admission_outcome["admitted"] = True
-                        try:
-                            if body.mode == "steer" and not duplicate:
-                                # Forward mid-turn steers directly to any live
-                                # non-terminal ComputerUseWorker owned by this session
-                                # strictly AFTER owner admission succeeds (and only on
-                                # a non-duplicate admission), so failed 503/409
-                                # admissions and idempotent replays never mutate worker
-                                # generation/trajectory or emit duplicate SSE events.
-                                from local_operator.computer_use.worker import (
-                                    find_active_workers_for_session,
+                        async def admit(inline_ui: bool):
+                            nonlocal admitted, admit_ms, admit_callback_ms, cold_queued_flag
+                            assert bridge.remote is not None
+                            t_admit_cb = time.monotonic()
+                            try:
+                                # A BRAND-NEW EMPTY LOCAL CHAT'S FIRST PROMPT IS MADE
+                                # DURABLE HERE, NOT HELD ACROSS THE COLD BOOT. The
+                                # blocking admit below awaits the full engage/sync
+                                # envelope; on a loaded host that outlasts the client's
+                                # deadline and loses the message (and its screenshot).
+                                # This narrow path writes the same inbox row the busy
+                                # path writes, warms in the background and answers
+                                # "queued" immediately. Anything not exactly this shape
+                                # — and any staging/spool failure — returns None and
+                                # falls through to today's admission unchanged.
+                                cold_queued = await _queue_cold_first_prompt(
+                                    request,
+                                    session_id,
+                                    body,
+                                    bridge,
+                                    inline_ui=inline_ui,
+                                    cold_eligible_conversation=cold_eligible_conversation,
                                 )
-
-                                for worker_ctrl, worker_rec in find_active_workers_for_session(
-                                    session_id
+                                if cold_queued is not None:
+                                    cold_queued_flag = 1
+                                    admit_ms = round((time.monotonic() - t_admit_cb) * 1000.0, 1)
+                                    # A durable row + owed turn is the owner's from here,
+                                    # exactly like an admitted/queued busy message: do
+                                    # not publish ``admission.failed`` for it.
+                                    admitted = True
+                                    if isinstance(admission_outcome, dict):
+                                        admission_outcome["admitted"] = True
+                                    return cold_queued
+                                # A PEER'S CONVERSATION KEEPS ITS PICTURES VISIBLE HERE: the
+                                # owner externalises the payload into ITS store, so the row
+                                # carries a digest this device could not resolve (§§2.2).
+                                # ``prepare_peer_images`` bounds each image exactly as the
+                                # owner will, stages THOSE bytes, and returns the list to
+                                # admit — the owner journals what it receives, so sending
+                                # anything else is the defect. Local sessions are untouched.
+                                raw_images = [image.model_dump() for image in body.images]
+                                if (
+                                    raw_images
+                                    and getattr(bridge, "remote_row", None) is not None
+                                    and any(
+                                        img.get("digest") and not img.get("data_b64")
+                                        for img in raw_images
+                                    )
                                 ):
-                                    try:
-                                        await worker_ctrl.steer(
-                                            worker_rec.worker_id,
-                                            command="instruct",
-                                            instruction=body.text,
-                                        )
-                                        announce_steer = getattr(
-                                            pool, "announce_computer_worker_steered", None
-                                        )
-                                        if callable(announce_steer):
-                                            res = announce_steer(
-                                                session_id,
-                                                worker_id=worker_rec.worker_id,
-                                                generation=worker_rec.generation,
-                                                request_id=body.request_id,
-                                            )
-                                            if inspect.isawaitable(res):
-                                                await res
-                                    except Exception:  # noqa: BLE001 — parent steer still proceeds
-                                        logger.debug(
-                                            "direct computer worker steer skipped for %s",
-                                            worker_rec.worker_id,
-                                            exc_info=True,
-                                        )
-                            if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
-                                await _claim_stt(request, session_id, body)
-                            # Admission can bind a cold viewer while an event
-                            # subscription is already open. Apply its still-live
-                            # lease in the background so HTTP 200 never stalls up
-                            # to 5 s waiting for a watch-ack round trip.
-                            pending_watch = _schedule_bridge_refresh_watch(bridge)
-                            if pending_watch is not None:
-                                await pending_watch
-                            _bump_list_epoch(pool)
-                        except Exception:  # noqa: BLE001 — runtime already owns this turn
-                            logger.warning(
-                                "post-admission tail failed for %s after owner admission",
-                                body.request_id,
-                                exc_info=True,
-                            )
-                        return {
-                            "status": "admitted",
-                            "command_id": body.request_id,
-                            "duplicate": duplicate,
-                            "detail": detail,
-                        }
+                                    from local_operator.session.attached import (
+                                        _hydrate_image_refs_inline,
+                                    )
 
-                    result = await receipts(request).run_prompt(
-                        session_id + ":" + body.request_id,
-                        body.model_dump(),
-                        admit,
-                    )
-                    # A cached admission (including a prior busy spool) skips
-                    # the callback. Repair only its unfinished local handoff.
-                    if (
-                        result.get("replayed")
-                        and body.stt_receipt_ids
-                        and getattr(bridge, "remote_row", None) is None
-                    ):
-                        await _claim_stt(request, session_id, body, replay=True)
-                    return reply(result)
+                                    raw_images = await _hydrate_image_refs_inline(
+                                        raw_images, root=store_root(request)
+                                    )
+                                images = await bridge.prepare_peer_images(raw_images)
+                                detail, duplicate = await bridge.remote.admit_prompt(
+                                    body.text,
+                                    command_id=body.request_id,
+                                    images=images,
+                                    # Documents ride as REFERENCES and are resolved by the
+                                    # OWNER (its store holds them for a local session).
+                                    # A peer owner is refused on this side before the frame
+                                    # is sent — ``admit_prompt`` raises
+                                    # ``RemoteDocumentUnsupported`` (contract amendment 2).
+                                    files=[reference.model_dump() for reference in body.files],
+                                    # Recordings travel UNSTAGED, deliberately: the peer
+                                    # image stage exists so the SENDER's viewer can resolve
+                                    # the digest the owner journals, and v1 has no audio
+                                    # rendering surface on either side of a peer send —
+                                    # `prepare_peer_audio` would stage bytes nothing reads.
+                                    # The owner's own ingest sniffs and externalises them
+                                    # exactly as it does for a local send.
+                                    audio=[block.model_dump() for block in body.audio],
+                                    steer=body.mode == "steer",
+                                    # Silent input metadata, omitted from the attach frame
+                                    # when absent (``admit_prompt`` drops the None keys), so
+                                    # a legacy-sender frame stays byte-identical and an
+                                    # owner from before the carriage never sees the keys.
+                                    input_mode=body.input_mode,
+                                    input_path=body.input_path,
+                                    # On-screen turn: True only for an admission from
+                                    # Local Operator Computer's own surface (the
+                                    # Option+Space HUD's live voice loopback); omitted
+                                    # from the frame when False like the keys above.
+                                    on_screen=body.on_screen,
+                                    # Busy-send delivery mode, omitted from the attach frame
+                                    # when absent/``steer`` (``admit_prompt`` drops it), so a
+                                    # legacy-sender frame stays byte-identical and an owner
+                                    # from before the modes never sees the key.
+                                    delivery=body.delivery,
+                                    **inline_ui_opt_in(inline_ui),
+                                    # Live voice's short owner-ACK budget: a per-request
+                                    # override only ``desktop_voice._admit`` sets (and
+                                    # always clears) around THIS admission. Absent for
+                                    # every other caller, who keep the generic 15 s
+                                    # ``attach_client.ACK_TIMEOUT_S``; never a frame key.
+                                    **admission_ack_budget(request),
+                                )
+                                admit_ms = round((time.monotonic() - t_admit_cb) * 1000.0, 1)
+                                admitted = True
+                                if isinstance(admission_outcome, dict):
+                                    admission_outcome["admitted"] = True
+                                try:
+                                    if body.mode == "steer" and not duplicate:
+                                        # Forward mid-turn steers directly to any live
+                                        # non-terminal ComputerUseWorker owned by this session
+                                        # strictly AFTER owner admission succeeds (and only on
+                                        # a non-duplicate admission), so failed 503/409
+                                        # admissions and idempotent replays never mutate worker
+                                        # generation/trajectory or emit duplicate SSE events.
+                                        from local_operator.computer_use.worker import (
+                                            find_active_workers_for_session,
+                                        )
+
+                                        for (
+                                            worker_ctrl,
+                                            worker_rec,
+                                        ) in find_active_workers_for_session(session_id):
+                                            try:
+                                                await worker_ctrl.steer(
+                                                    worker_rec.worker_id,
+                                                    command="instruct",
+                                                    instruction=body.text,
+                                                )
+                                                announce_steer = getattr(
+                                                    pool, "announce_computer_worker_steered", None
+                                                )
+                                                if callable(announce_steer):
+                                                    res = announce_steer(
+                                                        session_id,
+                                                        worker_id=worker_rec.worker_id,
+                                                        generation=worker_rec.generation,
+                                                        request_id=body.request_id,
+                                                    )
+                                                    if inspect.isawaitable(res):
+                                                        await res
+                                            except Exception:  # noqa: BLE001
+                                                logger.debug(
+                                                    "direct computer worker steer skipped for %s",
+                                                    worker_rec.worker_id,
+                                                    exc_info=True,
+                                                )
+                                    if (
+                                        body.stt_receipt_ids
+                                        and getattr(bridge, "remote_row", None) is None
+                                    ):
+                                        await _claim_stt(request, session_id, body)
+                                    # Admission can bind a cold viewer while an event
+                                    # subscription is already open. Apply its still-live
+                                    # lease in the background so HTTP 200 never stalls up
+                                    # to 5 s waiting for a watch-ack round trip.
+                                    pending_watch = _schedule_bridge_refresh_watch(bridge)
+                                    if pending_watch is not None:
+                                        await pending_watch
+                                    _bump_list_epoch(pool)
+                                except Exception:  # noqa: BLE001 — runtime already owns this turn
+                                    logger.warning(
+                                        "post-admission tail failed for %s after owner admission",
+                                        body.request_id,
+                                        exc_info=True,
+                                    )
+                                return {
+                                    "status": "admitted",
+                                    "command_id": body.request_id,
+                                    "duplicate": duplicate,
+                                    "detail": detail,
+                                }
+                            finally:
+                                admit_callback_ms = (time.monotonic() - t_admit_cb) * 1000.0
+                                if admit_ms is None:
+                                    admit_ms = round(admit_callback_ms, 1)
+
+                        t_receipt = time.monotonic()
+                        result = await receipts(request).run_prompt(
+                            session_id + ":" + body.request_id,
+                            body.model_dump(),
+                            admit,
+                        )
+                        receipt_ms = round(
+                            max(0.0, (time.monotonic() - t_receipt) * 1000.0 - admit_callback_ms),
+                            1,
+                        )
+                        if admit_ms is None:
+                            admit_ms = 0.0
+                        # A cached admission (including a prior busy spool) skips
+                        # the callback. Repair only its unfinished local handoff.
+                        if (
+                            result.get("replayed")
+                            and body.stt_receipt_ids
+                            and getattr(bridge, "remote_row", None) is None
+                        ):
+                            await _claim_stt(request, session_id, body, replay=True)
+                        return reply(result)
+                finally:
+                    if acquire_ms is None:
+                        acquire_ms = round((time.monotonic() - t_acquire) * 1000.0, 1)
             except ConnectionError as error:
                 # THE OWNER IS ALIVE AND DID NOT ACKNOWLEDGE IN TIME: QUEUE, NEVER
                 # REFUSE. Both busy arms land here -- ``RuntimeUnresponsiveError``
@@ -7294,23 +7384,37 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # The receipt callback must not close over the exception target
                 # Python clears at the end of an except block.
                 busy_error = error
+                spool_callback_ms = 0.0
 
                 async def spool(inline_ui: bool) -> dict[str, Any]:
-                    result = await _queue_or_refuse(
-                        request,
-                        session_id,
-                        body.model_copy(update={"inline_ui": inline_ui}),
-                        busy_error,
-                        bridge=bridge,
-                    )
-                    # Only a live LOCAL inbox can return a queued receipt.
-                    if body.stt_receipt_ids:
-                        await _claim_stt(request, session_id, body)
-                    return result
+                    nonlocal spool_callback_ms, admit_ms
+                    t_spool = time.monotonic()
+                    try:
+                        result = await _queue_or_refuse(
+                            request,
+                            session_id,
+                            body.model_copy(update={"inline_ui": inline_ui}),
+                            busy_error,
+                            bridge=bridge,
+                        )
+                        # Only a live LOCAL inbox can return a queued receipt.
+                        if body.stt_receipt_ids:
+                            await _claim_stt(request, session_id, body)
+                        return result
+                    finally:
+                        spool_callback_ms = (time.monotonic() - t_spool) * 1000.0
+                        admit_ms = round(spool_callback_ms, 1)
 
+                t_spool_receipt = time.monotonic()
                 queued = await receipts(request).run_prompt(
                     session_id + ":" + body.request_id, body.model_dump(), spool
                 )
+                receipt_ms = round(
+                    max(0.0, (time.monotonic() - t_spool_receipt) * 1000.0 - spool_callback_ms),
+                    1,
+                )
+                if admit_ms is None:
+                    admit_ms = 0.0
                 # A queued message is the owner's from here, exactly like an
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
@@ -7342,6 +7446,21 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 if isinstance(admission_outcome, dict):
                     admission_outcome["failed_announced"] = True
             raise
+        finally:
+            # Bounded scalar stage breakdown for ``desktop-interactions.log``
+            # (``cold_queued`` is 0/1 int because ``interaction_timing.annotate``
+            # intentionally drops bool values).
+            send_fields: dict[str, Any] = {
+                "session": session_id,
+                "cold_queued": cold_queued_flag,
+            }
+            if receipt_ms is not None:
+                send_fields["receipt_ms"] = round(receipt_ms, 1)
+            if acquire_ms is not None:
+                send_fields["acquire_ms"] = round(acquire_ms, 1)
+            if admit_ms is not None:
+                send_fields["admit_ms"] = round(admit_ms, 1)
+            interaction_timing.annotate(getattr(request, "scope", None), send_fields)
 
 
 def desktop_viewer_must_submit(receipt_type: Any) -> bool:
