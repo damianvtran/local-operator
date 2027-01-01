@@ -6,8 +6,9 @@ import json
 import os
 import stat
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -279,6 +280,739 @@ def test_a_record_with_the_wrong_shape_is_quarantined_too(root: Path) -> None:
     path.write_text(json.dumps({"network_id": "n_x", "members": "not-a-list"}), encoding="utf-8")
     assert store.list_networks(root) == []
     assert path.with_name(path.name + store.CORRUPT_SUFFIX).exists()
+
+
+# ---------------------------------------------------------------------------
+# GH #6216: transient OSError is NOT corruption, and never loses membership
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolate_store_read_caches() -> Iterator[None]:
+    store._JSON_FILE_CACHE.clear()
+    last_good = getattr(store, "_LAST_GOOD_JSON", None)
+    if last_good is not None:
+        last_good.clear()
+    yield
+    store._JSON_FILE_CACHE.clear()
+    if last_good is not None:
+        last_good.clear()
+
+
+def _inject_read_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    fail: Callable[[Path, int], BaseException | None],
+) -> dict[Path, int]:
+    """Run ``fail(path, nth_read)`` before real ``Path.read_text`` and raise what it returns."""
+    real_read_text = Path.read_text
+    counts: dict[Path, int] = {}
+
+    def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        n = counts.get(self, 0) + 1
+        counts[self] = n
+        err = fail(self, n)
+        if err is not None:
+            raise err
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    return counts
+
+
+def _corrupt_files(root: Path) -> list[Path]:
+    networks = store.networks_dir(root)
+    return sorted(networks.glob(f"*{store.CORRUPT_SUFFIX}")) if networks.is_dir() else []
+
+
+def _save_with_peer(root: Path) -> types.NetworkRecord:
+    record = _record()
+    record.members.append(types.MemberRecord(device_id="d_" + "b" * 32, name="peer", role="member"))
+    store.save(record, root)
+    return record
+
+
+def test_transient_oserror_on_first_read_retries_and_never_quarantines(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One Windows sharing violation on open must retry, never rename to ``.corrupt``."""
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    before = target.stat()
+    counts = _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == target and n == 1
+            else None
+        ),
+    )
+    listed = store.list_networks(root)
+    assert [r.network_id for r in listed] == [NETWORK]
+    assert counts[target] == 2, "the transient failure must trigger a retry read"
+    assert target.exists(), "record must stay in place"
+    assert _corrupt_files(root) == []
+    after = target.stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_size) == (
+        before.st_ino,
+        before.st_mtime_ns,
+        before.st_size,
+    )
+    assert capsys.readouterr().err == ""
+
+
+def test_persistent_oserror_is_not_cached_and_recovers_with_unchanged_stat(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed read must never be cached by stat signature (cold cache) nor move the file."""
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    store._JSON_FILE_CACHE.clear()
+    locked = True
+    before = target.stat()
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == target and locked
+            else None
+        ),
+    )
+    first = store.list_networks(root)
+    assert first == []  # cold process, no prior good copy — honest empty, NOT quarantine
+    assert target.exists() and _corrupt_files(root) == []
+
+    # Clear the lock WITHOUT touching the file: stat signature (mtime, size, inode) is unchanged.
+    locked = False
+    unlocked_stat = target.stat()
+    assert (
+        unlocked_stat.st_ino,
+        unlocked_stat.st_mtime_ns,
+        unlocked_stat.st_size,
+    ) == (before.st_ino, before.st_mtime_ns, before.st_size)
+    second = store.list_networks(root)
+    assert [r.network_id for r in second] == [NETWORK]
+
+    # Warm-cache half: with a populated stat cache, a subsequent read lock still serves the record.
+    locked = True
+    third = store.list_networks(root)
+    assert [r.network_id for r in third] == [NETWORK]
+    assert target.exists() and _corrupt_files(root) == []
+
+
+def test_list_networks_uses_last_known_good_only_on_oserror(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock outlasting retries keeps serving last-known-good (not just the stat cache)."""
+    original = _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+    # Force subsequent reads past the stat-validated cache so last-known-good itself is tested.
+    store._JSON_FILE_CACHE.clear()
+    locked = True
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == target and locked
+            else None
+        ),
+    )
+    during = store.list_networks(root)
+    assert [r.network_id for r in during] == [NETWORK]
+    assert during[0].epoch == original.epoch
+    assert target.exists() and _corrupt_files(root) == []
+
+    # Recovery picks up a newer write on disk rather than sticking to last-known-good.
+    locked = False
+    newer = store.load(NETWORK, root)
+    newer.name = "renamed-after-lock"
+    store.save(newer, root)
+    after = store.list_networks(root)
+    assert [r.name for r in after] == ["renamed-after-lock"]
+
+
+def test_relay_authorizer_and_store_load_keep_membership_during_read_lock(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exact incident chain: read lock → store.load FileNotFoundError → StoreView None →
+    Authorizer refuses ``not_a_member`` and audits ``authorisation_refused``.
+    """
+    from local_operator.network import authorizer as az
+    from local_operator.network.relay import StoreView
+
+    original = _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    peer_id = "d_" + "b" * 32
+
+    class _Audit:
+        def __init__(self) -> None:
+            self.events: list[Any] = []
+
+        def record(self, event: Any) -> None:
+            self.events.append(event)
+
+    audit = _Audit()
+    auth = az.Authorizer(StoreView(root), audit)
+    ctx = types.LinkContext(
+        link_id="l1",
+        device_id=peer_id,
+        instance_id="i_1",
+        network_id=NETWORK,
+        epoch=original.epoch,
+        capabilities=frozenset({"list", "view"}),
+        phase="member",
+        peer_addr="127.0.0.1:1",
+    )
+    # Baseline healthy link authorises cleanly.
+    granted = auth.check(ctx, {"op": "net_member_list", "epoch": original.epoch})
+    assert granted.action == "net_member_list"
+    assert audit.events == []
+
+    # Sustained lock outlasting retries, and bypassing the stat cache via a fresh StoreView/load.
+    store._JSON_FILE_CACHE.clear()
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p)) if p == target else None
+        ),
+    )
+    view = StoreView(root)
+    loaded = view.network(NETWORK)
+    assert loaded is not None and loaded.network_id == NETWORK
+    assert store.load(NETWORK, root).network_id == NETWORK
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+    granted_during = auth.check(ctx, {"op": "net_member_list", "epoch": original.epoch})
+    assert granted_during.action == "net_member_list"
+    # Also reconcile / broker / catalog style ops that read the same StoreView.
+    auth.check(ctx, {"op": "net_catalog", "epoch": original.epoch})
+    assert not [e for e in audit.events if getattr(e, "cause", None) == "not_a_member"]
+    assert not [e for e in audit.events if e.event == "authorisation_refused"]
+    assert target.exists() and _corrupt_files(root) == []
+
+
+def test_deleted_network_is_never_resurrected_from_last_known_good(root: Path) -> None:
+    """Deletion (``forget``/unlink) is FileNotFoundError, never a lock — it must win."""
+    from local_operator.network import authorizer as az
+    from local_operator.network.relay import StoreView
+
+    original = _save_with_peer(root)
+    store.save_secrets(
+        types.SecretState(network_id=NETWORK, epoch=1, secret=wire.b64u(b"k" * 32)), root
+    )
+    assert store.load(NETWORK, root).network_id == NETWORK
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+
+    removed = store.forget(NETWORK, root)
+    assert len(removed) == 2
+    store._JSON_FILE_CACHE.clear()
+    assert store.list_networks(root) == []
+    with pytest.raises(FileNotFoundError):
+        store.load(NETWORK, root)
+    assert StoreView(root).network(NETWORK) is None
+
+    audit_events: list[Any] = []
+
+    class _Audit:
+        def record(self, event: Any) -> None:
+            audit_events.append(event)
+
+    auth = az.Authorizer(StoreView(root), _Audit())
+    ctx = types.LinkContext(
+        link_id="l1",
+        device_id="d_" + "b" * 32,
+        instance_id="i_1",
+        network_id=NETWORK,
+        epoch=original.epoch,
+        capabilities=frozenset({"list", "view"}),
+        phase="member",
+        peer_addr="127.0.0.1:1",
+    )
+    with pytest.raises(az.Refusal) as refusal:
+        auth.check(ctx, {"op": "net_member_list", "epoch": original.epoch})
+    assert refusal.value.code == "not_a_member"
+    assert _corrupt_files(root) == []
+
+    # Second network deleted by bare unlink (not through ``forget``).
+    other_id = "n_ffffffffffffffffffffffff"
+    store.save(_record(other_id, name="second"), root)
+    assert store.load(other_id, root).network_id == other_id
+    store.record_path(other_id, root).unlink()
+    store._JSON_FILE_CACHE.clear()
+    assert [r.network_id for r in store.list_networks(root)] == []
+
+
+def test_load_raw_never_returns_last_good_for_corrupt_bytes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Last-known-good is strictly for ``OSError`` \u2014 never for decode/schema failure."""
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    primed = store.load_raw(NETWORK, root)
+    assert primed is not None and primed["network_id"] == NETWORK
+    assert len(store.list_networks(root)) == 1
+
+    # Corrupt JSON on disk (even with stat cache forced cold): load_raw returns None,
+    # never the primed dict; list_networks quarantines rather than serving stale rows.
+    target.write_text('{"network_id": "n_bad", broken', encoding="utf-8")
+    store._JSON_FILE_CACHE.clear()
+    assert store.load_raw(NETWORK, root) is None
+    assert store.list_networks(root) == []
+    assert target.with_name(target.name + store.CORRUPT_SUFFIX).exists()
+
+    # Schema-invalid JSON object also never falls back to last-known-good.
+    other = store.record_path("n_ffffffffffffffffffffffff", root)
+    store.save(_record("n_ffffffffffffffffffffffff", name="second"), root)
+    assert store.load("n_ffffffffffffffffffffffff", root).name == "second"
+    other.write_text(json.dumps({"network_id": "n_x", "members": 5}), encoding="utf-8")
+    store._JSON_FILE_CACHE.clear()
+    assert store.list_networks(root) == []
+    assert other.with_name(other.name + store.CORRUPT_SUFFIX).exists()
+
+
+def test_filenotfound_between_stat_and_open_is_absent_and_not_retried(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file unlinked between ``stat`` and ``open`` raises FileNotFoundError on ``read_text``.
+
+    That is absence, NOT a sharing lock: no retry sleeps and no last-known-good resurrection.
+    """
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    assert store.load(NETWORK, root).network_id == NETWORK
+    store._JSON_FILE_CACHE.clear()
+    counts = _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            FileNotFoundError(2, "No such file or directory", os.fspath(p)) if p == target else None
+        ),
+    )
+    assert store.list_networks(root) == []
+    assert counts[target] == 1, "FileNotFoundError must not be retried like a lock"
+    assert target.exists(), "injection must not delete the real file on disk"
+    assert _corrupt_files(root) == []
+
+
+def test_corrupt_json_quarantine_names_exception_and_leaks_no_content(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    secret_marker = "SUPER-SECRET-NETWORK-KEY-DO-NOT-LEAK"
+    broken_body = '{"key": "' + secret_marker + '", broken json'
+    target.write_text(broken_body, encoding="utf-8")
+    store._JSON_FILE_CACHE.clear()
+    assert store.list_networks(root) == []
+    corrupt = target.with_name(target.name + store.CORRUPT_SUFFIX)
+    assert corrupt.exists() and not target.exists()
+    assert corrupt.read_text(encoding="utf-8") == broken_body
+    err = capsys.readouterr().err
+    assert "JSONDecodeError" in err
+    assert target.name in err and corrupt.name in err
+    assert secret_marker not in err and "broken json" not in err
+
+
+def test_invalid_utf8_record_is_real_decode_failure_and_quarantined(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    target.write_bytes(b'{"name": "\xff\xfe invalid utf8", "network_id": ')
+    store._JSON_FILE_CACHE.clear()
+    assert store.list_networks(root) == []
+    assert target.with_name(target.name + store.CORRUPT_SUFFIX).exists()
+    assert "UnicodeDecodeError" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_class"),
+    [
+        ("[1, 2]", "ValueError"),
+        ('"str"', "ValueError"),
+        ("123", "ValueError"),
+        (json.dumps({"network_id": NETWORK, "name": "x", "members": 5}), "TypeError"),
+        (json.dumps({"network_id": "n_x", "members": "not-a-list"}), "TypeError"),
+    ],
+)
+def test_non_dict_and_schema_invalid_quarantine_only_after_fresh_reread(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    expected_class: str,
+) -> None:
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    target.write_text(body, encoding="utf-8")
+    store._JSON_FILE_CACHE.clear()
+    counts = _inject_read_errors(monkeypatch, lambda p, n: None)
+    assert store.list_networks(root) == []
+    assert counts[target] >= 2, "must re-read fresh from disk before quarantining"
+    corrupt = target.with_name(target.name + store.CORRUPT_SUFFIX)
+    assert corrupt.exists() and not target.exists()
+    assert corrupt.read_text(encoding="utf-8") == body
+    err = capsys.readouterr().err
+    assert expected_class in err
+
+
+def test_decode_failure_not_quarantined_when_replaced_before_reread(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Race with a concurrent atomic writer: our read saw torn/stale bytes, but by quarantine
+    time ``os.replace`` has already landed valid JSON — the new valid file must survive.
+    """
+    _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    store._JSON_FILE_CACHE.clear()
+    replacement = _record(name="replacement-net", epoch=3)
+    payload = replacement.to_json()
+
+    real_read_text = Path.read_text
+    calls = 0
+
+    def racing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal calls
+        if self == target:
+            calls += 1
+            if calls == 1:
+                staged = target.with_name(".external-writer.tmp")
+                staged.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(staged, target)
+                return "{not json"  # stale/partial bytes our first read raced with
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", racing_read_text)
+    listed = store.list_networks(root)
+    assert calls >= 2, "pre-quarantine fresh re-read must run"
+    assert [r.name for r in listed] == ["replacement-net"]
+    assert listed[0].epoch == 3
+    assert target.exists(), "concurrently replaced valid file must NOT be moved to .corrupt"
+    assert _corrupt_files(root) == []
+    assert capsys.readouterr().err == ""
+
+
+def test_decode_failure_then_fresh_reread_oserror_still_never_quarantines(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First read fails decode, pre-quarantine re-read hits a lock: neither is proof on disk."""
+    original = _save_with_peer(root)
+    target = store.record_path(NETWORK, root)
+    assert store.list_networks(root)[0].network_id == NETWORK  # prime last-known-good
+    store._JSON_FILE_CACHE.clear()
+
+    real_read_text = Path.read_text
+    calls = 0
+
+    def flaky_then_locked(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal calls
+        if self == target:
+            calls += 1
+            if calls == 1:
+                return "{not json"
+            raise PermissionError(13, "Permission denied", os.fspath(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_then_locked)
+    listed = store.list_networks(root)
+    assert [r.network_id for r in listed] == [original.network_id]
+    assert target.exists() and _corrupt_files(root) == []
+
+
+def test_load_secrets_and_require_secrets_survive_transient_oserror(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_hex = wire.b64u(b"s" * 32)
+    store.save_secrets(types.SecretState(network_id=NETWORK, epoch=2, secret=secret_hex), root)
+    secrets_file = store.secrets_path(NETWORK, root)
+
+    # Cold single transient PermissionError: retried, never misreported as missing secrets.
+    store._JSON_FILE_CACHE.clear()
+    cold = _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == secrets_file and n == 1
+            else None
+        ),
+    )
+    assert store.load_secrets(NETWORK, root).secret == secret_hex
+    assert cold[secrets_file] == 2
+
+    # Persistent lock beyond retries after a prior good read: serves last-good SecretState.
+    store._JSON_FILE_CACHE.clear()
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p)) if p == secrets_file else None
+        ),
+    )
+    assert store.require_secrets(NETWORK, root).secret == secret_hex
+    assert store.load_secrets(NETWORK, root).epoch == 2
+
+
+def test_secrets_cold_persistent_lock_is_not_filenotfound_and_deletion_still_wins(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_hex = wire.b64u(b"t" * 32)
+    store.save_secrets(types.SecretState(network_id=NETWORK, epoch=1, secret=secret_hex), root)
+    secrets_file = store.secrets_path(NETWORK, root)
+
+    # Never read in this process: persistent lock raises OSError, NOT FileNotFoundError.
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p)) if p == secrets_file else None
+        ),
+    )
+    with pytest.raises(OSError) as raised:
+        store.load_secrets(NETWORK, root)
+    assert not isinstance(raised.value, FileNotFoundError)
+
+    # Genuine deletion after last-good was cached still makes the secret absent.
+    monkeypatch.undo()
+    assert store.load_secrets(NETWORK, root).secret == secret_hex  # populate last-good
+    secrets_file.unlink()
+    store._JSON_FILE_CACHE.clear()
+    with pytest.raises(FileNotFoundError):
+        store.load_secrets(NETWORK, root)
+    with pytest.raises(types.MeshRefusal) as refusal:
+        store.require_secrets(NETWORK, root)
+    assert refusal.value.code == "no_network_secret"
+
+
+def test_queued_frames_never_unlinks_or_serves_stale_on_transient_oserror(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device_id = "d_" + "b" * 32
+    store.enqueue_frame(device_id, {"op": "net_epoch", "epoch": 7}, removed=False, root=root)
+    frame_path = sorted(store.peer_outbox_dir(device_id, root).glob("*.frame"))[0]
+    # Prime once so last-known-good knows the frame too — it must still NOT be served on OSError.
+    assert len(store.queued_frames(device_id, root)) == 1
+    store._JSON_FILE_CACHE.clear()
+
+    locked = True
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == frame_path and locked
+            else None
+        ),
+    )
+    assert store.queued_frames(device_id, root) == []
+    assert frame_path.exists(), "a sharing lock must never cause an outbox frame to be unlinked"
+
+    locked = False
+    recovered = store.queued_frames(device_id, root)
+    assert len(recovered) == 1 and recovered[0][1]["epoch"] == 7
+
+
+def test_pending_loaders_do_not_drop_or_quarantine_on_transient_oserror(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = types.PendingPairing(
+        invite_id="inv_lock_test",
+        network_id=NETWORK,
+        network_name="home-net",
+        joiner_device_id="d_" + "c" * 32,
+        joiner_name="joiner",
+        sas="123456",
+        fingerprint="fp",
+        expires_at=time_now() + 600,
+    )
+    decision = types.PairDecision(invite_id="inv_lock_test", decision="admit", matched=True)
+    store.save_pending_pairing(pending, root)
+    store.save_pair_decision(decision, root)
+    p_path = store.pending_path("inv_lock_test", root)
+    d_path = store.decision_path("inv_lock_test", root)
+    # Prime last-good for both.
+    assert store.pending_pairing("inv_lock_test", root) is not None
+    assert store.pair_decision("inv_lock_test", root) is not None
+    store._JSON_FILE_CACHE.clear()
+
+    _inject_read_errors(
+        monkeypatch,
+        lambda p, n: (
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p in (p_path, d_path)
+            else None
+        ),
+    )
+    got_pending = store.pending_pairing("inv_lock_test", root)
+    got_decision = store.pair_decision("inv_lock_test", root)
+    assert got_pending is not None and got_pending.invite_id == "inv_lock_test"
+    assert got_decision is not None and got_decision.decision == "admit"
+    assert p_path.exists() and d_path.exists()
+    assert list(store.pending_dir(root).glob(f"*{store.CORRUPT_SUFFIX}")) == []
+
+
+def test_list_networks_survives_stat_and_scandir_oserror_without_raising(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save_with_peer(root)
+    directory = store.networks_dir(root)
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+
+    real_scandir = os.scandir
+    mode = "entry_stat"
+
+    class _Entry:
+        def __init__(self, entry: Any) -> None:
+            self.name = entry.name
+            self.path = entry.path
+
+        def stat(self) -> os.stat_result:
+            raise PermissionError(13, "Permission denied", self.path)
+
+    @contextmanager
+    def fake_scandir(path: Any) -> Iterator[Any]:
+        # ``os.scandir`` also accepts an int dir-fd (used by pytest/tmp_path cleanup).
+        if not isinstance(path, (str, os.PathLike)) or os.fspath(path) != os.fspath(directory):
+            with real_scandir(path) as it:
+                yield list(it)
+            return
+        if mode == "scandir":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        if mode == "missing_dir":
+            raise FileNotFoundError(2, "No such file or directory", os.fspath(path))
+        with real_scandir(path) as it:
+            entries = list(it)
+        yield [_Entry(e) for e in entries]
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    # 1. DirEntry.stat() PermissionError with prior last-good: record still listed.
+    mode = "entry_stat"
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+
+    # 2. Directory scandir PermissionError: last-good listing, never raises.
+    mode = "scandir"
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+
+    # 3. Without last-good (cold process): returns [] rather than raising, and quarantines nothing.
+    last_good = getattr(store, "_LAST_GOOD_JSON", None)
+    saved_good = dict(last_good) if last_good is not None else {}
+    if last_good is not None:
+        last_good.clear()
+    store._JSON_FILE_CACHE.clear()
+    assert store.list_networks(root) == []
+    assert _corrupt_files(root) == []
+    if last_good is not None:
+        last_good.update(saved_good)
+
+    # 4. Directory genuinely gone: absent even with last-good populated.
+    mode = "missing_dir"
+    assert store.list_networks(root) == []
+
+
+def test_concurrent_replace_and_sharing_lock_windows_never_quarantine(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Threaded stress: real staged ``os.replace`` writers plus Windows-style lock windows.
+
+    Phase 1 is barrier-synchronised so every reader provably overlaps a sustained
+    ``PermissionError`` window (deterministic, not timing-luck); phase 2 hammers
+    ``save``/``save_secrets`` while readers list and load through lock windows.
+    """
+    peer_id = "d_" + "b" * 32
+    rec = _record()
+    rec.members.append(types.MemberRecord(device_id=peer_id, name="peer", role="member"))
+    store.save(rec, root)
+    store.save_secrets(
+        types.SecretState(network_id=NETWORK, epoch=1, secret=wire.b64u(b"k" * 32)), root
+    )
+    target = store.record_path(NETWORK, root)
+    secrets_file = store.secrets_path(NETWORK, root)
+
+    # Prime last-known-good the way an already-running relay has.
+    assert len(store.list_networks(root)) == 1
+    store.load(NETWORK, root)
+    store.load_secrets(NETWORK, root)
+
+    lock_active = threading.Event()
+    all_locked = threading.Event()
+    done = threading.Event()
+    counter_lock = threading.Lock()
+    lock_reads = 0
+
+    real_read_text = Path.read_text
+
+    def sharing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal lock_reads
+        if self in (target, secrets_file) and lock_active.is_set():
+            with counter_lock:
+                lock_reads += 1
+                n = lock_reads
+            if all_locked.is_set() or n % 2 == 1:
+                raise PermissionError(13, "Permission denied", os.fspath(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", sharing_read_text)
+
+    n_readers = 3
+    barrier = threading.Barrier(n_readers + 1, timeout=30)
+    errors: list[BaseException] = []
+    locked_results: list[list[str]] = []
+
+    def reader(index: int) -> None:
+        try:
+            # Phase 1: sustained lock while all readers read before meeting the barrier.
+            listed = store.list_networks(root)
+            one = store.load(NETWORK, root)
+            with counter_lock:
+                locked_results.append([r.network_id for r in listed])
+            assert one.network_id == NETWORK
+            assert store.load_secrets(NETWORK, root).secret == wire.b64u(b"k" * 32)
+            barrier.wait()  # all readers have completed locked reads; lock still held
+            # Phase 2: keep reading while writer does real atomic replaces + lock windows.
+            while not done.is_set():
+                for row in store.list_networks(root):
+                    assert row.network_id == NETWORK
+                    assert row.name.startswith("home-net")
+                loaded = store.load(NETWORK, root)
+                assert loaded.network_id == NETWORK
+                assert store.load_secrets(NETWORK, root).secret == wire.b64u(b"k" * 32)
+        except BaseException as exc:  # noqa: BLE001 - reported in the main assertion below
+            with counter_lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=reader, args=(i,), name=f"store-read-lock-{i}")
+        for i in range(n_readers)
+    ]
+    all_locked.set()
+    lock_active.set()
+    for t in threads:
+        t.start()
+    # Readers reach the barrier only AFTER finishing their locked reads, so this
+    # rendezvous proves every reader completed phase 1 under ``all_locked``.
+    barrier.wait()
+    assert all_locked.is_set()
+    all_locked.clear()
+    for i in range(80):
+        lock_active.set()
+        with store.mutate(NETWORK, root) as current:
+            current.name = f"home-net-{i % 3}"
+            store.save(current, root)
+        store.save_secrets(
+            types.SecretState(network_id=NETWORK, epoch=1, secret=wire.b64u(b"k" * 32)),
+            root,
+        )
+        lock_active.clear()
+    done.set()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not any(t.is_alive() for t in threads), "a reader never returned"
+    assert errors == [], f"readers raised during transient locks: {errors[:3]!r}"
+    assert lock_reads > 0, "lock injection must actually have fired"
+    assert len(locked_results) == n_readers
+    assert all(
+        ids == [NETWORK] for ids in locked_results
+    ), f"membership disappeared during a transient lock: {locked_results}"
+    assert _corrupt_files(root) == [], "transient locks must never produce .corrupt files"
+    assert target.exists()
+    final = store.load(NETWORK, root)
+    assert final.network_id == NETWORK and final.name.startswith("home-net")
 
 
 def test_forget_removes_this_devices_own_copy_only(root: Path) -> None:

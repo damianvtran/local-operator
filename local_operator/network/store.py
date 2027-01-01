@@ -61,7 +61,11 @@ store enforces ("no surface returns a value to the model").
 A CORRUPT RECORD IS QUARANTINED, NEVER DELETED. ``<network_id>.json.corrupt``
 plus a warning, because a membership list is the one file where a mistake must
 not be quietly reinterpreted: a record that failed to parse and was then
-replaced would silently forget who is a member.
+replaced would silently forget who is a member. QUARANTINE IS FOR PARSE
+FAILURES ONLY, NEVER FOR A READ FAILURE: on Windows a sharing violation or AV
+lock (``PermissionError``) while another writer runs ``os.replace`` says nothing
+about the bytes on disk, so ``OSError`` retries briefly and falls back to
+last-known-good rather than moving or deleting a valid record (GH #6216).
 
 THE ``run/peers`` ACCESSORS ARE FUNCTION-LOCAL IMPORTS of
 ``session.runtime.registry``: this module is imported by ``network/cli.py`` on the
@@ -679,8 +683,8 @@ def pending_pairing(invite_id: str, root: Path | None = None) -> PendingPairing 
         return None
     try:
         return PendingPairing.from_json(data)
-    except (TypeError, ValueError):
-        _quarantine(pending_path(invite_id, root))
+    except (TypeError, ValueError) as exc:
+        _quarantine(pending_path(invite_id, root), exc)
         return None
 
 
@@ -717,8 +721,8 @@ def pair_decision(invite_id: str, root: Path | None = None) -> PairDecision | No
         return None
     try:
         return PairDecision.from_json(data)
-    except (TypeError, ValueError):
-        _quarantine(decision_path(invite_id, root))
+    except (TypeError, ValueError) as exc:
+        _quarantine(decision_path(invite_id, root), exc)
         return None
 
 
@@ -745,8 +749,8 @@ def pre_approval(
         return None
     try:
         approval = PairPreApproval.from_json(data)
-    except (TypeError, ValueError):
-        _quarantine(pre_approval_path(invite_id, root))
+    except (TypeError, ValueError) as exc:
+        _quarantine(pre_approval_path(invite_id, root), exc)
         return None
     if not approval.is_open(now):
         clear_pre_approval(invite_id, root)
@@ -776,8 +780,8 @@ def pending_join(invite_id: str, root: Path | None = None) -> PendingJoin | None
         return None
     try:
         return PendingJoin.from_json(data)
-    except (TypeError, ValueError):
-        _quarantine(parked_join_path(invite_id, root))
+    except (TypeError, ValueError) as exc:
+        _quarantine(parked_join_path(invite_id, root), exc)
         return None
 
 
@@ -811,8 +815,8 @@ def join_answer(invite_id: str, root: Path | None = None) -> JoinAnswer | None:
         return None
     try:
         return JoinAnswer.from_json(data)
-    except (TypeError, ValueError):
-        _quarantine(join_answer_path(invite_id, root))
+    except (TypeError, ValueError) as exc:
+        _quarantine(join_answer_path(invite_id, root), exc)
         return None
 
 
@@ -1012,7 +1016,10 @@ def purge_identity(root: Path | None = None) -> list[str]:
 
 def load(network_id: str, root: Path | None = None) -> NetworkRecord:
     path = record_path(network_id, root)
-    data = _read_json(path)
+    # ``raise_oserror=True``: a transient lock with no cached good copy raises the
+    # real OSError, never a fake FileNotFoundError that the authoriser's StoreView
+    # would translate into ``not_a_member`` (GH #6216).
+    data = _read_json(path, raise_oserror=True)
     if data is None:
         raise FileNotFoundError(f"no network record at {path}")
     return NetworkRecord.from_json(data)
@@ -1045,7 +1052,7 @@ def load_raw(network_id: str, root: Path | None = None) -> dict[str, Any] | None
 
 def load_secrets(network_id: str, root: Path | None = None) -> SecretState:
     path = secrets_path(network_id, root)
-    data = _read_json(path)
+    data = _read_json(path, raise_oserror=True)
     if data is None:
         raise FileNotFoundError(f"no epoch secrets at {path}")
     state = SecretState.from_json(data)
@@ -1120,21 +1127,135 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
 #: edits immediately.
 _JSON_FILE_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=512)
 
+#: Backoff sleeps before retrying a non-absent ``OSError`` on ``read_text``: one
+#: initial read plus two retries = at most 45 ms slept, and ONLY after real
+#: ``OSError``s (never after a decode error or ENOENT). ``list_networks`` sits on
+#: relay and CLI read paths, so retries must ride out a brief Windows sharing
+#: lock without blocking hot loops on a persistently locked file (GH #6216).
+_READ_RETRY_DELAYS_S: tuple[float, ...] = (0.015, 0.03)
 
-def _load_json_dict(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+#: Last-known-good parsed JSON by normalised absolute path, storing
+#: ``(parent_dir_key, data)`` for directory-listing fallback.
+#:
+#: Served ONLY when the path is present but unreadable with a non-absent
+#: ``OSError`` after retries. NEVER consulted on ``FileNotFoundError`` /
+#: ``NotADirectoryError`` (a deleted network must disappear on the next read,
+#: never be resurrected from memory) and NEVER on decode/schema failure
+#: (genuine corruption must be quarantined, never masked by stale bytes).
+_LAST_GOOD_MAX_ENTRIES = 512
+_LAST_GOOD_LOCK = threading.Lock()
+_LAST_GOOD_JSON: dict[str, tuple[str, dict[str, Any]]] = {}
+
+
+def _is_absent_error(exc: OSError) -> bool:
+    """Whether ``exc`` means the path is absent rather than locked for reading.
+
+    Windows sharing violations raise ``PermissionError`` (``EACCES``, winerror
+    32/33), never ``ENOENT``. ``FileNotFoundError`` is what a reader gets when
+    the file was unlinked between ``scandir``/``stat`` and ``open`` — a genuine
+    deletion race, so it is treated as absent and never retried or served from
+    last-known-good.
+    """
+    return isinstance(exc, (FileNotFoundError, NotADirectoryError)) or exc.errno in (
+        errno.ENOENT,
+        errno.ENOTDIR,
+    )
+
+
+def _read_text_with_retry(path: Path) -> str:
+    attempts = len(_READ_RETRY_DELAYS_S) + 1
+    for attempt in range(attempts):
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            if _is_absent_error(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(_READ_RETRY_DELAYS_S[attempt])
+    raise AssertionError("unreachable")
+
+
+def _load_json_dict(path: Path) -> dict[str, Any]:
+    """Read and decode a JSON object, or RAISE the real cause (never return None).
+
+    ``OSError`` propagates (after bounded retries on non-absent errors) so no
+    caller can mistake a read lock for corruption. Decode errors propagate as
+    ``ValueError`` (``json.JSONDecodeError`` / ``UnicodeDecodeError``) and a
+    top-level non-object raises ``ValueError``. Raising on failure rather than
+    returning ``None`` also keeps ``StatFileCache`` from ever caching a failure
+    under the file's stat signature.
+    """
+    data = json.loads(_read_text_with_retry(path))
+    if not isinstance(data, dict):
+        raise ValueError("expected a top-level JSON object")
+    return data
+
+
+def _last_good_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _remember_good_json(path: Path, data: dict[str, Any]) -> None:
+    key = _last_good_key(path)
+    parent = _last_good_key(path.parent)
+    stored = clone_json(data)
+    with _LAST_GOOD_LOCK:
+        _LAST_GOOD_JSON.pop(key, None)
+        _LAST_GOOD_JSON[key] = (parent, stored)
+        while len(_LAST_GOOD_JSON) > _LAST_GOOD_MAX_ENTRIES:
+            _LAST_GOOD_JSON.pop(next(iter(_LAST_GOOD_JSON)))
+
+
+def _last_good_json(path: Path) -> dict[str, Any] | None:
+    key = _last_good_key(path)
+    with _LAST_GOOD_LOCK:
+        entry = _LAST_GOOD_JSON.get(key)
+        if entry is None:
+            return None
+        _LAST_GOOD_JSON.pop(key)
+        _LAST_GOOD_JSON[key] = entry
+        return clone_json(entry[1])
+
+
+def _forget_last_good(path: Path) -> None:
+    with _LAST_GOOD_LOCK:
+        _LAST_GOOD_JSON.pop(_last_good_key(path), None)
+
+
+def _last_good_network(path: Path) -> NetworkRecord | None:
+    data = _last_good_json(path)
+    if data is None:
         return None
-    return data if isinstance(data, dict) else None
+    try:
+        return NetworkRecord.from_json(data)
+    except (TypeError, ValueError):
+        return None
+
+
+def _last_good_networks_in(directory: Path) -> list[NetworkRecord]:
+    parent = _last_good_key(directory)
+    with _LAST_GOOD_LOCK:
+        rows = [data for folder, data in _LAST_GOOD_JSON.values() if folder == parent]
+    found: list[NetworkRecord] = []
+    for data in rows:
+        try:
+            found.append(NetworkRecord.from_json(clone_json(data)))
+        except (TypeError, ValueError):
+            continue
+    return sorted(found, key=lambda record: (record.name, record.network_id))
 
 
 def list_networks(root: Path | None = None) -> list[NetworkRecord]:
-    """Every readable network record, quarantining (never deleting) the rest.
+    """Every readable network record; quarantine only confirmed parse failures.
 
     Sorted by name then id so a listing is stable, and the sort is here rather
     than at each surface: two surfaces that disagreed about order would look like
     two different networks to someone comparing screens.
+
+    A record that cannot be READ right now (non-absent ``OSError``) is left on
+    disk and served from last-known-good when this process has loaded one. Only
+    records that still fail decode/schema on a fresh uncached re-read are
+    quarantined, so a concurrent writer's ``os.replace`` is never overwritten
+    into ``.corrupt`` by a stale failure.
     """
     records: list[NetworkRecord] = []
     # A READ, so it creates nothing: a directory that is not there has no records,
@@ -1154,27 +1275,78 @@ def list_networks(root: Path | None = None) -> list[NetworkRecord]:
             )
     except (FileNotFoundError, NotADirectoryError):
         return []
+    except OSError:
+        # Directory listing itself briefly locked (AV / concurrent replace):
+        # report last-known-good for this directory rather than claiming "no
+        # networks on this device" (which reads downstream as not_a_member).
+        return _last_good_networks_in(directory)
+
     for entry in entries:
         path = Path(entry.path)
         try:
             st = entry.stat()
-        except OSError:
+        except OSError as exc:
             _JSON_FILE_CACHE.invalidate(path)
+            if _is_absent_error(exc):
+                _forget_last_good(path)
+            else:
+                cached = _last_good_network(path)
+                if cached is not None:
+                    records.append(cached)
             continue
-        data = _JSON_FILE_CACHE.get_or_load(
-            path,
-            _load_json_dict,
-            copy_fn=clone_json,
-            stat_result=st,
-        )
-        if data is None:
-            _quarantine(path)
-            continue
+
         try:
-            records.append(NetworkRecord.from_json(data))
-        except (TypeError, ValueError):
+            data = _JSON_FILE_CACHE.get_or_load(
+                path,
+                _load_json_dict,
+                copy_fn=clone_json,
+                stat_result=st,
+            )
+            if data is None:
+                raise ValueError("expected a top-level JSON object")
+            record = NetworkRecord.from_json(data)
+        except OSError as exc:
             _JSON_FILE_CACHE.invalidate(path)
-            _quarantine(path)
+            if _is_absent_error(exc):
+                _forget_last_good(path)
+            else:
+                cached = _last_good_network(path)
+                if cached is not None:
+                    records.append(cached)
+            continue
+        except (TypeError, ValueError):
+            # Decode, shape or schema failure: confirm on fresh read below.
+            _JSON_FILE_CACHE.invalidate(path)
+        else:
+            _remember_good_json(path, data)
+            records.append(record)
+            continue
+
+        # Pre-quarantine race guard (decode OR schema failure): re-read once from
+        # disk bypassing ``_JSON_FILE_CACHE``. A concurrent ``os.replace`` (or an
+        # external non-atomic writer finishing) may already have landed valid
+        # JSON; quarantining on our stale failure would set aside that NEW file.
+        # Quarantine ONLY when the fresh read ALSO fails decode/schema — never
+        # on ``OSError`` and never once the file has been unlinked.
+        try:
+            fresh_data = _load_json_dict(path)
+            fresh_record = NetworkRecord.from_json(fresh_data)
+        except OSError as exc:
+            _JSON_FILE_CACHE.invalidate(path)
+            if _is_absent_error(exc):
+                _forget_last_good(path)
+            else:
+                cached = _last_good_network(path)
+                if cached is not None:
+                    records.append(cached)
+            continue
+        except (TypeError, ValueError) as exc:
+            _quarantine(path, exc)
+            continue
+
+        _JSON_FILE_CACHE.invalidate(path)
+        _remember_good_json(path, fresh_data)
+        records.append(fresh_record)
     return sorted(records, key=lambda record: (record.name, record.network_id))
 
 
@@ -1209,21 +1381,84 @@ def forget(network_id: str, root: Path | None = None) -> list[str]:
     return removed
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
-    return _JSON_FILE_CACHE.get_or_load(path, _load_json_dict, copy_fn=clone_json)
+def _read_json(
+    path: Path,
+    *,
+    use_last_good: bool = True,
+    raise_oserror: bool = False,
+) -> dict[str, Any] | None:
+    """Read a JSON object through the stat cache without conflating ``OSError``.
+
+    * Absent (``FileNotFoundError``/``NotADirectoryError``) or decode failure
+      (``ValueError``): returns ``None`` — never last-known-good bytes for a
+      deleted or corrupt file, and never quarantines on an ``OSError``.
+    * Non-absent ``OSError`` after retries: returns a clone of last-known-good
+      when ``use_last_good`` and one exists; otherwise raises the real
+      ``OSError`` when ``raise_oserror`` is set (so callers never report a
+      locked file as deleted) or returns ``None``.
+    """
+    try:
+        st: os.stat_result | None = os.stat(path)
+    except OSError:
+        # ``StatFileCache`` collapses stat OSErrors into ``None`` without errno;
+        # stat-ing here keeps ENOENT distinct from EACCES, and on an EACCES stat
+        # we still try reading the bytes below (AV may block stat only).
+        st = None
+
+    try:
+        if st is not None:
+            data = _JSON_FILE_CACHE.get_or_load(
+                path, _load_json_dict, copy_fn=clone_json, stat_result=st
+            )
+        else:
+            data = _load_json_dict(path)
+    except OSError as exc:
+        _JSON_FILE_CACHE.invalidate(path)
+        if _is_absent_error(exc):
+            _forget_last_good(path)
+            return None
+        if use_last_good:
+            good = _last_good_json(path)
+            if good is not None:
+                return good
+        if raise_oserror:
+            raise
+        return None
+    except (TypeError, ValueError):
+        # Never return last-known-good for bytes that decoded badly. Keep any
+        # stored last-good entry itself until absence/quarantine confirms the
+        # old copy is gone: a single torn read from a non-atomic writer can be
+        # transient, and ``list_networks`` confirms on a fresh re-read first.
+        _JSON_FILE_CACHE.invalidate(path)
+        return None
+
+    if data is None:
+        # ``_load_json_dict`` returns a dict or raises; never cache None by stat.
+        _JSON_FILE_CACHE.invalidate(path)
+        return None
+    _remember_good_json(path, data)
+    return data
 
 
-def _quarantine(path: Path) -> None:
-    """Move an unparsable record aside so the next run can still list the others."""
+def _quarantine(path: Path, error: BaseException | None = None) -> None:
+    """Move an unparsable record aside so the next run can still list the others.
+
+    Only for confirmed decode/schema failures, never for ``OSError``. The
+    warning names the exception CLASS only — never ``str(error)`` or raw file
+    bytes, because decode/schema messages can quote fragments of a file that
+    may contain keys or other secret material.
+    """
     _JSON_FILE_CACHE.invalidate(path)
+    _forget_last_good(path)
     target = path.with_name(path.name + CORRUPT_SUFFIX)
     try:
         os.replace(path, target)
     except OSError:
         return
+    cause = type(error).__name__ if error is not None else "ValueError"
     print(
-        f"warning: {path.name} could not be parsed and was set aside as {target.name}; "
-        "the network it described is no longer listed",
+        f"warning: {path.name} could not be parsed ({cause}) and was set aside as "
+        f"{target.name}; the network it described is no longer listed",
         file=sys.stderr,
     )
 
@@ -1529,14 +1764,24 @@ def queued_frames(device_id: str, root: Path | None = None) -> list[tuple[Path, 
 
     An unparsable queued frame is DELETED rather than quarantined: unlike a network
     record it carries no membership decision, and a queue that a torn file can
-    block forever is a queue that never drains.
+    block forever is a queue that never drains. A frame that merely failed to
+    READ with ``OSError`` (a transient Windows sharing lock) is NOT unparsable:
+    it is skipped for this drain and left on disk for the next one — unlinking
+    it would silently lose a queued membership/rotation frame (GH #6216).
     """
     directory = peer_outbox_dir(device_id, root)
     queued: list[tuple[Path, dict[str, Any]]] = []
     for path in sorted(directory.glob("*.frame")):
-        data = _read_json(path)
+        try:
+            data = _read_json(path, use_last_good=False, raise_oserror=True)
+        except OSError:
+            continue
         if data is None:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                # Another process/AV lock holds the file: leave it for next drain.
+                pass
             continue
         queued.append((path, data))
     return queued
