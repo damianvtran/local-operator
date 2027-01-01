@@ -806,6 +806,20 @@ def _stdio_action(fa: Any, fd: int, target: Any, *, is_stdin: bool) -> None:
     """
     libc = _load_libc()
     if target is None:
+        # ``POSIX_SPAWN_CLOEXEC_DEFAULT`` closes every descriptor lacking an
+        # explicit file action — including 0/1/2 — so omitting an action does
+        # NOT inherit the parent's stdio the way ``subprocess.Popen`` does.
+        # Add ``addinherit_np`` whenever ``fd`` is open in the parent; skip
+        # cleanly on ``EBADF`` so a parent with closed stdio can still spawn.
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                return
+            raise
+        rc = libc.posix_spawn_file_actions_addinherit_np(ctypes.byref(fa), fd)
+        if rc != 0:
+            raise OSError(rc, os.strerror(rc))
         return
     if target is subprocess.PIPE:
         # Refused FIRST and explicitly: ``PIPE`` is the int -1, so the generic
@@ -1011,6 +1025,7 @@ def spawn_disclaimed(
     stderr: Any = None,
     pass_fds: Sequence[int] = (),
     close_fds: bool = True,
+    record_spawn_chain: bool = True,
 ) -> Any:
     """Spawn ``argv`` detached AND out of this process's macOS responsibility scope.
 
@@ -1028,11 +1043,14 @@ def spawn_disclaimed(
       process (the app scope at the root of our chain no longer reaches it),
       and gets the signal dispositions Popen's ``restore_signals`` resets
       (SIGPIPE, SIGXFSZ; agent review round 1, R1-4);
-    * always: the spawn chain is recorded into the child's environment
-      (``LOP_SPAWN_CHAIN``) so a later signal can be rendered with the lineage
-      it arrived against. Entries are bounded (``MAX_ENTRY_CHARS``); if the
-      environment nonetheless crosses ARG_MAX, the chain is shed once and the
-      spawn retried rather than failed (agent review round 1, R1-3).
+    * when ``record_spawn_chain=True`` (the default): the spawn chain is
+      recorded into the child's environment (``LOP_SPAWN_CHAIN``) so a later
+      signal can be rendered with the lineage it arrived against. Entries are
+      bounded (``MAX_ENTRY_CHARS``); if the environment nonetheless crosses
+      ARG_MAX, the chain is shed once and the spawn retried rather than failed
+      (agent review round 1, R1-3). Callers spawning a replacement daemon or
+      closed-allowlist utility pass ``record_spawn_chain=False`` so an
+      inherited ``os.environ["LOP_SPAWN_CHAIN"]`` is never re-injected.
 
     Fallback is today's exact behaviour (``subprocess.Popen`` +
     ``procstate.detached_popen_kwargs()``) whenever the platform lacks the
@@ -1053,7 +1071,11 @@ def spawn_disclaimed(
     # contract forbids, so the fallback keeps the caller's own value verbatim.
     popen_executable = executable
     executable = executable if executable is not None else str(argv[0])
-    child_env = _env_with_chain(env)
+    if record_spawn_chain:
+        child_env = _env_with_chain(env)
+    else:
+        child_env = dict(env if env is not None else os.environ)
+        child_env.pop(ENV_SPAWN_CHAIN, None)
 
     def start(spawn_env: Mapping[str, str]) -> Any:
         """One complete spawn decision (disclaimed path, or its fallback) for ``spawn_env``."""
@@ -1119,7 +1141,7 @@ def spawn_disclaimed(
     try:
         return start(child_env)
     except OSError as exc:
-        if exc.errno != errno.E2BIG or ENV_SPAWN_CHAIN not in child_env:
+        if exc.errno != errno.E2BIG or not record_spawn_chain or ENV_SPAWN_CHAIN not in child_env:
             raise
         # THE CHAIN MUST NEVER FAIL A SPAWN THAT WOULD OTHERWISE START (agent
         # review rounds 1 and 2, R1-3 / R2-1). E2BIG means the environment

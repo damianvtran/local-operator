@@ -915,3 +915,83 @@ def test_disclaimed_wait_handles_esrch_already_exited_and_no_kqueue_fallback(
     monkeypatch.setattr(macos_disclaim.time, "sleep", lambda _s: None)
     assert proc2.wait(timeout=None) == 0
     assert reap_n["n"] == 3
+
+
+def test_stdio_none_inherits_open_fds_and_skips_ebadf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``stdout=None`` / ``stderr=None`` add ``addinherit_np`` for open fds and skip EBADF."""
+    fake = _FakeLibc(pid=5151)
+    _install_fake_libc(monkeypatch, fake)
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        if fd == 0:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return os.stat_result((0,) * 10)
+
+    monkeypatch.setattr(macos_disclaim.os, "fstat", fake_fstat)
+    proc = spawn_disclaimed(
+        ["/bin/true"],
+        env={"KEEP": "1", ENV_SPAWN_CHAIN: '[{"pid":1,"argv0":"leaked"}]'},
+        record_spawn_chain=False,
+    )
+    assert isinstance(proc, DisclaimedProcess)
+    assert ("addinherit", 0) not in fake.calls
+    assert ("addinherit", 1) in fake.calls
+    assert ("addinherit", 2) in fake.calls
+    assert not any(e.startswith(b"LOP_SPAWN_CHAIN=") for e in fake.envp)
+    assert b"KEEP=1" in fake.envp
+
+
+@DARWIN_ONLY
+def test_real_spawn_omitted_stdio_inherits_parent_streams_and_opt_out_chain(
+    tmp_path: Path,
+) -> None:
+    """Real macOS ``posix_spawn`` inherits fds 1 & 2 when omitted and honors chain opt-out.
+
+    Runs inside a dedicated helper parent whose stdout/stderr are redirected to
+    files so we never mutate pytest's own stdio descriptors under xdist.
+    """
+    if macos_disclaim._fallback_reason() is not None:
+        pytest.skip("responsibility disclaim unavailable on this host")
+    out_file = tmp_path / "inherited-stdout.txt"
+    err_file = tmp_path / "inherited-stderr.txt"
+    child_code = (
+        "import json, os, sys; "
+        "os.fstat(1); os.fstat(2); "
+        "assert sys.stdout is not None and sys.stderr is not None; "
+        "print('CHILD_OUT:' + json.dumps({'chain': os.environ.get('LOP_SPAWN_CHAIN')})); "
+        "sys.stdout.flush(); "
+        "print('CHILD_ERR_OK', file=sys.stderr); "
+        "sys.stderr.flush()"
+    )
+    parent_code = (
+        "import os, subprocess, sys; "
+        "from local_operator.macos_disclaim import spawn_disclaimed; "
+        f"proc = spawn_disclaimed([sys.executable, '-c', {child_code!r}], "
+        "stdin=subprocess.DEVNULL, record_spawn_chain=False); "
+        "raise SystemExit(proc.wait(timeout=15))"
+    )
+    parent_env = dict(os.environ)
+    parent_env[ENV_SPAWN_CHAIN] = '[{"pid":12345,"argv0":"poisoned-session"}]'
+    with open(out_file, "wb") as f_out, open(err_file, "wb") as f_err:
+        completed = subprocess.run(
+            [sys.executable, "-c", parent_code],
+            stdin=subprocess.DEVNULL,
+            stdout=f_out,
+            stderr=f_err,
+            env=parent_env,
+            timeout=20,
+            check=False,
+        )
+    assert completed.returncode == 0, err_file.read_text(encoding="utf-8", errors="replace")
+    stdout_text = out_file.read_text(encoding="utf-8")
+    stderr_text = err_file.read_text(encoding="utf-8")
+    assert "CHILD_OUT:" in stdout_text, f"inherited stdout missing: {stdout_text!r}"
+    assert "CHILD_ERR_OK" in stderr_text, f"inherited stderr missing: {stderr_text!r}"
+    payload = json.loads(
+        next(line for line in stdout_text.splitlines() if line.startswith("CHILD_OUT:")).split(
+            "CHILD_OUT:", 1
+        )[1]
+    )
+    assert payload == {"chain": None}

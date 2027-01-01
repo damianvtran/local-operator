@@ -1706,3 +1706,201 @@ def test_ready_successor_defers_record_and_schedules_until_after_ack_and_cleans_
 
     asyncio.run(_run_lifespan_case(fail_ack=True))
     asyncio.run(_run_lifespan_case(fail_ack=False))
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 20: Session env sanitization + off-loop spawn_disclaimed handoff
+# ---------------------------------------------------------------------------
+
+
+def test_successor_env_strips_leaked_session_and_runtime_vars(tmp_path: Path) -> None:
+    """``successor_env`` strips per-session/runtime/wake leaks while keeping serve config."""
+    gen_interp = (
+        tmp_path
+        / "generations"
+        / "20270101T000000Z-0.136.43"
+        / "tools"
+        / "local-operator"
+        / "bin"
+        / "python3"
+    )
+    gen_interp.parent.mkdir(parents=True, exist_ok=True)
+    gen_interp.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    leaked = {
+        "LOCAL_OPERATOR_SESSION_ID": "sess-leaked-1",
+        "LOCAL_OPERATOR_SCRATCHPAD": "/tmp/leaked-scratch",
+        "LOCAL_OPERATOR_GUARD_HOST_CAN_ANSWER": "1",
+        "LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "2048",
+        "LOCAL_OPERATOR_HEAVY_LEASE": "slot:4",
+        "LOP_MOBILE_CHILD_CWD": "/tmp/leaked-cwd",
+        "LOP_MOBILE_CHILD_RESUME": "sess-leaked-resume",
+        "LOP_MOBILE_CHILD_PROVIDER": "openai",
+        "LOP_MOBILE_CHILD_MODEL": "gpt-5",
+        "LOP_MOBILE_CHILD_EFFORT": "high",
+        "LOP_MOBILE_CHILD_FAST": "1",
+        "LOP_RUNTIME_ADOPT_SESSION": "1",
+        "LOP_RUNTIME_DEFER_MATERIALISE": "1",
+        "LOP_RUNTIME_GOAL_WAKE_DUE": "1700000000",
+        "LOP_SPAWN_CHAIN": '[{"pid":123,"argv0":"lop"}]',
+    }
+    legitimate = {
+        "PATH": "/usr/bin:/bin",
+        "LOCAL_OPERATOR_CONFIG_DIR": str(tmp_path / "cfg"),
+        "LOCAL_OPERATOR_DEBUG": "1",
+        "LOCAL_OPERATOR_PATH_PRIMED": "1",
+        "LOCAL_OPERATOR_RELOAD_ALLOW_PID_CHANGE": "1",
+    }
+    cleaned = serve_reload.successor_env(
+        gen_interp,
+        base={**legitimate, **leaked},
+        extra={"LOCAL_OPERATOR_SESSION_ID": "explicit-override", "CUSTOM_EXTRA": "yes"},
+    )
+    for key in leaked:
+        if key == "LOCAL_OPERATOR_SESSION_ID":
+            assert cleaned[key] == "explicit-override"
+        else:
+            assert key not in cleaned, f"leaked session env var survived: {key}"
+    for key, val in legitimate.items():
+        assert cleaned[key] == val
+    assert cleaned["CUSTOM_EXTRA"] == "yes"
+
+    # Without extra overrides, ALL leaked vars are absent.
+    cleaned_no_extra = serve_reload.successor_env(gen_interp, base={**legitimate, **leaked})
+    for key in leaked:
+        assert key not in cleaned_no_extra, f"leaked session env var survived: {key}"
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("double_cancel", [False, True])
+def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, double_cancel: bool
+) -> None:
+    """``_perform_ready_successor`` spawns via ``spawn_disclaimed`` off MainThread.
+
+    On single OR double mid-spawn cancellation, ``bearer_fd`` stays open until
+    ``spawn_disclaimed`` finishes, is closed afterwards, ``record_spawn_chain``
+    is disabled, and any spawned successor is reaped cleanly.
+    """
+    from local_operator import macos_disclaim
+
+    entered = threading.Event()
+    release = threading.Event()
+    reaped_event = threading.Event()
+    observed: dict[str, Any] = {}
+    reaped: list[Any] = []
+
+    class _FakeSuccessor:
+        pid = 987654
+        returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+    fake_proc = _FakeSuccessor()
+
+    def _fake_spawn(argv: list[str], **kwargs: Any) -> Any:
+        observed["off_main_thread"] = threading.current_thread() is not threading.main_thread()
+        observed["pass_fds"] = tuple(kwargs.get("pass_fds", ()))
+        observed["env"] = dict(kwargs.get("env") or {})
+        observed["record_spawn_chain"] = kwargs.get("record_spawn_chain")
+        entered.set()
+        release.wait(timeout=10.0)
+        # Verify bearer_fd is STILL open inside spawn_disclaimed even after
+        # single or double cancellation of the reload coroutine mid-spawn.
+        fds = observed["pass_fds"]
+        assert len(fds) == 1
+        os.fstat(fds[0])
+        observed["fd_open_during_spawn"] = True
+        return fake_proc
+
+    def _fake_reap(proc: Any) -> None:
+        proc.returncode = -15
+        reaped.append(proc)
+        reaped_event.set()
+
+    r_fd, w_fd = os.pipe()
+    os.close(w_fd)
+    monkeypatch.setattr(
+        desktop,
+        "spawn_bearer_handoff",
+        lambda: ({"LOCAL_OPERATOR_DESKTOP_TOKEN_FD": str(r_fd)}, r_fd),
+    )
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", _fake_spawn)
+    monkeypatch.setattr(serve_reload, "_reap_successor", _fake_reap)
+    monkeypatch.setenv("LOCAL_OPERATOR_SESSION_ID", "leaked-parent-session")
+    monkeypatch.setenv("LOP_MOBILE_CHILD_RESUME", "leaked-child-resume")
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        master = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        master.bind(("127.0.0.1", 0))
+        master.listen(4)
+        port = master.getsockname()[1]
+        owner = handoff.ListenerOwner(object(), servers=[], listener=master)
+        owner.attach_to_loop(loop)
+        srv = await loop.create_server(asyncio.Protocol, sock=master)
+        plan = serve_reload.ReloadPlan(
+            interpreter=Path(sys.executable),
+            target_root=tmp_path / "gen-new",
+            loaded_root=tmp_path / "gen-old",
+            listener_fd=owner.socket.fileno(),
+            host="127.0.0.1",
+            port=port,
+        )
+        hub = SimpleNamespace(
+            begin_reload=lambda: None,
+            end_reload=lambda: None,
+            reload_blocker=lambda: None,
+        )
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                **{
+                    serve_reload.LISTENER_FD_ATTR: owner.socket.fileno(),
+                    serve_registry.ANNOUNCED_STATE_ATTR: ("127.0.0.1", port),
+                    serve_reload.FENCE_ATTR: True,
+                    serve_reload.REQUESTS_ATTR: 0,
+                    serve_reload.ADMISSION_ATTR: False,
+                    "hub_sync": hub,
+                    "scheduler_service": None,
+                    "desktop_sessions": None,
+                    "listener_owner": owner,
+                }
+            )
+        )
+        watch = serve_reload.ReloadWatch(cast(Any, app))
+        task = asyncio.create_task(watch._perform_ready_successor(plan, owner))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            if double_cancel:
+                # Second cancellation aborts awaiting spawn_task BEFORE worker finishes;
+                # bearer_fd must STILL stay open until the worker exits.
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5.0)
+                os.fstat(r_fd)
+                release.set()
+                assert await asyncio.to_thread(reaped_event.wait, 5.0)
+            else:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            release.set()
+            srv.close()
+            await srv.wait_closed()
+            owner.close_master()
+            master.close()
+
+    asyncio.run(scenario())
+    assert observed["off_main_thread"] is True
+    assert observed["fd_open_during_spawn"] is True
+    assert observed["record_spawn_chain"] is False
+    assert "LOCAL_OPERATOR_SESSION_ID" not in observed["env"]
+    assert "LOP_MOBILE_CHILD_RESUME" not in observed["env"]
+    assert reaped == [fake_proc]
+    # bearer_fd must be closed once the worker exits.
+    with pytest.raises(OSError):
+        os.fstat(r_fd)

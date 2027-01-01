@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from local_operator.atomic_files import stat_is_link
-from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.executors import get_executors, run_interactive
 from local_operator.session.channel_spend import ChannelSpendRecord
 from local_operator.session.store_failures import BUSY_ERRONAMES, SPACE_ERRNOS
 
@@ -136,6 +136,17 @@ def _close_sqlite_connection(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _run_background_maintenance_ref(
+    receipts_ref: Callable[[], DesktopReceipts | None],
+    expected_generation: int,
+) -> None:
+    """Run scheduled receipt maintenance if the owning store is still alive."""
+    receipts = receipts_ref()
+    if receipts is None:
+        return
+    receipts._run_background_maintenance(expected_generation)
+
+
 class ReceiptConflict(ValueError):
     pass
 
@@ -197,7 +208,11 @@ class DesktopReceipts:
         self._conn: sqlite3.Connection | None = None
         self._conn_key: tuple[int, int] | None = None
         self._conn_finalizer: weakref.finalize[Any, Any] | None = None
+        self._closed = False
+        self._conn_generation = 0
         self._writes_since_maintenance = 0
+        self._maintenance_scheduled = False
+        self._initial_maintenance_done = False
 
     def _checked_identity(
         self,
@@ -364,6 +379,9 @@ class DesktopReceipts:
         self._check_sidecars_safety_locked(fast=fast_sidecars)
 
     def _close_locked(self) -> None:
+        self._closed = True
+        self._conn_generation += 1
+        self._maintenance_scheduled = False
         finalizer = self._conn_finalizer
         self._conn_finalizer = None
         if finalizer is not None:
@@ -421,6 +439,7 @@ class DesktopReceipts:
         # ``check_same_thread=False`` because async callers dispatch sync DB
         # work onto worker-pool threads; ``self._lock`` serialises every use.
         db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+        has_table = False
         try:
             self._verify_main_identity_locked(conn_key)
             # THE BUSY POLICY, spelled where the connection is opened. This
@@ -463,6 +482,8 @@ class DesktopReceipts:
             raise
         self._conn = db
         self._conn_key = conn_key
+        self._closed = False
+        self._conn_generation += 1
         # Close the WAL connection deterministically when this instance is
         # dropped without an explicit `close()` (e.g. ASGI clients that skip
         # lifespan shutdown or one-shot callers). CPython's `sqlite3.Connection`
@@ -473,6 +494,14 @@ class DesktopReceipts:
         finalizer = weakref.finalize(self, _close_sqlite_connection, db)
         finalizer.atexit = False
         self._conn_finalizer = finalizer
+        # Frequent ``lop serve`` reloads reset ``_writes_since_maintenance`` to
+        # zero before 200 writes accumulate, letting completed receipts grow
+        # unboundedly across restarts. Schedule one best-effort background prune
+        # when opening a pre-existing receipts table (skipped on a brand-new
+        # empty DB so fresh stores wake zero background work).
+        if expected_identity is None and has_table and not self._initial_maintenance_done:
+            self._initial_maintenance_done = True
+            self._schedule_maintenance_locked()
         return db
 
     def initialize(self) -> tuple[int, int]:
@@ -601,9 +630,11 @@ class DesktopReceipts:
             db = self._ensure_conn_locked(expected_identity)
             if self._conn_key is None:
                 raise ReceiptStoreIdentityError("receipt connection has no identity")
-            conn_key = self._conn_key
+            # ``_ensure_conn_locked`` just verified ``self.path``'s (dev, ino)
+            # identity (via O_NOFOLLOW + fstat + lstat) and WAL/SHM sidecar
+            # safety under this same ``self._lock`` acquisition; do not repeat
+            # those syscalls back-to-back on every ``POST /messages`` claim.
             try:
-                self._verify_main_identity_locked(conn_key)
                 db.execute("BEGIN IMMEDIATE")
                 with closing(
                     db.execute("SELECT fingerprint, result FROM receipts WHERE id = ?", (key,))
@@ -807,14 +838,12 @@ class DesktopReceipts:
         return state(row)
 
     @staticmethod
-    def _prune_completed_locked(
-        db: sqlite3.Connection, *, max_completed: int = _MAX_COMPLETED_RECEIPTS
-    ) -> int:
+    def _prune_completed_locked(db: sqlite3.Connection, *, max_completed: int | None = None) -> int:
         """Delete completed ``receipts`` older than the newest ``max_completed`` by ``rowid``.
 
         Pending rows (``result IS NULL``) are never deleted. Zero schema migration.
         """
-        keep = max(0, int(max_completed))
+        keep = max(0, int(_MAX_COMPLETED_RECEIPTS if max_completed is None else max_completed))
         if keep == 0:
             cursor = db.execute("DELETE FROM receipts WHERE result IS NOT NULL")
             return int(cursor.rowcount or 0)
@@ -831,7 +860,7 @@ class DesktopReceipts:
         )
         return int(cursor.rowcount or 0)
 
-    def prune_completed(self, *, max_completed: int = _MAX_COMPLETED_RECEIPTS) -> int:
+    def prune_completed(self, *, max_completed: int | None = None) -> int:
         """Prune completed ``receipts`` beyond ``max_completed`` and passively checkpoint WAL."""
         with self._lock:
             if not self.path.exists():
@@ -869,6 +898,65 @@ class DesktopReceipts:
             except sqlite3.Error:
                 pass
 
+    def _schedule_maintenance_locked(self) -> None:
+        """Queue at most one best-effort off-hot-path prune + passive WAL checkpoint.
+
+        Caller holds ``self._lock``. Dispatches via a weak reference to ``self``
+        so queued maintenance never keeps an unclosed ``DesktopReceipts`` alive
+        past refcount drop, and pins ``self._conn_generation`` so a stale task
+        never touches a closed or reopened store.
+        """
+        if self._closed or self._conn is None or self._maintenance_scheduled:
+            return
+        expected_generation = self._conn_generation
+        self._maintenance_scheduled = True
+        self_ref = weakref.ref(self)
+        executors = get_executors(self._executors)
+        if executors is not None:
+            if executors.closed:
+                self._maintenance_scheduled = False
+                return
+            try:
+                executors.background.submit(
+                    _run_background_maintenance_ref,
+                    self_ref,
+                    expected_generation,
+                )
+                return
+            except RuntimeError:
+                self._maintenance_scheduled = False
+                return
+        thread = threading.Thread(
+            target=_run_background_maintenance_ref,
+            args=(self_ref, expected_generation),
+            name="lop-receipt-maint",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            self._maintenance_scheduled = False
+
+    def _run_background_maintenance(self, expected_generation: int) -> None:
+        """Run queued prune + passive WAL checkpoint without ever reopening a closed store."""
+        with self._lock:
+            if self._closed or self._conn is None or self._conn_generation != expected_generation:
+                return
+            self._maintenance_scheduled = False
+            db = self._conn
+            try:
+                current_key = self._stat_key()
+                if current_key is None or current_key != self._conn_key:
+                    self._close_locked()
+                    return
+                self._check_sidecars_safety_locked(fast=True)
+            except ReceiptStoreError:
+                self._close_locked()
+                return
+            except (sqlite3.Error, OSError):
+                return
+            self._maybe_maintain_locked(db)
+
     def _write_locked(
         self,
         sql: str,
@@ -882,9 +970,10 @@ class DesktopReceipts:
             db = self._ensure_conn_locked(expected_identity)
             if self._conn_key is None:
                 raise ReceiptStoreIdentityError("receipt connection has no identity")
-            conn_key = self._conn_key
+            # ``_ensure_conn_locked`` just verified ``self.path``'s (dev, ino)
+            # identity and WAL/SHM sidecar safety under this same ``self._lock``
+            # acquisition; avoid repeating those syscalls on every write.
             try:
-                self._verify_main_identity_locked(conn_key, fast_sidecars=True)
                 db.execute(sql, parameters)
                 db.commit()
             except BaseException:
@@ -896,7 +985,7 @@ class DesktopReceipts:
             self._writes_since_maintenance += 1
             if self._writes_since_maintenance >= _MAINTENANCE_WRITE_INTERVAL:
                 self._writes_since_maintenance = 0
-                self._maybe_maintain_locked(db)
+                self._schedule_maintenance_locked()
 
     def _release(self, key: str, *, expected_identity: tuple[int, int] | None = None) -> None:
         """Delete an UNFINISHED claim on ``key``, so the same id may run again.
