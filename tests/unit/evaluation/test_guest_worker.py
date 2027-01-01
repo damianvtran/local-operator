@@ -5806,7 +5806,10 @@ class TestMatchedEvaluationHooks:
         # cap=2: Round 1 uses 1 req -> only 1 remaining (< 2) -> nudge skipped cleanly.
         out_cap2, reqs_cap2, exec_cap2 = await _run_case("cap2", clean_cap=2)
         assert reqs_cap2 == 3  # 2 initial + 1 audit
-        assert exec_cap2 == ["init-0", "init-1", "init-2"]
+        # The three shared reads race within one wave. Each must run exactly
+        # once; only the later audit nudge has an ordering guarantee.
+        initial_reads = ["init-0", "init-1", "init-2"]
+        assert sorted(exec_cap2) == initial_reads
         assert out_cap2["warm_audit_tool_nudge_triggered"] is False
         assert out_cap2["warm_audit_tool_calls"] == 0
 
@@ -5815,7 +5818,8 @@ class TestMatchedEvaluationHooks:
         # within total 3 audit requests (strictly <= round_request_cap=3).
         out_cap3, reqs_cap3, exec_cap3 = await _run_case("cap3", clean_cap=3)
         assert reqs_cap3 == 5  # 2 initial + 1 audit + 2 nudge (within cap=3!)
-        assert exec_cap3 == ["init-0", "init-1", "init-2", "nudge-read-1"]
+        assert sorted(exec_cap3[:-1]) == initial_reads
+        assert exec_cap3[-1] == "nudge-read-1"
         assert out_cap3["warm_audit_tool_nudge_triggered"] is True
         assert out_cap3["warm_audit_tool_calls"] == 1
         assert out_cap3["status"] == "completed"
