@@ -10637,8 +10637,26 @@ async def execute_read(
                 "read takes a filesystem path, or one of its own internal URLs — "
                 f"{SCRATCHPAD_SCHEME}<name> is this session's own scratch area.",
             )
+        mcp_read = target.startswith("mcp://")
+        if mcp_read:
+            # A first turn can beat deferred discovery. Join the same bounded,
+            # session-owned task as plugin setup, never connect here or bypass
+            # this context's resolver (which enforces child activation limits).
+            join = getattr(context, "await_native_plugin_mcp", None)
+            if join is not None and (signal is None or not signal.aborted):
+                await join(signal)
+            # A detail read can enable a tool. Stop wins even if discovery
+            # finished on the same loop turn.
+            if signal is not None and signal.aborted:
+                return _error(tool_call_id, "read", "Read aborted.")
         content = resolver(target)
         if content is None:
+            if mcp_read:
+                return _error(
+                    tool_call_id,
+                    "read",
+                    "MCP catalogue unavailable. If startup is still in progress, retry this read.",
+                )
             return _error(
                 tool_call_id,
                 "read",

@@ -117,6 +117,167 @@ async def test_the_runtime_child_asks_for_deferred_mcp_wiring(
 
 
 @pytest.mark.asyncio
+async def test_first_mcp_read_joins_the_published_runtimes_wiring(
+    isolated_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt can start while discovery is running, but its MCP read must wait."""
+    from local_operator.analytics import recorder
+    from local_operator.config_watch import existing_watcher
+    from local_operator.harness.types import ToolExecutionEndEvent, ToolResult
+    from local_operator.session.runtime.serving import spawn_owned_session
+    from local_operator.session_factory import await_store_maintenance_for_tests
+    from tests.e2e.harness import text_turn, tool_call_turn
+    from tests.unit.session.runtime.test_serving_drain import _TurnOnlyScriptedStream
+
+    manager = FakeMcpManager(configured=["fixture"], connected=["fixture"])
+    release = asyncio.Event()
+    discovery = asyncio.Event()
+    read_started = asyncio.Event()
+    results: list[ToolResult] = []
+    rounds = 0
+
+    async def discover(*args: Any, **kwargs: Any) -> Any:
+        nonlocal rounds
+        rounds += 1
+        discovery.set()
+        await release.wait()
+        return manager, [], []
+
+    def observe(event: Any) -> None:
+        if isinstance(event, ToolExecutionEndEvent) and event.tool_name == "read":
+            results.append(event.result)
+            read_started.set()  # Fail immediately if the tool skipped the join.
+
+    # This test drives a real turn; its writer must not outlive the temporary store.
+    analytics = recorder.AnalyticsRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    monkeypatch.setattr("local_operator.mcp.discover_and_load_mcp_tools", discover)
+    handle = await spawn_owned_session(
+        asyncio.get_running_loop(), cwd=str(isolated_config), provider="test", model_id="mock"
+    )
+    session = handle._session
+    original = session._await_native_plugin_mcp
+
+    async def joining(signal: Any) -> None:
+        read_started.set()
+        await original(signal)
+
+    monkeypatch.setattr(session, "_await_native_plugin_mcp", joining)
+    script = _TurnOnlyScriptedStream(
+        [
+            tool_call_turn(
+                text="Checking tools.",
+                tool_name="read",
+                tool_call_id="catalogue",
+                arguments={"path": "mcp://fixture"},
+            ),
+            text_turn("Done."),
+        ]
+    )
+    monkeypatch.setattr(session, "_stream_fn", script)
+    unsubscribe = session.subscribe(observe)
+    try:
+        # Boot drains and acknowledges inbox prompts before async_init opens
+        # the way to publication. Neither admission nor the provider waits.
+        await asyncio.wait_for(handle.prompt("List fixture tools"), GUARD_S)
+        await session.async_init()
+        assert handle.mcp_publication_gate is not None
+        handle.mcp_publication_gate.set()
+        await asyncio.wait_for(discovery.wait(), GUARD_S)
+        await asyncio.wait_for(read_started.wait(), GUARD_S)
+        assert not results, [r.text for r in results]
+        release.set()
+        assert handle._prompt_drain_task is not None
+        await asyncio.wait_for(asyncio.shield(handle._prompt_drain_task), GUARD_S)
+        assert len(results) == 1 and not results[0].is_error
+        assert "Status: connected" in results[0].text
+        assert rounds == 1
+    finally:
+        release.set()
+        unsubscribe()
+        await await_store_maintenance_for_tests()
+        await handle.dispose()
+        analytics.close()
+        if watcher := existing_watcher(isolated_config):
+            await watcher.stop()
+    assert manager.disconnected == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["abort", "cancel", "timeout", "unavailable"])
+async def test_mcp_read_wait_does_not_own_wiring_or_grant_access(
+    isolated_config: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from local_operator.harness.types import AbortSignal
+    from local_operator.session import declared_mcp_ready
+    from local_operator.tools.builtin import execute_read
+    from tests.unit.session.test_session import ScriptedStream, make_session
+
+    release = asyncio.Event()
+    started = asyncio.Event()
+    resolved: list[str] = []
+    target = "mcp://fixture/tool"
+
+    def resolver(url: str) -> str | None:
+        resolved.append(url)
+        return "guide" if url == "guide://test" else None
+
+    class Stop(AbortSignal):
+        async def wait(self) -> None:
+            started.set()
+            await super().wait()
+
+    async def wiring() -> None:
+        await release.wait()  # A degraded round completes without a manager.
+
+    session = make_session(isolated_config, ScriptedStream([]), skill_resolver=resolver)
+    task = session.native_plugin_mcp_wiring = asyncio.create_task(wiring())
+    context = session._build_tool_context()
+    signal = Stop()
+    read = None
+    try:
+        # An unrelated URL must not wait for startup, even in this same turn.
+        guide = await asyncio.wait_for(
+            execute_read("guide", {"path": "guide://test"}, signal, context=context), GUARD_S
+        )
+        assert not guide.is_error and not started.is_set()
+        resolved.clear()
+        if outcome == "timeout":
+            monkeypatch.setattr(declared_mcp_ready, "DECLARED_MCP_READY_TIMEOUT_S", 0)
+        read = asyncio.create_task(execute_read("read", {"path": target}, signal, context=context))
+        if outcome != "timeout":
+            await asyncio.wait_for(started.wait(), GUARD_S)
+            assert not read.done() and not resolved
+        if outcome == "cancel":
+            read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await read
+            assert not resolved
+        else:
+            if outcome == "abort":
+                signal.abort()
+            elif outcome == "unavailable":
+                release.set()
+            result = await asyncio.wait_for(read, GUARD_S)
+            assert result.is_error
+            if outcome == "abort":
+                assert "aborted" in result.text and not resolved
+            else:
+                assert "unavailable" in result.text and resolved == [target]
+        if outcome != "unavailable":
+            assert not task.done(), "a read must not cancel the shared startup task"
+        release.set()
+        await asyncio.wait_for(task, GUARD_S)
+    finally:
+        release.set()
+        if read is not None:
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_the_record_is_published_without_waiting_for_mcp_wiring(
     isolated_config: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
