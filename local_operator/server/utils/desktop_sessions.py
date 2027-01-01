@@ -87,7 +87,10 @@ from local_operator.server.utils.attention_coordinator import (
     AUTHORITATIVE_INTERVAL_S,
     AttentionCoordinator,
 )
-from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+from local_operator.server.utils.desktop_widget_recovery import (
+    read_local_page,
+    recover_widgets,
+)
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
@@ -963,7 +966,7 @@ def _read_condensed_sized(
     the read itself from the cache-sizing step that follows it; ``phases_out``
     receives the reader's select/assemble/stream split and answering state.
     """
-    result = read_condensed_page(directory, **kwargs, phases_out=phases_out)
+    result = read_local_page(read_condensed_page, directory, **kwargs, phases_out=phases_out)
     if phase_out is not None:
         phase_out.append(time.monotonic())
     if want_size and result is not kwargs.get("append_previous"):
@@ -8839,6 +8842,7 @@ class DesktopSessionBridge:
         if self.remote_row is not None:
             raise ValueError("history spans are served for local sessions only")
         result = await open_io.offload(
+            read_local_page,
             read_history_span,
             self.root / "sessions" / self.session_id,
             from_id=from_id,

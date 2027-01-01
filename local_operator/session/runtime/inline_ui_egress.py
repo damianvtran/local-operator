@@ -209,6 +209,56 @@ def replace_text_content(data: dict[str, Any], text: str) -> None:
         data["content"] = out
 
 
+def passive_source(message: dict[str, Any]) -> str:
+    """Exact, untruncated assistant text; never use a serialized payload as prose."""
+    if message.get("role") != "assistant":
+        return ""
+    blocks = message.get("content")
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
+        return ""
+    return "".join(b["text"] for b in blocks if is_text_block(b))
+
+
+def passive_projection(source: str) -> InlineUiProjection:
+    return _project_parts(
+        _parts(source, streaming=False, passive_only=True),
+        frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
+    )
+
+
+def passive_widget_cost(
+    row: dict[str, Any], admitted: Callable[[str, str], bool]
+) -> tuple[int, int]:
+    """Price one eligible legacy message, never change the public row here.
+
+    Return the size of a member (including its comma) and the change in basis
+    text bytes. A rejected example must consume no room in the shared envelope.
+    """
+    from local_operator.session.row_clip import wire_size
+
+    payload = row.get("payload")
+    if row.get("truncated") or not isinstance(payload, dict):
+        return 0, 0
+    source = passive_source(payload)
+    mid = row["id"]
+    if len(source) > _MAX_SIDECAR_BYTES or "lop-ui" not in source or not admitted(mid, source):
+        return 0, 0
+    projection = passive_projection(source)
+    sidecar: dict[str, Any] = {}
+    if not _attach(sidecar, mid, projection, include_text=True, image_grid=True):
+        return 0, 0
+    overlay = sidecar["inline_ui"]["messages"][mid]
+    if "inline_ui" not in projection or overlay["widgets"] != projection["inline_ui"]["widgets"]:
+        return 0, 0
+    patched = dict(payload)
+    replace_text_content(patched, projection["text"])
+    delta = wire_size(patched["content"]) - wire_size(payload["content"])
+    member = wire_size(mid) + 2 + wire_size(overlay)
+    # A late downgrade restores this literal row and removes its placement.
+    # Its text savings can pay for its own member, never another row's bytes.
+    return member, max(delta, -member)
+
+
 class LiveEventPayload(dict[str, Any]):
     """Carry the owner's cut to the socket loop, never into encoded JSON."""
 
