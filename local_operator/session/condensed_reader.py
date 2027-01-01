@@ -127,6 +127,10 @@ CONDENSED_SNAPSHOT_MAX_WIRE_BYTES: Final = 256 * 1024
 CONDENSED_HISTORY_MAX_WIRE_BYTES: Final = HISTORY_MAX_BYTES
 #: Maximum appended tail delta on the same inode handled by the append-prefix hybrid.
 CONDENSED_PREFIX_MAX_BYTES = 8 * 1024 * 1024
+#: Unindexed append-delta threshold above which snapshot tail opens on an
+#: unsettled tail run read only the tail window of the suffix (instead of
+#: synchronously JSON-parsing/classifying up to 8 MiB forward from ``covered_end``).
+_SUFFIX_TAIL_BOUND_THRESHOLD_BYTES: Final = CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
 #: Default and maximum turn limits for condensed pages.
 CONDENSED_DEFAULT_LIMIT = 12
 CONDENSED_MAX_LIMIT = 50
@@ -1846,6 +1850,252 @@ def _read_appended_suffix(
     return entries_out, classified
 
 
+def _read_bounded_appended_suffix_page(
+    journal: Path,
+    *,
+    selection: index_read_model.CondensedWindowSelection,
+    live_source: tuple[int, int, float],
+    max_wire_bytes: int,
+    live: bool,
+    hide_cross_session: bool,
+    session_id: str | None,
+    journal_order: bool,
+    supplements: bool,
+    diff_bindings: bool,
+    inline_ui: bool,
+    inline_ui_provider_login: bool,
+    inline_ui_image_grid: bool,
+) -> CondensedPageResult | None:
+    """Serve a snapshot tail page from the newest rows of a large unindexed suffix.
+
+    WHY THIS EXISTS. When an active orchestrator appends a multi-hundred-KiB or
+    multi-MiB burst (up to :data:`CONDENSED_PREFIX_MAX_BYTES` = 8 MiB) onto an
+    unsettled tail run, a compact first-paint snapshot open
+    (``max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`` = 256 KiB) will
+    immediately discard every row older than the newest ~256 KiB anyway.
+    Parsing and classifying all 8 MiB forward from ``covered_end`` via
+    :func:`_read_appended_suffix` burned hundreds of milliseconds of CPU on
+    rows that never reach the wire.
+
+    CONTRACT (100% parity with :func:`_read_appended_suffix` + ``_assemble_indexed_page``):
+    - Verifies the exact same prefix boundary witness (``ti._verify_tail``),
+      same inode, complete trailing newline, and rejects malformed lines with
+      :class:`_CompanionMismatch`.
+    - Walks backward from ``live_size`` bounded at ``covered_end`` until the
+      newest run's rows strictly saturate ``max_wire_bytes`` (``capped_older``),
+      plus ``_RAW_TAIL_LOOKBACK_ROWS`` of context for ``attention_started``.
+    - Recovers exact journal ordinals (``covered_rows`` + C-speed ``bytes.count(b"\\n")``
+      over ``[covered_end, tail_start_offset)``) so ``condensed_state="indexed"``,
+      ``journal_generation``, ``journal_ordinals``, ``has_more=True``, and
+      ``next_before_id`` are bit-for-bit identical to the full suffix parse.
+    - When ``live=False``, requires an unclosed ``attention_started`` in the
+      scanned tail (with zero newer ``completion_attention``) to prove the run
+      stays unsettled; any doubt or non-saturation returns ``None`` so the
+      caller seamlessly takes :func:`_read_appended_suffix`.
+    """
+    covered_end = selection.covered_end
+    covered_rows = selection.covered_rows
+    covered_last_id = selection.covered_last_id
+    live_inode, live_size, _live_mtime = live_source
+    delta = live_size - covered_end
+    if delta <= 0 or delta > CONDENSED_PREFIX_MAX_BYTES:
+        raise _CompanionMismatch("delta out of append-prefix bound")
+    if covered_end > 0 and covered_last_id:
+        if not ti._verify_tail(journal, covered_end, covered_last_id):
+            raise _CompanionMismatch("prefix boundary witness mismatch")
+
+    try:
+        with journal.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            if st.st_ino != live_inode:
+                raise _CompanionMismatch("inode moved")
+            if st.st_size < live_size:
+                raise _CompanionMismatch("torn appended suffix")
+            handle.seek(live_size - 1)
+            if handle.read(1) != b"\n":
+                raise _CompanionMismatch("torn appended suffix")
+
+            floor = max(0, covered_end - 1)
+            scan_limit = (live_size - 1) - floor
+            cursor_offset = live_size
+            total_scanned_lines = 0
+            # Chronologically reversed ``(rev_line_idx, TranscriptEntry)`` rows
+            # where ``rev_line_idx == 0`` is the final line ending at ``live_size``.
+            rows_rev: list[tuple[int, TranscriptEntry]] = []
+            hidden_cross: dict[int, bool] = {}
+            visible_est = 0
+            next_check = max(1, int(max_wire_bytes * 1.1))
+            lookback = -1
+            saturated = False
+            saw_attention_started = False
+            binding_view = session_id if diff_bindings and session_id else None
+
+            def _build_bounded(
+                base_seq: int,
+                *,
+                include_ordinals: bool,
+                require_capped: bool,
+            ) -> _BoundedCondensedPage | None:
+                if not rows_rev:
+                    return None
+                pairs: list[tuple[int | None, TranscriptEntry]] = []
+                for idx_in_rows, (rev_idx, entry_obj) in enumerate(reversed(rows_rev)):
+                    seq = base_seq + (total_scanned_lines - 1 - rev_idx)
+                    if hide_cross_session:
+                        rev_pos = len(rows_rev) - 1 - idx_in_rows
+                        hidden = hidden_cross.get(rev_pos)
+                        if hidden is None:
+                            rec = durable_record_from_entry(
+                                _wire_entry_dict(entry_obj),
+                                seq=seq,
+                                supplements=supplements,
+                                diff_bindings=diff_bindings,
+                            )
+                            hidden = rec is not None and is_cross_session_record(rec)
+                            hidden_cross[rev_pos] = hidden
+                        if hidden:
+                            continue
+                    pairs.append((seq, entry_obj))
+                memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
+                entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
+                    pairs,
+                    session_id=session_id,
+                    journal_order=include_ordinals,
+                    clip_reason="open_frame_cap",
+                    memo=memo,
+                )
+                if not entries:
+                    return None
+                bounded_page = _bound_condensed_page(
+                    memo=memo,
+                    entries=entries,
+                    raw_entries=surviving_raw,
+                    entry_seqs=entry_seqs,
+                    collapsed_with_seqs=(),
+                    max_wire_bytes=max_wire_bytes,
+                    around_id=None,
+                    target_seq=None,
+                    condensed_state="indexed",
+                    journal_order=include_ordinals,
+                    include_ordinals=include_ordinals,
+                    journal_generation=selection.journal_generation if include_ordinals else None,
+                    requested_ordinals={} if include_ordinals else None,
+                    missing_ids=[] if include_ordinals else None,
+                    inline_ui=inline_ui,
+                    inline_ui_provider_login=inline_ui_provider_login,
+                    inline_ui_image_grid=inline_ui_image_grid,
+                )
+                if require_capped and not bounded_page.capped_older:
+                    return None
+                return bounded_page
+
+            for _chunk_start, lines in _iter_complete_lines_backward(
+                handle,
+                live_size - 1,
+                chunk_bytes=CONDENSED_STREAM_CHUNK_BYTES,
+                max_bytes=scan_limit,
+            ):
+                done = False
+                for raw in lines:
+                    line_start = cursor_offset - (len(raw) + 1)
+                    if line_start < covered_end:
+                        raise _CompanionMismatch("prefix boundary misalignment")
+                    rev_line_idx = total_scanned_lines
+                    total_scanned_lines += 1
+                    cursor_offset = line_start
+                    if not raw.strip() or _can_head_skip_cold_line(raw):
+                        if cursor_offset == covered_end:
+                            done = True
+                            break
+                        continue
+                    entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                    if entry is None:
+                        raise _CompanionMismatch("malformed line in appended suffix")
+                    if entry.type == "custom" and isinstance(entry.payload, Mapping):
+                        ctype = entry.payload.get("custom_type")
+                        if ctype == "completion_attention":
+                            if not live:
+                                return None
+                        elif ctype == "attention_started":
+                            saw_attention_started = True
+                    starts_run = _is_run_boundary_entry(entry)[0]
+                    rows_rev.append((rev_line_idx, entry))
+                    if is_visible_transcript_row(_wire_entry_dict(entry)):
+                        visible_est += len(raw) + 32
+                    if starts_run or cursor_offset == covered_end:
+                        done = True
+                        break
+                    if not saturated and visible_est >= next_check:
+                        probe = _build_bounded(
+                            covered_rows,
+                            include_ordinals=False,
+                            require_capped=True,
+                        )
+                        if probe is not None:
+                            saturated = True
+                            lookback = _RAW_TAIL_LOOKBACK_ROWS
+                        else:
+                            next_check = max(
+                                next_check + max(4096, max_wire_bytes // 4),
+                                visible_est + 1024,
+                            )
+                    if saturated and lookback > 0:
+                        lookback -= 1
+                        if lookback == 0:
+                            done = True
+                            break
+                if done:
+                    break
+
+            if not rows_rev:
+                return None
+            if not live and not saw_attention_started:
+                return None
+
+            # Compute exact journal ordinal at ``cursor_offset`` via C-speed
+            # newline counting over ``[covered_end, cursor_offset)`` (zero JSON
+            # or UTF-8 decode on the discarded suffix prefix).
+            prefix_lines = 0
+            if journal_order and cursor_offset > covered_end:
+                handle.seek(covered_end)
+                remaining = cursor_offset - covered_end
+                while remaining > 0:
+                    buf = handle.read(min(CONDENSED_STREAM_CHUNK_BYTES, remaining))
+                    if not buf:
+                        raise _CompanionMismatch("truncated prefix during line count")
+                    prefix_lines += buf.count(b"\n")
+                    remaining -= len(buf)
+            base_seq = covered_rows + prefix_lines
+    except OSError as exc:
+        raise _CompanionMismatch(str(exc)) from exc
+
+    bounded = _build_bounded(
+        base_seq,
+        include_ordinals=journal_order,
+        require_capped=True,
+    )
+    if bounded is None:
+        return None
+    return CondensedPageResult(
+        entries=bounded.entries,
+        collapsed_segments=[],
+        has_more=True,
+        cursor_missing=False,
+        has_newer=None,
+        next_before_id=bounded.earliest_item_id,
+        condensed_state="indexed",
+        journal_generation=selection.journal_generation if journal_order else None,
+        journal_order_state="ready" if journal_order else None,
+        journal_ordinals=bounded.journal_ordinals,
+        journal_missing_ids=[] if journal_order else None,
+        inline_ui=bounded.inline_ui,
+        needs_index_refresh=True,
+        source_signature=live_source,
+        source_is_plain=True,
+        wire_bytes=bounded.wire_bytes,
+    )
+
+
 def _suffix_extends_unsettled_tail(
     suffix_entries: Sequence[tuple[int, TranscriptEntry, int, int]],
     *,
@@ -2335,6 +2585,12 @@ def _load_and_strip_span_bounded(
             hi = min(b_hi, raw_ranges.loaded_from - 1)
             if b_lo <= hi:
                 node_ranges.update(_materialize_raw_ranges(fetch_ranges, b_lo, hi))
+            # Under ``is_prefix=True``, extending an unsettled tail into the
+            # appended suffix can cross silent rows in ``(loaded_through, covered_rows)``.
+            lo_above = max(b_lo, raw_ranges.loaded_through + 1)
+            hi_above = min(b_hi, covered_rows - 1)
+            if lo_above <= hi_above:
+                node_ranges.update(_materialize_raw_ranges(fetch_ranges, lo_above, hi_above))
         else:
             missing = [
                 s
@@ -2872,6 +3128,12 @@ def _assemble_indexed_page(
     append_base_out: list[CondensedAppendBase | None] | None = None,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
+    if (
+        selection.live_source is not None
+        and selection.live_source[0] == live_source[0]
+        and selection.live_source[1] > live_source[1]
+    ):
+        live_source = selection.live_source
     live_inode, live_size, _live_mtime = live_source
     runs = list(selection.runs)
     node_ranges = dict(selection.node_ranges)
@@ -2882,6 +3144,10 @@ def _assemble_indexed_page(
     appended_entries: dict[int, TranscriptEntry] = {}
     cursor_seq = selection.cursor_seq
     target_seq = selection.target_seq
+    active_raw_ranges = selection.raw_ranges
+    raw_ranges_run_idx: int | None = (
+        (len(runs) - 1) if (active_raw_ranges is not None and runs) else None
+    )
     # Deferred older runs (``condensed_window(defer_older_runs=True)``): ``runs``
     # holds only the newest, unsettled run and the ``deferred_runs`` older ones are
     # decoded only if Step 1 does not saturate the budget on the newest alone. Until
@@ -2899,6 +3165,8 @@ def _assemble_indexed_page(
         for k, v in older_ranges.items():
             node_ranges.setdefault(k, v)
         deferred = None
+        if active_raw_ranges is not None and runs:
+            raw_ranges_run_idx = len(runs) - 1
     deferred_runs = len(deferred.rows) if deferred is not None else 0
 
     # Append-prefix hybrid: when the live journal has grown past the companion's
@@ -2970,6 +3238,40 @@ def _assemble_indexed_page(
                             source_is_plain=True,
                         ),
                     )
+            # BOUNDED UNSETTLED SUFFIX TAIL: on snapshot tail opens over a large
+            # unindexed burst (``> _SUFFIX_TAIL_BOUND_THRESHOLD_BYTES`` up to
+            # ``CONDENSED_PREFIX_MAX_BYTES``), read and JSON-parse only the tail
+            # window needed to saturate ``max_wire_bytes`` while preserving exact
+            # indexed ordinals, ``has_more``, and ``next_before_id``.
+            suffix_delta = live_size - selection.covered_end
+            if (
+                before_id is None
+                and around_id is None
+                and max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                and not order_ids
+                and runs
+                and not runs[-1].settled
+                and _SUFFIX_TAIL_BOUND_THRESHOLD_BYTES < suffix_delta <= CONDENSED_PREFIX_MAX_BYTES
+            ):
+                bounded_suffix_page = _read_bounded_appended_suffix_page(
+                    journal,
+                    selection=selection,
+                    live_source=live_source,
+                    max_wire_bytes=max_wire_bytes,
+                    live=live,
+                    hide_cross_session=hide_cross_session,
+                    session_id=session_id,
+                    journal_order=journal_order,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    inline_ui=inline_ui,
+                    inline_ui_provider_login=inline_ui_provider_login,
+                    inline_ui_image_grid=inline_ui_image_grid,
+                )
+                if bounded_suffix_page is not None:
+                    if append_base_out is not None:
+                        append_base_out.append(None)
+                    return bounded_suffix_page
             suffix_entries, suffix_rows = _read_appended_suffix(
                 journal,
                 covered_end=selection.covered_end,
@@ -3058,6 +3360,8 @@ def _assemble_indexed_page(
                         has_more = True
                         combined = combined[-limit_turns:]
                     runs = combined
+                    active_raw_ranges = None
+                    raw_ranges_run_idx = None
                 elif (
                     before_id is None
                     and around_id is None
@@ -3123,10 +3427,18 @@ def _assemble_indexed_page(
                                 tail_at_eof=True,
                             )
                             combined = list(runs) + new_runs
-                            if len(combined) > limit_turns:
+                            dropped = max(0, len(combined) - limit_turns)
+                            if dropped > 0:
                                 has_more = True
-                                combined = combined[-limit_turns:]
+                                combined = combined[dropped:]
                             runs = combined
+                            if raw_ranges_run_idx is not None:
+                                shifted = raw_ranges_run_idx - dropped
+                                if shifted >= 0:
+                                    raw_ranges_run_idx = shifted
+                                else:
+                                    raw_ranges_run_idx = None
+                                    active_raw_ranges = None
                         else:
                             raise _AppendReprojectBoundFallback(
                                 "append re-projection run exceeds row bound"
@@ -3169,6 +3481,8 @@ def _assemble_indexed_page(
                             tail_at_eof=True,
                         )
                         combined = prefix_runs + merged_tail_runs
+                        active_raw_ranges = None
+                        raw_ranges_run_idx = None
                         if around_id is not None and target_seq is not None and combined:
                             center_pos = 0
                             for pos, run_c in enumerate(combined):
@@ -3403,7 +3717,7 @@ def _assemble_indexed_page(
                 # Only the tail raw-run loader tolerates witnessed replay holes;
                 # settled runs, around_id, pre-expanded segments keep failing closed.
                 allow_adjacent_replay_holes=True,
-                raw_ranges=selection.raw_ranges if idx == len(runs) - 1 else None,
+                raw_ranges=active_raw_ranges if idx == raw_ranges_run_idx else None,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
@@ -3489,6 +3803,8 @@ def _assemble_indexed_page(
                     _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
                 ] + run_modes
                 idx += n_older
+                if raw_ranges_run_idx is not None:
+                    raw_ranges_run_idx += n_older
                 end_run_idx = len(runs) - 1
                 deferred = None
                 deferred_runs = 0
@@ -3569,6 +3885,7 @@ def _assemble_indexed_page(
                 diff_bindings=diff_bindings,
                 journal_order=journal_order,
                 strip_memo=strip_memo,
+                raw_ranges=active_raw_ranges if idx == raw_ranges_run_idx else None,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             if om_older:

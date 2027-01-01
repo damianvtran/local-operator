@@ -6417,11 +6417,11 @@ async def test_a_typed_prompt_is_never_dropped_silently(tmp_path):
     events: list[AgentEvent] = []
     session.subscribe(events.append)
 
-    # Fire the abort inside the pipeline gap the race opens.
-    original = session._refresh_context_metadata
+    # Fire the abort inside the pre-``_run_turn`` pipeline gap the race opens.
+    original = session._open_owed_reply_run
     fired = False
 
-    async def racing_refresh(*args, **kwargs):
+    async def racing_open(*args, **kwargs):
         nonlocal fired
         result = await original(*args, **kwargs)
         if not fired:
@@ -6429,7 +6429,7 @@ async def test_a_typed_prompt_is_never_dropped_silently(tmp_path):
             session.abort("interrupted")
         return result
 
-    session._refresh_context_metadata = racing_refresh  # type: ignore[method-assign]
+    session._open_owed_reply_run = racing_open  # type: ignore[method-assign]
 
     await session.prompt("my typed prompt")
 

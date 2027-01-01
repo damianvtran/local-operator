@@ -12,6 +12,8 @@ the latency path of every open (``bridge_lock_ms`` / ``facade_ms`` in
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -76,6 +78,75 @@ async def test_a_same_session_open_during_a_cold_facade_build_never_queues_on_th
         assert len(builds) == 1
     finally:
         gate.set()
+        monkeypatch.setattr(type(bridge), "dwelling", property(lambda self: True))
+        while bridge.users > 0:
+            await bridge.release()
+
+
+async def test_a_detached_facade_is_collectable_after_its_build_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The build-mark record must not pin the completed task's facade.
+
+    A done ``asyncio.Task`` keeps its result (``_ensure_facade`` returns the
+    AttachedSession) alive in ``_result``, so storing the task in
+    ``_facade_build_marks`` pinned every detached facade on a pooled bridge.
+    The record holds only the task's id (an int) and is cleared on detach, so
+    a detached facade is garbage-collectable while a live acquire still gets
+    the id-keyed attribution.
+    """
+    bridge = module.DesktopSessionBridge(tmp_path, "s-marks-gc", str(tmp_path))
+    bridge.attention_task = asyncio.current_task()  # no real attention poller
+
+    class Facade:
+        is_cold = True
+
+        def set_refresh_callback(self, callback: Any) -> None:
+            return None
+
+        def set_local_cwd_callback(self, callback: Any) -> None:
+            return None
+
+        def subscribe(self, callback: Any) -> Any:
+            return lambda: None
+
+        def subscribe_frontend(self, callback: Any) -> Any:
+            return SimpleNamespace(unsubscribe=lambda: None)
+
+        async def dispose(self) -> None:
+            return None
+
+    created: list[Any] = [Facade()]
+    ref = weakref.ref(created[0])
+
+    async def birth(*args: Any) -> None:
+        return None
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return created[0]
+
+    monkeypatch.setattr(module, "run_open_meta", birth)
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    timing = module.OpenFrameTiming(0.0)
+    try:
+        assert await bridge.acquire(control_only=True, open_timing=timing) is created[0]
+        # The id-keyed marks still attribute the real acquire path.
+        assert timing.facade_built is True
+        assert timing.birth_await_s is not None and timing.cold_s is not None
+        marks = bridge._facade_build_marks
+        assert marks is not None and isinstance(marks[0], int)
+        assert set(marks[1]) == {"birth_await_s", "cold_s"}
+
+        await bridge._detach()
+        assert bridge.remote is None
+        assert bridge._facade_build_marks is None
+        created.clear()
+        # One loop tick drains the await machinery's own wakeup handles; after
+        # it, nothing the bridge holds may still reference the facade.
+        await asyncio.sleep(0)
+        gc.collect()
+        assert ref() is None, "the detached facade is still retained by build marks"
+    finally:
         monkeypatch.setattr(type(bridge), "dwelling", property(lambda self: True))
         while bridge.users > 0:
             await bridge.release()

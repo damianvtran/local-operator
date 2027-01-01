@@ -323,8 +323,15 @@ def sane_listing_max_tokens(max_tokens: int, context_window: int) -> int:
 #: nothing": the ladder falls back to ``model.effort``'s table and the reasoning
 #: and image capabilities stay invisible on every install that already has a
 #: listing until its TTL rolls — the fix would ship and change nothing for a
-#: day. Only Kimi is bumped: no other transport's reader starts reading a field
-#: its writer could not record.
+#: day. Only Kimi was bumped by that change: no other transport's reader
+#: STARTED reading a field its writer could not record there.
+#:
+#: Version 2 for ``xai`` and ``xai-oauth`` is the xAI transport
+#: (:func:`_fetch_xai`) overlaying the Grok CLI proxy catalogue's per-model
+#: effort ladder and default onto the api.x.ai rows. Both ids are bumped because
+#: the two routes share ONE ``xai.listing`` document (``xai-oauth`` stores its
+#: credential under ``xai``); the same one-time refetch is what makes the new
+#: fields visible without waiting a day for the TTL.
 LISTING_CAPTURE_VERSIONS: dict[str, int] = {
     # Native Muse detail facts were omitted by its v1 writer; only this
     # transport needs a refetch, not every provider's healthy cached listing.
@@ -343,6 +350,14 @@ LISTING_CAPTURE_VERSIONS: dict[str, int] = {
     "openrouter": 7,
     "radient": 7,
     "radient-key": 7,
+    # xAI's listing (one ``xai.listing`` document shared by ``xai`` and the
+    # ``xai-oauth`` login flavour) now records the per-row effort ladder and
+    # default read from the Grok CLI proxy catalogue. A v1 document carries
+    # neither, which is the invisible-fix case this stamp exists for, and BOTH
+    # ids are bumped together because they write and read the same document: a
+    # mismatch would make each route discard the other's.
+    "xai": 2,
+    "xai-oauth": 2,
 }
 #: What a transport not named above is stamped with. Version 1 is the original
 #: shape; a transport only earns a bump when its own reader starts needing a
@@ -1500,6 +1515,135 @@ def _fetch_openai_compat(ctx: _FetchContext) -> list[DiscoveredModel] | None:
     return rows
 
 
+#: xAI's Grok CLI catalogue, the one xAI surface that publishes per-model
+#: reasoning metadata. ``api.x.ai/v1/models`` lists the subscription's real ids
+#: (12 on 2026-12-31, the image/video products included) with NO capability
+#: fields, while this proxy answers four entries (grok-4.7, grok-4.7-build-fast,
+#: grok-4.6, grok-4.5) each carrying ``supports_reasoning_effort``,
+#: ``reasoning_effort`` and a ``reasoning_efforts`` option list
+#: (``[{"id": "xhigh", "value": "xhigh", "label": ..., "default": false}, ...]``).
+#: Neither list is enough alone: the proxy is the capability source, api.x.ai is
+#: the availability source. Do NOT chat through the proxy — its chat endpoint
+#: demands a Grok CLI version header; this read only learns metadata, and the
+#: app keeps talking to api.x.ai/v1.
+XAI_GROK_CLI_CATALOGUE_URL = "https://cli-chat-proxy.grok.com/v1/models"
+XAI_GROK_CLI_TOKEN_HEADER = "X-XAI-Token-Auth"
+XAI_GROK_CLI_TOKEN_AUTH = "xai-grok-cli"
+
+
+def _xai_effort_metadata(
+    entry: Mapping[str, object],
+) -> tuple[tuple[str, ...], str | None] | None:
+    """``(ladder, default)`` from one Grok CLI catalogue entry, or ``None``.
+
+    A rung is read off the option's ``value`` (falling back to ``id``) and the
+    default off whichever option is flagged ``"default": true``; the top-level
+    ``reasoning_effort`` is the same fact spelled once more and answers when
+    nothing is flagged. Normalisation — ascending sort, dedup, dropping words
+    outside ``EFFORT_ORDER`` — stays in :func:`_effort_ladder`, and the default
+    is validated against the ladder by :func:`_effort_default`, because a
+    default off its own ladder can be neither selected nor reached by cycling.
+    A stated ``supports_reasoning_effort: false`` denies the knob outright.
+    """
+    if _stated_bool(entry.get("supports_reasoning_effort")) is False:
+        return None
+    raw = entry.get("reasoning_efforts")
+    if not isinstance(raw, (list, tuple)):
+        return None
+    values: list[str] = []
+    flagged: object = None
+    for item in raw:
+        if isinstance(item, Mapping):
+            word = _first_str(item.get("value"), item.get("id"))
+            if word and item.get("default") is True and flagged is None:
+                flagged = word
+        elif isinstance(item, str):
+            word = item.strip()
+        else:
+            continue
+        if word:
+            values.append(word)
+    ladder = _effort_ladder(values)
+    if ladder is None:
+        return None
+    if flagged is None:
+        flagged = entry.get("reasoning_effort")
+    return ladder, _effort_default(flagged, ladder)
+
+
+def _xai_grok_cli_efforts(ctx: _FetchContext) -> dict[str, tuple[tuple[str, ...], str | None]]:
+    """Per-id ``(ladder, default)`` from the Grok CLI proxy, or ``{}``.
+
+    Asked with the SUBSCRIPTION's OAuth token only: the proxy is the Grok
+    subscription's CLI catalogue, while an xAI API key belongs to api.x.ai
+    (which is the host the transport sends it to). Any failure — non-2xx, an
+    unrecognised envelope, a timeout — answers ``{}`` and every api.x.ai row
+    keeps its unstated ladder, so the offline table answers exactly as before.
+    """
+    if not ctx.api_key:
+        return {}
+    try:
+        body = _get_json(
+            ctx,
+            XAI_GROK_CLI_CATALOGUE_URL,
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {ctx.api_key}",
+                XAI_GROK_CLI_TOKEN_HEADER: XAI_GROK_CLI_TOKEN_AUTH,
+            },
+            params={},
+        )
+    except Exception as exc:  # noqa: BLE001 — metadata must never sink the listing
+        # A timeout or connection error on the second request would otherwise
+        # propagate to `fetch_models`, which treats ANY transport exception as
+        # "no listing" and discards the api.x.ai rows already in hand. The
+        # overlay is a display dial; losing it costs the table's answer only.
+        logger.debug("grok cli effort catalogue unavailable: %s", exc)
+        return {}
+    if body is None:
+        return {}
+    entries = _entry_list(body, "data", "models")
+    if entries is None:
+        return {}
+    efforts: dict[str, tuple[tuple[str, ...], str | None]] = {}
+    for entry in entries:
+        model_id = _first_str(entry.get("id"))
+        metadata = _xai_effort_metadata(entry)
+        if model_id and metadata is not None:
+            efforts[model_id] = metadata
+    return efforts
+
+
+def _fetch_xai(ctx: _FetchContext) -> list[DiscoveredModel] | None:
+    """api.x.ai's availability ids with the Grok CLI's effort metadata overlaid.
+
+    The subscription listing is the INVENTORY — every id the credential can use,
+    exactly what the generic wire already returned (the twelve ids vs the CLI
+    proxy's four is why the ids are never pruned to the proxy's set). The proxy
+    only enriches rows it also names; where it is silent the row keeps
+    ``reasoning_efforts=None`` ("the listing said nothing"), which is what lets
+    ``model.effort``'s table and models.dev answer as before. A proxy that is
+    down or refuses the token costs the ladder, never the listing.
+    """
+    rows = _fetch_openai_compat(ctx)
+    if rows is None or not ctx.is_oauth:
+        return rows
+    efforts = _xai_grok_cli_efforts(ctx)
+    if not efforts:
+        return rows
+    overlaid: list[DiscoveredModel] = []
+    for row in rows:
+        metadata = efforts.get(row.id)
+        if metadata is None:
+            overlaid.append(row)
+            continue
+        ladder, default = metadata
+        overlaid.append(
+            dataclasses.replace(row, reasoning_efforts=ladder, reasoning_default_effort=default)
+        )
+    return overlaid
+
+
 #: The Muse text families the PAYG ``meta`` provider can chat with.
 _META_PAYG_CHAT_FAMILIES = ("muse-ember-", "muse-spark-", "muse-wonder-")
 
@@ -1850,6 +1994,11 @@ _WIRE_TRANSPORTS: dict[WireFormat, _Transport | None] = {
 #: project headers instead of AI Studio's ``/v1beta/models?key=``.
 _PROVIDER_TRANSPORTS: dict[str, _Transport] = {
     "google-vertex": _fetch_vertex,
+    # xAI, and its ``xai-oauth`` login flavour (which stores under ``xai``, so
+    # both resolve to this key): the generic OpenAI-compatible read cannot see
+    # effort metadata, so this layers api.x.ai's inventory with the Grok CLI
+    # proxy's ladders.
+    "xai": _fetch_xai,
 }
 
 #: Providers that carry a ``base_url`` for inference (so wire clients know
@@ -1949,8 +2098,13 @@ def fetch_models(
             Injected transports own their total-deadline contract. The default
             owned client bounds every socket read, including header/body trickles.
         timeout: Ceiling in seconds for the whole listing. Google's transport
-            paginates and spends it as a single deadline; every other transport
-            issues one request, so for them it is also the per-request ceiling.
+            paginates and spends it as a single deadline. Most other transports
+            issue one request, so for them it is also the per-request ceiling;
+            the xAI transport issues a second GET (the Grok CLI proxy overlay)
+            on the OAuth route, which the default owned client's
+            ``ListingDeadlineTransport`` still bounds by this one ceiling. A
+            caller-supplied ``client`` owns the deadline itself, so its two
+            xAI requests can each spend up to ``timeout``.
     """
     definition = get_provider_definition(provider_id)
     transport = _TRANSPORTS.get(definition.id) if definition is not None else None

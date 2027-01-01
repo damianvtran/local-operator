@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 
 from local_operator.server import interaction_timing
@@ -74,8 +75,20 @@ _STAGE_FIELDS = {
     "gate_delay_ms",
     "gate_wait_ms",
     "attach_landed",
+    "lock_held_ms",
+    "birth_await_ms",
+    "cold_ms",
 }
 _GATE_FIELDS = {"gate_delay_ms", "gate_wait_ms", "attach_landed"}
+#: The facade-build sub-phase split: -1.0 when the sub-phase did not run, and
+#: ALWAYS present on a switch row whose open awaited a facade build.
+_FACADE_BUILD_FIELDS = {
+    "bridge_lock_ms",
+    "lock_held_ms",
+    "facade_ms",
+    "birth_await_ms",
+    "cold_ms",
+}
 _PREHEADER_SUBSTAGES = {
     "locate_ms",
     "bridge_lock_ms",
@@ -238,6 +251,9 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.history_assemble_cpu_s = 0.0004
     timing.history_select_retry = 1
     timing.history_stream_s = 0.0
+    timing.lock_held_s = 0.0005
+    timing.birth_await_s = 0.002
+    timing.cold_s = 0.003
     timing.condensed_state = "indexed"
     with caplog.at_level(logging.WARNING, logger=routes.logger.name):
         routes._log_slow_open("sess-1", timing, now=100.1)  # 100 ms: under threshold
@@ -260,6 +276,7 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "condensed_state=indexed"
     ) in message
     assert "gate_delay_ms=0.4 gate_wait_ms=1.6 attach_landed=1" in message
+    assert "lock_held_ms=0.5 birth_await_ms=2.0 cold_ms=3.0" in message
     # Existing fields stay at the original front of the line: byte-compatible.
     fields = [key for key, _value in _NUMERIC_FIELD.findall(message)]
     assert fields[:9] == [
@@ -296,6 +313,9 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "gate_delay_ms",
         "gate_wait_ms",
         "attach_landed",
+        "lock_held_ms",
+        "birth_await_ms",
+        "cold_ms",
     ]
 
 
@@ -331,7 +351,45 @@ def test_rest_ms_subtracts_the_gate_join_and_gate_fields_default_to_sentinels(
     assert stages["gate_delay_ms"] == -1.0
     assert stages["gate_wait_ms"] == -1.0
     assert stages["attach_landed"] == -1
+    assert stages["lock_held_ms"] == -1.0
+    assert stages["birth_await_ms"] == -1.0
+    assert stages["cold_ms"] == -1.0
     assert stages["rest_ms"] == pytest.approx(200.0)
+
+
+def test_facade_build_fields_are_present_only_when_a_build_was_awaited() -> None:
+    """The always-on switch-row split: absent without a build, -1 for unrun stages."""
+    resident = OpenFrameTiming(route_at=100.0)
+    resident.bridge_lock_s = 0.001
+    resident.facade_s = 0.0001
+    assert routes._facade_build_fields("sess-3", resident) == {}
+
+    unstubbed = OpenFrameTiming(route_at=100.0)
+    unstubbed.bridge_lock_s = 0.001
+    unstubbed.lock_held_s = 0.0005
+    unstubbed.facade_s = 0.25
+    unstubbed.facade_built = True
+    staged = routes._facade_build_fields("sess-3", unstubbed)
+    assert staged == {
+        "session": "sess-3",
+        "bridge_lock_ms": pytest.approx(1.0),
+        "lock_held_ms": pytest.approx(0.5),
+        "facade_ms": pytest.approx(250.0),
+        "birth_await_ms": -1.0,
+        "cold_ms": -1.0,
+    }
+
+    built = OpenFrameTiming(route_at=100.0)
+    built.bridge_lock_s = 0.001
+    built.lock_held_s = 0.0005
+    built.facade_s = 0.25
+    built.birth_await_s = 0.05
+    built.cold_s = 0.2
+    built.facade_built = True
+    fields = routes._facade_build_fields("sess-3", built)
+    assert fields["birth_await_ms"] == pytest.approx(50.0)
+    assert fields["cold_ms"] == pytest.approx(200.0)
+    assert fields["lock_held_ms"] == pytest.approx(0.5)
 
 
 @pytest.mark.asyncio
@@ -526,6 +584,18 @@ async def test_a_condensed_open_records_every_history_sub_stage(
     assert fields["history_ms"] >= 0.0
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def _isolate_interaction_writer() -> AsyncIterator[None]:
+    # The process-wide writer retains the first log directory until shutdown.
+    # Release any previous app's sink before redirecting it, and always drain
+    # our own, even when an assertion fails before the ASGI shutdown below.
+    await interaction_timing.flush()
+    try:
+        yield
+    finally:
+        await interaction_timing.flush()
+
+
 def _events_app(tmp_path: Path) -> FastAPI:
     """A real events route over the test pool, without the auth dependency."""
     app = _app(tmp_path)
@@ -658,12 +728,16 @@ async def test_a_slow_open_stages_land_in_the_durable_interaction_row(
         assert row[name] == pytest.approx(fields[name], abs=1e-9), name
     for name in _HISTORY_SUBSTAGES:
         assert row[name] == -1.0, name
+    # The facade-build split is populated (this open built its facade cold).
+    for name in ("bridge_lock_ms", "lock_held_ms", "facade_ms", "birth_await_ms", "cold_ms"):
+        assert row[name] >= 0.0, (name, row[name])
 
 
 @pytest.mark.asyncio
-async def test_a_fast_open_leaves_the_durable_interaction_row_unchanged(
+async def test_a_fast_cold_open_puts_the_facade_build_split_on_the_switch_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """No [open-slow] under the threshold, yet the build's split rides the row."""
     app = _events_app(tmp_path)
     pool = cast(DesktopSessions, app.state.desktop_sessions)
     monkeypatch.setattr(routes, "OPEN_SLOW_THRESHOLD_S", 60.0)
@@ -678,6 +752,34 @@ async def test_a_fast_open_leaves_the_durable_interaction_row_unchanged(
     assert _open_slow_lines(caplog) == []
     assert any(b'"snapshot"' in chunk for chunk in chunks)
     [row] = rows
+    assert row["op"] == "switch" and row["status"] == 200
+    assert set(row) == {"op", "ms", "status", "at", "session"} | _FACADE_BUILD_FIELDS
+    assert row["session"] == sid
+    for name in _FACADE_BUILD_FIELDS:
+        assert row[name] >= 0.0, (name, row[name])
+
+
+@pytest.mark.asyncio
+async def test_a_resident_open_leaves_the_durable_interaction_row_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A warm resident open awaited no facade build: its row stays bare."""
+    app = _events_app(tmp_path)
+    pool = cast(DesktopSessions, app.state.desktop_sessions)
+    monkeypatch.setattr(routes, "OPEN_SLOW_THRESHOLD_S", 60.0)
+    monkeypatch.setattr(interaction_timing, "log_dir", lambda: tmp_path)
+    log_path = tmp_path / interaction_timing.LOG_NAME
+    try:
+        sid = await pool.create(str(tmp_path))
+        with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+            await _open_over_asgi(app, sid, log_path)
+            chunks, rows = await _open_over_asgi(app, sid, log_path)
+    finally:
+        await pool.close()
+    assert _open_slow_lines(caplog) == []
+    assert any(b'"snapshot"' in chunk for chunk in chunks)
+    assert len(rows) == 2
+    row = rows[-1]
     assert set(row) == {"op", "ms", "status", "at"}
     assert row["op"] == "switch" and row["status"] == 200
     assert row["ms"] >= 0

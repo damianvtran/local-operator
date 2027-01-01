@@ -6994,7 +6994,8 @@ def test_defer_older_runs_materialize_error_takes_eager_select_error_route(
 def test_defer_older_runs_unchanged_paths_never_defer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """around_id, append-prefix and a settled newest run keep today's eager selection."""
+    """around_id and a settled newest run stay eager; append-prefix keeps older eager
+    while enabling tail-only ``raw_ranges`` on unsettled tail runs."""
     selections: list[Any] = []
     orig_window = index_read_model.condensed_window
 
@@ -7005,11 +7006,16 @@ def test_defer_older_runs_unchanged_paths_never_defer(
 
     monkeypatch.setattr(index_read_model, "condensed_window", _window)
 
-    def _both(sdir: Path, sid: str, **kw: Any) -> None:
+    def _both(sdir: Path, sid: str, *, expect_raw_ranges: bool = False, **kw: Any) -> None:
         selections.clear()
         got = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
         assert selections and all(
-            getattr(s, "deferred_older", None) is None and getattr(s, "raw_ranges", None) is None
+            getattr(s, "deferred_older", None) is None
+            and (
+                (getattr(s, "raw_ranges", None) is not None)
+                if expect_raw_ranges
+                else (getattr(s, "raw_ranges", None) is None)
+            )
             for s in selections
         ), kw
         with monkeypatch.context() as m:
@@ -7021,10 +7027,8 @@ def test_defer_older_runs_unchanged_paths_never_defer(
     _both(sdir, sid, around_id="gtr-150", max_wire_bytes=40_000)
     _both(sdir, sid, around_id="dtr-3-1-0")
     # Append-prefix: rows appended after the publication (same inode). The
-    # fixture's last run exceeds the snapshot-budget re-projection row bound, so
-    # raise the bound here: this test pins the append-prefix selection parity
-    # (older runs never defer); the row-bound streaming bailout is covered by
-    # the dedicated append-prefix tests instead.
+    # fixture's last run is unsettled (> raw_batch_rows), so older runs still
+    # never defer while tail-only ``raw_ranges`` IS enabled with exact parity.
     with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
         fh.write(
             _entry_line(
@@ -7036,8 +7040,8 @@ def test_defer_older_runs_unchanged_paths_never_defer(
         )
     with monkeypatch.context() as bound_ctx:
         bound_ctx.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", 10**9)
-        _both(sdir, sid, max_wire_bytes=40_000)
-        _both(sdir, sid, live=True, max_wire_bytes=40_000)
+        _both(sdir, sid, expect_raw_ranges=True, max_wire_bytes=40_000)
+        _both(sdir, sid, expect_raw_ranges=True, live=True, max_wire_bytes=40_000)
     assert selections[0].is_prefix
     # A settled newest run (with and without ``force_tail_raw``).
     sid2 = "sess-defer-settled"

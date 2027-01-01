@@ -2046,6 +2046,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "names, not paths. The delegation row in particular must never travel: it is "
         "this machine's private signing key for one Team Bridge endpoint",
     ),
+    "local_operator/gc_policy.py": (
+        1,
+        "``GC_LOG_PREFIX`` prefixes this process's slow-GC diagnostic log file "
+        "(``gc-pauses-<pid>.log``) written under ``log_dir()``; it is a host-local "
+        "log, never an entry of a session directory and never copied with a session",
+    ),
     "local_operator/session/attention.py": (
         1,
         "``completion-`` prefixes a provisional attention id",
