@@ -1041,11 +1041,12 @@ def test_serve_qos_bootstrap_hook_inactive_does_not_install_or_mutate(
     assert qos_calls == []
 
 
-@pytest.mark.asyncio
-async def test_serve_qos_bootstrap_hook_promotes_bare_and_anyio_threads_and_is_crash_safe(
+def test_serve_qos_bootstrap_hook_promotes_bare_and_anyio_threads_and_is_crash_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Active ``prioritize_serve_loop()`` promotes bare ``Thread`` and ``anyio.WorkerThread``."""
+    import anyio._backends._asyncio as anyio_asyncio
+
     serve_qos._uninstall_thread_bootstrap_hook()
     orig_bootstrap = threading.Thread._bootstrap_inner  # type: ignore[attr-defined]
     qos_lock = threading.Lock()
@@ -1097,9 +1098,24 @@ async def test_serve_qos_bootstrap_hook_promotes_bare_and_anyio_threads_and_is_c
             qos_by_ident.clear()
 
         # 2. anyio.to_thread.run_sync worker thread (anyio.WorkerThread overrides run()).
-        # Use a fresh CapacityLimiter so anyio spawns a new WorkerThread under our hook.
-        limiter = anyio.CapacityLimiter(1)
-        anyio_ident = await anyio.to_thread.run_sync(threading.get_ident, limiter=limiter)
+        # Swap in an isolated WorkerThreadPool inside a fresh anyio.run() loop and
+        # shut it down in finally so:
+        # - an idle worker left by an earlier test on the same xdist worker is never reused;
+        # - the spawned WorkerThread is cleanly joined (zero leaked thread).
+        async def _get_anyio_worker_ident() -> int:
+            return await anyio.to_thread.run_sync(threading.get_ident)
+
+        pool_cls = getattr(anyio_asyncio, "WorkerThreadPool", None)
+        if pool_cls is not None and hasattr(anyio_asyncio, "_threadpool"):
+            isolated_pool = pool_cls()
+            try:
+                with monkeypatch.context() as pool_ctx:
+                    pool_ctx.setattr(anyio_asyncio, "_threadpool", isolated_pool)
+                    anyio_ident = anyio.run(_get_anyio_worker_ident)
+            finally:
+                isolated_pool.shutdown()
+        else:
+            anyio_ident = anyio.run(_get_anyio_worker_ident)
         with qos_lock:
             anyio_calls = list(qos_by_ident.get(anyio_ident, []))
         assert anyio_calls == [
