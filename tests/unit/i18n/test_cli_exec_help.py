@@ -17,6 +17,8 @@ import importlib.util
 import inspect
 import logging
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -95,6 +97,13 @@ def _without_slow_gc_telemetry():
     original_slow_pause_ms = gc_policy._slow_pause_ms
     gc.callbacks[:] = [cb for cb in gc.callbacks if cb is not gc_policy._slow_gc_callback]
     gc_policy._gc_starts.clear()
+    # A >=1 s GC pause before this window (on a large CI worker heap) spawns
+    # the asynchronous ``gc-heap-histogram`` daemon thread. Wait for any
+    # already-running thread to finish emitting its warning before ``cli.main``
+    # redirects root logging onto ``capsys`` stderr.
+    hist_thread = gc_policy._histogram_thread
+    if hist_thread is not None and hist_thread.is_alive():
+        hist_thread.join(timeout=5.0)
     try:
         yield
     finally:
@@ -280,6 +289,11 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
         # starts. Drive only the explicit collections (pre-drain and inside
         # record_locale) so the zero-threshold probe measures the guard itself.
         gc.disable()
+        # On a large CI worker heap, ``real_collect()`` above can take >=1 s
+        # and spawn ``gc-heap-histogram``; drain it before clearing caplog/capsys.
+        hist_thread = gc_policy._histogram_thread
+        if hist_thread is not None and hist_thread.is_alive():
+            hist_thread.join(timeout=5.0)
         caplog.clear()
         capsys.readouterr()
 
@@ -307,6 +321,26 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
         _restore_gc_state(original_callbacks, original_thresholds)
         if was_enabled:
             gc.enable()
+
+
+def test_without_slow_gc_telemetry_joins_inflight_histogram_thread(monkeypatch):
+    """An already-running gc-heap-histogram thread must finish before the window yields."""
+
+    finished = threading.Event()
+
+    def _slow_walk() -> None:
+        time.sleep(0.03)
+        finished.set()
+
+    thread = threading.Thread(target=_slow_walk, name="gc-heap-histogram", daemon=True)
+    monkeypatch.setattr(gc_policy, "_histogram_thread", thread)
+    thread.start()
+    try:
+        with _without_slow_gc_telemetry():
+            assert finished.is_set()
+            assert not thread.is_alive()
+    finally:
+        thread.join(timeout=2.0)
 
 
 def test_real_entrypoint_still_fails_when_entrypoint_emits_log_records(
