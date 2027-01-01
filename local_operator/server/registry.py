@@ -379,6 +379,17 @@ class ServeRecord:
     #: Additive, like every field here.
     birth_scheme: str = ""
     birth_token: str = ""
+    #: The PID this daemon's listener was handed off FROM, for a ready-successor
+    #: record: the predecessor that passed the bound socket over
+    #: ``SCM_RIGHTS`` (its ``from_pid`` commit frame field). ``0`` for a daemon
+    #: that started normally. A supervisor that cannot follow PID changes on its
+    #: own (Electron Desktop's ``BackendService``) needs the exact proof that
+    #: the new serving process descends from the child it spawned before it may
+    #: re-anchor onto the successor: ``record.handoff_from_pid === child.pid``.
+    #: Provenance only — no reader may infer liveness from it.
+    #:
+    #: Additive, like every field here.
+    handoff_from_pid: int = 0
 
     def to_json(self) -> dict[str, Any]:
         # ``asdict`` like the session record: one serialization spelling for
@@ -408,6 +419,7 @@ def build_record(
     rolling_reload_contract: str = "",
     access_token: str = "",
     boot_generation: int = 0,
+    handoff_from_pid: int = 0,
 ) -> ServeRecord:
     """Assemble the record for THIS process, reading identity fresh.
 
@@ -450,6 +462,12 @@ def build_record(
     The contract that matters is kept by the caller's ordering instead: the
     keys are minted BEFORE this call, so the credential exists from the instant
     the record is published (see ``server/utils/local_tokens.py``).
+
+    ``handoff_from_pid`` is likewise the caller's fact: the predecessor PID a
+    ready-successor boot adopted its listener from (``0`` when this process
+    started on its own). It is published so a supervisor that spawned this
+    daemon's predecessor can verify the successor descends from that child
+    before re-anchoring onto a new PID.
 
     **The claim key is minted HERE, and only when the plane is nobody else's**
     (``desktop_posture().enabled`` false). Two reasons for the placement: the
@@ -504,6 +522,7 @@ def build_record(
         # birth is the identity a later reader must find at this pid.
         birth_scheme=procstate.birth_scheme() or "",
         birth_token=procstate.self_birth_token() or "",
+        handoff_from_pid=max(0, int(handoff_from_pid)),
     )
 
 

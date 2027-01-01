@@ -1443,6 +1443,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             rolling_reload_contract=serve_reload.rolling_contract(app),
             access_token=surface_keys.access_token,
             boot_generation=surface_keys.generation,
+            # Provenance for a supervisor that re-anchors onto the successor
+            # (Desktop identity re-anchor, #6219/#6220): the predecessor this
+            # listener was handed off from; 0 for a normally started daemon.
+            handoff_from_pid=(
+                successor_handoff_commit.predecessor_pid
+                if successor_handoff_commit is not None
+                else 0
+            ),
         )
         # The config root resolved above, passed explicitly: the publisher pins
         # the directory it publishes into for its whole life, so a heartbeat can
