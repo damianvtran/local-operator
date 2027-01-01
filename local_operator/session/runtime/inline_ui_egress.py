@@ -226,28 +226,34 @@ def passive_projection(source: str) -> InlineUiProjection:
     )
 
 
-def passive_widget_reserve(row: dict[str, Any]) -> int:
-    """Price a possible *late* projection before picking a contiguous page.
+def passive_widget_cost(
+    row: dict[str, Any], admitted: Callable[[str, str], bool]
+) -> tuple[int, int]:
+    """Price one eligible legacy message, never change the public row here.
 
-    A legacy row has no marker. Only the desktop adapter can check admission
-    against the local journal and receipt. Budget for either outcome here,
-    independent of viewer capabilities, without changing or admitting the row.
-    A complete envelope per candidate slightly overestimates shared overhead.
+    Return the size of a member (including its comma) and the change in basis
+    text bytes. A rejected example must consume no room in the shared envelope.
     """
     from local_operator.session.row_clip import wire_size
 
     payload = row.get("payload")
     if row.get("truncated") or not isinstance(payload, dict):
-        return 0
+        return 0, 0
     source = passive_source(payload)
-    if len(source) > _MAX_SIDECAR_BYTES or "lop-ui" not in source:
-        return 0
+    mid = row["id"]
+    if len(source) > _MAX_SIDECAR_BYTES or "lop-ui" not in source or not admitted(mid, source):
+        return 0, 0
     projection = passive_projection(source)
     sidecar: dict[str, Any] = {}
-    if not _attach(sidecar, row["id"], projection, include_text=True, image_grid=True):
-        return 0
-    # Basis text can grow, e.g. when a grid expands into Markdown fallback.
-    return wire_size(sidecar) - 1 + max(0, wire_size(projection["text"]) - wire_size(source))
+    if not _attach(sidecar, mid, projection, include_text=True, image_grid=True):
+        return 0, 0
+    overlay = sidecar["inline_ui"]["messages"][mid]
+    if "inline_ui" not in projection or overlay["widgets"] != projection["inline_ui"]["widgets"]:
+        return 0, 0
+    patched = dict(payload)
+    replace_text_content(patched, projection["text"])
+    delta = wire_size(patched["content"]) - wire_size(payload["content"])
+    return wire_size(mid) + 2 + wire_size(overlay), delta
 
 
 class LiveEventPayload(dict[str, Any]):

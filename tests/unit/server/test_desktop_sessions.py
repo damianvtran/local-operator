@@ -12990,9 +12990,135 @@ async def test_legacy_widget_projection_survives_full_condensed_pages(move_api) 
 
 
 @pytest.mark.asyncio
-async def test_dense_legacy_widgets_page_without_losing_newest_or_older_rows(move_api):
+@pytest.mark.parametrize("order", ["literal", "marked-first", "legacy-first"])
+async def test_mixed_legacy_widget_budget_preserves_both_anchors(move_api, order):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.session import index_read_model, transcript_index
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    grid = '```lop-ui\n{"type":"image_grid","items":[{"src":"/tmp/a.png","label":"A"}]}\n```'
+    marked = Message.assistant("a" * 26000 + "\n\n" + grid)
+    marked._inline_ui_source_version = 1
+    source = "x" * 26000 + "\n\n" + grid
+    late = Message.assistant(source) if order == "literal" else _legacy_widget_answer(source)
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    if order == "legacy-first":
+        seed = Message.assistant(grid)
+        seed._inline_ui_source_version = 1
+        await journal.append_messages([user, seed, ask, late, marked])
+        first, last = late, marked
+    else:
+        await journal.append_messages([user, marked, ask, late])
+        first, last = marked, late
+    idx = await asyncio.to_thread(transcript_index.refresh_index, root, sid)
+    assert idx and await asyncio.to_thread(index_read_model.publish, root, sid, idx)
+    url = f"/v1/desktop/sessions/{sid}"
+    rich = {"inline_ui": 1, "inline_ui_image_grid": 1, "journal_order": 1}
+    opts = {**rich, "open_frame": 1, "condensed": 1}
+    for endpoint, params, anchor in (
+        (url, opts, last),
+        (url + "/history", {**opts, "around_id": first.id}, first),
+        (url + "/history", {**opts, "around_id": last.id}, last),
+        (url + "/history/span", {**rich, "from_id": first.id, "to_id": last.id}, first),
+    ):
+        response = await client.get(endpoint, params=params)
+        assert response.status_code == 200
+        page = response.json()["result"]
+        if endpoint == url:
+            page = page["payload"]["history"]
+        rows = {r["id"]: r for r in page["entries"] if r["id"] in {first.id, last.id}}
+        overlays = page["inline_ui"]["messages"]
+        if order == "literal":
+            assert set(rows) == {first.id, last.id}
+            assert marked.id in overlays and late.id not in overlays
+            assert rows[late.id]["payload"]["content"][0]["text"] == source
+        else:
+            assert set(rows) == {anchor.id} and anchor.id in overlays
+            if endpoint.endswith("span"):
+                assert page["has_more_in_span"] and page["next_after_id"]
+            else:
+                assert page["has_newer" if anchor is first else "has_more"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_widget_span_counts_envelope_at_exact_cut(move_api):
+    from local_operator.harness.types import CustomMessage, TextContent, ToolResult
+    from local_operator.session import index_read_model, transcript_index
+    from local_operator.session.row_clip import wire_size
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    grid = '```lop-ui\n{"type":"image_grid","items":[{"src":"/tmp/a.png","label":"A"}]}\n```'
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    marker = Message.assistant(grid)
+    marker._inline_ui_source_version = 1
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    filler = Message.assistant("x" * 66000)
+    reply = _legacy_widget_answer("Approved.\n\n" + grid)
+    await journal.append_messages([user, marker, ask, filler, reply])
+    idx = await asyncio.to_thread(transcript_index.refresh_index, root, sid)
+    assert idx and await asyncio.to_thread(index_read_model.publish, root, sid, idx)
+
+    async def fetch(**options):
+        params = dict(
+            from_id=filler.id,
+            to_id=reply.id,
+            inline_ui=1,
+            inline_ui_image_grid=1,
+            journal_order=1,
+            **options,
+        )
+        response = await client.get(f"/v1/desktop/sessions/{sid}/history/span", params=params)
+        assert response.status_code == 200
+        return response.json()["result"]
+
+    full = await fetch()
+    cap = wire_size(full)
+    assert reply.id in full["inline_ui"]["messages"] and await fetch(max_bytes=cap) == full
+    short = await fetch(max_bytes=cap - 1)
+    assert short["has_more_in_span"] and short["next_after_id"] == filler.id
+    assert wire_size(short) < cap and len(short["entries"]) == 1
+    continued = await fetch(max_bytes=cap - 1, after_id=filler.id)
+    assert reply.id in continued["inline_ui"]["messages"]
+
+    # The assistant and first result are an atomic pair, even at the minimum
+    # span size. Keep the projection and a retrievable tool preview together.
+    progress = _legacy_widget_answer(grid, progress=True)
+    tool = Message.tool_result(
+        ToolResult(tool_call_id="check", tool_name="read", content=[TextContent(text="x" * 100000)])
+    )
+    await journal.append_messages([progress, tool])
+    response = await client.get(
+        f"/v1/desktop/sessions/{sid}/history/span",
+        params=dict(
+            from_id=progress.id,
+            to_id=tool.id,
+            inline_ui=1,
+            inline_ui_image_grid=1,
+            journal_order=1,
+            max_bytes=65536,
+        ),
+    )
+    assert response.status_code == 200
+    pair = response.json()["result"]
+    assert [row["id"] for row in pair["entries"]] == [progress.id, tool.id]
+    assert pair["entries"][1]["truncated"]["ref"] and wire_size(pair) <= 65536
+    assert progress.id in pair["inline_ui"]["messages"]
+
+
+@pytest.mark.asyncio
+async def test_dense_legacy_widgets_page_without_losing_newest_or_older_rows(move_api, monkeypatch):
     """The sidecar ceiling can bind long before the full page ceiling."""
     from local_operator.harness.types import CustomMessage
+    from local_operator.session import condensed_reader as reader
     from local_operator.session.row_clip import wire_size
     from local_operator.session.runtime.inline_ui_egress import _MAX_SIDECAR_BYTES
 
@@ -13007,7 +13133,23 @@ async def test_dense_legacy_widgets_page_without_losing_newest_or_older_rows(mov
         custom_type="ask_response", attribution="user", details={"status": "answered"}
     )
     replies = [_legacy_widget_answer("Details. " * 300 + "\n\n" + grid) for _ in range(24)]
-    await journal.append_messages([user, control, ask, *replies])
+
+    marked = [
+        Message.assistant('```lop-ui\n{"type":"bar","title":"Counts","data":[["X",1]]}\n```')
+        for _ in range(64)
+    ]
+    for item in marked:
+        item._inline_ui_source_version = 1
+    await journal.append_messages([user, control, *marked, ask, *replies])
+    visits = 0
+    build = reader.journal_inline_ui
+
+    def count(entries, *args, **kwargs):
+        nonlocal visits
+        visits += len(entries)
+        return build(entries, *args, **kwargs)
+
+    monkeypatch.setattr(reader, "journal_inline_ui", count)
     url = f"/v1/desktop/sessions/{sid}/history"
     params = {"open_frame": 1, "condensed": 1, "inline_ui": 1, "inline_ui_image_grid": 1}
     expected = [msg.id for msg in replies]
@@ -13023,6 +13165,7 @@ async def test_dense_legacy_widgets_page_without_losing_newest_or_older_rows(mov
         if page["has_more"]:
             params["before_id"] = page["next_before_id"]
     assert seen == expected
+    assert 0 < visits < 10 * len(marked)  # no full-envelope rebuild per eviction
     # Spans expand in the opposite direction. Stop at the same envelope limit
     # and leave a valid continuation, not a suffix of literal fallback rows.
     response = await client.get(
@@ -13105,6 +13248,43 @@ async def test_legacy_widget_recovery_extends_proof_past_history_window(tmp_path
     await replacement.append_message(first)
     (replacement.directory / TRANSCRIPT_FILENAME).replace(path)
     assert "inline_ui" not in await project(first, stripped=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_widget_cold_tail_then_expansion_across_huge_tool(tmp_path):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils import desktop_widget_recovery as repair
+
+    journal = Transcript(tmp_path / "journal")
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    older = _legacy_widget_answer(bar)
+    shadow = Message.assistant(bar)
+    await journal.append_messages([older, shadow])
+    # A legitimate tool row larger than a full indexed record. Stream the
+    # fixture too, so this test need not materialise a 32 MiB string.
+    path = journal.directory / TRANSCRIPT_FILENAME
+    with path.open("ab") as out:
+        out.write(b'{"id":"tool","ts":1,"type":"message","payload":{"kind":"message",')
+        out.write(b'"role":"tool","content":[{"text":"')
+        for _ in range(32):
+            out.write(b"x" * (1 << 20))
+        out.write(b'"}]}}\n')
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    marker = Message.assistant(bar)
+    marker._inline_ui_source_version = 1
+    answer = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    reply = _legacy_widget_answer(bar)
+    await journal.append_messages([user, marker, answer, reply])
+    assert repair._eligible(journal.directory, {reply.id: bar}, None) == {reply.id}
+    proof = repair._journal(path, journal.directory).proof
+    assert proof and len(proof.positions) == 4  # independent cut, not a historical scan
+    # Missing in a tail is not absent on disk: an already-used id must not
+    # acquire pending-end authority, even with a fresh valid native witness.
+    pending = {**reply.model_dump(), "id": shadow.id}
+    assert not repair._eligible(journal.directory, {shadow.id: bar}, pending)
+    assert repair._eligible(journal.directory, {older.id: bar, reply.id: bar}, None) == {reply.id}
 
 
 @pytest.mark.asyncio

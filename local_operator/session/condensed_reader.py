@@ -51,6 +51,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -90,12 +91,9 @@ from local_operator.session.open_frame import (
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     _MAX_SIDECAR_BYTES,
-    attach_journal_inline_ui,
-    fit_optional_carrier,
     journal_inline_ui,
-    passive_widget_reserve,
-    restore_optional_carrier,
-    strip_durable_inline_ui_nulls,
+    passive_widget_cost,
+    restore_provider_carrier,
     strip_null_inline_ui_rows,
 )
 from local_operator.session.transcript import (
@@ -790,6 +788,68 @@ def _condensed_page_base_wire_bytes(
     return wire_size(skeleton)
 
 
+# Only the synchronous local desktop adapter binds this for the duration of
+# its read. Other surfaces have neither a legacy admission nor a reservation.
+widget_admission: ContextVar[Callable[[str, str], bool] | None] = ContextVar(
+    "widget_admission", default=None
+)
+_SIDECAR_HEADER = wire_size({"version": 1, "messages": {}}) - 1
+_SIDECAR_FIELD = len(',"inline_ui":')
+
+
+def _widget_cost(entry: TranscriptEntry, row: dict[str, Any]) -> tuple[int, int]:
+    """Price each placement independently, before the shared sidecar can fill."""
+    if row.get("truncated"):
+        return 0, 0
+    if not entry.inline_ui_source_version:
+        admit = widget_admission.get()
+        return passive_widget_cost(row, admit) if admit is not None else (0, 0)
+    if entry.inline_ui_source_blocks:
+        # Keep cuts identical for base and capable viewers. Optional login
+        # controls can use spare bytes, but never the space owed to grids.
+        envelope = journal_inline_ui([entry], {entry.id}, image_grid=True)
+        if envelope:
+            return wire_size(envelope) - _SIDECAR_HEADER, 0
+    return 0, 0
+
+
+def _widgets_fit(base: int, members: int, delta: int, cap: int) -> bool:
+    if not members:
+        return base <= cap
+    side = _SIDECAR_HEADER + members
+    return side <= _MAX_SIDECAR_BYTES and base + _SIDECAR_FIELD + side + delta <= cap
+
+
+def _marked_sidecar(
+    entries: list[TranscriptEntry],
+    provider_login: bool,
+    image_grid: bool,
+    base: int,
+    members: int,
+    delta: int,
+    cap: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Materialise survivors once. Only unreserved room belongs to login cards."""
+    ids = {raw.id for raw in entries}
+    required = journal_inline_ui(entries, ids, image_grid=image_grid)
+    if not provider_login:
+        return required, members
+    original = journal_inline_ui(entries, ids, provider_login=True, image_grid=image_grid)
+    if not original or required == original:
+        return required, members
+    reserved = members - (wire_size(required) - _SIDECAR_HEADER if required else 0)
+    restored = restore_provider_carrier(
+        {"inline_ui": required} if required else {},
+        {"inline_ui": original},
+        capable=True,
+        fits=lambda candidate: _widgets_fit(
+            base, reserved + wire_size(candidate["inline_ui"]) - _SIDECAR_HEADER, delta, cap
+        ),
+    )
+    envelope = strip_null_inline_ui_rows(restored.get("inline_ui"))
+    return envelope, reserved + (wire_size(envelope) - _SIDECAR_HEADER if envelope else 0)
+
+
 def _bound_condensed_page(
     *,
     memo: StripMemo,
@@ -961,139 +1021,57 @@ def _bound_condensed_page(
             if not grew:
                 break
 
-    # Pre-index only items with inline_ui sources in [lo..hi] so the wire-budget
-    # trim loop drops non-UI items in O(1) without rebuilding entry/segment
-    # lists or re-running attach_journal_inline_ui on every trim step.
-    ui_by_idx: dict[int, tuple[str, TranscriptEntry]] = {}
-    # Recovery is viewer-local, after order facts and cache lookup. Reserve
-    # its growth only on the initial slice, then use the SAME anchor and
-    # pagination rules for both wire and aggregate sidecar pressure.
-    late_by_idx: dict[int, int] = {}
+    # One price per retained candidate, then constant work per edge removed.
+    # Pricing the entire envelope repeatedly both loses its overflow and makes
+    # trimming a dense run quadratic. Do not alter cached rows or grant widgets.
+    costs: dict[int, tuple[int, int]] = {}
+    members = delta = 0
     if inline_ui:
         for idx in range(lo, hi + 1):
             it = items[idx]
-            if it.raw_entry is None:
-                continue
-            if not it.raw_entry.inline_ui_source_version:
-                if cost := passive_widget_reserve(it.payload):
-                    late_by_idx[idx] = cost
-            elif (
-                it.raw_entry.inline_ui_source_version == 1
-                and it.raw_entry.inline_ui_source_blocks
-                and isinstance(it.payload.get("id"), str)
-                and not it.payload.get("truncated")
-            ):
-                ui_by_idx[idx] = (it.payload["id"], it.raw_entry)
-
-    inline_ui_sidecar: dict[str, Any] | None = None
-    sidecar_bytes = 0
-    if ui_by_idx:
-        # Page trimming must be byte-identical between base and capable
-        # viewers, so build strictly the base sidecar here and restore
-        # optional provider metadata only after the final entry slice settles.
-        inline_ui_sidecar = journal_inline_ui(
-            [raw for _eid, raw in ui_by_idx.values()],
-            {eid for eid, _raw in ui_by_idx.values()},
-            provider_login=False,
-        )
-        if inline_ui_sidecar is not None:
-            sidecar_bytes = wire_size({"inline_ui": inline_ui_sidecar}) - 1
-
-    # If optional ``inline_ui`` pushes a multi-item page over ``max_wire_bytes``,
-    # trim farthest non-anchor items and update ``inline_ui`` incrementally so
-    # dropped rows never leave orphan sidecar widgets.
-    reserve = sum(late_by_idx.values())
-
-    def fits(sidecar: int) -> bool:
-        return total + sidecar + reserve <= max_wire_bytes and (
-            not reserve or sidecar + reserve <= _MAX_SIDECAR_BYTES
-        )
-
-    while hi > lo and not fits(sidecar_bytes):
-        if around_id is None:
-            dropped_idx = lo
-            total -= item_costs[lo]
-            lo += 1
-            capped_older = True
-            dropped_from_hi = False
-        elif hi > anchor and (hi - anchor) >= (anchor - lo):
-            dropped_idx = hi
-            total -= item_costs[hi]
+            if it.raw_entry is not None:
+                charge, change = _widget_cost(it.raw_entry, it.payload)
+                if charge:
+                    costs[idx] = charge, change
+                    members += charge
+                    delta += change
+    while hi > lo and not _widgets_fit(total, members, delta, max_wire_bytes):
+        if around_id is not None and hi - anchor >= anchor - lo:
+            dropped = hi
             hi -= 1
             capped_newer = True
-            dropped_from_hi = True
-        elif lo < anchor:
-            dropped_idx = lo
-            total -= item_costs[lo]
+        else:
+            dropped = lo
             lo += 1
             capped_older = True
-            dropped_from_hi = False
-        else:
-            dropped_idx = hi
-            total -= item_costs[hi]
-            hi -= 1
-            capped_newer = True
-            dropped_from_hi = True
-
-        reserve -= late_by_idx.pop(dropped_idx, 0)
-        dropped_ui = ui_by_idx.pop(dropped_idx, None)
-        if dropped_ui is None or inline_ui_sidecar is None:
-            continue
-        dropped_id = dropped_ui[0]
-        messages = inline_ui_sidecar.get("messages")
-        if not isinstance(messages, dict) or dropped_id not in messages:
-            continue
-        if dropped_from_hi or not ui_by_idx:
-            # Dropping the newest UI entry (or the last remaining UI entry) can
-            # never free _MAX_SIDECAR_BYTES budget for earlier entries, so O(1)
-            # dict removal + exact byte subtraction is byte-identical.
-            removed_row = messages.pop(dropped_id)
-            if not messages:
-                inline_ui_sidecar = None
-                sidecar_bytes = 0
-            else:
-                sidecar_bytes -= 1 + wire_size(dropped_id) + 1 + wire_size(removed_row)
-        else:
-            # Dropping an older UI entry when later UI entries survive may free
-            # _MAX_SIDECAR_BYTES budget for them; recompute strictly over the
-            # surviving UI subset rather than every page item.
-            inline_ui_sidecar = journal_inline_ui(
-                [raw for _eid, raw in ui_by_idx.values()],
-                {eid for eid, _raw in ui_by_idx.values()},
-                provider_login=False,
-            )
-            sidecar_bytes = (
-                wire_size({"inline_ui": inline_ui_sidecar}) - 1
-                if inline_ui_sidecar is not None
-                else 0
-            )
+        total -= item_costs[dropped]
+        charge, change = costs.pop(dropped, (0, 0))
+        members -= charge
+        delta -= change
 
     kept = items[lo : hi + 1]
     kept_entries = [it.payload for it in kept if it.kind == "entry"]
     kept_segments = [it.payload for it in kept if it.kind == "segment"]
 
-    if (inline_ui_provider_login or inline_ui_image_grid) and inline_ui and ui_by_idx:
-        kept_ui_raw = [raw for _eid, raw in ui_by_idx.values()]
-        # Neither attach_journal_inline_ui nor restore_optional_carrier mutates
-        # ``entries``, so share ``kept_entries`` without copy.deepcopy.
-        original: dict[str, Any] = {"entries": kept_entries}
-        attach_journal_inline_ui(
-            original,
+    kept_ui_raw = [
+        it.raw_entry
+        for it in kept
+        if inline_ui
+        and it.raw_entry is not None
+        and it.raw_entry.inline_ui_source_blocks
+        and not it.payload.get("truncated")
+    ]
+    inline_ui_sidecar: dict[str, Any] | None = None
+    if kept_ui_raw:
+        inline_ui_sidecar, members = _marked_sidecar(
             kept_ui_raw,
-            provider_login=inline_ui_provider_login,
-            image_grid=inline_ui_image_grid,
+            inline_ui_provider_login,
+            inline_ui_image_grid,
+            total,
+            members,
+            delta,
+            max_wire_bytes,
         )
-        base_answer: dict[str, Any] = {"entries": kept_entries}
-        if inline_ui_sidecar is not None:
-            base_answer["inline_ui"] = inline_ui_sidecar
-        restored = restore_optional_carrier(
-            base_answer,
-            original,
-            provider_login=inline_ui_provider_login,
-            image_grid=inline_ui_image_grid,
-            fits=lambda candidate: fits(wire_size({"inline_ui": candidate.get("inline_ui")}) - 1),
-        )
-        inline_ui_sidecar = strip_null_inline_ui_rows(restored.get("inline_ui"))
 
     ordinals_out: dict[str, int] | None = None
     if include_ordinals:
@@ -1113,8 +1091,8 @@ def _bound_condensed_page(
         journal_ordinals=ordinals_out,
         inline_ui=inline_ui_sidecar,
         wire_bytes=total
-        + reserve
-        + (wire_size({"inline_ui": inline_ui_sidecar}) - 1 if inline_ui_sidecar is not None else 0),
+        + max(0, delta)
+        + (members + _SIDECAR_HEADER + _SIDECAR_FIELD if members else 0),
     )
 
 
@@ -6364,8 +6342,22 @@ def read_history_span(
         emitted_raw_entries: list[TranscriptEntry] = []
         emitted_meta: list[tuple[str, int | None, str | None]] = []
         # tuple per emitted stripped row: (raw_entry_id, raw_seq, prev_raw_id_before_this_row)
-        total_wire_bytes = 0
-        late_sidecar_bytes = 0
+        # The span route omits unavailable optional metadata. Charge its
+        # actual envelope, comma separators and continuation before advancing
+        # the cursor. Only the terminal row knows no continuation is needed.
+        order_ready = journal_order and journal_gen is not None and start_seq is not None
+        metadata: dict[str, Any] = {
+            "entries": [],
+            "has_more_in_span": False,
+            "next_after_id": None,
+            "remaining_rows": 0,
+        }
+        if journal_order:
+            metadata["journal_order_state"] = "ready" if order_ready else "building"
+            if order_ready:
+                metadata["journal_generation"] = journal_gen
+        total_wire_bytes = wire_size(metadata)
+        members = delta = 0
         prev_raw_id: str | None = after_id
         prev_raw_seq: int | None = start_seq if after_id is not None else None
         last_raw_id: str | None = after_id
@@ -6457,16 +6449,19 @@ def read_history_span(
                     stripped = out_row
 
             if stripped is not None:
-                reserve = (
-                    passive_widget_reserve(stripped)
-                    if inline_ui and not entry.inline_ui_source_version
-                    else 0
-                )
-                row_size = wire_size(stripped) + reserve
+                charge, change = _widget_cost(entry, stripped) if inline_ui else (0, 0)
+                row_size = wire_size(stripped) + bool(emitted_rows)
+                # A remaining row occupies at least one byte. This also covers
+                # a streaming reader without indexed sequence numbers.
+                overhead = 0 if is_end_row else wire_size(entry.id) - 4 + len(str(end_byte_cap)) - 1
                 would_exceed = bool(emitted_rows) and (
                     len(emitted_rows) >= limit_clamped
-                    or total_wire_bytes + row_size > max_bytes_clamped
-                    or late_sidecar_bytes + reserve > _MAX_SIDECAR_BYTES
+                    or not _widgets_fit(
+                        total_wire_bytes + row_size + overhead,
+                        members + charge,
+                        delta + change,
+                        max_bytes_clamped,
+                    )
                 )
                 if would_exceed:
                     # Assistant-to-tool-result atomicity: if the overflowing row
@@ -6495,6 +6490,32 @@ def read_history_span(
                             and len(emitted_rows) < SPAN_MAX_LIMIT
                         ):
                             admit_paired_tool = True
+                            if members:
+                                # The normal atomic-pair exception can exceed
+                                # the requested page size. A late overlay would
+                                # then roll back at egress. Clip only the tool
+                                # to the residual room, preserving its full ref.
+                                room = (
+                                    max_bytes_clamped
+                                    - total_wire_bytes
+                                    - overhead
+                                    - _SIDECAR_FIELD
+                                    - _SIDECAR_HEADER
+                                    - members
+                                    - delta
+                                    - 1  # array separator
+                                )
+                                stripped = dict(
+                                    clip_row(
+                                        stripped,
+                                        full=wire,
+                                        session_id=eff_sid,
+                                        reason="history_cap",
+                                        budget=max(0, room),
+                                    )
+                                )
+                                row_size = wire_size(stripped) + 1
+                                admit_paired_tool = row_size - 1 <= room
                     if not admit_paired_tool:
                         if pending_start_idx is not None and 0 < pending_start_idx < cut_idx:
                             # Trailing ``"skip"`` row(s) emitted after an unconsumed
@@ -6523,7 +6544,8 @@ def read_history_span(
                 emitted_raw_entries.append(entry)
                 emitted_meta.append((entry.id, this_seq, prev_raw_id))
                 total_wire_bytes += row_size
-                late_sidecar_bytes += reserve
+                members += charge
+                delta += change
                 if consumes_pending:
                     pending_invocation_start = False
                     pending_start_idx = None
@@ -6586,33 +6608,29 @@ def read_history_span(
                     extra = 1 if span_left > len(sample) else 0
                     remaining_rows = max(1, counted + extra)
 
-    order_ready = journal_order and journal_gen is not None and start_seq is not None
     inline_ui_sidecar: dict[str, Any] | None = None
     if inline_ui:
-        candidate: dict[str, Any] = {
-            "entries": emitted_rows,
-            "has_more_in_span": has_more_in_span,
-            "next_after_id": next_after_id,
-            "remaining_rows": remaining_rows,
-            "journal_generation": journal_gen if order_ready else None,
-            "journal_order_state": (
-                ("ready" if order_ready else "building") if journal_order else None
-            ),
-        }
-        attach_journal_inline_ui(
-            candidate,
-            emitted_raw_entries,
-            provider_login=inline_ui_provider_login,
-            image_grid=inline_ui_image_grid,
-        )
-        fitted = fit_optional_carrier(
-            candidate,
-            provider_login=inline_ui_provider_login,
-            image_grid=inline_ui_image_grid,
-            fit_base=strip_durable_inline_ui_nulls,
-            fits=lambda value: wire_size(value) <= max_bytes_clamped,
-        )
-        inline_ui_sidecar = strip_null_inline_ui_rows(fitted.get("inline_ui"))
+        marked_entries = [
+            raw
+            for raw, row in zip(emitted_raw_entries, emitted_rows, strict=True)
+            if raw.inline_ui_source_blocks and not row.get("truncated")
+        ]
+        if marked_entries:
+            metadata.update(
+                entries=emitted_rows,
+                has_more_in_span=has_more_in_span,
+                next_after_id=next_after_id,
+                remaining_rows=remaining_rows,
+            )
+            inline_ui_sidecar, _ = _marked_sidecar(
+                marked_entries,
+                inline_ui_provider_login,
+                inline_ui_image_grid,
+                wire_size(metadata),
+                members,
+                delta,
+                max_bytes_clamped,
+            )
     return HistorySpanResult(
         entries=emitted_rows,
         has_more_in_span=has_more_in_span,
