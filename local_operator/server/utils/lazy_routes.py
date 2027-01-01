@@ -326,6 +326,35 @@ def iter_lazy_routers(routes: Iterable[Any]) -> Iterator[LazyRouter]:
             yield from iter_lazy_routers(nested)
 
 
+def hydrate_lazy_router(router: LazyRouter, cancelled: threading.Event | None = None) -> int:
+    """Hydrate ONE lazy router on a boot thread; returns 1 when this call resolved it.
+
+    The per-router step of :func:`hydrate_lazy_routers`, exposed so the async
+    boot coordinator can hydrate the table one router per executor chunk with a
+    first-paint-hold wait in between: the whole graph ran as one ~1.3-1.5 s
+    call, so a desktop open landing mid-warm queued behind every remaining
+    route-module import (0.136.25 live receipt, 21:49:20 serve move). Same
+    best-effort contract as the whole-table pass: an already-hydrated router is
+    skipped (0), a module whose import raises is left unresolved (0 — its first
+    request raises exactly as a broken module always did, and the managed gate
+    keeps failing closed for it).
+    """
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    if router.hydrated:
+        return 0
+    try:
+        router.hydrate()
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug(
+            "lazy route module %s could not be resolved",
+            router.lazy_module_name,
+            exc_info=True,
+        )
+        return 0
+    return 1
+
+
 def hydrate_lazy_routers(routes: Iterable[Any], cancelled: threading.Event | None = None) -> int:
     """Import every lazily included route module; returns how many resolved.
 
@@ -341,18 +370,7 @@ def hydrate_lazy_routers(routes: Iterable[Any], cancelled: threading.Event | Non
         for router in list(iter_lazy_routers(routes)):
             if cancelled is not None and cancelled.is_set():
                 break
-            if router.hydrated:
-                continue
-            try:
-                router.hydrate()
-            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-                logger.debug(
-                    "lazy route module %s could not be resolved",
-                    router.lazy_module_name,
-                    exc_info=True,
-                )
-                continue
-            hydrated += 1
+            hydrated += hydrate_lazy_router(router, cancelled)
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("lazy route hydration aborted", exc_info=True)
     if hydrated:

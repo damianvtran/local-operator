@@ -934,17 +934,18 @@ def test_the_real_lifespan_hydrates_route_modules_off_the_event_loop(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_lazy_route_hydration_waits_for_the_handoff_warm_then_runs_off_loop(
-    monkeypatch: pytest.MonkeyPatch,
+    probe_modules: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#6171's hydration is ordered behind the serve-move handoff warm (0.136.14).
 
     The ~1.3-1.5 s route-module import graph used to start at the top of the
     lifespan and run beside the handoff facade warm (enough under the one GIL to
     stretch a 354 ms prewarm pass to 11 977 ms in the spike). It now waits for
-    the pool's handoff-warm settle signal (bounded) before running on the
-    background lane.
+    the pool's handoff-warm settle signal (bounded), then hydrates ONE router
+    per executor chunk on the background lane.
     """
     import local_operator.server.app as app_module
+    from local_operator.server.utils import lazy_routes
     from local_operator.server.utils.executors import ServerExecutors
 
     settle = asyncio.Event()
@@ -959,14 +960,19 @@ async def test_lazy_route_hydration_waits_for_the_handoff_warm_then_runs_off_loo
         return True
 
     probe_app = FastAPI()
+    routers = [
+        include_lazy_router(probe_app, probe_modules(f"waits{i}", _PROBE_ROUTER % {"who": f"w{i}"}))
+        for i in range(2)
+    ]
     probe_app.state.desktop_sessions = SimpleNamespace(await_handoff_warm_settled=await_settled)
     calls: list[tuple[Any, Any, str]] = []
+    real_hydrate = lazy_routes.hydrate_lazy_router
 
-    def recording_hydrate(routes: Any, cancelled: threading.Event | None = None) -> int:
-        calls.append((routes, cancelled, threading.current_thread().name))
-        return 1
+    def recording_hydrate(router: Any, cancelled: threading.Event | None = None) -> int:
+        calls.append((router, cancelled, threading.current_thread().name))
+        return real_hydrate(router, cancelled)
 
-    monkeypatch.setattr(app_module, "hydrate_lazy_routers", recording_hydrate)
+    monkeypatch.setattr(app_module, "hydrate_lazy_router", recording_hydrate)
     cancelled = threading.Event()
     executors = ServerExecutors()
     task = asyncio.create_task(
@@ -978,11 +984,10 @@ async def test_lazy_route_hydration_waits_for_the_handoff_warm_then_runs_off_loo
         assert calls == [], "hydration ran beside an unsettled handoff warm"
         settle.set()
         await asyncio.wait_for(task, 5.0)
-        assert len(calls) == 1
-        routes, seen_cancelled, thread = calls[0]
-        assert routes is probe_app.routes
-        assert seen_cancelled is cancelled
-        assert thread.startswith("lop-io-bg"), f"hydration ran on {thread}"
+        assert [router for router, _, _ in calls] == routers
+        assert all(seen_cancelled is cancelled for _, seen_cancelled, _ in calls)
+        assert all(thread.startswith("lop-io-bg") for _, _, thread in calls), calls
+        assert all(router.hydrated for router in routers)
     finally:
         settle.set()
         cancelled.set()
@@ -994,10 +999,11 @@ async def test_lazy_route_hydration_waits_for_the_handoff_warm_then_runs_off_loo
 
 @pytest.mark.asyncio
 async def test_lazy_route_hydration_proceeds_once_the_handoff_wait_bound_expires(
-    monkeypatch: pytest.MonkeyPatch,
+    probe_modules: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A handoff warm that never settles must not starve the hydration."""
     import local_operator.server.app as app_module
+    from local_operator.server.utils import lazy_routes
     from local_operator.server.utils.executors import ServerExecutors
 
     monkeypatch.setattr(app_module, "BOOT_HANDOFF_WARM_WAIT_S", 0.05)
@@ -1009,13 +1015,19 @@ async def test_lazy_route_hydration_proceeds_once_the_handoff_wait_bound_expires
         return False
 
     probe_app = FastAPI()
+    routers = [
+        include_lazy_router(probe_app, probe_modules(f"bound{i}", _PROBE_ROUTER % {"who": f"b{i}"}))
+        for i in range(2)
+    ]
     probe_app.state.desktop_sessions = SimpleNamespace(await_handoff_warm_settled=stuck)
     calls: list[str] = []
-    monkeypatch.setattr(
-        app_module,
-        "hydrate_lazy_routers",
-        lambda routes, cancelled=None: calls.append("hydrate") or 1,
-    )
+    real_hydrate = lazy_routes.hydrate_lazy_router
+
+    def recording_hydrate(router: Any, cancelled: threading.Event | None = None) -> int:
+        calls.append(router.lazy_module_name)
+        return real_hydrate(router, cancelled)
+
+    monkeypatch.setattr(app_module, "hydrate_lazy_router", recording_hydrate)
     cancelled = threading.Event()
     executors = ServerExecutors()
     loop = asyncio.get_running_loop()
@@ -1025,17 +1037,129 @@ async def test_lazy_route_hydration_proceeds_once_the_handoff_wait_bound_expires
     )
     try:
         await asyncio.wait_for(task, 5.0)
-        assert calls == ["hydrate"], "hydration starved behind an unsettled handoff warm"
+        assert calls == [
+            router.lazy_module_name for router in routers
+        ], "hydration starved behind an unsettled handoff warm"
         assert timeouts == [0.05]
         assert loop.time() - at >= 0.04
+        assert all(router.hydrated for router in routers)
     finally:
         cancelled.set()
         executors.shutdown(wait=True, cancel_futures=True)
 
 
 @pytest.mark.asyncio
+async def test_lazy_route_hydration_completes_in_router_order_without_a_click(
+    probe_modules: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No click: every router still hydrates, one chunk each, in routing-table order."""
+    import local_operator.server.app as app_module
+    from local_operator.server.utils import lazy_routes
+    from local_operator.server.utils.executors import ServerExecutors
+
+    probe_app = FastAPI()
+    routers = [
+        include_lazy_router(probe_app, probe_modules(f"order{i}", _PROBE_ROUTER % {"who": f"o{i}"}))
+        for i in range(3)
+    ]
+    calls: list[tuple[str, str]] = []
+    real_hydrate = lazy_routes.hydrate_lazy_router
+
+    def recording_hydrate(router: Any, cancelled: threading.Event | None = None) -> int:
+        calls.append((router.lazy_module_name, threading.current_thread().name))
+        return real_hydrate(router, cancelled)
+
+    monkeypatch.setattr(app_module, "hydrate_lazy_router", recording_hydrate)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task = asyncio.create_task(
+        app_module._hydrate_lazy_routes_after_handoff_warm(probe_app, executors, cancelled)
+    )
+    try:
+        await asyncio.wait_for(task, 5.0)
+        assert [name for name, _ in calls] == [router.lazy_module_name for router in routers]
+        assert all(thread.startswith("lop-io-bg") for _, thread in calls), calls
+        assert all(router.hydrated for router in routers)
+    finally:
+        cancelled.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_a_paint_hold_pauses_lazy_route_hydration_between_chunks(
+    tmp_path: Path, probe_modules: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A desktop open's paint hold pauses the warm at the next router boundary.
+
+    0.136.25 live receipt (21:49:20 serve move): the ~1.3-1.5 s hydration graph
+    ran as ONE executor call, so a click landing mid-warm queued behind every
+    remaining route-module import. Chunked per router behind the existing
+    paint-hold wait, the warm pauses while the open holds paint and resumes
+    after the release, bounded.
+    """
+    import local_operator.server.app as app_module
+    from local_operator.server.utils import lazy_routes
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import transcript_index
+
+    loop = asyncio.get_running_loop()
+    probe_app = FastAPI()
+    routers = [
+        include_lazy_router(probe_app, probe_modules(f"hold{i}", _PROBE_ROUTER % {"who": f"h{i}"}))
+        for i in range(3)
+    ]
+    hold_state = {"taken": False}
+    release_box: list[Any] = []
+    hold_taken = asyncio.Event()
+    real_hydrate = lazy_routes.hydrate_lazy_router
+
+    def taking_hydrate(router: Any, cancelled: threading.Event | None = None) -> int:
+        hydrated = real_hydrate(router, cancelled)
+        if hydrated and not hold_state["taken"]:
+            hold_state["taken"] = True
+
+            def take_hold() -> None:
+                # The same primitive an open's /events ingress takes on the loop;
+                # armed for the boundary right after the first chunk.
+                release_box.append(transcript_index.hold_paint(tmp_path, "sess-hydrate-hold"))
+                hold_taken.set()
+
+            loop.call_soon_threadsafe(take_hold)
+        return hydrated
+
+    monkeypatch.setattr(app_module, "hydrate_lazy_router", taking_hydrate)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task = asyncio.create_task(
+        app_module._hydrate_lazy_routes_after_handoff_warm(probe_app, executors, cancelled)
+    )
+    try:
+        await asyncio.wait_for(hold_taken.wait(), 5.0)
+        await asyncio.sleep(0.1)
+        assert routers[0].hydrated, "the first chunk never ran"
+        assert (
+            not routers[1].hydrated and not routers[2].hydrated
+        ), "hydration kept importing behind a live paint hold"
+        assert not task.done()
+        release_box[0]()
+        await asyncio.wait_for(task, 5.0)
+        assert all(router.hydrated for router in routers)
+    finally:
+        for release in release_box:
+            release()
+        cancelled.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
 async def test_the_lifespan_defers_route_hydration_while_a_handoff_warm_is_carried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, probe_modules: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real lifespan creates the deferred hydration task on a handoff boot."""
     import local_operator.server.app as app_module
@@ -1074,23 +1198,28 @@ async def test_the_lifespan_defers_route_hydration_while_a_handoff_warm_is_carri
         )
         return ("abcabc000001",)
 
+    probes = [
+        LazyRouter(probe_modules(f"life{i}", _PROBE_ROUTER % {"who": f"l{i}"})) for i in range(2)
+    ]
     calls: list[tuple[Any, str]] = []
 
-    def recording_hydrate(routes: Any, cancelled: threading.Event | None = None) -> int:
-        calls.append((routes, threading.current_thread().name))
-        return 0
+    def recording_hydrate(router: Any, cancelled: threading.Event | None = None) -> int:
+        calls.append((router, threading.current_thread().name))
+        return 1
 
     monkeypatch.setattr(routes_module, "arm_boot_handoff_prewarm", fake_arm)
-    monkeypatch.setattr(app_module, "hydrate_lazy_routers", recording_hydrate)
+    monkeypatch.setattr(app_module, "iter_lazy_routers", lambda routes: iter(probes))
+    monkeypatch.setattr(app_module, "hydrate_lazy_router", recording_hydrate)
     with restored_app_state(app_module.app):
         async with app_module.lifespan(app_module.app):
             assert calls == [], "route hydration started beside the handoff warm"
             settle.set()
             for _ in range(500):
-                if calls:
+                if len(calls) == len(probes):
                     break
                 await asyncio.sleep(0.01)
-            assert len(calls) == 1, "deferred hydration never ran after the handoff settled"
-            assert calls[0][0] is app_module.app.routes
-            assert calls[0][1].startswith("lop-io-bg"), f"hydration ran on {calls[0][1]}"
+            assert [
+                router for router, _ in calls
+            ] == probes, "deferred hydration never ran after the handoff settled"
+            assert all(thread.startswith("lop-io-bg") for _, thread in calls), calls
     settle.set()

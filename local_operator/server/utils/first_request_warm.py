@@ -194,6 +194,35 @@ _COLD_OPEN_IMPORTS: tuple[str, ...] = (
 )
 
 
+def cold_open_import_roots() -> tuple[str, ...]:
+    """The module roots of the cold-open import graph, in warm order."""
+    return _COLD_OPEN_IMPORTS
+
+
+def warm_cold_open_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+    """Import ONE cold-open module root on a boot thread; returns 1 when it landed.
+
+    The per-module step of :func:`warm_cold_open_imports`, exposed so the async
+    boot coordinator can run the graph one module root per executor chunk with
+    a first-paint-hold wait in between: the graph used to run as one ~0.5 s CPU
+    call whose imports never yielded, so a desktop open landing mid-warm queued
+    behind every remaining module import (0.136.25 live receipt, 21:49:20 serve
+    move). Same best-effort contract as the whole-graph pass: an import failure
+    is logged and skipped (the open path imports it itself exactly as before),
+    and an already-resident module is a plain no-op.
+    """
+    import importlib
+
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    try:
+        importlib.import_module(name)
+        return 1
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("cold-open import warm skipped %s", name, exc_info=True)
+        return 0
+
+
 def warm_cold_open_imports(*, cancelled: threading.Event | None = None) -> int:
     """Import the cold-open import graph on a boot thread; returns how many landed.
 
@@ -204,15 +233,9 @@ def warm_cold_open_imports(*, cancelled: threading.Event | None = None) -> int:
     — never on the event loop, where the import lock and bytecode compilation
     would delay the very frame they exist to make cheap.
     """
-    import importlib
-
     loaded = 0
     for name in _COLD_OPEN_IMPORTS:
         if cancelled is not None and cancelled.is_set():
             break
-        try:
-            importlib.import_module(name)
-            loaded += 1
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("cold-open import warm skipped %s", name, exc_info=True)
+        loaded += warm_cold_open_import(name, cancelled=cancelled)
     return loaded

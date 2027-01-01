@@ -343,7 +343,7 @@ async def test_coordinator_waits_for_the_in_flight_handoff_warm_before_dispatch(
         started.set()
 
     monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", recording_warm)
-    monkeypatch.setattr(first_request_warm, "warm_cold_open_imports", lambda **kwargs: 0)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", lambda name, **kwargs: 0)
     settle = asyncio.Event()
     waits: list[float | None] = []
 
@@ -415,7 +415,7 @@ async def test_coordinator_handoff_warm_wait_is_bounded(
         "warm_first_request_dispatch",
         lambda app, **kwargs: started.set(),
     )
-    monkeypatch.setattr(first_request_warm, "warm_cold_open_imports", lambda **kwargs: 0)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", lambda name, **kwargs: 0)
 
     async def never_settles(timeout: float | None = None) -> bool:
         await asyncio.sleep(0.05 if timeout is None else min(timeout, 0.05))
@@ -454,4 +454,256 @@ async def test_coordinator_handoff_warm_wait_is_bounded(
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+def _stub_dispatch_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Silence the non-import halves of ``_first_request_dispatch_warm``."""
+    from local_operator.session import catalog as session_catalog
+
+    monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: None)
+    monkeypatch.setattr(first_request_warm, "warm_threadpool_backend", lambda: None)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_warm_waits_for_deferred_hydration_then_runs_in_order_without_a_click(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No click: dispatch waits the deferred hydration task, then warms in order.
+
+    0.136.25 live receipt (21:49:20 serve move): the dispatch warm used to call
+    ``warm_route_contexts`` (whose hydration pass imported the whole route
+    graph in one unyielding executor call) and ``warm_cold_open_imports`` (one
+    ~0.5 s call). Now it hands the route-module imports to the per-router
+    hydration task and runs the cold-open graph one module root per chunk, in
+    the same order and after the same work as before.
+    """
+    _stub_dispatch_side_effects(monkeypatch)
+    hydration_release = asyncio.Event()
+
+    async def deferred_hydration() -> None:
+        await hydration_release.wait()
+
+    hydration_task = asyncio.create_task(deferred_hydration())
+    calls: list[tuple[str, str]] = []
+
+    def recording_dispatch(app: Any, *, cancelled: threading.Event | None = None) -> None:
+        calls.append(("dispatch", threading.current_thread().name))
+
+    def recording_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+        calls.append((f"import:{name}", threading.current_thread().name))
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", recording_dispatch)
+    monkeypatch.setattr(
+        first_request_warm, "cold_open_import_roots", lambda: ("one", "two", "three")
+    )
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", recording_import)
+
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._first_request_dispatch_warm(
+                FastAPI(),
+                tmp_path,
+                executors,
+                cancelled,
+                paint_cap=1.0,
+                hydration_task=hydration_task,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert calls == [], f"route-context warm ran before hydration finished: {calls}"
+        hydration_release.set()
+        await asyncio.wait_for(task, 5.0)
+        assert [name for name, _ in calls] == [
+            "dispatch",
+            "import:one",
+            "import:two",
+            "import:three",
+        ]
+        assert all(thread.startswith("lop-io-bg") for _, thread in calls), calls
+    finally:
+        hydration_release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_a_paint_hold_pauses_cold_open_chunks_between_module_roots(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending paint hold pauses the cold-open warm between chunks; bounded.
+
+    0.136.25 live receipt (21:49:20 serve move): ``warm_cold_open_imports`` ran
+    the whole ~0.5 s import graph as ONE executor call with no yield, so a click
+    landing mid-warm queued behind every remaining module import. Chunked per
+    module root behind the existing paint-hold wait, the warm pauses at the
+    next chunk boundary while the open holds paint and resumes after release.
+    """
+    from local_operator.session import transcript_index
+
+    _stub_dispatch_side_effects(monkeypatch)
+    loop = asyncio.get_running_loop()
+    calls: list[str] = []
+    hold_state = {"taken": False}
+    release_box: list[Any] = []
+    hold_taken = asyncio.Event()
+
+    def taking_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+        calls.append(name)
+        if not hold_state["taken"]:
+            hold_state["taken"] = True
+
+            def take_hold() -> None:
+                release_box.append(transcript_index.hold_paint(tmp_path, "sess-cold-warm-hold"))
+                hold_taken.set()
+
+            loop.call_soon_threadsafe(take_hold)
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        first_request_warm, "cold_open_import_roots", lambda: ("alpha", "beta", "gamma")
+    )
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", taking_import)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._first_request_dispatch_warm(
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=2.0
+            )
+        )
+        await asyncio.wait_for(hold_taken.wait(), 5.0)
+        await asyncio.sleep(0.1)
+        assert calls == ["alpha"], f"cold-open warm ran behind a live paint hold: {calls}"
+        assert not task.done()
+        release_box[0]()
+        await asyncio.wait_for(task, 5.0)
+        assert calls == ["alpha", "beta", "gamma"]
+    finally:
+        for release in release_box:
+            release()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_a_click_during_cold_open_warm_is_not_delayed_by_remaining_chunks(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A click landing mid-warm runs on the loop; the warm yields at the boundary.
+
+    0.136.25 live receipt (21:49:20 serve move): the click arrived while the
+    cold-open import graph was in flight; the old single executor call held the
+    GIL across the whole graph. Chunked, the in-flight chunk finishes, the
+    open's paint hold pauses the remaining chunks and the loop serves the
+    click meanwhile; the warm resumes when the hold releases.
+    """
+    from local_operator.session import transcript_index
+
+    _stub_dispatch_side_effects(monkeypatch)
+    calls: list[str] = []
+    chunk_one_entered = threading.Event()
+    release_chunk_one = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocking_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+        calls.append(name)
+        if name == "one":
+            chunk_one_entered.set()
+            assert release_chunk_one.wait(5.0), "test never released the in-flight chunk"
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        first_request_warm, "cold_open_import_roots", lambda: ("one", "two", "three")
+    )
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", blocking_import)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task: asyncio.Task[None] | None = None
+    release_hold: Any = None
+    click_done = asyncio.Event()
+    click_task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._first_request_dispatch_warm(
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=2.0
+            )
+        )
+        assert await asyncio.to_thread(chunk_one_entered.wait, 5.0)
+        # The click arrives mid-chunk: its /events ingress takes the paint hold.
+        release_hold = transcript_index.hold_paint(tmp_path, "sess-cold-warm-click")
+
+        async def click() -> None:
+            await asyncio.sleep(0.01)
+            click_done.set()
+
+        click_task = asyncio.create_task(click())
+        loop_at = loop.time()
+        release_chunk_one.set()
+        # The loop is free while the warm is stalled on the open's hold.
+        await asyncio.wait_for(click_done.wait(), timeout=1.0)
+        assert loop.time() - loop_at < 1.0
+        await asyncio.sleep(0.1)
+        assert calls == ["one"], f"remaining chunks ran while the open held paint: {calls}"
+        assert not task.done()
+        release_hold()
+        release_hold = None
+        await asyncio.wait_for(task, 5.0)
+        assert calls == ["one", "two", "three"]
+    finally:
+        if release_hold is not None:
+            release_hold()
+        release_chunk_one.set()
+        for pending in (task, click_task):
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_cold_open_chunk_does_not_abort_the_warm(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chunk that raises is logged and the remaining chunks still run; no hang."""
+    _stub_dispatch_side_effects(monkeypatch)
+    calls: list[str] = []
+
+    def failing_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+        calls.append(name)
+        if name == "bad":
+            raise RuntimeError("boom")
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        first_request_warm, "cold_open_import_roots", lambda: ("one", "bad", "three")
+    )
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", failing_import)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    try:
+        await asyncio.wait_for(
+            app_module._first_request_dispatch_warm(
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=1.0
+            ),
+            timeout=5.0,
+        )
+        assert calls == ["one", "bad", "three"]
+    finally:
+        cancelled.set()
         executors.shutdown(wait=True, cancel_futures=True)
