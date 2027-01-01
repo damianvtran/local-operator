@@ -48,6 +48,9 @@ async def test_health_check_identifies_the_answering_instance(test_app_client, m
     assert result["pid"] == os.getpid()
     assert result["prefix"] == sys.prefix
     assert result["install_kind"], "this venv is an editable install, not 'unknown' if empty"
+    # Phase 18A positive capability advertisement: this build's `lop update`
+    # accepts `--target-version <VERSION>` with fail-closed validation.
+    assert result["update_target_version"] is True
     # The original field keeps its spelling and its meaning: it is what the
     # update banner reads, and an older client must keep working untouched.
     assert result["version"] == HealthCheckResponse(version=result["version"]).version
@@ -97,8 +100,12 @@ def test_the_identity_fields_are_additive_for_an_older_client() -> None:
         # The same-OS-user check's posture (follow-up D), additive and
         # defaulted to None: absent on older servers and under test clients.
         "peer_uid_check",
+        # Phase 18A pinned `lop update --target-version <VERSION>` capability:
+        # defaulted to False so older server payloads fail closed.
+        "update_target_version",
     }
     assert old_payload.peer_uid_check is None
+    assert old_payload.update_target_version is False
 
 
 @pytest.mark.asyncio

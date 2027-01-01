@@ -258,6 +258,7 @@ async def _read_install_identity(executors: ServerExecutors | None) -> tuple[str
                             "pid": 4242,
                             "prefix": "/Users/you/.local/share/uv/tools/local-operator",
                             "install_kind": "uv-tool",
+                            "update_target_version": True,
                         },
                     }
                 }
@@ -323,6 +324,11 @@ async def health_check(request: Request) -> CRUDResponse[HealthCheckResponse]:
         # Fresh serving-process capability, not copied from discovery metadata.
         rolling_reload_contract=rolling_contract(request.app),
         peer_uid_check=peer_check.current_status(),
+        # Positive capability advertisement: this build's `lop update` CLI
+        # supports pinned `--target-version <VERSION>` installs (Phase 18A),
+        # allowing desktop's combined "Install all updates" to pin the exact
+        # reviewed version without mid-confirmation substitution.
+        update_target_version=True,
     )
 
     return CRUDResponse(status=200, message="ok", result=result)
