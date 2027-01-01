@@ -13002,8 +13002,26 @@ async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api
     expected.append(await run(peer={"text": "note", "peer_delivery": "mailbox"}))
     await driver()
     denied = [await run(peer={"text": "new task", "peer_delivery": "steer"}), await run()]
+    # An older producer drained a peer steer during the original human run
+    # but recorded no delivery mode. Desktop origin on completion is not
+    # evidence that the following monitor belongs to the human task.
+    await driver()
+    await journal.append_messages(
+        [
+            CustomMessage(
+                custom_type="peer_message", attribution="user", details={"text": "redirect"}
+            ),
+            Message.assistant("Peer task complete.", stop_reason="stop"),
+        ]
+    )
+    await journal.append_custom("completion_attention", {"kind": "complete", "origin": "desktop"})
+    denied.append(await run())
     await driver(mode="steer")
     await journal.append_custom("completion_attention", {"kind": "complete", "origin": "desktop"})
+    # In contrast, a record-only idle inbox append cannot steer a closed run.
+    await journal.append_message(
+        CustomMessage(custom_type="peer_message", attribution="user", details={"text": "inbox"})
+    )
     expected.append(await run("resume_catchup"))
     # The driver is outside the page, but a post-cut native mismatch never
     # becomes a valid folded receipt. Nor can a new task borrow the last run.
@@ -13709,6 +13727,7 @@ async def test_legacy_widget_live_end_replay_and_catchup(
         MessageEndEvent,
         MessageUpdateEvent,
     )
+    from local_operator.server.utils import desktop_widget_recovery as repair
     from local_operator.session.attached import deserialize_event
     from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
 
@@ -13797,27 +13816,35 @@ async def test_legacy_widget_live_end_replay_and_catchup(
                 cursor = bridge.sequence
                 bridge._event(deserialize_event(end))
                 check(await anext(stream))
-                # The tool batch has not committed the reply yet. A cursor
-                # resume must not replace the verified grid with its source.
+                # The tool batch has not committed the reply yet. Evict the
+                # original journal from the shared index while the same frame
+                # remains in the bridge's replay ring. Revalidate from disk.
+                path = journal.directory / TRANSCRIPT_FILENAME
+                original = repair._journal(path, journal.directory)
+                for i in range(repair._journal.cache_info().maxsize or 0):
+                    other = tmp_path / str(i)
+                    repair._journal(other / TRANSCRIPT_FILENAME, other)
+                assert repair._journal(path, journal.directory) is not original
+                await journal.append_custom("session_state", {"text": "tool still running"})
                 async with contextlib.aclosing(events(cursor)) as resumed:
                     await anext(resumed)
                     check(await anext(resumed))
-                # A valid provider fingerprint alone cannot give another
-                # replayed frame provisional authority under a new cursor.
-                from local_operator.server.utils.desktop_widget_recovery import (
-                    recover_widgets,
-                )
-
-                assert (
-                    await recover_widgets(
-                        journal.directory,
-                        end,
-                        image_grid=True,
-                        budget=65536,
-                        frame_id=(bridge.epoch, cursor + 2),
+                # Neither a new epoch nor a different sequence may use the
+                # retained frame's proof, even with the same native witness.
+                retained = bridge.replay[-1][0]
+                assert isinstance(retained, module.PreEncodedFrame)
+                for key in ((bridge.epoch, cursor + 2), ("another-epoch", cursor + 1)):
+                    assert (
+                        await repair.recover_widgets(
+                            journal.directory,
+                            end,
+                            image_grid=True,
+                            budget=65536,
+                            frame_id=key,
+                            retained=retained.pending_widget_end,
+                        )
+                        is end
                     )
-                    is end
-                )
                 await journal.append_message(progress)
                 for event in (
                     AgentEndEvent(messages=[progress]),

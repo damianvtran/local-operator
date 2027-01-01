@@ -164,8 +164,12 @@ class _Proofs:
     # middle of a tool batch, or a steer drained AFTER that batch. Suspend
     # inheritance until the next provider record distinguishes them.
     peer_at_ms: int | None = None
-    # At most one provider end awaits its tool batch. Keep only the identity
-    # of the exact live frame admitted in this run, never a reusable grant.
+    # A legacy peer arriving under the original human driver also suspends
+    # *later* scheduled inheritance. The same-run ask path is independent.
+    suspended: bool = False
+    # Stable across cold rereads: the last journal edge that supersedes an
+    # uncommitted end. Never let a new run borrow an earlier replay's proof.
+    boundary: int = 0
     pending_frame: tuple[str, int] | None = None
     cut: int = 0
     tail: bytes = b""
@@ -177,6 +181,31 @@ class _Proofs:
             if position >= self.cut:
                 return False
         return digest is not None and digest == hashlib.sha256(source.encode()).digest()
+
+
+@dataclass(slots=True)
+class PendingWidgetEnd:
+    """Frame-local replay evidence, independent of the disposable journal index.
+
+    The journal is append-only or atomically replaced. Even across a cache
+    miss, the same run boundary must still be active in the same file and the
+    exact frame must still carry its original provider witness.
+    """
+
+    stamp: tuple[tuple[str, int], StatSig, int] | None = None
+
+    def matches(self, frame_id: tuple[str, int], proof: _Proofs) -> bool:
+        if self.stamp is None:
+            return False
+        original, signature, boundary = self.stamp
+        return (
+            original == frame_id
+            and proof.boundary == boundary
+            and (
+                proof.signature == signature
+                or (proof.signature[:2] == signature[:2] and proof.signature[2] > signature[2])
+            )
+        )
 
 
 @dataclass
@@ -199,6 +228,7 @@ def _eligible(
     *,
     live: bool = True,
     frame_id: tuple[str, int] | None = None,
+    retained: PendingWidgetEnd | None = None,
 ) -> set[str]:
     """Reuse one verified prefix across snapshot, replay subsets and live ends."""
     try:
@@ -238,11 +268,17 @@ def _eligible(
             if (
                 (proof.answered or proof.automatic)
                 and proof.peer_at_ms is None
-                and (live or (frame_id is not None and proof.pending_frame == frame_id))
                 and pending_end
                 and (mid := pending_end["id"]) not in proof.positions
             ):
-                if mid in wanted and _witnessed(pending_end, wanted[mid]):
+                replay = frame_id is not None and (
+                    retained.matches(frame_id, proof)
+                    if retained is not None
+                    else proof.pending_frame == frame_id
+                )
+                if (live or replay) and mid in wanted and _witnessed(pending_end, wanted[mid]):
+                    if live and retained is not None and frame_id is not None:
+                        retained.stamp = (frame_id, proof.signature, proof.boundary)
                     proof.pending_frame = frame_id
                     found.add(mid)
             return found
@@ -377,9 +413,11 @@ def _scan(
             payload = row["payload"]
             kind = payload.get("custom_type")
             if kind in ("attention_started", "completion_attention"):
-                if proof.peer_at_ms is not None:
+                if proof.peer_at_ms is not None or proof.suspended:
                     proof.driver = None
                     proof.peer_at_ms = None
+                    proof.suspended = False
+                proof.boundary = position
                 proof.pending_frame = None
                 desktop = marked = answered = receipt = proof.automatic = False
                 details = payload.get("details", {})
@@ -426,15 +464,25 @@ def _scan(
             if kind in PEER_DELIVERABLE_CUSTOM_TYPES:
                 delivery = payload.get("details", {}).get("peer_delivery")
                 if delivery is None:
-                    if proof.automatic and proof.peer_at_ms is None:
+                    # Only a running turn can be steered. An idle peer task
+                    # opens `peer_wake` (which resets the driver above); a
+                    # standalone inbox append between turns opens no task.
+                    if (
+                        (desktop or proof.automatic)
+                        and proof.driver is not None
+                        and proof.peer_at_ms is None
+                    ):
                         proof.peer_at_ms = int(row["ts"] * 1000)
                 elif delivery != "mailbox":
                     desktop = marked = answered = receipt = proof.automatic = False
+                    proof.boundary = position
                     proof.pending_frame = proof.driver = proof.peer_at_ms = None
                 continue
             if payload.get("role") == "user":
                 if _injected(payload):
                     continue
+                proof.boundary = position
+                proof.suspended = False
                 proof.pending_frame = proof.peer_at_ms = None
                 desktop = (payload.get("provider_payload") or {}).get(
                     INPUT_SURFACE_KEY
@@ -446,6 +494,7 @@ def _scan(
                 proof.driver_opted_in = True if receipt else None
                 answered = proof.automatic = False
             elif kind == "ask_response":
+                proof.boundary = position
                 proof.pending_frame = None
                 proof.automatic = False
                 details = payload.get("details", {})
@@ -456,8 +505,14 @@ def _scan(
                 )
                 if not accepted:
                     proof.driver = None
+                elif desktop:
+                    # The original authenticated prompt is still mandatory.
+                    # An answered ask is a fresh human input within that run.
+                    proof.suspended = False
+                    proof.peer_at_ms = None
                 answered = desktop and marked and accepted
             elif payload.get("role") == "assistant":
+                proof.boundary = position
                 proof.pending_frame = None
                 if proof.peer_at_ms is not None:
                     # Usage is stamped when the response arrives, before tool
@@ -470,8 +525,11 @@ def _scan(
                         and type(reported) is int
                         and 0 < reported < proof.peer_at_ms
                     ):
-                        proof.driver = None
-                        proof.automatic = False
+                        if desktop:
+                            proof.suspended = True
+                        else:
+                            proof.driver = None
+                            proof.automatic = False
                     proof.peer_at_ms = None
                 if "inline_ui_source_version" in row or "inline_ui_source_blocks" in row:
                     version = row.get("inline_ui_source_version")
@@ -481,6 +539,10 @@ def _scan(
                         and version == 1
                         and bool(_read_inline_ui_blocks(row.get("inline_ui_source_blocks")))
                     )
+                    if marked:
+                        # Only a new verified source marker from this desktop
+                        # run can renew its negotiated presentation proof.
+                        proof.suspended = False
                     answered = proof.automatic = False
                 elif (
                     (answered or proof.automatic)
@@ -542,6 +604,7 @@ async def recover_widgets(
     budget: int,
     live: bool = False,
     frame_id: tuple[str, int] | None = None,
+    retained: PendingWidgetEnd | None = None,
 ) -> dict[str, Any]:
     """Only inspect settled assistant rows on a negotiated local desktop read."""
     if "entries" in data:
@@ -589,7 +652,18 @@ async def recover_widgets(
     # The exceptional scan, Markdown parse and final frame measurement all
     # belong on the bounded read lane, never on the shared event loop.
     return await open_io.offload(
-        _recover, directory, data, key, rows, wanted, positions, image_grid, budget, live, frame_id
+        _recover,
+        directory,
+        data,
+        key,
+        rows,
+        wanted,
+        positions,
+        image_grid,
+        budget,
+        live,
+        frame_id,
+        retained,
     )
 
 
@@ -604,9 +678,12 @@ def _recover(
     budget: int,
     live: bool,
     frame_id: tuple[str, int] | None,
+    retained: PendingWidgetEnd | None,
 ) -> dict[str, Any]:
     pending_end = data.get("message") if key == "message" else None
-    admitted = _eligible(directory, wanted, pending_end, live=live, frame_id=frame_id)
+    admitted = _eligible(
+        directory, wanted, pending_end, live=live, frame_id=frame_id, retained=retained
+    )
     if not admitted:
         return data
     result = dict(data)

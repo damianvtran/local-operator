@@ -88,6 +88,7 @@ from local_operator.server.utils.attention_coordinator import (
     AttentionCoordinator,
 )
 from local_operator.server.utils.desktop_widget_recovery import (
+    PendingWidgetEnd,
     read_local_page,
     recover_widgets,
 )
@@ -2743,6 +2744,7 @@ class PreEncodedFrame(dict[str, Any]):
         "_without_provider_login",
         "_with_provider_login",
         "_inline_ui_variants",
+        "pending_widget_end",
     )
 
     def __init__(self, frame: Mapping[str, Any], *, _encoded: str | None = None) -> None:
@@ -2757,6 +2759,13 @@ class PreEncodedFrame(dict[str, Any]):
         self._without_provider_login: PreEncodedFrame | None = None
         self._with_provider_login: PreEncodedFrame | None = None
         self._inline_ui_variants: dict[tuple[bool, bool], PreEncodedFrame] = {}
+        # This evidence lives exactly as long as the retained message_end,
+        # not a journal LRU entry. It is never serialized to a subscriber.
+        self.pending_widget_end = (
+            PendingWidgetEnd()
+            if self.get("type") == "event" and self.get("payload", {}).get("type") == "message_end"
+            else None
+        )
 
     @property
     def encoded_json(self) -> str:
@@ -12518,6 +12527,9 @@ class DesktopSessionBridge:
                     budget=REPLAY_BYTES,
                     live=frame["seq"] > cutoff,
                     frame_id=(frame["epoch"], frame["seq"]),
+                    retained=(
+                        frame.pending_widget_end if isinstance(frame, PreEncodedFrame) else None
+                    ),
                 )
                 if recovered is data:
                     return frame
