@@ -251,7 +251,15 @@ def test_cloud_models_enum_and_capacity_roundtrip():
     assert cap.enabled is True and cap.funded is False
 
 
-def test_sse_stream_yields_snapshot_and_delta_events():
+@pytest.mark.parametrize(
+    ("options", "opted_in"),
+    [
+        ({}, False),
+        ({"runner_handoff": True}, True),
+        ({"runner_handoff": True, "cursor": "c"}, False),
+    ],
+)
+def test_sse_stream_yields_snapshot_and_delta_events(options, opted_in):
     sse_bytes = (
         b": keepalive comment\r\n"
         b"event: snapshot\n"
@@ -261,13 +269,14 @@ def test_sse_stream_yields_snapshot_and_delta_events():
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("X-Radient-Runner-Stream") == ("1" if opted_in else None)
         return httpx.Response(200, content=sse_bytes, headers={"Content-Type": "text/event-stream"})
 
     c = _client(handler)
 
     async def go():
         out = []
-        async for ev in c.stream("cs-1"):
+        async for ev in c.stream("cs-1", **options):
             out.append(ev)
         return out
 

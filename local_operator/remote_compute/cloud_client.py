@@ -1495,13 +1495,17 @@ class CloudComputeClient:
     # -- SSE stream ---------------------------------------------------------
 
     async def stream(
-        self, session_id: str, *, cursor: str | None = None
+        self, session_id: str, *, cursor: str | None = None, runner_handoff: bool = False
     ) -> AsyncGenerator[CloudStreamEvent, None]:
         """Yield SSE frames from `/cloud/sessions/:sid/stream` (no cookie exposure)."""
         headers = await self._headers()
         self.check_login()
         headers["Accept"] = "text/event-stream"
         headers["Cache-Control"] = "no-cache"
+        # Only the terminal's first attach can trade an immediate reopen for
+        # the server retry. Desktop and cursor resumes never make that trade.
+        if runner_handoff and not cursor:
+            headers["X-Radient-Runner-Stream"] = "1"
         if cursor:
             headers["Last-Event-ID"] = cursor
         timeout = httpx.Timeout(connect=10.0, read=65.0, write=30.0, pool=10.0)
