@@ -169,6 +169,20 @@ _HANDOFF_ENV_KEYS: tuple[str, ...] = (
     HANDOFF_PREDECESSOR_PID_ENV,
 )
 
+#: Per-session, runtime, and wake environment variables that must never survive
+#: a rolling reload (in-place ``execve`` or ready-successor handoff) into future
+#: ``lop serve`` generations or unrelated sessions spawned by the server.
+_SESSION_LEAK_ENV_KEYS: tuple[str, ...] = (
+    "LOCAL_OPERATOR_SESSION_ID",
+    "LOCAL_OPERATOR_SCRATCHPAD",
+    "LOCAL_OPERATOR_GUARD_HOST_CAN_ANSWER",
+    "LOCAL_OPERATOR_RESOLVED_MEMORY_MB",
+    "LOP_MOBILE_CHILD_CWD",
+    "LOP_MOBILE_CHILD_RESUME",
+    "LOP_RUNTIME_ADOPT_SESSION",
+    "LOP_SPAWN_CHAIN",
+)
+
 #: Bounded patience for a warm-booting ready successor to finish imports +
 #: ``_lifespan`` and announce ``READY``. While waiting, incumbent admission
 #: stays 100% OPEN (zero 503s).
@@ -241,11 +255,15 @@ def successor_env(
 
     Strips ``PYTHONPYCACHEPREFIX`` and ``PYTHONDONTWRITEBYTECODE`` whenever
     ``interpreter`` is outside a macOS ``.app`` bundle so the new generation
-    loads its pre-compiled ``.pyc`` bytecode immediately, and strips any stale
-    internal handoff variables so they never leak into an unrelated boot.
+    loads its pre-compiled ``.pyc`` bytecode immediately, strips any stale
+    internal handoff variables, and strips leaked per-session/runtime/wake
+    variables so they never survive across rolling reloads into future
+    ``lop serve`` generations.
     """
     env = dict(os.environ if base is None else base)
     for key in _HANDOFF_ENV_KEYS:
+        env.pop(key, None)
+    for key in _SESSION_LEAK_ENV_KEYS:
         env.pop(key, None)
     if not is_inside_app_bundle(interpreter):
         for key in BYTECODE_CACHE_ENV_KEYS:
@@ -1372,7 +1390,7 @@ class ReloadWatch:
            incumbent's serve record, let already-accepted HTTP requests finish
            with ``Connection: close``, close SSE streams cleanly, and exit 0.
         """
-        from local_operator import service_handoff
+        from local_operator import macos_disclaim, service_handoff
         from local_operator.server import desktop
 
         state = self.app.state
@@ -1382,7 +1400,7 @@ class ReloadWatch:
         started = time.monotonic()
         token = secrets.token_urlsafe(32)
         control_dir, control_sock, sock_path = _create_handoff_control_socket()
-        proc: subprocess.Popen[Any] | None = None
+        proc: Any = None
         conn: socket.socket | None = None
         scheduler_fenced = False
         hub_fenced = False
@@ -1393,47 +1411,104 @@ class ReloadWatch:
 
         try:
             bearer_env, bearer_fd = desktop.spawn_bearer_handoff()
-            extra_env = {
-                HANDOFF_SOCKET_ENV: str(sock_path),
-                HANDOFF_TOKEN_ENV: token,
-                HANDOFF_HOST_ENV: plan.host,
-                HANDOFF_PORT_ENV: str(plan.port),
-                HANDOFF_INO_ENV: owner.listener_ino,
-                HANDOFF_PREDECESSOR_PID_ENV: str(os.getpid()),
-                **bearer_env,
-            }
-            argv = [
-                str(plan.interpreter),
-                SAFE_PATH_FLAG,
-                "-m",
-                "local_operator.cli",
-                "serve",
-                "--host",
-                plan.host,
-                "--port",
-                "0",
-            ]
-            env = successor_env(plan.interpreter, extra=extra_env)
-            pass_fds = (bearer_fd,) if bearer_fd is not None else ()
+            bearer_lock = threading.Lock()
+            bearer_closed = False
+
+            def _close_bearer_once() -> None:
+                nonlocal bearer_closed
+                with bearer_lock:
+                    if bearer_fd is None or bearer_closed:
+                        return
+                    bearer_closed = True
+                try:
+                    os.close(bearer_fd)
+                except OSError:
+                    pass
+
+            spawn_task: asyncio.Future[Any] | None = None
             try:
-                proc = subprocess.Popen(  # noqa: S603 — fixed argv, no shell
-                    argv,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                    pass_fds=pass_fds,
-                )
-            except OSError as exc:
-                raise ReloadRefusal(
-                    f"could not spawn ready successor {plan.interpreter}: {exc}; "
-                    "still serving the loaded build"
-                ) from exc
-            finally:
-                if bearer_fd is not None:
+                extra_env = {
+                    HANDOFF_SOCKET_ENV: str(sock_path),
+                    HANDOFF_TOKEN_ENV: token,
+                    HANDOFF_HOST_ENV: plan.host,
+                    HANDOFF_PORT_ENV: str(plan.port),
+                    HANDOFF_INO_ENV: owner.listener_ino,
+                    HANDOFF_PREDECESSOR_PID_ENV: str(os.getpid()),
+                    **bearer_env,
+                }
+                argv = [
+                    str(plan.interpreter),
+                    SAFE_PATH_FLAG,
+                    "-m",
+                    "local_operator.cli",
+                    "serve",
+                    "--host",
+                    plan.host,
+                    "--port",
+                    "0",
+                ]
+                env = successor_env(plan.interpreter, extra=extra_env)
+                pass_fds = (bearer_fd,) if bearer_fd is not None else ()
+                spawn_lock = threading.Lock()
+                spawn_cancelled = False
+
+                def _spawn_successor_off_loop() -> Any:
+                    # Spawn off MainThread via spawn_disclaimed (kernel posix_spawn
+                    # with SETSID + CLOEXEC_DEFAULT + pass_fds on macOS) so rolling
+                    # reloads never fork() the multi-hundred-MiB lop serve process on
+                    # the event loop. Close bearer_fd in THIS worker's finally: so a
+                    # mid-spawn cancellation never closes the FD out from under an
+                    # active posix_spawn call.
                     try:
-                        os.close(bearer_fd)
-                    except OSError:
-                        pass
+                        with spawn_lock:
+                            if spawn_cancelled:
+                                return None
+                        child = macos_disclaim.spawn_disclaimed(
+                            argv,
+                            env=env,
+                            stdin=subprocess.DEVNULL,
+                            pass_fds=pass_fds,
+                        )
+                    finally:
+                        _close_bearer_once()
+                    with spawn_lock:
+                        abort_now = spawn_cancelled
+                    if abort_now:
+                        _reap_successor(child)
+                        return None
+                    return child
+
+                spawn_task = asyncio.ensure_future(asyncio.to_thread(_spawn_successor_off_loop))
+                try:
+                    proc = await asyncio.shield(spawn_task)
+                except OSError as exc:
+                    raise ReloadRefusal(
+                        f"could not spawn ready successor {plan.interpreter}: {exc}; "
+                        "still serving the loaded build"
+                    ) from exc
+                except asyncio.CancelledError:
+                    with spawn_lock:
+                        spawn_cancelled = True
+                    try:
+                        late_proc = await spawn_task
+                    except BaseException:
+                        late_proc = None
+                    if late_proc is not None:
+                        await asyncio.to_thread(_reap_successor, late_proc)
+                    if not spawn_task.done():
+                        spawn_task.add_done_callback(
+                            lambda fut: fut.exception() if not fut.cancelled() else None
+                        )
+                    raise
+            finally:
+                # Close bearer_fd here only if setup failed before scheduling the
+                # worker or the worker task already finished without running. While
+                # spawn_task is still in flight, the worker owns closing bearer_fd.
+                if spawn_task is None or spawn_task.done():
+                    _close_bearer_once()
+
+            if proc is None:  # pragma: no cover - defensive: only reachable if cancelled
+                raise asyncio.CancelledError
 
             # Phase 1: Wait for successor READY while incumbent stays 100% open.
             conn, ready_msg = await _accept_ready_connection(
@@ -2255,7 +2330,7 @@ def _create_handoff_control_socket() -> tuple[Path, socket.socket, Path]:
 
 async def _accept_ready_connection(
     control_sock: socket.socket,
-    proc: subprocess.Popen[Any],
+    proc: Any,
     *,
     token: str,
     timeout_s: float,
@@ -2423,7 +2498,7 @@ async def _await_handoff_ack(
     return ack
 
 
-def _reap_successor(proc: subprocess.Popen[Any]) -> None:
+def _reap_successor(proc: Any) -> None:
     """Terminate and reap an uncommitted successor's process group cleanly."""
     if proc.poll() is not None:
         return

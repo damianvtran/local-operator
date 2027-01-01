@@ -401,77 +401,203 @@ def test_builder_child_gets_a_curated_environment_and_owns_its_session(tmp_path,
 
 @pytest.mark.asyncio
 async def test_builder_spawn_passes_the_curated_env_and_detaches(tmp_path, monkeypatch):
-    from local_operator.procstate import is_windows
+    import subprocess
+
+    from local_operator import macos_disclaim
 
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-not-a-secret")
     captured: dict[str, object] = {}
 
     class FakeProcess:
+        pid = 424242
         returncode = None
+
+        def poll(self):
+            return self.returncode
 
         def terminate(self):
             self.returncode = -15
 
-        async def wait(self):
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
             self.returncode = 0
             return 0
 
-    async def fake_exec(*argv, **kwargs):
+    def fake_spawn(argv, **kwargs):
+        captured["argv"] = list(argv)
         captured["kwargs"] = kwargs
+        captured["off_main_thread"] = threading.current_thread() is not threading.main_thread()
         return FakeProcess()
 
-    monkeypatch.setattr(journal_order.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", fake_spawn)
     keeper = journal_order.IndexKeeper(tmp_path, SID)
     try:
         await keeper._run_child()
     finally:
         keeper.close()
+    assert captured["off_main_thread"] is True, "spawn_disclaimed must run off MainThread"
     kwargs = captured["kwargs"]
     assert isinstance(kwargs, dict)
     assert "OPENAI_API_KEY" not in kwargs["env"]
-    if is_windows():
-        assert "creationflags" in kwargs
-    else:
-        assert kwargs["start_new_session"] is True
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
 
 
 @pytest.mark.asyncio
 async def test_cancelled_builder_child_is_terminated_and_reaped(tmp_path, monkeypatch):
+    from local_operator import macos_disclaim
+
     class FakeProcess:
+        pid = 424243
         returncode = None
 
         def __init__(self):
-            self.waiting = asyncio.Event()
+            self.waiting = threading.Event()
+            self.done = threading.Event()
             self.terminated = False
             self.reaped = False
+
+        def poll(self):
+            return self.returncode
 
         def terminate(self):
             self.terminated = True
             self.returncode = -15
+            self.done.set()
 
-        async def wait(self):
+        def kill(self):
+            self.returncode = -9
+            self.done.set()
+
+        def wait(self, timeout=None):
             self.waiting.set()
-            if not self.terminated:
-                await asyncio.Event().wait()
+            self.done.wait(timeout=timeout)
             self.reaped = True
-            return self.returncode
+            return self.returncode if self.returncode is not None else -15
 
     proc = FakeProcess()
 
-    async def fake_exec(*argv, **kwargs):
+    def fake_spawn(argv, **kwargs):
         return proc
 
-    monkeypatch.setattr(journal_order.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", fake_spawn)
     keeper = journal_order.IndexKeeper(tmp_path, SID)
     try:
         task = asyncio.create_task(keeper._run_child())
-        await asyncio.wait_for(proc.waiting.wait(), timeout=10)
+        assert await asyncio.to_thread(proc.waiting.wait, 10.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     finally:
         keeper.close()
     assert proc.terminated and proc.reaped
+
+
+@pytest.mark.asyncio
+async def test_cancelled_builder_during_inflight_spawn_terminates_and_reaps_without_leak(
+    tmp_path, monkeypatch
+):
+    from local_operator import macos_disclaim
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class FakeProcess:
+        pid = 424244
+        returncode = None
+
+        def __init__(self):
+            self.terminated = False
+            self.reaped = False
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.reaped = True
+            return self.returncode if self.returncode is not None else -15
+
+    proc = FakeProcess()
+
+    def slow_spawn(argv, **kwargs):
+        entered.set()
+        release.wait(timeout=10.0)
+        return proc
+
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", slow_spawn)
+    keeper = journal_order.IndexKeeper(tmp_path, SID)
+    try:
+        task = asyncio.create_task(keeper._run_child())
+        assert await asyncio.to_thread(entered.wait, 10.0)
+        task.cancel()
+        # Let the cancel propagate into the coroutine before spawn returns.
+        await asyncio.sleep(0.02)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        keeper.close()
+    assert proc.terminated and proc.reaped and proc.returncode == -15
+
+
+@pytest.mark.asyncio
+async def test_cancelled_builder_escalates_to_kill_when_terminate_ignored(tmp_path, monkeypatch):
+    import subprocess
+
+    from local_operator import macos_disclaim
+
+    monkeypatch.setattr(journal_order, "_REAP_TIMEOUT_S", 0.05)
+
+    class StubbornProcess:
+        pid = 424245
+        returncode = None
+
+        def __init__(self):
+            self.waiting = threading.Event()
+            self.killed_event = threading.Event()
+            self.terminated = False
+            self.killed = False
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self.killed_event.set()
+
+        def wait(self, timeout=None):
+            self.waiting.set()
+            if not self.killed_event.wait(timeout=timeout):
+                raise subprocess.TimeoutExpired(["fake"], timeout or 0.0)
+            return -9
+
+    proc = StubbornProcess()
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", lambda argv, **kw: proc)
+    keeper = journal_order.IndexKeeper(tmp_path, SID)
+    try:
+        task = asyncio.create_task(keeper._run_child())
+        assert await asyncio.to_thread(proc.waiting.wait, 10.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        keeper.close()
+    assert proc.terminated and proc.killed and proc.returncode == -9
 
 
 @pytest.mark.asyncio

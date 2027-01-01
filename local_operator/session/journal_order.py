@@ -30,6 +30,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import subprocess
+import threading
 import time
 from collections.abc import Collection, Mapping
 from contextlib import suppress
@@ -252,6 +254,171 @@ class IndexBuildError(RuntimeError):
     """The index child could not be started or did not finish cleanly."""
 
 
+def _terminate_and_reap_sync(proc: Any, *, timeout_s: float) -> None:
+    """Terminate and reap a detached index-builder child synchronously (off-loop).
+
+    Used when a coroutine is cancelled before the spawned child is handed back
+    to the event loop, or if starting the reaper thread fails. Escalates from
+    ``terminate()`` to ``kill()`` past ``timeout_s`` so no orphan or zombie leaks.
+    """
+    if proc.poll() is not None:
+        return
+    with suppress(ProcessLookupError, OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout_s)
+        return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if proc.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=timeout_s)
+
+
+def _consume_future_exception(fut: asyncio.Future[Any]) -> None:
+    """Mark any failed future exception retrieved on interrupted cancellation."""
+    if not fut.cancelled():
+        with suppress(BaseException):
+            fut.exception()
+
+
+async def run_detached_index_builder(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    reap_timeout_s: float = _REAP_TIMEOUT_S,
+) -> int:
+    """Run ``local_operator.session.index_builder`` detached and off ``MainThread``.
+
+    Spawns via :func:`~local_operator.macos_disclaim.spawn_disclaimed` inside
+    :func:`asyncio.to_thread` instead of ``asyncio.create_subprocess_exec(...,
+    start_new_session=True)``: CPython disables ``os.posix_spawn`` whenever
+    ``start_new_session=True`` is passed, forcing a synchronous ``fork()`` on
+    ``MainThread`` that freezes a multi-hundred-MiB, multi-threaded ``lop serve``
+    event loop for tens of seconds under host load.
+
+    Reaping runs in one lightweight daemon thread (``reap-idx-<pid>``) parked on
+    ``proc.wait()`` — kernel ``kqueue(KQ_FILTER_PROC, KQ_NOTE_EXIT)`` on macOS
+    with zero polling and zero GIL — resolving an ``asyncio.Future`` back onto
+    the event loop. Cancellation before spawn returns, between spawn and wait,
+    or during wait always terminates and reaps the child (escalating to
+    ``kill()`` past ``reap_timeout_s``).
+    """
+    from local_operator import macos_disclaim
+
+    loop = asyncio.get_running_loop()
+    argv = [
+        *python_argv("-m", "local_operator.session.index_builder"),
+        str(config_dir),
+        session_id,
+    ]
+    # Curated environment and its own session: a local index build needs no
+    # provider credential, and a Ctrl-C or group kill aimed at the runtime
+    # must not reach a child that publishes atomically in the background.
+    env = _builder_env()
+    exit_future: asyncio.Future[int] = loop.create_future()
+    state_lock = threading.Lock()
+    cancelled_before_handoff = False
+
+    def _resolve_exit(code: int) -> None:
+        if not exit_future.done():
+            exit_future.set_result(code)
+
+    def _fail_exit(exc: BaseException) -> None:
+        if not exit_future.done():
+            exit_future.set_exception(exc)
+
+    def _start_reaper(proc: Any) -> None:
+        def _reap_loop() -> None:
+            try:
+                code = int(proc.wait())
+            except BaseException as exc:  # noqa: BLE001 — surface wait error to awaiter
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_fail_exit, exc)
+                return
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve_exit, code)
+
+        pid = getattr(proc, "pid", None)
+        reaper = threading.Thread(
+            target=_reap_loop,
+            name=f"reap-idx-{pid}" if pid is not None else "reap-idx",
+            daemon=True,
+        )
+        reaper.start()
+
+    def _spawn_off_loop() -> Any:
+        with state_lock:
+            if cancelled_before_handoff:
+                return None
+        proc = macos_disclaim.spawn_disclaimed(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        with state_lock:
+            abort_now = cancelled_before_handoff
+        if abort_now:
+            _terminate_and_reap_sync(proc, timeout_s=reap_timeout_s)
+            return None
+        try:
+            _start_reaper(proc)
+        except BaseException:
+            _terminate_and_reap_sync(proc, timeout_s=reap_timeout_s)
+            raise
+        return proc
+
+    async def _terminate_and_await_reap(proc: Any) -> None:
+        # A cancelled build is stopped and reaped here: a publication is written
+        # beside the old one and moved into place, so a stopped build leaves the
+        # previous index, and a slow child must not stay a zombie.
+        if not exit_future.done():
+            if getattr(proc, "returncode", None) is None:
+                with suppress(ProcessLookupError, OSError):
+                    proc.terminate()
+            try:
+                await asyncio.wait_for(asyncio.shield(exit_future), reap_timeout_s)
+            except TimeoutError:
+                if not exit_future.done() and getattr(proc, "returncode", None) is None:
+                    with suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                with suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(asyncio.shield(exit_future), reap_timeout_s)
+            except OSError:
+                pass
+        if not exit_future.done():
+            exit_future.add_done_callback(_consume_future_exception)
+        else:
+            _consume_future_exception(exit_future)
+
+    spawn_task: asyncio.Future[Any] = asyncio.ensure_future(asyncio.to_thread(_spawn_off_loop))
+    try:
+        proc = await asyncio.shield(spawn_task)
+    except asyncio.CancelledError:
+        with state_lock:
+            cancelled_before_handoff = True
+        try:
+            late_proc = await spawn_task
+        except BaseException:
+            late_proc = None
+        if late_proc is not None:
+            await _terminate_and_await_reap(late_proc)
+        raise
+
+    if proc is None:  # pragma: no cover - defensive: only reachable if cancelled
+        raise asyncio.CancelledError
+
+    try:
+        return await exit_future
+    except asyncio.CancelledError:
+        await _terminate_and_await_reap(proc)
+        raise
+
+
 class IndexKeeper:
     """Publishes one session's index from outside this process, when it pays.
 
@@ -326,33 +493,11 @@ class IndexKeeper:
             raise
 
     async def _run_child(self) -> None:
-        from local_operator.procstate import detached_popen_kwargs
-
-        # Curated environment and its own session: a local index build needs no
-        # provider credential, and a Ctrl-C or group kill aimed at the runtime
-        # must not reach a child that publishes atomically in the background.
-        process = await asyncio.create_subprocess_exec(
-            *python_argv("-m", "local_operator.session.index_builder"),
-            str(self._root),
+        code = await run_detached_index_builder(
+            self._root,
             self._session_id,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=_builder_env(),
-            **detached_popen_kwargs(),
+            reap_timeout_s=_REAP_TIMEOUT_S,
         )
-        try:
-            code = await process.wait()
-        except asyncio.CancelledError:
-            # A cancelled build is stopped and reaped here: a publication is
-            # written beside the old one and moved into place, so a stopped build
-            # leaves the previous index, and a slow child must not stay a zombie.
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.terminate()
-                with suppress(TimeoutError, OSError):
-                    await asyncio.wait_for(process.wait(), _REAP_TIMEOUT_S)
-            raise
         if code != 0:
             raise IndexBuildError(f"index builder exited {code}")
 

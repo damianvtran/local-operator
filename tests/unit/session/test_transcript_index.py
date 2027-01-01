@@ -3458,7 +3458,10 @@ async def test_start_refresh_subprocess_cancellation_terminates_and_reaps_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cancelling a subprocess refresh terminates and reaps the child without leaking it."""
+    import subprocess
     import sys
+
+    from local_operator import macos_disclaim
 
     write_rows(
         tmp_path,
@@ -3466,33 +3469,89 @@ async def test_start_refresh_subprocess_cancellation_terminates_and_reaps_child(
     )
     monkeypatch.setattr(ti, "_SUBPROCESS_BUILD_MIN_BYTES", 1024)
 
-    spawned: list[asyncio.subprocess.Process] = []
-    started_event = asyncio.Event()
-    real_exec = asyncio.create_subprocess_exec
+    spawned: list[Any] = []
+    off_main: list[bool] = []
+    started_event = threading.Event()
+    real_spawn = macos_disclaim.spawn_disclaimed
 
-    async def sleeping_exec(*args, **kwargs):
-        proc = await real_exec(
-            sys.executable,
-            "-c",
-            "import time; time.sleep(30)",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+    def sleeping_spawn(argv, **kwargs):
+        off_main.append(threading.current_thread() is not threading.main_thread())
+        proc = real_spawn(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         spawned.append(proc)
         started_event.set()
         return proc
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", sleeping_exec)
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", sleeping_spawn)
 
     task, started = ti.start_refresh(tmp_path, SID)
     assert started is True
-    await asyncio.wait_for(started_event.wait(), timeout=5.0)
+    assert await asyncio.to_thread(started_event.wait, 5.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=5.0)
+    assert off_main == [True], "spawn_disclaimed must run off MainThread"
     assert len(spawned) == 1
     assert spawned[0].returncode is not None, "cancelled builder subprocess must be reaped"
+
+
+@pytest.mark.asyncio
+async def test_run_index_builder_subprocess_oserror_falls_back_and_mid_spawn_cancel_reaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OSError/DeadBootstrapError returns None; mid-spawn cancel reaps a real child cleanly."""
+    import subprocess
+    import sys
+
+    from local_operator import macos_disclaim
+
+    real_spawn = macos_disclaim.spawn_disclaimed
+
+    # 1. DeadBootstrapError (OSError subclass) returns None and ran off MainThread.
+    seen_off_main: list[bool] = []
+
+    def fail_spawn(argv, **kwargs):
+        seen_off_main.append(threading.current_thread() is not threading.main_thread())
+        raise macos_disclaim.DeadBootstrapError("dead bootstrap")
+
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", fail_spawn)
+    assert await ti._run_index_builder_subprocess(tmp_path, SID) is None
+    assert seen_off_main == [True]
+
+    # 2. Cancelling while spawn_disclaimed is in flight terminates + reaps the real child.
+    entered = threading.Event()
+    release = threading.Event()
+    spawned: list[Any] = []
+
+    def slow_real_spawn(argv, **kwargs):
+        entered.set()
+        release.wait(timeout=10.0)
+        proc = real_spawn(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", slow_real_spawn)
+    task = asyncio.create_task(ti._run_index_builder_subprocess(tmp_path, SID))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+    finally:
+        release.set()
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "mid-spawn cancelled child must be reaped"
 
 
 @pytest.mark.asyncio

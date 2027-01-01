@@ -377,3 +377,166 @@ async def test_dropped_desktop_receipts_releases_wal_fds_without_gc(tmp_path: Pa
         executors.shutdown(wait=True, cancel_futures=True)
         if was_enabled:
             gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_hot_path_avoids_redundant_identity_and_sidecar_open_syscalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Warm `_claim` + `_finish` check `.db` once each and never `open()` sidecars."""
+    receipts = DesktopReceipts(tmp_path)
+    try:
+
+        async def op() -> dict[str, Any]:
+            return {"ok": True}
+
+        # Warm the persistent connection first.
+        await receipts.run("warm:0", {"n": 0}, op)
+
+        checked_paths: list[Path] = []
+        real_checked = receipts._checked_identity
+
+        def spy_checked(path: Path, *args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            checked_paths.append(path)
+            return real_checked(path, *args, **kwargs)
+
+        monkeypatch.setattr(receipts, "_checked_identity", spy_checked)
+
+        await receipts.run("warm:1", {"n": 1}, op)
+
+        # Exactly one _checked_identity on main DB for _claim and one for _finish,
+        # and ZERO open/fstat/close _checked_identity calls on -wal / -shm sidecars.
+        assert checked_paths == [receipts.path, receipts.path]
+    finally:
+        receipts.close()
+
+
+@pytest.mark.asyncio
+async def test_write_maintenance_runs_off_hot_path_on_background_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hitting `_MAINTENANCE_WRITE_INTERVAL` schedules async maintenance on `lop-io-bg`."""
+    monkeypatch.setattr(receipts_mod, "_MAINTENANCE_WRITE_INTERVAL", 3)
+    monkeypatch.setattr(receipts_mod, "_MAX_COMPLETED_RECEIPTS", 2)
+
+    executors = ServerExecutors()
+    receipts = DesktopReceipts(tmp_path, executors=executors)
+    maint_threads: list[str] = []
+    maint_done = threading.Event()
+    real_maintain = receipts._maybe_maintain_locked
+
+    def spy_maintain(db: sqlite3.Connection) -> None:
+        maint_threads.append(threading.current_thread().name)
+        real_maintain(db)
+        maint_done.set()
+
+    monkeypatch.setattr(receipts, "_maybe_maintain_locked", spy_maintain)
+    try:
+        for i in range(4):
+
+            async def op(idx: int = i) -> dict[str, Any]:
+                return {"n": idx}
+
+            await receipts.run(f"bg:{i}", {"n": i}, op)
+
+        assert await asyncio.to_thread(maint_done.wait, 5.0)
+        assert maint_threads, "background maintenance should have fired"
+        assert all(name.startswith("lop-io-bg") for name in maint_threads), maint_threads
+
+        # Verify pruning actually trimmed old completed rows down to cap.
+        with closing(sqlite3.connect(receipts.path)) as check_db:
+            (count,) = check_db.execute(
+                "SELECT COUNT(*) FROM receipts WHERE result IS NOT NULL"
+            ).fetchone()
+        assert count <= 3  # 2 kept at write #3 + at most 1 write (#4) after
+    finally:
+        receipts.close()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_reopen_existing_db_schedules_initial_background_prune_and_close_is_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restarting `DesktopReceipts` over an oversized DB prunes asynchronously on first open.
+
+    Also verifies that `close()` prevents queued background maintenance from
+    reopening or recreating a deleted store.
+    """
+    monkeypatch.setattr(receipts_mod, "_MAX_COMPLETED_RECEIPTS", 50)
+    db_path = tmp_path / "desktop-receipts.db"
+    with closing(sqlite3.connect(db_path)) as seed, seed:
+        seed.execute(
+            "CREATE TABLE receipts (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT)"
+        )
+        seed.execute("INSERT INTO receipts VALUES ('pending:keep', 'fp', NULL)")
+        seed.executemany(
+            "INSERT INTO receipts VALUES (?, ?, ?)",
+            [(f"old:{i:04d}", f"fp:{i}", '{"ok":true}') for i in range(250)],
+        )
+
+    executors = ServerExecutors(background_workers=1)
+    block_release = threading.Event()
+    receipts = DesktopReceipts(tmp_path, executors=executors)
+    receipts2: DesktopReceipts | None = None
+    maint_done = threading.Event()
+    maint_threads: list[str] = []
+    real_maintain = receipts._maybe_maintain_locked
+
+    def spy_maintain(db: sqlite3.Connection) -> None:
+        maint_threads.append(threading.current_thread().name)
+        real_maintain(db)
+        maint_done.set()
+
+    monkeypatch.setattr(receipts, "_maybe_maintain_locked", spy_maintain)
+    try:
+
+        async def op() -> dict[str, Any]:
+            return {"ok": True}
+
+        await receipts.run("fresh:after-restart", {"n": 1}, op)
+        assert await asyncio.to_thread(maint_done.wait, 5.0)
+        assert maint_threads == [maint_threads[0]]
+        assert maint_threads[0].startswith("lop-io-bg")
+
+        # Pending row preserved; completed rows pruned to cap (+ at most 1 fresh row).
+        assert receipts.claim_state("pending:keep") == "pending"
+        with closing(sqlite3.connect(db_path)) as check_db:
+            (completed,) = check_db.execute(
+                "SELECT COUNT(*) FROM receipts WHERE result IS NOT NULL"
+            ).fetchone()
+        assert completed <= 51
+        receipts.close()
+
+        # Now test close-before-maintenance: pin the 1 background worker, open an
+        # existing DB so maintenance is queued, close & unlink DB, then release worker.
+        block_entered = threading.Event()
+        blocker = executors.background.submit(
+            lambda: (block_entered.set(), block_release.wait(10.0))
+        )
+        assert await asyncio.to_thread(block_entered.wait, 5.0)
+        receipts2 = DesktopReceipts(tmp_path, executors=executors)
+
+        async def op2() -> dict[str, Any]:
+            return {"ok": True}
+
+        await receipts2.run("close:race", {"n": 2}, op2)
+        assert receipts2._maintenance_scheduled is True
+        receipts2.close()
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{receipts2.path}{suffix}")
+            if p.exists():
+                p.unlink()
+        block_release.set()
+        blocker.result(timeout=5.0)
+        # Flush the queued maintenance task on the single background worker.
+        done_barrier = executors.background.submit(lambda: True)
+        assert done_barrier.result(timeout=5.0) is True
+        assert receipts2._conn is None
+        assert not receipts2.path.exists(), "closed store must never be reopened by maintenance"
+    finally:
+        block_release.set()
+        receipts.close()
+        if receipts2 is not None:
+            receipts2.close()
+        executors.shutdown(wait=True, cancel_futures=True)

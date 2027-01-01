@@ -135,7 +135,7 @@ import zlib
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from copy import copy as _shallow_copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -6135,25 +6135,23 @@ async def _run_index_builder_subprocess(
 ) -> int | None:
     """Run ``local_operator.session.index_builder`` out of process and return exit code.
 
-    Returns ``None`` if the child could not be spawned (``OSError``), letting
-    the caller fall back cleanly to an in-process refresh. On cancellation,
-    terminates and reaps the child (escalating to ``kill()`` past
-    :data:`_SUBPROCESS_REAP_TIMEOUT_S`) so no orphan builder leaks.
+    Delegates to :func:`~local_operator.session.journal_order.run_detached_index_builder`
+    so spawning runs off ``MainThread`` via ``macos_disclaim.spawn_disclaimed``
+    (kernel ``posix_spawn`` on macOS instead of a ``MainThread`` ``fork()``).
+
+    Returns ``None`` if the child could not be spawned (``OSError``, including
+    ``DeadBootstrapError``), letting the caller fall back cleanly to an
+    in-process refresh. On cancellation, terminates and reaps the child
+    (escalating to ``kill()`` past :data:`_SUBPROCESS_REAP_TIMEOUT_S`) so no
+    orphan builder leaks.
     """
-    from local_operator.interpreter import python_argv
-    from local_operator.procstate import detached_popen_kwargs
-    from local_operator.session.journal_order import _builder_env
+    from local_operator.session.journal_order import run_detached_index_builder
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *python_argv("-m", "local_operator.session.index_builder"),
-            str(config_dir),
+        return await run_detached_index_builder(
+            config_dir,
             session_id,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=_builder_env(),
-            **detached_popen_kwargs(),
+            reap_timeout_s=_SUBPROCESS_REAP_TIMEOUT_S,
         )
     except OSError:
         logger.debug(
@@ -6162,20 +6160,6 @@ async def _run_index_builder_subprocess(
             exc_info=True,
         )
         return None
-    try:
-        return await proc.wait()
-    except asyncio.CancelledError:
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), _SUBPROCESS_REAP_TIMEOUT_S)
-            except (TimeoutError, OSError):
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                with suppress(OSError):
-                    await proc.wait()
-        raise
 
 
 #: How long a builder waits for another builder of the SAME session before it
