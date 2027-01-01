@@ -391,6 +391,25 @@ async def _first_request_dispatch_warm(
                 partial(warm_module.warm_cold_open_import, name, cancelled=cancelled),
                 f"cold-open import {name}",
             )
+
+        # The configured pair's catalogue row too: the first cold build
+        # (``AttachedSession.cold`` -> ``synthesise_cold_state`` ->
+        # ``configure``'s price chain) lazily imports its resolver graph and
+        # parses the models.dev cache document on the calling thread — 223 ms
+        # first cold build in a fresh process vs 5-10 ms warm, measured on the
+        # 0.136.25 live receipt (21:49:20 serve move, ``cold_ms`` 474.8). One
+        # chunk behind the same paint hold as the import roots, after them so
+        # the click's yield points are unchanged.
+        if cancelled.is_set():
+            return
+        await _wait_for_paint_clear(paint_cap)
+        if cancelled.is_set():
+            return
+        await _warm_chunk(
+            executors,
+            partial(warm_module.warm_cold_open_model_catalogue, config_dir, cancelled=cancelled),
+            "cold-open model catalogue",
+        )
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure

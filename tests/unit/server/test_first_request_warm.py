@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
+import os
+import subprocess
 import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -192,6 +196,255 @@ def test_cold_open_import_warm_loads_the_first_open_graph() -> None:
     assert first_request_warm.warm_cold_open_imports() == len(first_request_warm._COLD_OPEN_IMPORTS)
     for name in first_request_warm._COLD_OPEN_IMPORTS:
         assert name in sys.modules
+
+
+def test_cold_open_import_roots_cover_the_cold_model_resolution_chain() -> None:
+    """The cold build's lazy imports are boot-warmed, not paid by the first open.
+
+    0.136.25 live receipt (21:49:20 serve move, ``cold_ms`` 474.8): the first
+    ``AttachedSession.cold`` -> ``synthesise_cold_state`` in a fresh serve
+    process imported 83 modules the app graph had not loaded and parsed the
+    models.dev cache document for the first time — 223 ms cold vs 5-10 ms
+    warm. These roots are the lazy imports measured on that path (through the
+    config store, the secret access seam and the model catalogue chain), so a
+    trim that drops one re-introduces the cost.
+    """
+    roots = first_request_warm.cold_open_import_roots()
+    for name in (
+        "local_operator.settings_io",
+        "local_operator.secrets.access",
+        "local_operator.secrets.client",
+        "local_operator.secrets.session",
+        "local_operator.providers.shared_catalogue",
+        "local_operator.providers.auth_store",
+        "local_operator.providers.failover",
+        "local_operator.model.effort",
+        "local_operator.model.prices",
+        "local_operator.model.costs",
+        "local_operator.model.deadline",
+        "local_operator.model.deadline_http",
+    ):
+        assert name in roots, f"{name} is a lazy import of the cold build, not a warm root"
+
+
+def test_cold_open_model_catalogue_warm_prices_the_configured_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalogue chunk prices the row the cold open resolves: the configured pair."""
+    from local_operator.model import prices
+    from local_operator.session import cold_model
+
+    priced: list[tuple[str, str]] = []
+
+    def pair(root: Path) -> tuple[str, str]:
+        assert root == tmp_path
+        return ("openai", "gpt-5")
+
+    def price_row(provider: str, model_id: str, **kwargs: Any) -> Any:
+        priced.append((provider, model_id))
+        return None
+
+    monkeypatch.setattr(cold_model, "configured_model_pair", pair)
+    monkeypatch.setattr(prices, "price_catalogue_row", price_row)
+
+    assert first_request_warm.warm_cold_open_model_catalogue(tmp_path) == 1
+    assert priced == [("openai", "gpt-5")]
+    # A second pass is an ordinary catalogue cache hit, not a second download.
+    assert first_request_warm.warm_cold_open_model_catalogue(tmp_path) == 1
+    assert priced == [("openai", "gpt-5"), ("openai", "gpt-5")]
+
+
+def test_cold_open_model_catalogue_warm_is_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing pair read or price call is skipped (0) and never raises."""
+    from local_operator.model import prices
+    from local_operator.session import cold_model
+
+    def broken_pair(root: Path) -> tuple[str, str]:
+        raise RuntimeError("config unreadable")
+
+    monkeypatch.setattr(cold_model, "configured_model_pair", broken_pair)
+    assert first_request_warm.warm_cold_open_model_catalogue(tmp_path) == 0
+
+    priced: list[tuple[str, str]] = []
+
+    def broken_price(provider: str, model_id: str, **kwargs: Any) -> Any:
+        priced.append((provider, model_id))
+        raise RuntimeError("catalogue boom")
+
+    monkeypatch.setattr(cold_model, "configured_model_pair", lambda root: ("openai", "gpt-5"))
+    monkeypatch.setattr(prices, "price_catalogue_row", broken_price)
+    assert first_request_warm.warm_cold_open_model_catalogue(tmp_path) == 0
+    assert priced == [("openai", "gpt-5")], "the price call was reached, and its failure swallowed"
+
+
+def test_cold_open_model_catalogue_warm_honours_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled before the pair read or between the pair read and the price call: no work."""
+    from local_operator.model import prices
+    from local_operator.session import cold_model
+
+    seen: list[str] = []
+
+    def pair(root: Path) -> tuple[str, str]:
+        seen.append("pair")
+        return ("openai", "gpt-5")
+
+    def price_row(provider: str, model_id: str, **kwargs: Any) -> Any:
+        seen.append("price")
+        return None
+
+    monkeypatch.setattr(cold_model, "configured_model_pair", pair)
+    monkeypatch.setattr(prices, "price_catalogue_row", price_row)
+
+    cancelled = threading.Event()
+    cancelled.set()
+    assert first_request_warm.warm_cold_open_model_catalogue(tmp_path, cancelled=cancelled) == 0
+    assert seen == []
+
+    cancelled_mid = threading.Event()
+
+    def pair_then_cancel(root: Path) -> tuple[str, str]:
+        seen.append("pair")
+        cancelled_mid.set()
+        return ("openai", "gpt-5")
+
+    monkeypatch.setattr(cold_model, "configured_model_pair", pair_then_cancel)
+    assert first_request_warm.warm_cold_open_model_catalogue(tmp_path, cancelled=cancelled_mid) == 0
+    assert seen == ["pair"], "the price call ran after the cancel was set"
+
+
+_COLD_BUILD_GUARD_PROBE = """
+import asyncio
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+config_dir = root / "config"
+home = root / "home"
+config_dir.mkdir(parents=True, exist_ok=True)
+home.mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(home)
+# Keep the probe off the network: a refused proxy fails fast, so neither the
+# catalogue warm nor the cold build can stall this test on a live download.
+for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    os.environ[name] = "http://127.0.0.1:9"
+for name in ("NO_PROXY", "no_proxy"):
+    os.environ.pop(name, None)
+(config_dir / "config.yml").write_text(
+    "values:\\n  hosting: openai\\n  model_name: gpt-5\\n", encoding="utf-8"
+)
+
+import local_operator
+import local_operator.server.app  # noqa: F401 — the serve app graph is already loaded
+from local_operator.model import prices
+from local_operator.model.catalogue import default_cache_dir
+
+# A planted, fresh projection of the models.dev document: what the warm pays
+# is the cache parse, not a download.
+cache_dir = default_cache_dir()
+cache_dir.mkdir(parents=True, exist_ok=True)
+(cache_dir / f"{prices.PRICE_CATALOGUE_KEY}.json").write_text(
+    json.dumps(
+        {
+            "fetched_at": time.time(),
+            "payload": {
+                "capture": 5,
+                "etag": None,
+                "providers": {
+                    "openai": {
+                        "gpt-5": {
+                            "name": "GPT-5",
+                            "cost": {"input": 1.25, "output": 10, "cache_read": 0.125},
+                            "limit": {"context": 400000, "output": 128000},
+                            "attachment": True,
+                            "release_date": "2025-08-07",
+                            "output_modalities": ["text"],
+                            "input_modalities": ["text", "image"],
+                            "effort_levels": [],
+                        }
+                    }
+                },
+            },
+        }
+    ),
+    encoding="utf-8",
+)
+
+from local_operator.server.utils import first_request_warm
+
+imported = first_request_warm.warm_cold_open_imports()
+landed = first_request_warm.warm_cold_open_model_catalogue(config_dir)
+
+from local_operator.session.cold_model import synthesise_cold_state
+
+before = {name for name in sys.modules if name.startswith("local_operator")}
+state = asyncio.run(synthesise_cold_state(config_dir=config_dir, session_id="", cwd=str(root)))
+added = sorted(
+    name for name in sys.modules if name.startswith("local_operator") and name not in before
+)
+print(
+    json.dumps(
+        {
+            "package": local_operator.__file__,
+            "imported": imported,
+            "landed": landed,
+            "selected": f"{state.selected_model.provider}/{state.selected_model.model_id}",
+            "added": added,
+        }
+    )
+)
+"""
+
+
+def test_a_cold_build_after_the_boot_warm_imports_no_unwarmed_module(
+    tmp_path: Path,
+) -> None:
+    """The warm list + catalogue chunk cover the cold build's lazy imports.
+
+    Runs in a FRESH interpreter on purpose: the cost is each module's FIRST
+    import in a process. With the serve app graph loaded it runs the boot warm
+    (``warm_cold_open_imports`` + ``warm_cold_open_model_catalogue``) and then
+    a cold ``synthesise_cold_state`` against an isolated config, and asserts
+    the cold build added no ``local_operator`` module to ``sys.modules``. A
+    lazy import on the cold path with no matching root fails here instead of
+    as the 223 ms first-open cost this warm exists to remove.
+    """
+    repo = Path(__file__).resolve().parents[3]
+    probe_root = tmp_path / "probe"
+    probe_root.mkdir()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(repo)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    # No live network from a unit test: a dead proxy makes the discovery fetch
+    # inside the cold build fail fast and deterministically (the fallback path
+    # imports the same modules either way).
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env[key] = "http://127.0.0.1:9"
+    env["NO_PROXY"] = ""
+    proc = subprocess.run(
+        [sys.executable, "-c", _COLD_BUILD_GUARD_PROBE, str(probe_root)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"cold-build guard probe failed:\n{proc.stderr[-3000:]}"
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert Path(result["package"]).resolve().is_relative_to(repo.resolve()), result["package"]
+    assert result["imported"] == len(first_request_warm._COLD_OPEN_IMPORTS), result
+    assert result["landed"] == 1, result
+    assert result["selected"] == "openai/gpt-5", result
+    assert result["added"] == [], (
+        "the cold build imported local_operator modules the boot warm never loaded "
+        f"(add their roots to _COLD_OPEN_IMPORTS): {result['added']}"
+    )
 
 
 def test_cold_open_import_warm_is_best_effort_and_cancellable(
@@ -463,6 +716,12 @@ def _stub_dispatch_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: None)
     monkeypatch.setattr(first_request_warm, "warm_threadpool_backend", lambda: None)
+    # The catalogue chunk reads the configured pair's price row through the
+    # catalogue cache; the coordinator tests below exercise its placement and
+    # paint gating, never a real catalogue read.
+    monkeypatch.setattr(
+        first_request_warm, "warm_cold_open_model_catalogue", lambda root, **kwargs: 0
+    )
 
 
 @pytest.mark.asyncio
@@ -494,11 +753,16 @@ async def test_dispatch_warm_waits_for_deferred_hydration_then_runs_in_order_wit
         calls.append((f"import:{name}", threading.current_thread().name))
         return 1
 
+    def recording_catalogue(root: Path, *, cancelled: threading.Event | None = None) -> int:
+        calls.append(("catalogue", threading.current_thread().name))
+        return 1
+
     monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", recording_dispatch)
     monkeypatch.setattr(
         first_request_warm, "cold_open_import_roots", lambda: ("one", "two", "three")
     )
     monkeypatch.setattr(first_request_warm, "warm_cold_open_import", recording_import)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_model_catalogue", recording_catalogue)
 
     cancelled = threading.Event()
     executors = ServerExecutors()
@@ -523,10 +787,74 @@ async def test_dispatch_warm_waits_for_deferred_hydration_then_runs_in_order_wit
             "import:one",
             "import:two",
             "import:three",
+            "catalogue",
         ]
         assert all(thread.startswith("lop-io-bg") for _, thread in calls), calls
     finally:
         hydration_release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_a_paint_hold_pauses_the_model_catalogue_chunk(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalogue chunk waits the same paint hold as the import roots.
+
+    The catalogue row is the other first-open first: the cold build's first
+    parse of the models.dev cache document (~50 ms of the 223 ms cold build).
+    A click landing after the roots holds the warm at the catalogue chunk
+    boundary instead of queueing behind it; the chunk runs after release.
+    """
+    from local_operator.session import transcript_index
+
+    _stub_dispatch_side_effects(monkeypatch)
+    loop = asyncio.get_running_loop()
+    calls: list[str] = []
+    release_box: list[Any] = []
+    hold_taken = asyncio.Event()
+
+    def taking_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+        calls.append(name)
+
+        def take_hold() -> None:
+            release_box.append(transcript_index.hold_paint(tmp_path, "sess-cold-catalogue-hold"))
+            hold_taken.set()
+
+        loop.call_soon_threadsafe(take_hold)
+        return 1
+
+    def recording_catalogue(root: Path, *, cancelled: threading.Event | None = None) -> int:
+        calls.append("catalogue")
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(first_request_warm, "cold_open_import_roots", lambda: ("alpha",))
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", taking_import)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_model_catalogue", recording_catalogue)
+    cancelled = threading.Event()
+    executors = ServerExecutors()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._first_request_dispatch_warm(
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=2.0
+            )
+        )
+        await asyncio.wait_for(hold_taken.wait(), 5.0)
+        await asyncio.sleep(0.1)
+        assert calls == ["alpha"], f"catalogue chunk ran behind a live paint hold: {calls}"
+        assert not task.done()
+        release_box[0]()
+        await asyncio.wait_for(task, 5.0)
+        assert calls == ["alpha", "catalogue"]
+    finally:
+        for release in release_box:
+            release()
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
