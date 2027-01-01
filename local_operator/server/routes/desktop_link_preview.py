@@ -32,9 +32,10 @@ only identifier that appears anywhere on this surface is the artifact id, which
 is a scope-derived hash and names nothing on its own.
 
 THE IMPORT DISCIPLINE HERE IS THE OPPOSITE OF ``desktop_team_bridge``'S, deliberately.
-That module imports its client stack inside handlers because it rides
-``server.app``'s import path on every ``lop serve`` boot and ``httpx`` is a
-measurable slice of that boot. This module cannot make the same trade: its whole
+That module keeps its client stack off the first request by pre-importing the
+module closure at its own scope (it is lazy-included, so that scope is imported
+on the off-loop hydration pass, never on ``lop serve``'s boot graph). This module
+cannot make the same trade: its whole
 service layer (``web_fetch.service``, reached through ``link_preview.service``)
 imports ``httpx`` at module scope, because that transport is exactly what it must
 reuse — so a lazy import here would buy nothing and would only hide the

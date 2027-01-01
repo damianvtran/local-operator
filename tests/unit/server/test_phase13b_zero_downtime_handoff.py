@@ -746,6 +746,9 @@ def test_live_zero_downtime_ready_successor_handoff_under_20hz_load(tmp_path: Pa
         assert live_records[0].port == port
         assert live_records[0].instance_id == instance_b
         assert live_records[0].reloadable is True
+        # Additive provenance: successor B's record names the predecessor PID
+        # whose listener it adopted (the child Desktop/any supervisor spawned).
+        assert live_records[0].handoff_from_pid == proc_a.pid
 
         # Second consecutive rollover (B -> C) proves successor B captured its
         # own ListenerOwner and can hand off indefinitely with zero FD loss.
@@ -762,6 +765,11 @@ def test_live_zero_downtime_ready_successor_handoff_under_20hz_load(tmp_path: Pa
         pid_c = int(health_c["pid"])
         tracked_pids.add(pid_c)
         time.sleep(0.5)
+
+        # Successor C's provenance names B (the PID it took the listener from).
+        live_records_c = [rec for rec, st in serve_registry.scan(cfg) if st == "live"]
+        assert [rec.pid for rec in live_records_c] == [pid_c]
+        assert live_records_c[0].handoff_from_pid == pid_b
 
         stop_hammer.set()
         hammer_thread.join(timeout=5.0)
@@ -1451,6 +1459,7 @@ def test_ready_successor_carries_hot_session_ids_across_commit() -> None:
             )
             handle = await serve_reload.await_successor_handoff_commit(succ_app, env)
             assert handle.hot_session_ids == ("sess-alpha", "sess-beta")
+            assert handle.predecessor_pid == os.getpid()
             handle.send_ack()
             pred.join(timeout=3.0)
             inc_owner.close_master()
@@ -1663,6 +1672,7 @@ def test_ready_successor_defers_record_and_schedules_until_after_ack_and_cleans_
                     ]
                     assert [r.pid for r in live] == [os.getpid()]
                     assert live[0].port == port
+                    assert live[0].handoff_from_pid == os.getpid()
 
                     # Post-ACK activation refreshes AgentRegistry, loads the schedule
                     # created during warm-boot, unfences scheduler, and seeds hot IDs.

@@ -9,8 +9,9 @@ hub, verifying:
 * strict validation (422) on malformed IDs, enums, empty update bodies, unknown query keys
 * ``feature_flags()["team_bridge_crossing"] == 1`` and ``status.crossing_enabled``
 * cross-tenant ``notification-avatar?conversation_id=...`` support
-* lazy-import invariant (importing ``desktop_team_bridge`` never imports ``httpx`` or
-  ``team_bridge.client``)
+* import discipline: ``server.app`` includes the router lazily (boot graph
+  stays light); the route module import pre-imports its handler dependency
+  closure so no request pays a module import on the event loop
 """
 
 from __future__ import annotations
@@ -608,14 +609,21 @@ async def test_feature_flag_status_crossing_enabled_and_cross_tenant_avatar(
     assert removed_resp.headers.get("x-avatar-fallback") == "glyph"
 
 
-def test_desktop_team_bridge_lazy_import_discipline() -> None:
-    """Importing desktop_team_bridge must NOT eagerly import httpx or team_bridge.client."""
+def test_desktop_team_bridge_boot_graph_stays_lazy() -> None:
+    """``server.app`` includes the router lazily: its closure is never on boot.
+
+    Superseded the eager-import invariant: ``desktop_team_bridge`` is now
+    lazy-included and pre-imports its handler closure at module scope (off-loop
+    hydration), so the light graph to protect is ``import server.app``.
+    """
     code = (
         "import sys; "
-        "import local_operator.server.routes.desktop_team_bridge; "
-        "assert 'httpx' not in sys.modules, 'httpx imported eagerly'; "
+        "import local_operator.server.app; "
+        "assert 'httpx' not in sys.modules, 'httpx on the boot graph'; "
         "assert 'local_operator.team_bridge.client' not in sys.modules, "
-        "'team_bridge.client imported eagerly'"
+        "'team_bridge.client on the boot graph'; "
+        "assert 'local_operator.server.routes.desktop_team_bridge' not in sys.modules, "
+        "'the route module is back on the boot graph'"
     )
     env = dict(os.environ)
     result = subprocess.run(

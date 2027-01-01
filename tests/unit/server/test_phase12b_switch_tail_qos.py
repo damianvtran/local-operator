@@ -340,7 +340,11 @@ def test_prefix_raw_batch_rows_avoids_full_node_scan_and_matches_eager_parity(
     sel = res.value
     assert isinstance(sel, index_read_model.CondensedWindowSelection)
     assert sel.is_prefix is True
-    assert sel.deferred_older is None
+    assert sel.deferred_older is not None
+    assert sel.deferred_older.witness.is_prefix is True
+    assert sel.deferred_older.count == 4
+    assert sel.deferred_older.rows == ()
+    assert len(sel.runs) == 1
     assert sel.raw_ranges is not None
     assert sel.raw_ranges.witness.is_prefix is True
     assert len(sel.node_ranges) < 400, f"expected bounded node_ranges, got {len(sel.node_ranges)}"

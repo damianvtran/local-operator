@@ -6994,8 +6994,8 @@ def test_defer_older_runs_materialize_error_takes_eager_select_error_route(
 def test_defer_older_runs_unchanged_paths_never_defer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """around_id and a settled newest run stay eager; append-prefix keeps older eager
-    while enabling tail-only ``raw_ranges`` on unsettled tail runs."""
+    """``around_id`` stays eager; ``is_prefix=True`` and settled plain tails
+    now defer older runs via PK-only deferral with exact parity to eager."""
     selections: list[Any] = []
     orig_window = index_read_model.condensed_window
 
@@ -7006,11 +7006,22 @@ def test_defer_older_runs_unchanged_paths_never_defer(
 
     monkeypatch.setattr(index_read_model, "condensed_window", _window)
 
-    def _both(sdir: Path, sid: str, *, expect_raw_ranges: bool = False, **kw: Any) -> None:
+    def _both(
+        sdir: Path,
+        sid: str,
+        *,
+        expect_deferred: bool = False,
+        expect_raw_ranges: bool = False,
+        **kw: Any,
+    ) -> None:
         selections.clear()
         got = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
         assert selections and all(
-            getattr(s, "deferred_older", None) is None
+            (
+                (getattr(s, "deferred_older", None) is not None)
+                if expect_deferred
+                else (getattr(s, "deferred_older", None) is None)
+            )
             and (
                 (getattr(s, "raw_ranges", None) is not None)
                 if expect_raw_ranges
@@ -7026,9 +7037,9 @@ def test_defer_older_runs_unchanged_paths_never_defer(
     sdir, sid = _defer_fixture(tmp_path, "main")
     _both(sdir, sid, around_id="gtr-150", max_wire_bytes=40_000)
     _both(sdir, sid, around_id="dtr-3-1-0")
-    # Append-prefix: rows appended after the publication (same inode). The
-    # fixture's last run is unsettled (> raw_batch_rows), so older runs still
-    # never defer while tail-only ``raw_ranges`` IS enabled with exact parity.
+    # Append-prefix: rows appended after the publication (same inode). Phase 14
+    # defers older runs AND enables tail-only ``raw_ranges`` on unsettled tail
+    # runs under ``is_prefix=True``, with exact parity and strictly fewer decodes.
     with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
         fh.write(
             _entry_line(
@@ -7040,15 +7051,30 @@ def test_defer_older_runs_unchanged_paths_never_defer(
         )
     with monkeypatch.context() as bound_ctx:
         bound_ctx.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", 10**9)
-        _both(sdir, sid, expect_raw_ranges=True, max_wire_bytes=40_000)
-        _both(sdir, sid, expect_raw_ranges=True, live=True, max_wire_bytes=40_000)
+        counters = _DeferCounters(bound_ctx)
+        _both(sdir, sid, expect_deferred=True, expect_raw_ranges=True, max_wire_bytes=40_000)
+        assert selections[0].is_prefix and selections[0].deferred_older.witness.is_prefix
+        counters.reset()
+        condensed_reader.read_condensed_page(
+            sdir, limit_turns=12, session_id=sid, max_wire_bytes=40_000
+        )
+        assert counters.decodes == 1, "is_prefix saturated tail decodes only the newest run"
+        _both(
+            sdir,
+            sid,
+            expect_deferred=True,
+            expect_raw_ranges=True,
+            live=True,
+            max_wire_bytes=40_000,
+        )
     assert selections[0].is_prefix
-    # A settled newest run (with and without ``force_tail_raw``).
+    # A settled newest run on a plain tail read now defers older runs too (with
+    # and without ``force_tail_raw``), matching eager byte-for-byte.
     sid2 = "sess-defer-settled"
     sdir2 = _write_session_journal(tmp_path, sid2, _defer_lines(settled_turns=14, tail_pairs=0))
     _build_index_and_companion(tmp_path, sid2)
-    _both(sdir2, sid2)
-    _both(sdir2, sid2, live=True)
+    _both(sdir2, sid2, expect_deferred=True)
+    _both(sdir2, sid2, expect_deferred=True, live=True)
 
 
 def test_defer_older_runs_settled_newest_decodes_exactly_like_eager(

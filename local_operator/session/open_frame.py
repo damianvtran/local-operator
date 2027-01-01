@@ -624,6 +624,7 @@ def strip_entry(
     *,
     supplements: bool = False,
     diff_bindings: str | None = None,
+    _already_visible: bool = False,
 ) -> dict[str, Any] | None:
     """One wire row reduced to what a surface paints, or ``None`` to drop it.
 
@@ -633,22 +634,37 @@ def strip_entry(
     removed, never renamed: every key the three clients read survives (the table
     in the PR names each read and the file it was found in).
     """
-    if is_binding_notice_row(entry) or is_internal_transcript_notice_row(entry):
+    if not _already_visible and (
+        is_binding_notice_row(entry) or is_internal_transcript_notice_row(entry)
+    ):
         # Apply the same display-only rule on direct open-frame reads as on
         # ordinary desktop/peer history. Never rewrite the stored transcript.
         return None
     etype = str(entry.get("type") or "")
-    payload = entry.get("payload")
-    payload = dict(payload) if (type(payload) is dict or isinstance(payload, Mapping)) else {}
+    raw_payload = entry.get("payload")
+    raw_map: Mapping[str, Any] | None = (
+        raw_payload
+        if (
+            raw_payload is not None
+            and (type(raw_payload) is dict or isinstance(raw_payload, Mapping))
+        )
+        else None
+    )
     if etype == "custom":
-        if payload.get("custom_type") == "supplement_v1" and supplements is True:
-            kept = _supplement_payload(payload)
+        # Defer copying ``payload`` until after the allow-list check so silent
+        # custom rows (``file_provenance_native_*``, ``session_spend*``, etc.)
+        # are dropped with zero dict copy.
+        if raw_map is None:
+            return None
+        custom_type = raw_map.get("custom_type")
+        if custom_type == "supplement_v1" and supplements is True:
+            kept = _supplement_payload(raw_map)
             envelope = {
                 key: entry[key] for key in ("id", "ts", "ts_source", "type") if key in entry
             }
             return {**envelope, "payload": kept} if kept is not None else None
-        if diff_bindings is not None and payload.get("custom_type") == _DIFF_BINDING_TYPE:
-            kept = _diff_binding_payload(payload, diff_bindings)
+        if diff_bindings is not None and custom_type == _DIFF_BINDING_TYPE:
+            kept = _diff_binding_payload(raw_map, diff_bindings)
             envelope = {
                 key: entry[key] for key in ("id", "ts", "ts_source", "type") if key in entry
             }
@@ -656,21 +672,20 @@ def strip_entry(
         # THE ALLOW-LIST (see ``_KEPT_CUSTOM_TYPE``): one type paints, and every
         # other custom envelope is a row no surface can draw — so it may not be
         # served and may not spend the client's row budget either.
-        if str(payload.get("custom_type") or "") != _KEPT_CUSTOM_TYPE:
+        if str(custom_type or "") != _KEPT_CUSTOM_TYPE:
             return None
-        return {**entry, "payload": payload}
+        return {**entry, "payload": dict(raw_map)}
     if etype == "compaction":
         # The reducer pairs a live pass with this row by ``tokens_before`` (its
         # fingerprint: ``append_compaction`` writes no after-figure), renders a
         # constant line for it, and reads nothing else. The summary, the kept
         # window and the preserved user turns are replay material for the model,
         # not for a reader.
-        preview = payload.get("summary")
+        preview = raw_map.get("summary") if raw_map is not None else None
+        tokens_before = raw_map.get("tokens_before") if raw_map is not None else None
         stripped: dict[str, Any] = {}
-        if isinstance(payload.get("tokens_before"), (int, float)) and not isinstance(
-            payload.get("tokens_before"), bool
-        ):
-            stripped["tokens_before"] = payload["tokens_before"]
+        if isinstance(tokens_before, (int, float)) and not isinstance(tokens_before, bool):
+            stripped["tokens_before"] = tokens_before
         if isinstance(preview, str) and preview:
             stripped["preview_text"] = " ".join(preview.split())[:_COMPACTION_PREVIEW_CHARS]
         return {**entry, "payload": stripped}
@@ -678,8 +693,8 @@ def strip_entry(
         # Every other entry type (a `prune` marker, an unknown future type) is
         # served verbatim: an unknown row is not this module's to judge, and a
         # client already ignores what it does not recognise.
-        return {**entry, "payload": payload}
-    if etype == "message" and str(payload.get("role") or "") == "user":
+        return {**entry, "payload": dict(raw_map) if raw_map is not None else {}}
+    if raw_map is not None and str(raw_map.get("role") or "") == "user":
         # A HARNESS-CHROME USER ROW IS NOT A USER ROW: the desktop drops it at
         # ``isHarnessInjected`` and the chrome recognisers, and the index skips it
         # entirely. A page that began at one would have its oldest run head-cut on
@@ -687,10 +702,11 @@ def strip_entry(
         # the ``limit`` the client asked for. The predicates are the harness's own
         # (``harness.rows``), reused rather than restated, so the callers of
         # "is this row chrome?" cannot drift apart.
-        if is_harness_injection(payload) or _is_chrome_text(payload):
+        if is_harness_injection(raw_map) or _is_chrome_text(raw_map):
             return None
+    payload: dict[str, Any] = dict(raw_map) if raw_map is not None else {}
     provider = payload.get("provider_payload")
-    if type(provider) is dict or isinstance(provider, Mapping):
+    if provider is not None and (type(provider) is dict or isinstance(provider, Mapping)):
         trimmed = {k: v for k, v in provider.items() if k not in _DROPPED_PROVIDER_KEYS}
         if trimmed:
             payload["provider_payload"] = trimmed
@@ -706,6 +722,9 @@ def strip_entry(
     # bytes.
     payload.pop("usage", None)
     return {**entry, "payload": payload}
+
+
+_DEFAULT_STRIP_ENTRY = strip_entry
 
 
 class StripMemo:
@@ -752,7 +771,15 @@ class StripMemo:
       must not mutate it at all before ``_frame_answer``).
     """
 
-    __slots__ = ("supplements", "diff_bindings", "_seen", "_wire_sizes")
+    __slots__ = (
+        "supplements",
+        "diff_bindings",
+        "_seen",
+        "_wire_sizes",
+        "_entry_sizes",
+        "_id_wire_sizes",
+        "_wire_entries",
+    )
 
     def __init__(self, *, supplements: bool = False, diff_bindings: str | None = None) -> None:
         self.supplements = supplements
@@ -764,12 +791,38 @@ class StripMemo:
         # identity guard), eliminating repeated ``json.dumps`` serialization
         # between ``served_bytes`` and ``build_frame`` on the same request.
         self._wire_sizes: dict[int, tuple[Mapping[str, Any], int]] = {}
+        # Envelope-guarded cache of full entry wire sizes across
+        # ``_strip_and_clip_entries`` -> ``_process_batch`` -> ``_bound_condensed_page``.
+        self._entry_sizes: dict[
+            int,
+            tuple[Mapping[str, Any], int, Any, Any, Any, Any, Any, Any, Any, Any, int],
+        ] = {}
+        # Memoized wire lengths for entry/segment id strings within one request.
+        self._id_wire_sizes: dict[str, int] = {}
+        # Request-scoped ``TranscriptEntry`` -> read-only desktop wire dict
+        # cache so reusing a pread entry between ``_settled_run_tail_cost`` and
+        # Step 3 hits ``_seen`` without re-stripping.
+        self._wire_entries: dict[int, tuple[Any, dict[str, Any]]] = {}
 
-    def __call__(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
+    def __call__(
+        self, row: Mapping[str, Any], *, already_visible: bool = False
+    ) -> dict[str, Any] | None:
         hit = self._seen.get(id(row))
         if hit is not None and hit[0] is row:
             return hit[1]
-        stripped = strip_entry(row, supplements=self.supplements, diff_bindings=self.diff_bindings)
+        if already_visible and strip_entry is _DEFAULT_STRIP_ENTRY:
+            stripped = _DEFAULT_STRIP_ENTRY(
+                row,
+                supplements=self.supplements,
+                diff_bindings=self.diff_bindings,
+                _already_visible=True,
+            )
+        else:
+            stripped = strip_entry(
+                row,
+                supplements=self.supplements,
+                diff_bindings=self.diff_bindings,
+            )
         self._seen[id(row)] = (row, stripped)
         return stripped
 
@@ -780,6 +833,15 @@ class StripMemo:
             return hit[1]
         size = wire_size(entry)
         self._wire_sizes[id(entry)] = (entry, size)
+        return size
+
+    def id_wire_size(self, item_id: str) -> int:
+        """Memoized :func:`row_clip.wire_size` for entry/segment ids on this request."""
+        hit = self._id_wire_sizes.get(item_id)
+        if hit is not None:
+            return hit
+        size = wire_size(item_id)
+        self._id_wire_sizes[item_id] = size
         return size
 
 

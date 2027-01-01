@@ -40,6 +40,13 @@ from typing import TYPE_CHECKING, Any, Mapping, NoReturn, Sequence
 if TYPE_CHECKING:
     from local_operator.operator.verify import WindowGrant
 
+# Pre-imported for the handler-level imports below (``operator.sign`` /
+# ``operator.keychain``, named inside the window-grant helpers): importing the
+# MODULES here keeps the closure on the route module's off-loop hydration turn
+# while each in-function ``from ... import ...`` stays a resident ``sys.modules``
+# hit resolving the attribute at call time.
+from local_operator.operator import keychain as _pre_operator_keychain  # noqa: F401
+from local_operator.operator import sign as _pre_operator_sign  # noqa: F401
 from local_operator.team_bridge import hold_release as hr
 from local_operator.team_bridge.screening import HOLD_CODES
 from local_operator.team_bridge.store import (
