@@ -39,10 +39,10 @@ CACHE_PARTS: tuple[str, ...] = ("cache", "remote-files")
 
 _SIDECARS = (".json", ".peaks.json")
 _GUARD = threading.Lock()
-#: Parsed budgets by config path: ``(stamp, budget)`` where the stamp is the
-#: config file's ``(mtime_ns, ctime_ns, size, inode)``. Bounded; a fresh process
-#: starts empty and every entry dies with its file.
-_BUDGET_CACHE: dict[str, tuple[tuple[int, int, int, int], int]] = {}
+#: Parsed budgets by config path: ``(stamp, budget)`` where the stamp is
+#: ``config.config_file_key`` (``(ino, dev, size, mtime_ns, ctime_ns)``). Bounded;
+#: a fresh process starts empty and every entry dies with its file.
+_BUDGET_CACHE: dict[str, tuple[tuple[int, ...], int]] = {}
 _BUDGET_CACHE_MAX = 256
 
 #: The AttachmentStore's content address (``sha256[:32]``, lower-case hex).
@@ -73,24 +73,21 @@ def configured_budget(root: Path) -> int:
     out of range reads as the default.
 
     A config state is parsed ONCE, not once per caller: the value is kept against
-    the file's ``(mtime_ns, ctime_ns, size, inode)`` stamp, so every other pass
-    pays a ``stat`` (microseconds) and an edit to the key is still taken by the
-    very next pass. The read + YAML parse measured 1.4-15 ms on a loaded host and
-    the desktop catalogue poll and every Files-panel request land here: paying it
-    per call was milliseconds of work per route, on the event loop.
+    ``config.config_file_key`` — the file's ``(inode, device, size, mtime_ns,
+    ctime_ns)`` identity — so every other pass pays a ``stat`` (microseconds) and
+    an edit to the key is still taken by the very next pass. The read + YAML
+    parse measured 1.4-15 ms on a loaded host and the desktop catalogue poll and
+    every Files-panel request land here: paying it per call was milliseconds of
+    work per route, on the event loop.
     """
-    try:
-        from local_operator.config import CONFIG_FILE_NAME
-
-        path = Path(root) / CONFIG_FILE_NAME
-        stamp = _budget_stamp(path)
-    except OSError:  # a missing or unreadable config is the default
+    keyed = _config_key(root)
+    if keyed is None:
         return REMOTE_FILES_CACHE_BYTES
-    key = str(path)
+    key, stamp = keyed
     cached = _BUDGET_CACHE.get(key)
     if cached is not None and cached[0] == stamp:
         return cached[1]
-    value = _read_budget_file(path)
+    value = _read_budget_file(Path(key))
     if len(_BUDGET_CACHE) >= _BUDGET_CACHE_MAX:
         _BUDGET_CACHE.clear()
     _BUDGET_CACHE[key] = (stamp, value)
@@ -106,23 +103,28 @@ def fresh_budget(root: Path) -> int | None:
     (the config appeared, was edited, or was never read in this process). A
     missing config is the default, exactly as ``configured_budget`` answers it.
     """
-    from local_operator.config import CONFIG_FILE_NAME
-
-    path = Path(root) / CONFIG_FILE_NAME
-    try:
-        stamp = _budget_stamp(path)
-    except OSError:
+    keyed = _config_key(root)
+    if keyed is None:
         return REMOTE_FILES_CACHE_BYTES
-    cached = _BUDGET_CACHE.get(str(path))
+    key, stamp = keyed
+    cached = _BUDGET_CACHE.get(key)
     if cached is not None and cached[0] == stamp:
         return cached[1]
     return None
 
 
-def _budget_stamp(path: Path) -> tuple[int, int, int, int]:
-    """``config.yml``'s identity: any edit, replace or rename moves it."""
-    info = path.stat()
-    return (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+def _config_key(root: Path) -> tuple[str, tuple[int, ...]] | None:
+    """``(config path, config.config_file_key)``, or ``None`` for no readable config."""
+    try:
+        from local_operator.config import CONFIG_FILE_NAME, config_file_key
+
+        path = Path(root) / CONFIG_FILE_NAME
+        stamp = config_file_key(path)
+    except Exception:  # noqa: BLE001 — a missing or broken config is the default
+        return None
+    if stamp is None:
+        return None
+    return str(path), stamp
 
 
 def _read_budget_file(path: Path) -> int:
@@ -156,6 +158,10 @@ class CachedBlob:
     tier: str = "raw"
     #: Full 64-hex ``stored_sha256`` when present in the sidecar.
     stored_sha256: str = ""
+    #: True when a pull moved these bytes into the cache now. False for a lookup
+    #: hit, and for a fetch of bytes the cache already held (a pull HIT): such a
+    #: fetch must not be charged again against a budget the bytes already occupy.
+    landed: bool = False
 
 
 def _store_root_for_blob_path(path: Path, digest: str) -> Path:

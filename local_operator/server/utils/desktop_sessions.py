@@ -17210,7 +17210,10 @@ class DesktopSessions:
             # in the background (bounded, one pull per owner, never on this request).
             from local_operator.remote_files import precache
 
-            await precache.for_root(self.root).observe(remote)
+            try:
+                await precache.for_root(self.root).observe(remote)
+            except Exception:  # noqa: BLE001 — precache is an optimisation, never the answer
+                logger.debug("precache trigger for the catalogue poll failed", exc_info=True)
         return copied
 
     async def search(

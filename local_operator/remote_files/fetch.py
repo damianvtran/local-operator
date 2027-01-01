@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -132,7 +132,10 @@ async def _run(
         # Landed and verified, then gone before this stat: another process's
         # eviction pass with a smaller budget. Retryable — the next ask re-pulls.
         raise RemoteFetchError("unreachable", "evicted", "the pulled file was evicted")
-    return blob
+    # ``pull_file`` answers a cache HIT (the bytes were already here) without
+    # transferring anything: carry that on the blob so a budget pass charges its
+    # running total only for bytes this pull actually landed.
+    return replace(blob, landed=not bool(receipt.get("hit")))
 
 
 async def fetch(

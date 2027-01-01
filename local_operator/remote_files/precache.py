@@ -238,15 +238,18 @@ class Precacher:
         session_id = str(row["id"])
         owner = str(row.get("owner_device") or "")
         self.passes[session_id] = (time.monotonic(), float(row.get("mtime") or 0.0))
-        # One budget read and ONE cache-size scan per pass, both off the event loop.
-        # The budget stays live (a config edit is seen by the next pass); the total is
-        # then advanced by what this pass lands instead of being re-scanned per
-        # candidate (that was O(candidates x cache entries) directory walks: 60
-        # candidates over 2000 entries = 60 scans, seconds of thread-pool work).
+        # One budget read and ONE cache-size scan per pass, both off the event loop
+        # and the scan AFTER the listing (so it is as late as the pass allows). The
+        # budget stays live (a config edit is seen by the next pass); the total is
+        # then advanced only by bytes this pass actually LANDED — a fetch that hit
+        # the cache transferred nothing and is already in the scan — instead of
+        # being re-scanned per candidate (that was O(candidates x cache entries)
+        # directory walks: 60 candidates over 2000 entries = 60 scans).
         budget = await self._budget()
+        candidates = await self.candidates(row)
         total = await asyncio.to_thread(remote_cache.total_bytes, self.root)
         landed = 0
-        for member, source, key, size in await self.candidates(row):
+        for member, source, key, size in candidates:
             if "file_id" not in source and await asyncio.to_thread(
                 remote_cache.lookup, self.root, (member, session_id), key
             ):
@@ -286,7 +289,8 @@ class Precacher:
                 continue
             self.landed.append(Path(blob.path).stem)
             landed += size
-            total += size
+            if blob.landed:
+                total += size
         return landed
 
 

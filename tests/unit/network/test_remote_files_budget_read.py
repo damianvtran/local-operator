@@ -27,6 +27,7 @@ import local_operator.yaml_io as yaml_io
 from local_operator.remote_files import cache as remote_cache
 from local_operator.remote_files import fetch as remote_fetch
 from local_operator.remote_files import precache
+from local_operator.server.utils import remote_session_files
 
 
 @pytest.fixture(autouse=True)
@@ -200,14 +201,12 @@ def _wire_pass(
     async def candidates_for(_row: dict[str, Any]) -> list[tuple[str, dict[str, str], str, int]]:
         return candidates
 
-    class _Blob:
-        def __init__(self, path: Path) -> None:
-            self.path = path
-
-    async def fake_fetch(root: Path, **kwargs: Any) -> Any:
+    async def fake_fetch(root: Path, **kwargs: Any) -> remote_cache.CachedBlob:
         path = cache_dir / f"{kwargs['key']}.bin"
         path.write_bytes(b"x" * size)
-        return _Blob(path)
+        return remote_cache.CachedBlob(
+            path=path, size=size, mime="image/png", source="cache", landed=True
+        )
 
     scans: list[int] = []
     real_total = remote_cache.total_bytes
@@ -233,6 +232,63 @@ async def test_a_prepare_pass_reads_the_budget_once_and_scans_the_cache_once(
     assert landed == 5000
     assert len(parses) == 1, "the budget was re-parsed inside the pass"
     assert len(scans) == 1, "the cache directory was re-scanned per candidate"
+
+
+@pytest.mark.asyncio
+async def test_a_pre_cached_path_candidate_does_not_spend_the_running_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path-sourced fetch that is a cache HIT lands no byte: charge nothing.
+
+    The owner's stat digest is unknown before the fetch for a ``file_id`` source,
+    so the pre-fetch lookup skip cannot fire; ``pull_file`` answers the hit
+    without transferring a byte (``hit: True`` -> ``CachedBlob.landed=False``).
+    Budget 1000, pre-cached 100 B path blob, then a new 850 B attachment: charging
+    the hit to the running total made the pass break early (returned 100, 0 new
+    blobs) where the per-candidate rescan the pass replaced landed the attachment
+    (returned 950, 1 new blob).
+    """
+    _write_config(tmp_path, 1000)
+    cache_dir = remote_cache.cache_root(tmp_path)
+    cache_dir.mkdir(parents=True)
+    pre_digest = "d" * 32
+    pre_path = cache_dir / f"{pre_digest}.bin"
+    pre_path.write_bytes(b"p" * 100)
+    new_digest = "e" * 32
+    sid = "a" * 12
+    candidates = [
+        (sid, {"file_id": "f1"}, "", 100),
+        (sid, {"attachment": new_digest}, new_digest, 850),
+    ]
+    worker = precache.Precacher(tmp_path)
+
+    async def candidates_for(_row: dict[str, Any]) -> list[tuple[str, dict[str, str], str, int]]:
+        return candidates
+
+    async def ask(_root: Path, _sid: str, **fields: Any) -> tuple[dict[str, Any], Any]:
+        assert fields.get("phase") == "row"
+        return {"row": {}, "source": {"path": "scratchpad://hit.bin", "session_id": sid}}, _row(sid)
+
+    async def fake_fetch(root: Path, **kwargs: Any) -> remote_cache.CachedBlob:
+        source = kwargs["source"]
+        if "path" in source:
+            return remote_cache.CachedBlob(
+                path=pre_path, size=100, mime="application/octet-stream", source="cache"
+            )
+        path = cache_dir / f"{new_digest}.bin"
+        path.write_bytes(b"n" * 850)
+        return remote_cache.CachedBlob(
+            path=path, size=850, mime="image/png", source="cache", landed=True
+        )
+
+    monkeypatch.setattr(remote_cache, "lookup", lambda *_a, **_k: None)
+    monkeypatch.setattr(remote_fetch, "fetch", fake_fetch)
+    monkeypatch.setattr(remote_session_files, "ask", ask)
+    worker.candidates = candidates_for  # type: ignore[method-assign]
+    landed = await worker.prepare(_row(sid))
+    assert landed == 950, "the returned bytes keep counting the hit, as before"
+    assert (cache_dir / f"{new_digest}.bin").is_file(), "the new attachment was not pulled"
+    assert worker.landed == [pre_digest, new_digest]
 
 
 @pytest.mark.asyncio
