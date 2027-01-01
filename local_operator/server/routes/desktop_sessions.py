@@ -10296,6 +10296,12 @@ def _slow_open_fields(
     completed, 0 when the grace expired and -1 when no gate wait ran (e.g. the
     cold-built no-claim-mirror skip). Traced opens keep the inline wait, so
     their gate wait sits in ``preheader_ms`` instead.
+
+    The trailing ``lock_held_ms``/``birth_await_ms``/``cold_ms`` are the
+    facade-build sub-phase split (``lock_held_ms`` is the bridge lock held;
+    the lock wait is ``bridge_lock_ms`` above, the trace row's
+    ``lock_wait_ms``; ``birth_await_ms`` is ``run_open_meta``; ``cold_ms`` is
+    ``AttachedSession.cold``), ``-1.0`` when that sub-phase did not run.
     """
     open_s = now - timing.route_at
     if open_s <= OPEN_SLOW_THRESHOLD_S:
@@ -10349,6 +10355,42 @@ def _slow_open_fields(
         "attach_landed": (
             -1 if timing.attach_landed is None else (1 if timing.attach_landed else 0)
         ),
+        "lock_held_ms": ms(timing.lock_held_s),
+        "birth_await_ms": ms(timing.birth_await_s),
+        "cold_ms": ms(timing.cold_s),
+    }
+
+
+def _facade_build_fields(session_id: str, timing: OpenFrameTiming) -> dict[str, Any]:
+    """The always-on facade-build sub-phases for the durable ``op:"switch"`` row.
+
+    Empty unless this open awaited a facade build (``OpenFrameTiming.facade_built``:
+    the bridge's ``_ensure_facade`` on a cold or joined single-flight build). A
+    resident or warm-prewarm open awaited no build and leaves its row unchanged.
+    Otherwise the numbers are the same stages the ``[open-slow]`` line carries:
+    ``bridge_lock_ms`` (the acquire lock wait, the trace row's ``lock_wait_ms``),
+    ``lock_held_ms`` (bridge lock held), ``facade_ms`` (the awaited build; the
+    remaining wait when this open joined another caller's in-flight build),
+    ``birth_await_ms`` (``run_open_meta``) and ``cold_ms``
+    (``AttachedSession.cold``), with ``-1.0`` for a sub-phase that did not run
+    (a peer-viewer facade calls neither). The slow line only fires past
+    ``OPEN_SLOW_THRESHOLD_S``; a fast open that still paid a cold build keeps
+    its attribution here.
+    """
+
+    if not timing.facade_built:
+        return {}
+
+    def ms(seconds: float | None) -> float:
+        return -1.0 if seconds is None else seconds * 1000.0
+
+    return {
+        "session": session_id,
+        "bridge_lock_ms": ms(timing.bridge_lock_s),
+        "lock_held_ms": ms(timing.lock_held_s),
+        "facade_ms": ms(timing.facade_s),
+        "birth_await_ms": ms(timing.birth_await_s),
+        "cold_ms": ms(timing.cold_s),
     }
 
 
@@ -10374,7 +10416,8 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         "history_size_ms=%.1f history_select_ms=%.1f history_assemble_ms=%.1f "
         "history_stream_ms=%.1f history_select_cpu_ms=%.1f history_assemble_cpu_ms=%.1f "
         "history_select_retry=%d "
-        "condensed_state=%s gate_delay_ms=%.1f gate_wait_ms=%.1f attach_landed=%d",
+        "condensed_state=%s gate_delay_ms=%.1f gate_wait_ms=%.1f attach_landed=%d "
+        "lock_held_ms=%.1f birth_await_ms=%.1f cold_ms=%.1f",
         stages["session"],
         stages["chars"],
         stages["open_ms"],
@@ -10408,6 +10451,9 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         stages["gate_delay_ms"],
         stages["gate_wait_ms"],
         stages["attach_landed"],
+        stages["lock_held_ms"],
+        stages["birth_await_ms"],
+        stages["cold_ms"],
     )
     return stages
 
@@ -10780,6 +10826,13 @@ async def events(
                                     # this switch row in desktop-interactions.log
                                     # keeps the diagnosis. Fast opens add nothing.
                                     interaction_timing.annotate(scope, slow_stages)
+                                # Facade-build sub-phases ride EVERY switch row
+                                # that awaited a build, slow or not: a 250 ms
+                                # cold build inside a 290 ms open never reaches
+                                # [open-slow] but still needs attribution.
+                                facade_fields = _facade_build_fields(session_id, open_timing)
+                                if facade_fields:
+                                    interaction_timing.annotate(scope, facade_fields)
                             else:
                                 text = await run_snapshot(request.app, _sse_data, frame)
                         else:
