@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from local_operator import supervisors
+from local_operator.async_http import tls_options
 from local_operator.config_writer import nonblocking_file_claim
 from local_operator.i18n.keys import mobile_setup as ms
 from local_operator.i18n.messages import Msg
@@ -336,13 +337,13 @@ def _read_only_successor(value: dict[str, Any], pin: object) -> int | None:
         return None
 
 
-async def observe_local(selected: int | None = None) -> dict[str, Any]:
-    """Poll-on-open facts without upstream reads, refreshes or store writes.
+def _read_observe_local_snapshot() -> tuple[dict[str, Any], Any, int | None, list[dict[str, Any]]]:
+    """Read local tunnel config, intent, successor and credential choices off-loop.
 
-    A cached active record is not a verified route. Even a connected loopback
-    probe cannot supply fresh billing/account/cloud authority to a desktop poll.
-    Metadata-only AuthStore is intentional: its constructor cannot create an
-    auth database or mutate WAL/schema while merely opening this affordance.
+    Executed via ``asyncio.to_thread`` from :func:`observe_local` so the desktop
+    poll (``GET /v1/desktop/tunnel/setup``) never blocks the event loop on
+    filesystem I/O or a busy SQLite ``AuthStore`` lock. Module-level helpers
+    are looked up dynamically so test monkeypatches apply unchanged.
     """
     value = config.load() if (config.directory() / "config.json").exists() else {}
     pending = _pending_intent(configured=bool(value))
@@ -352,8 +353,20 @@ async def observe_local(selected: int | None = None) -> dict[str, Any]:
     # store: this is the surface the desktop polls, and it must never tick
     # between `owner_missing` (this poll) and `repoint` (the fresh plan).
     successor = _read_only_successor(value, pin)
-    effective = successor if successor is not None else pin
     choices = local_credential_choices()
+    return value, pin, successor, choices
+
+
+async def observe_local(selected: int | None = None) -> dict[str, Any]:
+    """Poll-on-open facts without upstream reads, refreshes or store writes.
+
+    A cached active record is not a verified route. Even a connected loopback
+    probe cannot supply fresh billing/account/cloud authority to a desktop poll.
+    Metadata-only AuthStore is intentional: its constructor cannot create an
+    auth database or mutate WAL/schema while merely opening this affordance.
+    """
+    value, pin, successor, choices = await asyncio.to_thread(_read_observe_local_snapshot)
+    effective = successor if successor is not None else pin
     fields: dict[str, Any] = {
         "configured": bool(value),
         "credential_choices": choices,
@@ -406,16 +419,18 @@ async def observe_local(selected: int | None = None) -> dict[str, Any]:
     return _plan("quote_unread", _t(ms.quote_unread()), **fields)
 
 
-async def observe(selected: int | None = None, *, resume_stopped: bool = False) -> dict[str, Any]:
-    """Read fresh owner/billing/route and local health without service writes.
+def _read_observe_preamble(
+    selected: int | None,
+) -> tuple[
+    dict[str, Any] | None,
+    tuple[dict[str, Any], dict[str, Any], Any, int | None, int, str] | None,
+]:
+    """Read local config, pending intent, pinned/selected credential and label off-loop.
 
-    ``resume_stopped`` (see `apply`) reads a deliberately stopped tunnel as the
-    tunnel beneath the stop — its login, quote and billing — and marks the plan
-    ``resuming`` so `_apply` lifts the stop under its claim before anything
-    else runs. Still read-only here.
+    Executed via ``asyncio.to_thread`` from :func:`observe` so local disk and
+    SQLite ``AuthStore`` reads never block the event loop. Looks up module
+    globals dynamically so test monkeypatches apply unchanged.
     """
-    from local_operator.tunnels.cli import _positive_balance
-
     value: dict[str, Any] = {}
     if (config.directory() / "config.json").exists():
         value = config.load()
@@ -433,7 +448,7 @@ async def observe(selected: int | None = None, *, resume_stopped: bool = False) 
     owner = cached_owner if isinstance(cached_owner, str) and cached_owner.strip() else None
     usable = usable_credential_id(pin, owner_account=owner) if pin is not None else None
     if pin is not None and usable is None:
-        return _plan("owner_missing", _t(ms.owner_missing()))
+        return _plan("owner_missing", _t(ms.owner_missing())), None
     # `usable` is the successor when the pin is dead or gone, else the pin
     # itself; it is therefore the credential this plan is ABOUT, and the
     # account-switch guard compares against it. The desktop's run posts the id
@@ -443,9 +458,9 @@ async def observe(selected: int | None = None, *, resume_stopped: bool = False) 
     # switch (base carried it past this guard and answered `login`).
     effective = usable if usable is not None else pin
     if pin is not None and selected is not None and selected not in (pin, effective):
-        return _plan("owner_choice", _t(ms.owner_mismatch()))
+        return _plan("owner_choice", _t(ms.owner_mismatch())), None
     try:
-        selected = credential_id(selected if selected is not None else effective)
+        resolved = credential_id(selected if selected is not None else effective)
     except ValueError:
         with closing(AuthStore()) as store:
             choices = [
@@ -453,15 +468,36 @@ async def observe(selected: int | None = None, *, resume_stopped: bool = False) 
                 for row in store.list_credentials("radient")
                 if row.credential_type == "oauth"
             ]
-        return _plan(
-            "owner_choice" if len(choices) > 1 else "login",
-            _t(ms.choose_login()) if len(choices) > 1 else _t(ms.login()),
-            credential_choices=choices,
+        return (
+            _plan(
+                "owner_choice" if len(choices) > 1 else "login",
+                _t(ms.choose_login()) if len(choices) > 1 else _t(ms.login()),
+                credential_choices=choices,
+            ),
+            None,
         )
+    return None, (value, pending, pin, usable, resolved, _identity_label(resolved))
+
+
+async def observe(selected: int | None = None, *, resume_stopped: bool = False) -> dict[str, Any]:
+    """Read fresh owner/billing/route and local health without service writes.
+
+    ``resume_stopped`` (see `apply`) reads a deliberately stopped tunnel as the
+    tunnel beneath the stop — its login, quote and billing — and marks the plan
+    ``resuming`` so `_apply` lifts the stop under its claim before anything
+    else runs. Still read-only here.
+    """
+    from local_operator.tunnels.cli import _positive_balance
+
+    early_plan, local_state = await asyncio.to_thread(_read_observe_preamble, selected)
+    if early_plan is not None:
+        return early_plan
+    assert local_state is not None
+    value, pending, pin, usable, selected, identity_label = local_state
     fields: dict[str, Any] = {
         "credential_id": selected,
         "configured": bool(value),
-        "identity_label": _identity_label(selected),
+        "identity_label": identity_label,
     }
     if value.get("stopped"):
         # A stopped tunnel is one the operator is not using: `install._repoint_pin`
@@ -490,7 +526,7 @@ async def observe(selected: int | None = None, *, resume_stopped: bool = False) 
         if login.get("state") != "ok":
             return _plan("login", _t(ms.login()), **fields)
     try:
-        async with httpx.AsyncClient(trust_env=False) as client:
+        async with httpx.AsyncClient(trust_env=False, **tls_options()) as client:
             api = RadientTunnels(selected, client)
             account = await api.account_id()
             quote = await api.request("GET", "/billing")

@@ -223,7 +223,7 @@ def test_prioritize_worker_thread_boundary_caching_and_error_safety(
 def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ALL 8 ServerExecutors pools + PeerGate pools invoke prioritize_worker_thread.
+    """ALL 9 ServerExecutors pools + PeerGate pools invoke prioritize_worker_thread.
 
     Because CPython's GIL has no priority inheritance on macOS, every
     GIL-sharing serve pool must promote to ``QOS_CLASS_USER_INITIATED`` when
@@ -234,7 +234,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
     from local_operator.server import peer_check as pc
     from local_operator.server.utils import executors as executors_mod
 
-    # 1. Verify wiring on all 8 ServerExecutors pools + both PeerGate pools.
+    # 1. Verify wiring on all 9 ServerExecutors pools + both PeerGate pools.
     promoted_threads: list[str] = []
 
     def spy_prioritize() -> bool:
@@ -251,6 +251,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
         meta_workers=1,
         search_workers=1,
         mesh_workers=1,
+        frontend_apply_workers=1,
     )
     gate = pc.PeerGate(pc.GateStatus("enforcing", mechanism="fake"), None)
     check_pool, hint_pool = gate._executors()
@@ -264,6 +265,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
             executors.buildwatch,
             executors.search,
             executors.mesh,
+            executors.frontend_apply,
             check_pool,
             hint_pool,
         ):
@@ -279,6 +281,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
             "lop-io-buildwatch",
             "lop-io-search",
             "lop-io-mesh",
+            "lop-io-frontend",
             "peer-uid-check",
             "peer-uid-hint",
         }
@@ -309,6 +312,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
             meta_workers=1,
             search_workers=1,
             mesh_workers=1,
+            frontend_apply_workers=1,
         )
         try:
             for pool in (
@@ -320,6 +324,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
                 ex.buildwatch,
                 ex.search,
                 ex.mesh,
+                ex.frontend_apply,
             ):
                 pool.submit(lambda: None).result(timeout=5.0)
         finally:
@@ -337,6 +342,7 @@ def test_latency_critical_pools_wire_prioritize_worker_thread_initializer(
                 "lop-io-buildwatch",
                 "lop-io-search",
                 "lop-io-mesh",
+                "lop-io-frontend",
             }
             assert all(qos == serve_qos._USER_INITIATED and rel == 0 for _, qos, rel in qos_calls)
 

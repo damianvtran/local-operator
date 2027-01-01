@@ -797,6 +797,7 @@ async def _list_device_tunnels(value: dict[str, Any]) -> tuple[int | None, str]:
     """
     import httpx
 
+    from local_operator.async_http import tls_options
     from local_operator.tunnels import api
 
     stored = value.get("record")
@@ -811,7 +812,7 @@ async def _list_device_tunnels(value: dict[str, Any]) -> tuple[int | None, str]:
     if token is None:
         return None, skipped
     try:
-        async with httpx.AsyncClient(trust_env=False) as client:
+        async with httpx.AsyncClient(trust_env=False, **tls_options()) as client:
             response = await client.get(
                 api.DEFAULT_API_URL + "/v1/tunnels",
                 headers={"Authorization": f"Bearer {token}"},

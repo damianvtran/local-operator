@@ -28,6 +28,11 @@ shutdown:
 * ``mesh`` (``lop-io-mesh``): blocking mesh relay control-socket calls and peer
   listing fan-outs, isolated from interactive/background/default pools so a slow
   or black-holed peer relay cannot stall sidebar, health, or warmup traffic.
+* ``frontend_apply`` (``lop-io-frontend``): shared pool backing
+  ``AttachedSession._FrontendApplyPump`` drains so frame bursts never call
+  ``threading.Thread.start()`` (``pthread_create`` + ``_started.wait()``)
+  synchronously on ``MainThread`` while still guaranteeing at most one serial
+  drain task per session at a time.
 
 Standalone unit tests that construct routers or helper objects without running
 the full ``lifespan`` pass ``None`` (or an app without ``state.executors``) and
@@ -84,6 +89,11 @@ class ServerExecutors:
         meta_workers: int = 3,
         search_workers: int = 2,
         mesh_workers: int = 2,
+        # Shared bounded pool for ``AttachedSession._FrontendApplyPump`` drains:
+        # avoids synchronous ``threading.Thread.start()`` (``_started.wait()``)
+        # on ``MainThread`` for every streaming burst while keeping serial
+        # per-session FIFO ordering and zero parked per-session threads.
+        frontend_apply_workers: int = 4,
     ) -> None:
         interactive_count = (
             _default_interactive_workers()
@@ -95,8 +105,9 @@ class ServerExecutors:
         meta_count = max(1, int(meta_workers))
         search_count = max(1, int(search_workers))
         mesh_count = max(1, int(mesh_workers))
+        frontend_apply_count = max(1, int(frontend_apply_workers))
 
-        # Promote ALL 8 GIL-sharing serve pools to ``QOS_CLASS_USER_INITIATED``
+        # Promote ALL 9 GIL-sharing serve pools to ``QOS_CLASS_USER_INITIATED``
         # (matching ``MainThread`` PRI 37 in ``lop serve``). CPython's
         # ``take_gil`` uses ``pthread_cond_wait`` without priority inheritance
         # on macOS, so ANY lower-QoS thread (PRI 29-31) that acquires the GIL
@@ -151,6 +162,11 @@ class ServerExecutors:
             thread_name_prefix="lop-io-mesh",
             initializer=prioritize_worker_thread,
         )
+        self.frontend_apply = ThreadPoolExecutor(
+            max_workers=frontend_apply_count,
+            thread_name_prefix="lop-io-frontend",
+            initializer=prioritize_worker_thread,
+        )
         self._lock = threading.Lock()
         self._closed = False
 
@@ -175,6 +191,7 @@ class ServerExecutors:
             self.buildwatch,
             self.search,
             self.mesh,
+            self.frontend_apply,
         ):
             try:
                 pool.shutdown(wait=wait, cancel_futures=cancel_futures)

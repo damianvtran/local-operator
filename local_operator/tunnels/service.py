@@ -23,6 +23,7 @@ from urllib.parse import quote
 import httpcore
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.mobile.auth import load_password
 from local_operator.procstate import install_loop_signal_handlers
 from local_operator.providers.auth_store import (
@@ -1062,6 +1063,7 @@ async def run() -> int:
                 max_keepalive_connections=32,
                 keepalive_expiry=60.0,
             ),
+            **tls_options(),
         ) as client:
             api = RadientTunnels(int(value["credential_id"]), client)
             try:

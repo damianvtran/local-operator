@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, NamedTuple, Sequence
 from local_operator.network.types import MeshRefusal
 
 if TYPE_CHECKING:
+    import concurrent.futures
+
     from local_operator.resume import SessionRow
     from local_operator.session.peer_rows import ListingSnapshot, UnansweredPeer
 
@@ -372,6 +374,7 @@ async def open_remote_viewer(
     row: "SessionRow | None" = None,
     surface: str = "terminal",
     slash_consumers: Sequence[str] | None = None,
+    frontend_apply_executor: "concurrent.futures.ThreadPoolExecutor | None" = None,
 ) -> Any:
     """A COLD viewer whose owner is the peer, or ``None`` when the id is not remote.
 
@@ -465,4 +468,5 @@ async def open_remote_viewer(
         slash_consumers=(
             ATTACHED_SLASH_CONSUMERS if slash_consumers is None else tuple(slash_consumers)
         ),
+        frontend_apply_executor=frontend_apply_executor,
     )
