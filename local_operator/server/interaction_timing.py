@@ -19,6 +19,7 @@ from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from local_operator import gc_policy
 from local_operator.paths import log_dir
 from local_operator.server.early_paint_hold import client_stream_id
 from local_operator.tunnels.request_log import RequestLog
@@ -265,12 +266,16 @@ class InteractionTiming:
             stream_id = None
         start = time.monotonic()
         done = False
+        # The serve's idle-gated GC scheduler defers its full (Gen-2) sweep while
+        # an interaction is in flight and for a quiet window after it finishes.
+        gc_policy.note_interaction_started()
 
         def finish(status: int) -> None:
             nonlocal done
             if done:
                 return
             done = True
+            gc_policy.note_interaction_finished()
             route = getattr(scope.get("route"), "path", "")
             op = _ROUTES.get((scope["method"], route)) or scope.get(_PICK)
             fields = scope.pop(_FIELDS, None)

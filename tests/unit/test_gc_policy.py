@@ -427,3 +427,384 @@ def test_slow_gc_warnings_land_in_a_durable_log_file_off_the_callback(
     assert gc_policy._file_handler is None
     assert gc_policy._file_listener is None
     assert gc_policy._file_sink is None
+
+
+class _FakeGC:
+    """Stand-in for the ``gc`` module: same counter updates CPython makes."""
+
+    def __init__(
+        self,
+        thresholds: tuple[int, int, int] = (4_000, 15, 75),
+        counts: tuple[int, int, int] = (0, 0, 0),
+        enabled: bool = True,
+    ) -> None:
+        self.thresholds = thresholds
+        self.counts = list(counts)
+        self.enabled = enabled
+        self.calls: list[int] = []
+        self.callbacks: list[object] = []
+
+    def get_threshold(self) -> tuple[int, int, int]:
+        return self.thresholds  # type: ignore[return-value]
+
+    def set_threshold(self, *thresholds: int) -> None:
+        self.thresholds = thresholds  # type: ignore[assignment]
+
+    def get_count(self) -> tuple[int, int, int]:
+        return (self.counts[0], self.counts[1], self.counts[2])
+
+    def isenabled(self) -> bool:
+        return self.enabled
+
+    def enable(self) -> None:
+        self.enabled = True
+
+    def disable(self) -> None:
+        self.enabled = False
+
+    def collect(self, generation: int = 2) -> int:
+        self.calls.append(generation)
+        if generation == 0:
+            self.counts[0] = 0
+            self.counts[1] += 1
+        elif generation == 1:
+            self.counts[0] = 0
+            self.counts[1] = 0
+            self.counts[2] += 1
+        else:
+            self.counts = [0, 0, 0]
+        return 1
+
+
+def _wait_until(predicate, timeout: float = 3.0) -> bool:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def _executor():
+    from concurrent.futures import ThreadPoolExecutor
+
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-idle-gc")
+
+
+def test_serve_idle_gc_keeps_gen0_gen1_cadence_at_live_thresholds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    executor = _executor()
+    try:
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.005) is True
+        assert fake.enabled is False
+        # At the threshold (not above) nothing runs, mirroring CPython's `>`.
+        fake.counts[:] = [4000, 0, 0]
+        time.sleep(0.05)
+        assert fake.calls == []
+        # Over the Gen-0 threshold (4000): collect(0) only, count1 bumps to 1.
+        fake.counts[:] = [4001, 0, 0]
+        assert _wait_until(lambda: fake.calls == [0])
+        assert fake.counts == [0, 1, 0]
+        # Gen-1 crosses its (15) threshold: collect(1) runs, count2 becomes 1
+        # which is still far below the Gen-2 threshold (75).
+        fake.counts[:] = [0, 16, 0]
+        assert _wait_until(lambda: fake.calls == [0, 1])
+        time.sleep(0.05)
+        assert fake.calls == [0, 1]
+        # Something re-enabled automatic GC: the scheduler takes it back.
+        fake.enabled = True
+        assert _wait_until(lambda: fake.enabled is False)
+    finally:
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+
+
+def test_serve_idle_gc_defers_gen2_while_in_flight_and_after_recent_interaction(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import time
+
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    gc_policy.note_interaction_started()
+    executor = _executor()
+    try:
+        assert gc_policy.install_serve_idle_gc(
+            executor, poll_s=0.005, quiet_s=0.15, defer_cap_s=60.0
+        )
+        with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+            fake.counts[:] = [0, 0, 76]  # count2 > 75: a full sweep is due
+            assert _wait_until(
+                lambda: any("gen-2 sweep deferred" in r.getMessage() for r in caplog.records)
+            )
+            time.sleep(0.05)
+            assert 2 not in fake.calls, "gen-2 ran while an interaction was in flight"
+            gc_policy.note_interaction_finished()
+            time.sleep(0.05)  # inside the 150 ms quiet window
+            assert 2 not in fake.calls, "gen-2 ran inside the quiet window"
+            assert _wait_until(lambda: 2 in fake.calls)
+            assert _wait_until(
+                lambda: any("gen-2 sweep completed" in r.getMessage() for r in caplog.records)
+            )
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("gen-2 sweep scheduled" in m for m in messages)
+        assert any("gen-2 sweep completed" in m and "forced=no" in m for m in messages)
+        assert fake.counts == [0, 0, 0]  # the sweep reset the counters
+    finally:
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+
+
+def test_serve_idle_gc_defer_cap_forces_a_full_sweep(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    gc_policy.note_interaction_started()  # never finishes: only the cap can fire
+    executor = _executor()
+    try:
+        assert gc_policy.install_serve_idle_gc(
+            executor, poll_s=0.005, quiet_s=60.0, defer_cap_s=0.08
+        )
+        with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+            fake.counts[:] = [0, 0, 76]
+            assert _wait_until(lambda: 2 in fake.calls)
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("gen-2 sweep deferred" in m for m in messages)
+        assert any("forced at defer cap" in m for m in messages)
+        assert any("forced=yes" in m for m in messages)
+        assert fake.calls == [2]
+    finally:
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+
+
+def test_serve_idle_gc_stop_restores_collector_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    executor = _executor()
+    try:
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.005) is True
+        assert fake.enabled is False
+        # Once per PID: a second install is a no-op, not a second scheduler.
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.005) is False
+        assert gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+        assert fake.enabled is True
+        assert gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+        # A stopped scheduler can be installed again (tests / a re-run app).
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.005) is True
+        assert gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+        assert fake.enabled is True
+        # reset_for_tests also leaves the collector enabled and the gate clean.
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.005) is True
+        gc_policy.note_interaction_started()
+        gc_policy.reset_for_tests()
+        assert fake.enabled is True
+        assert gc_policy.interaction_activity() == (0, None)
+    finally:
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+
+
+def test_serve_idle_gc_respects_disabled_collector_and_refusing_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+
+    class _RefusingExecutor:
+        def submit(self, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("executor is shut down")
+
+    disabled = _FakeGC(enabled=False)
+    monkeypatch.setattr(gc_policy, "gc", disabled)
+    assert gc_policy.install_serve_idle_gc(_RefusingExecutor()) is False
+    assert disabled.enabled is False  # never re-enables what was turned off
+
+    refusing = _FakeGC(enabled=True)
+    monkeypatch.setattr(gc_policy, "gc", refusing)
+    assert gc_policy.install_serve_idle_gc(_RefusingExecutor()) is False
+    assert refusing.enabled is True  # failed install leaves the collector as it was
+    assert refusing.calls == []
+    # Threshold 0 (gc.set_threshold(0)) also disables: never overridden.
+    zero = _FakeGC(thresholds=(0, 15, 75))
+    monkeypatch.setattr(gc_policy, "gc", zero)
+    assert gc_policy.install_serve_idle_gc(_RefusingExecutor()) is False
+    assert zero.enabled is True
+    # Undo the monkeypatch before reset_for_tests touches real gc state.
+    monkeypatch.setattr(gc_policy, "gc", gc)
+
+
+def test_serve_idle_gc_real_collector_defers_gen2_out_of_an_interaction_window() -> None:
+    """Real CPython collector in a child process proves the gate end to end.
+
+    Tiny thresholds make the scheduler reach Gen-2 within a few ticks; with an
+    interaction in flight the due sweep is deferred (no gen-2 callback), and
+    once the interaction finishes and the quiet window elapses the scheduler
+    sweeps, then stop restores the automatic collector.
+    """
+    script = r"""
+import gc
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from local_operator import gc_policy
+
+gc.collect()
+gen2 = []
+class Probe(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+probe = Probe()
+logging.getLogger("local_operator.gc_policy").addHandler(probe)
+started = []
+def gc_probe(phase, info):
+    if phase == "start" and info.get("generation") == 2:
+        started.append(time.monotonic())
+gc.callbacks.append(gc_probe)
+
+# Small thresholds: 10 net allocations -> gen-0, every 3rd -> gen-1, every
+# gen-1 bumps count2 above its (1) threshold, so gen-2 becomes due in ms.
+gc.set_threshold(10, 2, 1)
+assert gc.isenabled()
+gc_policy.note_interaction_started()
+ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rig-gc")
+try:
+    assert gc_policy.install_serve_idle_gc(
+        ex, poll_s=0.005, quiet_s=0.15, defer_cap_s=60.0
+    )
+    assert not gc.isenabled()
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        cycle = {"self": None}
+        cycle["self"] = cycle
+        time.sleep(0.002)
+    time.sleep(0.1)
+    assert not started, "gen-2 ran while an interaction was in flight"
+    assert any("deferred" in m for m in probe.messages), probe.messages
+    gc_policy.note_interaction_finished()
+    deadline = time.monotonic() + 3.0
+    while not started and time.monotonic() < deadline:
+        cycle = {"self": None}
+        cycle["self"] = cycle
+        time.sleep(0.005)
+    assert started, "gen-2 never ran after the quiet window"
+    assert any("gen-2 sweep completed" in m for m in probe.messages), probe.messages
+    assert gc_policy.stop_serve_idle_gc(timeout=2.0)
+    assert gc.isenabled()
+finally:
+    gc_policy.stop_serve_idle_gc(timeout=2.0)
+    ex.shutdown(wait=True)
+    gc.callbacks.remove(gc_probe)
+print("OK")
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "OK" in done.stdout
+
+
+@pytest.mark.asyncio
+async def test_interaction_timing_reports_in_flight_and_finish_to_the_gc_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from local_operator.server import interaction_timing as timing
+
+    events: list[str] = []
+    monkeypatch.setattr(gc_policy, "note_interaction_started", lambda: events.append("start"))
+    monkeypatch.setattr(gc_policy, "note_interaction_finished", lambda: events.append("finish"))
+    monkeypatch.setattr(timing, "_record", lambda *args, **kwargs: None)
+
+    async def downstream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    middleware = timing.InteractionTiming(downstream)
+    base = "/v1/desktop/sessions"
+
+    async def call(method: str, suffix: str, query: bytes = b"") -> None:
+        route = base + "/{session_id}/" + suffix
+        scope = {
+            "type": "http",
+            "path": route.replace("{session_id}", "abc123"),
+            "route": SimpleNamespace(path=route),
+            "query_string": query,
+            "method": method,
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            return None
+
+        await middleware(scope, receive, send)
+
+    await call("POST", "messages")
+    assert events == ["start", "finish"]
+    events.clear()
+    # A background events reconnect (no first-paint request) is not an interaction.
+    await call("GET", "events", b"live=1")
+    assert events == []
+    # A first-paint open is one: start at request entry, finish at first paint.
+    events.clear()
+    await call("GET", "events", b"open_frame=1")
+    assert events == ["start", "finish"]
+
+
+def test_server_lifespan_installs_idle_gc_only_on_an_announced_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / ".local-operator"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_LIBRARIAN", "1")
+
+    installed: list[object] = []
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: True)
+    monkeypatch.setattr(
+        gc_policy,
+        "install_serve_idle_gc",
+        lambda executor: installed.append(executor) or True,
+    )
+
+    from local_operator.library import indexer
+    from local_operator.server import registry as serve_registry
+    from local_operator.server.app import app
+    from tests.unit.server.app_state import restored_app_state
+
+    indexer.reset_for_tests()
+    try:
+        with restored_app_state(app):
+            with TestClient(app):
+                pass  # unannounced in-process boot (tests): stock GC kept
+            assert installed == []
+            serve_registry.announce_address(app, "127.0.0.1", 58474)
+            with TestClient(app):
+                assert len(installed) == 1
+                assert hasattr(installed[0], "submit")
+    finally:
+        indexer.reset_for_tests()

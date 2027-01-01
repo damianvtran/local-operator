@@ -896,6 +896,16 @@ class _BootPhases:
         )
 
 
+def _stop_serve_idle_gc() -> None:
+    """Stop the idle-gated GC scheduler, re-enabling cyclic GC. Never raises."""
+    try:
+        from local_operator.gc_policy import stop_serve_idle_gc
+
+        stop_serve_idle_gc()
+    except Exception:  # noqa: BLE001 — teardown of the GC scheduler never raises
+        logger.debug("serve idle GC stop failed", exc_info=True)
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize and clean up application state.
@@ -1534,6 +1544,25 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — a diagnostic must never fail startup
             logger.warning("serve loop watchdog could not start", exc_info=True)
 
+        # IDLE-GATED CYCLIC GC (serve stalls of 2026-12/2027-01): every
+        # multi-second serve loop stall landed inside a Gen-2 cyclic-GC pause
+        # (gc-pauses-<pid>.log), and CPython's automatic Gen-2 trigger (both the
+        # allocation threshold and the long_lived_pending growth rule) cannot be
+        # scheduled around a user request. Gate it on the same ANNOUNCED daemon
+        # as the watchdog above: `install_serve_idle_gc` then disables automatic
+        # collection, keeps the Gen-0/Gen-1 cadence on `executors.background`,
+        # and runs Gen-2 only when no desktop interaction is in flight or was
+        # finished within the quiet window, bounded by a hard defer cap.
+        # Unannounced in-process boots (tests) keep stock GC so disabling the
+        # collector never leaks into a test worker's own heap. Stopped (with GC
+        # re-enabled) at teardown BEFORE the executor shuts down.
+        try:
+            from local_operator.gc_policy import install_serve_idle_gc
+
+            install_serve_idle_gc(executors.background)
+        except Exception:  # noqa: BLE001 — collector policy must never fail startup
+            logger.warning("serve idle GC scheduler could not start", exc_info=True)
+
     if successor_handoff is None:
         _publish_announced_daemon()
 
@@ -1910,6 +1939,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await unbind_hub_pool()
             except Exception:  # noqa: BLE001 — teardown never masks abort
                 pass
+            await asyncio.to_thread(_stop_serve_idle_gc)
             try:
                 await asyncio.to_thread(executors.shutdown, True, True)
             except Exception:  # noqa: BLE001 — teardown never masks abort
@@ -2054,6 +2084,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 broker.close()
             except Exception:  # noqa: BLE001
                 pass
+        _stop_serve_idle_gc()
         try:
             executors.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
@@ -2348,6 +2379,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # library indexer so any in-flight Wave 2 ``_start_library_indexer``
         # worker has finished recording ownership and zero executor threads
         # outlive lifespan teardown.
+        # The idle-GC scheduler is a long-running task ON that background lane:
+        # stop it first so it exits and re-enables cyclic GC before the
+        # executor waits on its threads.
+        await asyncio.to_thread(_stop_serve_idle_gc)
         try:
             await asyncio.to_thread(executors.shutdown, True, True)
         except Exception:  # noqa: BLE001 — teardown of executors never raises
