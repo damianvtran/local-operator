@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "Usa este código de un solo uso únicamente para confirmar el registro de este Mac en tu cuenta de Radient. No lo compartas con nadie.",
+  "operator.cloud_enrollment.enroll": "¿Registrar la clave de Local Operator instalada en este Mac como la primera clave raíz de esta cuenta de Radient Cloud?",
+  "operator.cloud_enrollment.confirm": "Continuar",
+  "operator.cloud_enrollment.cancel": "Cancelar",
+  "operator.cloud_enrollment.presence": "Firma esta solicitud de registro en Radient Cloud para demostrar que tienes la clave en este Mac",
+  "operator.cloud_enrollment.account_id": "ID de la cuenta",
+  "operator.cloud_enrollment.tenant_id": "ID del tenant (en blanco si no hay tenant)",
+  "operator.cloud_enrollment.fingerprint": "Huella de la clave (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "La firma por sí sola no registra la clave ni aprueba ninguna acción. La clave privada se queda en este Mac. Si se registra la clave raíz, tendrás que estar frente a este Mac para usarla. Agregar un dispositivo o sustituir la clave raíz requiere una confirmación aparte. Esta clave no permite verificar la autenticidad de las respuestas. El registro no da acceso a ningún sitio web. Si la política lo permite, puedes usar esta clave para:",
+  "operator.cloud_enrollment.not_after_ms": "Vencimiento de la clave raíz (tiempo Unix en milisegundos)",
+  "operator.cloud_enrollment.policy_digest": "Política vigente (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Vencimiento de la solicitud de registro (tiempo Unix en milisegundos)",
+  "operator.cloud_enrollment.transaction_sha256": "Operación de registro (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Aprobar una sola vez una solicitud que cumpla los requisitos, sin guardar la aprobación.",
+  "operator.cloud_enrollment.loosen_session": "Flexibilizar las reglas de aprobación en una sola sesión para que las herramientas puedan ejecutarse sin pedirte permiso cada vez."
+}

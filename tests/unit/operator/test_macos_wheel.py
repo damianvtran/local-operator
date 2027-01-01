@@ -22,8 +22,12 @@ import base64
 import csv
 import hashlib
 import io
+import json
 import os
+import plistlib
+import shutil
 import stat
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -34,6 +38,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packaging" / "macos"))
 
 import make_macos_wheel  # noqa: E402 — imported by path, it is a build tool
+import stage_cloud_disclosures as disclosures  # noqa: E402
 
 WHEEL_NAME = "toy_package-1.0.0-py3-none-any.whl"
 
@@ -76,6 +81,87 @@ def _fake_app(tmp_path: Path) -> Path:
     (app / "Contents" / "Info.plist").write_bytes(b"<plist/>")
     (app / "Contents" / "embedded.provisionprofile").write_bytes(b"a profile, in spirit\n")
     return app
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX bundle assembler")
+def test_disclosures_are_staged_before_signing_and_survive_retag(tmp_path: Path) -> None:
+    """Stop real assembly at profile decoding. Never consult a keychain or sign."""
+    root = Path(__file__).resolve().parents[3]
+    app = tmp_path / "lop-keyagent.app"
+    # Only the pre-signing build tools are available, even on a developer Mac.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("dirname", "mktemp", "rm", "mkdir", "cp", "chmod"):
+        path = shutil.which(name, path="/usr/bin:/bin")
+        assert path
+        (tools / name).symlink_to(path)
+    (tools / "python3").symlink_to(sys.executable)
+    for name, command in (
+        ("lipo", "echo 'arm64 x86_64'"),
+        ("security", "echo stopped > profile-check; exit 1"),
+    ):
+        tool = tools / name
+        tool.write_text(f"#!/bin/sh\n{command}\n")
+        tool.chmod(0o755)
+    stub = tmp_path / "stub"
+    stub.write_bytes(b"offline fixture")
+    result = subprocess.run(
+        [
+            "/bin/bash", root / "packaging/macos/assemble_keyagent_bundle.sh",
+            "--out", app, "--identity", "unused", "--binary", stub, "--profile", stub,
+        ],
+        env={"HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PATH": str(tools)},
+        cwd=tmp_path,
+        capture_output=True,
+    )
+    assert result.returncode != 0 and (tmp_path / "profile-check").exists(), result.stderr
+    resources = app / "Contents/Resources"
+    assert not (resources / "CloudEnrollment.strings").exists()
+    tables = list(resources.glob("*.lproj/CloudEnrollment.strings"))
+    locales = json.loads((root / "i18n/languages.json").read_bytes())["languages"]
+    assert {p.parent.stem for p in tables} == {row["code"] for row in locales}
+    catalogues = root / "local_operator/i18n/catalogues"
+    wheel = make_macos_wheel.retag(_toy_wheel(tmp_path), app, tmp_path)
+    with zipfile.ZipFile(wheel) as archive:
+        for table in tables:
+            locale = table.parent.stem
+            source = catalogues / locale / "operator.cloud_enrollment.json"
+            data = archive.read((make_macos_wheel.BUNDLE_DEST / table.relative_to(app)).as_posix())
+            assert data == table.read_bytes()
+            assert plistlib.loads(data) == {
+                key.removeprefix("operator.cloud_enrollment."): text
+                for key, text in json.loads(source.read_bytes()).items()
+            }
+
+
+def test_no_native_fallback_or_staging_after_an_unaudited_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = disclosures.catalogues.catalogue_bytes
+    messages = json.loads(read("en", disclosures.NAMESPACE))
+    key = f"{disclosures.NAMESPACE}.loosen_session"
+    for value in (" ", "loosen_session", "{reason}"):
+        with pytest.raises(ValueError, match="invalid enrollment disclosure"):
+            disclosures.table("en", json.dumps({**messages, key: value}).encode())
+    del messages[key]
+    with pytest.raises(ValueError, match="inventory"):
+        disclosures.table("en", json.dumps(messages).encode())
+
+    shadowed = tmp_path / "shadowed"
+    shadowed.mkdir()
+    (shadowed / "CloudEnrollment.strings").write_bytes(b"not a localization")
+    with pytest.raises(ValueError, match="existing disclosure"):
+        disclosures.stage(shadowed)
+
+    def edited(locale: str, namespace: str) -> bytes:
+        return read(locale, namespace) + (b"\n" if locale == "fr" else b"")
+
+    monkeypatch.setattr(disclosures.catalogues, "catalogue_bytes", edited)
+    output = tmp_path / "resources"
+    output.mkdir()
+    with pytest.raises(ValueError, match="stale enrollment disclosure audit: fr"):
+        disclosures.stage(output)
+    assert not list(output.iterdir())
 
 
 def test_the_macos_wheel_is_tagged_and_renamed_for_macos(tmp_path: Path) -> None:

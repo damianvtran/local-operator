@@ -29,12 +29,26 @@ prove installation. A root is not an app-bound answer key.
   adds macOS 27+ despite older `isSupported` prose; runtime support **and**
   actual eligibility of the signed build remain mandatory and unproven here.
 - Signed, audited native `CloudEnrollment` disclosure resources are a required
-  integration input, not shipped here. No missing-copy fallback. The Mac reads
+  integration input. No missing-copy fallback. The Mac reads
   the installed root-owned statement directly, displays the random one-use
   code locally and sends only the plan to the protected account channel. That
   channel must require the matching code, exact account review and authenticated
   owner confirmation. The Mac verifies its Ed25519 proof over the reconstructed
   authority transaction before native review and a fresh main-key gesture.
+
+## Packaging disclosure copy only
+
+`assemble_keyagent_bundle.sh` stages `operator.cloud_enrollment` from the
+first-party catalogues before the existing signing step. Every manifest locale
+must be shipped and supply its own complete, literal `CloudEnrollment.strings`
+table. The build checks the current audit against both English and translated
+bytes. It writes no root table. The rights list is conditional: initial root
+with local presence, plus only the requested one-time approval and/or session
+loosening privilege. No verified answers, implicit site access or automatic
+approval. The unlinked renderer isolates each nonempty ASCII value as left-to-right
+text so RTL labels cannot reorder identifiers. Isolation is display-only, never
+part of the catalogue, empty tenant, or signed bytes. This packages data, **not**
+the enrollment producer or a trust decision.
 
 ## Offline release inventory
 

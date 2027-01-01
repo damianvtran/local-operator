@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "请仅用此一次性验证码确认将这台Mac注册到你的Radient账户。切勿向任何人透露此验证码。",
+  "operator.cloud_enrollment.enroll": "要将这台Mac上已安装的Local Operator密钥注册为此Radient Cloud账户的首个根密钥吗？",
+  "operator.cloud_enrollment.confirm": "继续",
+  "operator.cloud_enrollment.cancel": "取消",
+  "operator.cloud_enrollment.presence": "请签署这份Radient Cloud注册请求，以证明你持有这台Mac上的密钥。",
+  "operator.cloud_enrollment.account_id": "账户ID",
+  "operator.cloud_enrollment.tenant_id": "租户ID（没有租户时为空）",
+  "operator.cloud_enrollment.fingerprint": "密钥指纹（SHA-256）",
+  "operator.cloud_enrollment.root.presence": "仅签名不会注册密钥，也不会批准任何操作。私钥会留在这台Mac上。如果注册了根密钥，使用时必须由你本人在这台Mac上操作。添加设备或更换根密钥都需要单独确认。此密钥不能用于验证答复的真实性，注册也不会授予任何网站的访问权限。如果策略允许，你可以用此密钥：",
+  "operator.cloud_enrollment.not_after_ms": "根密钥到期时间（Unix时间，单位为毫秒）",
+  "operator.cloud_enrollment.policy_digest": "当前策略（SHA-256）",
+  "operator.cloud_enrollment.expires_at_ms": "注册请求到期时间（Unix时间，单位为毫秒）",
+  "operator.cloud_enrollment.transaction_sha256": "注册操作（SHA-256）",
+  "operator.cloud_enrollment.approve_once": "对符合条件的请求仅批准一次，不保存此次批准。",
+  "operator.cloud_enrollment.loosen_session": "仅为一个会话放宽审批规则，让工具无需每次都征得你的同意即可运行。"
+}

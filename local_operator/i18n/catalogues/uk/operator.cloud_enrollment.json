@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "Використовуйте цей одноразовий код лише для підтвердження реєстрації цього Mac у своєму обліковому записі Radient. Нікому не повідомляйте код.",
+  "operator.cloud_enrollment.enroll": "Зареєструвати встановлений на цьому Mac ключ Local Operator як перший кореневий ключ цього облікового запису Radient Cloud?",
+  "operator.cloud_enrollment.confirm": "Продовжити",
+  "operator.cloud_enrollment.cancel": "Скасувати",
+  "operator.cloud_enrollment.presence": "Підпишіть цей запит на реєстрацію в Radient Cloud, щоб підтвердити, що маєте ключ на цьому Mac",
+  "operator.cloud_enrollment.account_id": "ID облікового запису",
+  "operator.cloud_enrollment.tenant_id": "ID тенанта (порожнє поле, якщо тенанта немає)",
+  "operator.cloud_enrollment.fingerprint": "Відбиток ключа (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "Сам підпис не реєструє ключ і не означає схвалення жодної дії. Приватний ключ залишається на цьому Mac. Якщо ключ зареєструють як кореневий, ви зможете користуватися ним лише особисто за цим Mac. Щоб додати пристрій або замінити кореневий ключ, потрібне окреме підтвердження. Цим ключем не можна засвідчувати справжність відповідей. Реєстрація не дає доступу до жодного сайту. Якщо політика дозволяє, за допомогою цього ключа можна:",
+  "operator.cloud_enrollment.not_after_ms": "Час завершення дії кореневого ключа (час Unix у мілісекундах)",
+  "operator.cloud_enrollment.policy_digest": "Чинна політика (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Час завершення дії запиту на реєстрацію (час Unix у мілісекундах)",
+  "operator.cloud_enrollment.transaction_sha256": "Операція реєстрації (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Один раз схвалити запит, що відповідає вимогам, не зберігаючи схвалення.",
+  "operator.cloud_enrollment.loosen_session": "Пом’якшити правила схвалення лише для однієї сесії, щоб інструменти могли запускатися й не запитувати щоразу вашого дозволу."
+}

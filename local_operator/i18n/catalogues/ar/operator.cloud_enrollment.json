@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "هذا الرمز صالح لمرة واحدة، وهو مخصّص فقط لتأكيد تسجيل جهاز Mac هذا في حسابك في Radient. لا يجوز مشاركته مع أي شخص أبدًا.",
+  "operator.cloud_enrollment.enroll": "هل نسجّل مفتاح Local Operator المثبّت على جهاز Mac هذا كأول مفتاح جذري لهذا الحساب في Radient Cloud؟",
+  "operator.cloud_enrollment.confirm": "متابعة",
+  "operator.cloud_enrollment.cancel": "إلغاء",
+  "operator.cloud_enrollment.presence": "توقيع طلب التسجيل هذا في Radient Cloud لإثبات حيازتك للمفتاح على جهاز Mac هذا",
+  "operator.cloud_enrollment.account_id": "معرّف الحساب",
+  "operator.cloud_enrollment.tenant_id": "معرّف tenant (فارغ في حال عدم وجوده)",
+  "operator.cloud_enrollment.fingerprint": "بصمة المفتاح (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "التوقيع وحده لا يسجّل المفتاح ولا يمنح الموافقة على أي إجراء. يبقى المفتاح الخاص على جهاز Mac هذا. إذا سُجّل المفتاح الجذري، يتطلّب استخدامه حضورك أمام جهاز Mac هذا. تتطلّب إضافة جهاز أو استبدال المفتاح الجذري تأكيدًا منفصلًا. لا يمكن استخدام هذا المفتاح للتحقق من أصالة الإجابات، ولا يمنح التسجيل حق الوصول إلى أي موقع. إذا سمحت السياسة، يمكنك استخدام هذا المفتاح فيما يلي:",
+  "operator.cloud_enrollment.not_after_ms": "انتهاء صلاحية المفتاح الجذري (وقت Unix بالميلي ثانية)",
+  "operator.cloud_enrollment.policy_digest": "السياسة الحالية (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "انتهاء صلاحية طلب التسجيل (وقت Unix بالميلي ثانية)",
+  "operator.cloud_enrollment.transaction_sha256": "عملية التسجيل (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "الموافقة على طلب مستوفٍ للشروط مرة واحدة فقط من دون حفظ الموافقة.",
+  "operator.cloud_enrollment.loosen_session": "تخفيف قواعد الموافقة لجلسة واحدة فقط حتى تتمكّن الأدوات من العمل دون طلب إذنك في كل مرة."
+}

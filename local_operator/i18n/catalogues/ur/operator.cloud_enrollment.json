@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "ایک بار استعمال ہونے والا یہ کوڈ صرف اپنے Radient اکاؤنٹ میں اس Mac کی رجسٹریشن کی تصدیق کے لیے استعمال کریں۔ یہ کوڈ کبھی کسی کو نہ دیں۔",
+  "operator.cloud_enrollment.enroll": "کیا اس Mac پر پہلے سے نصب Local Operator کی کلید کو اس Radient Cloud اکاؤنٹ کی پہلی روٹ کلید کے طور پر رجسٹر کریں؟",
+  "operator.cloud_enrollment.confirm": "جاری رکھیں",
+  "operator.cloud_enrollment.cancel": "منسوخ کریں",
+  "operator.cloud_enrollment.presence": "یہ ثابت کرنے کے لیے کہ اس Mac پر کلید آپ کے پاس ہے، Radient Cloud میں رجسٹریشن کی اس درخواست پر دستخط کریں",
+  "operator.cloud_enrollment.account_id": "اکاؤنٹ کا ID",
+  "operator.cloud_enrollment.tenant_id": "ٹیننٹ کا ID (ٹیننٹ نہ ہو تو خالی ہوتا ہے)",
+  "operator.cloud_enrollment.fingerprint": "کلید کا فنگر پرنٹ (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "صرف دستخط کرنے سے نہ تو کلید رجسٹر ہوتی ہے اور نہ ہی کسی کارروائی کی منظوری ملتی ہے۔ نجی کلید اسی Mac پر رہتی ہے۔ اگر روٹ کلید رجسٹر ہو جائے تو اسے استعمال کرنے کے لیے اس Mac پر آپ کی موجودگی ضروری ہے۔ ڈیوائس شامل کرنے یا روٹ کلید بدلنے کے لیے الگ سے تصدیق ضروری ہے۔ اس کلید سے جوابات کی توثیق نہیں کی جا سکتی۔ رجسٹریشن سے کسی ویب سائٹ تک رسائی نہیں ملتی۔ اگر پالیسی اجازت دے تو آپ اس کلید کے ذریعے:",
+  "operator.cloud_enrollment.not_after_ms": "روٹ کلید کی میعاد ختم ہونے کا وقت (Unix ٹائم، ملی سیکنڈ میں)",
+  "operator.cloud_enrollment.policy_digest": "موجودہ پالیسی (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "رجسٹریشن کی درخواست کی میعاد ختم ہونے کا وقت (Unix ٹائم، ملی سیکنڈ میں)",
+  "operator.cloud_enrollment.transaction_sha256": "رجسٹریشن کی کارروائی (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "شرائط پر پوری اترنے والی درخواست کو منظوری محفوظ کیے بغیر صرف ایک بار منظور کر سکتے ہیں۔",
+  "operator.cloud_enrollment.loosen_session": "صرف ایک سیشن کے لیے منظوری کے قواعد میں نرمی کر سکتے ہیں تاکہ ٹولز ہر بار آپ سے اجازت لیے بغیر چل سکیں۔"
+}

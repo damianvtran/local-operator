@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "Chỉ sử dụng mã dùng một lần này để xác nhận việc đăng ký máy Mac này với tài khoản Radient của bạn. Không chia sẻ mã với bất kỳ ai.",
+  "operator.cloud_enrollment.enroll": "Đăng ký khóa Local Operator đã cài trên máy Mac này làm khóa gốc đầu tiên của tài khoản Radient Cloud này?",
+  "operator.cloud_enrollment.confirm": "Tiếp tục",
+  "operator.cloud_enrollment.cancel": "Hủy",
+  "operator.cloud_enrollment.presence": "Ký yêu cầu đăng ký Radient Cloud này để chứng minh bạn có khóa trên máy Mac này",
+  "operator.cloud_enrollment.account_id": "ID tài khoản",
+  "operator.cloud_enrollment.tenant_id": "ID tenant (để trống nếu không có tenant)",
+  "operator.cloud_enrollment.fingerprint": "Dấu vân tay khóa (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "Chữ ký không tự động đăng ký khóa hay phê duyệt bất kỳ thao tác nào. Khóa riêng tư vẫn nằm trên máy Mac này. Nếu khóa gốc được đăng ký, bạn phải có mặt tại máy Mac này để dùng khóa. Việc thêm thiết bị hoặc thay khóa gốc cần được xác nhận riêng. Không thể dùng khóa này để xác thực câu trả lời. Việc đăng ký không cấp quyền truy cập vào bất kỳ trang web nào. Nếu chính sách cho phép, bạn có thể dùng khóa này để:",
+  "operator.cloud_enrollment.not_after_ms": "Thời điểm khóa gốc hết hạn (thời gian Unix tính bằng mili giây)",
+  "operator.cloud_enrollment.policy_digest": "Chính sách hiện hành (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Thời điểm yêu cầu đăng ký hết hạn (thời gian Unix tính bằng mili giây)",
+  "operator.cloud_enrollment.transaction_sha256": "Thao tác đăng ký (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Phê duyệt một yêu cầu đủ điều kiện đúng một lần mà không lưu quyết định phê duyệt.",
+  "operator.cloud_enrollment.loosen_session": "Nới lỏng quy tắc phê duyệt chỉ trong một phiên để các công cụ có thể chạy mà không cần xin phép bạn mỗi lần."
+}

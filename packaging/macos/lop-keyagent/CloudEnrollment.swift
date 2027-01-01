@@ -52,6 +52,12 @@ private func canonical(_ object: [String: Any]) throws -> Data {
     var elapsed: UInt64 { get }
 }
 
+// ASCII can still reorder next to RTL labels (42_Acct-X becomes Acct-X_42).
+// Isolate only at display time: never modify a binding, proof, or empty tenant.
+private func displayValue(_ raw: String) -> String {
+    raw.isEmpty ? "" : "\u{2066}\(raw)\u{2069}"  // LRI … PDI
+}
+
 @MainActor final class CloudEnrollment {
     struct Binding: Equatable {
         let account, tenant: String
@@ -81,6 +87,12 @@ private func canonical(_ object: [String: Any]) throws -> Data {
             ]
         }
         var rights: [String] { ["root.presence"] + binding.scopes }
+
+        func disclosure(_ text: (String) throws -> String) rethrows -> String {
+            let rows = try fields.map { try text($0.0) + ": " + displayValue($0.1) }
+            return try (rows + rights.map(text)).joined(separator: "\n")
+        }
+
         var message: Data { Data("lop-cloud-enroll-possession-v1\0".utf8) + transaction }
     }
 
@@ -335,12 +347,10 @@ enum MacEnrollmentIdentity {
         try require(alert.runModal() == .alertSecondButtonReturn)
     }
 
-    func display(code: String) throws { try show("code", code) }
+    func display(code: String) throws { try show("code", displayValue(code)) }
 
     func confirm(_ review: CloudEnrollment.Review) throws {
-        let rows = try review.fields.map { try text($0.0) + ": " + $0.1 }
-        let rights = try review.rights.map(text)
-        try show("enroll", (rows + rights).joined(separator: "\n"))
+        try show("enroll", review.disclosure(text))
     }
 
     func possession(_ review: CloudEnrollment.Review) throws -> Data {
@@ -350,7 +360,8 @@ enum MacEnrollmentIdentity {
         defer { context.invalidate() }
         context.touchIDAuthenticationAllowableReuseDuration = 0
         context.localizedReason =
-            try text("presence") + "\n" + review.binding.account + "\n" + review.fingerprint
+            try text("presence") + "\n" + displayValue(review.binding.account) + "\n"
+            + displayValue(review.fingerprint)
         let query: [CFString: Any] = [
             kSecClass: kSecClassKey, kSecAttrKeyClass: kSecAttrKeyClassPrivate,
             kSecAttrApplicationTag: Data("com.local-operator.operator.v1".utf8),

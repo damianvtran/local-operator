@@ -1,0 +1,341 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "operator.cloud_enrollment",
+  "history_sha256": "93e6f960bcf22b4ff8d25a47ba1adbe920378a0d386a0e904399b9dfb1fc00a1",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "operator.cloud_enrollment",
+      "source_sha256": "8fc98a9fdade4abfb494ecffa8ab19627e880e176836e10e46e7fd98f3383cec",
+      "target_sha256": "dd6cfa0d28490ec67d28703b6e68f309efc352c569e89037eca96f9f1518eeda",
+      "context_sha256": "9d88410d1b93f1ff85a13c74613a0ae93c11c977dae2583985e396cc1b65147a",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "682adcae7fe7",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2027-01-01"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "84ab7f93bd1c",
+        "role": "Independent Cloud consent safety auditor A",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2027-01-01",
+        "fallback": "none observed",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "Audit A 84ab7f93bd1c: 15/15 literals reviewed; no copy findings. A-RTL-1: native tenant IDs collide visually in AppKit. Renderer isolation and recheck required. No catalogue edit.",
+      "source": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.json",
+      "target": "local_operator/i18n/catalogues/ur/operator.cloud_enrollment.json",
+      "context": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.context.json",
+      "style_guide": "i18n/style-guides/ur.md",
+      "glossary": "i18n/glossary.md",
+      "base": "2d67185ef66437dd2416643c071a193adf14c90d",
+      "scope": "All 15 operator.cloud_enrollment disclosures, including native field composition; not an activation or trust decision.",
+      "keys": [
+        "operator.cloud_enrollment.code",
+        "operator.cloud_enrollment.enroll",
+        "operator.cloud_enrollment.confirm",
+        "operator.cloud_enrollment.cancel",
+        "operator.cloud_enrollment.presence",
+        "operator.cloud_enrollment.account_id",
+        "operator.cloud_enrollment.tenant_id",
+        "operator.cloud_enrollment.fingerprint",
+        "operator.cloud_enrollment.root.presence",
+        "operator.cloud_enrollment.not_after_ms",
+        "operator.cloud_enrollment.policy_digest",
+        "operator.cloud_enrollment.expires_at_ms",
+        "operator.cloud_enrollment.transaction_sha256",
+        "operator.cloud_enrollment.approve_once",
+        "operator.cloud_enrollment.loosen_session"
+      ],
+      "semantic_review": "Respectful آپ; الگ سے تصدیق is separate from منظوری. صرف ایک بار with no stored approval versus صرف ایک سیشن; both expiry labels say ملی سیکنڈ. Logical-order copy, no manual bidi marks.",
+      "safety_review": "No sharing; code only confirms this Mac with Radient. Installed Local Operator key as first account root. Continue is not approval. Signature proves possession only; local private key and user presence, separate confirmation for device addition or root replacement, no verified answers or site access. Each optional privilege conditional on policy. Account vs optional tenant, key vs policy vs operation hashes, and request vs root expiry kept distinct.",
+      "copy_findings": [],
+      "ui_findings": [
+        {
+          "id": "A-RTL-1",
+          "severity": "BLOCKER",
+          "location": "packaging/macos/lop-keyagent/CloudEnrollment.swift:341",
+          "affected_rows": [
+            "tenant_id"
+          ],
+          "description": "AppKit offscreen: 123-Mac_A-6 and Mac_A-6-123 produce pixel-identical rows when a localized label and ASCII value are concatenated. Ambiguous identity in consent review.",
+          "replacement": "Isolate each nonempty machine value with LRI (U+2066) and PDI (U+2069) only at display time, not in catalogues or raw inputs. The isolated control distinguished both IDs."
+        }
+      ],
+      "validation": {
+        "catalogues": "check.py --catalogues-only: 0 problems",
+        "preappend_checker": "check.py --audit-base and --allowance-base at base: exit 0 (216 report-only advisories)",
+        "literals": 15,
+        "icu_arguments": 0,
+        "plural_selectors": 0,
+        "manual_bidi_controls": 0,
+        "width_caps": 0,
+        "native": "15/15 binary table literals round-tripped through Foundation Bundle; each missing-key control rejected.",
+        "render": "CoreText 340/700 pt; 24 variable-height body layouts including expansion, blank/max tenant and all 3 privilege subsets. Offscreen, not a live NSAlert.",
+        "native_source_sha256": "d2c8329a5cce830f4c939716b445f92c1f85079a04ed1d3a4bb8f66bbdd639a7"
+      }
+    },
+    {
+      "locale": "ur",
+      "namespace": "operator.cloud_enrollment",
+      "source_sha256": "8fc98a9fdade4abfb494ecffa8ab19627e880e176836e10e46e7fd98f3383cec",
+      "target_sha256": "dd6cfa0d28490ec67d28703b6e68f309efc352c569e89037eca96f9f1518eeda",
+      "context_sha256": "9d88410d1b93f1ff85a13c74613a0ae93c11c977dae2583985e396cc1b65147a",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "682adcae7fe7",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2027-01-01",
+        "fallback": "none reported"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "5c1a5a7dcc16",
+        "role": "Independent native enrollment safety audit B",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2027-01-01",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "Independent safety B 5c1a5a7dcc16: 15/15 copy clean. B-RTL-1: failed native safety review. Raw label/value composition visibly reorders a tenant ID; renderer-owned LTR isolation preserves order. Do not change the catalogue.",
+      "source": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.json",
+      "target": "local_operator/i18n/catalogues/ur/operator.cloud_enrollment.json",
+      "context": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.context.json",
+      "style_guide": "i18n/style-guides/ur.md",
+      "glossary": "i18n/glossary.md",
+      "base": "2d67185ef66437dd2416643c071a193adf14c90d",
+      "scope": "All 15 catalogue messages and offline native presentation controls; no activation, live authentication or release approval.",
+      "keys": [
+        "operator.cloud_enrollment.code",
+        "operator.cloud_enrollment.enroll",
+        "operator.cloud_enrollment.confirm",
+        "operator.cloud_enrollment.cancel",
+        "operator.cloud_enrollment.presence",
+        "operator.cloud_enrollment.account_id",
+        "operator.cloud_enrollment.tenant_id",
+        "operator.cloud_enrollment.fingerprint",
+        "operator.cloud_enrollment.root.presence",
+        "operator.cloud_enrollment.not_after_ms",
+        "operator.cloud_enrollment.policy_digest",
+        "operator.cloud_enrollment.expires_at_ms",
+        "operator.cloud_enrollment.transaction_sha256",
+        "operator.cloud_enrollment.approve_once",
+        "operator.cloud_enrollment.loosen_session"
+      ],
+      "semantic_review": "Respectful آپ; conditional privileges under اگر پالیسی اجازت دے; صرف ایک بار vs صرف ایک سیشن. Logical storage, no manual controls.",
+      "copy_findings": [],
+      "ui_findings": [
+        {
+          "id": "B-RTL-1",
+          "severity": "BLOCKER",
+          "scope": "Native review rendering before activation; not catalogue wording",
+          "location": "packaging/macos/lop-keyagent/CloudEnrollment.swift:341",
+          "evidence": "9_Team-7 → Team-7_9",
+          "remedy": "Use display-only LRI…PDI around the dynamic ASCII values in the native renderer, never in the catalogue or signed inputs. Reverify rendered account and tenant IDs."
+        }
+      ],
+      "validation": {
+        "catalogue_problems": 0,
+        "repository_check": "passed with unrelated report-only advisories",
+        "literal_key_count": 15,
+        "icu_arguments": 0,
+        "plural_select_messages": 0,
+        "manual_bidi_controls": 0,
+        "context_width_caps": 0,
+        "sha256_labels": 3,
+        "unix_millisecond_labels": 2,
+        "native_table_roundtrip_bytes": 2808,
+        "native_renderer_sha256": "d2c8329a5cce830f4c939716b445f92c1f85079a04ed1d3a4bb8f66bbdd639a7",
+        "alert_geometry": "Offscreen NSAlert cell sizes within allocated bounds; not a live prompt or screen fit guarantee.",
+        "review_height_pt": {
+          "once": 558,
+          "session": 558,
+          "both": 594,
+          "long": 684
+        },
+        "rtl_layout_checked": true
+      }
+    },
+    {
+      "locale": "ur",
+      "namespace": "operator.cloud_enrollment",
+      "source_sha256": "8fc98a9fdade4abfb494ecffa8ab19627e880e176836e10e46e7fd98f3383cec",
+      "target_sha256": "dd6cfa0d28490ec67d28703b6e68f309efc352c569e89037eca96f9f1518eeda",
+      "context_sha256": "9d88410d1b93f1ff85a13c74613a0ae93c11c977dae2583985e396cc1b65147a",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "682adcae7fe7",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2027-01-01"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "84ab7f93bd1c",
+        "role": "Independent Cloud consent safety auditor A, focused RTL re-audit",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2027-01-01",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Audit A RTL delta: A-RTL-1 resolved. Native Review.disclosure isolates nonempty values; the original ID pair now renders distinctly in AppKit. Prior failed verdict retained; exact copy and source bytes unchanged.",
+      "source": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.json",
+      "target": "local_operator/i18n/catalogues/ur/operator.cloud_enrollment.json",
+      "context": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.context.json",
+      "style_guide": "i18n/style-guides/ur.md",
+      "glossary": "i18n/glossary.md",
+      "base": "2d67185ef66437dd2416643c071a193adf14c90d",
+      "scope": "Focused A-RTL-1 native display recheck; unchanged translation and semantic audit inherited from first pass. No live enrollment.",
+      "keys": [
+        "operator.cloud_enrollment.code",
+        "operator.cloud_enrollment.enroll",
+        "operator.cloud_enrollment.confirm",
+        "operator.cloud_enrollment.cancel",
+        "operator.cloud_enrollment.presence",
+        "operator.cloud_enrollment.account_id",
+        "operator.cloud_enrollment.tenant_id",
+        "operator.cloud_enrollment.fingerprint",
+        "operator.cloud_enrollment.root.presence",
+        "operator.cloud_enrollment.not_after_ms",
+        "operator.cloud_enrollment.policy_digest",
+        "operator.cloud_enrollment.expires_at_ms",
+        "operator.cloud_enrollment.transaction_sha256",
+        "operator.cloud_enrollment.approve_once",
+        "operator.cloud_enrollment.loosen_session"
+      ],
+      "semantic_review": "Respectful آپ; الگ سے تصدیق is separate from منظوری. صرف ایک بار with no stored approval versus صرف ایک سیشن; both expiry labels say ملی سیکنڈ. Logical-order copy, no manual bidi marks.",
+      "safety_review": "No sharing; code only confirms this Mac with Radient. Installed Local Operator key as first account root. Continue is not approval. Signature proves possession only; local private key and user presence, separate confirmation for device addition or root replacement, no verified answers or site access. Each optional privilege conditional on policy. Account vs optional tenant, key vs policy vs operation hashes, and request vs root expiry kept distinct.",
+      "copy_findings": [],
+      "ui_findings": [],
+      "validation": {
+        "native_source": "packaging/macos/lop-keyagent/CloudEnrollment.swift",
+        "native_source_sha256": "13a0d16261556f4bfec380460d006b6ca44810563fcdd544b898c980e4bd55cc",
+        "test_sha256": "6c7aa2c4965cbc81c8ca0bae3cb6765b5b28a72c37824cb35d1bdfef282c9972",
+        "source_and_target": "Revalidated unchanged SHA-256 of English, target, context, glossary and style; target matches previously verified binary table.",
+        "render": "14 native Review.disclosure calls; exact Swift code, synthetic IDs, AppKit pixel comparison and CoreText glyph order, offline only. Both pairs distinguished on account and tenant rows. Seven fields verified with LRI/PDI only for nonempty values. Blank tenant, 128-byte IDs, raw bindings/transaction and three scope combinations passed.",
+        "pixel_collisions_before": 1,
+        "pixel_collisions_after": 0,
+        "frame_sha256": "7cc9cb142d8308f2417638fd54302aa09f36c69d9e1853d0fa26390da49ef73e"
+      },
+      "prior_receipt_sha256": "128de44cb60efb6eb534adfd601674404ac29e0607575907960f62cc321abbd8",
+      "resolved_findings": [
+        "A-RTL-1"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "operator.cloud_enrollment",
+      "source_sha256": "8fc98a9fdade4abfb494ecffa8ab19627e880e176836e10e46e7fd98f3383cec",
+      "target_sha256": "dd6cfa0d28490ec67d28703b6e68f309efc352c569e89037eca96f9f1518eeda",
+      "context_sha256": "9d88410d1b93f1ff85a13c74613a0ae93c11c977dae2583985e396cc1b65147a",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "682adcae7fe7",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2027-01-01",
+        "fallback": "none reported"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "5c1a5a7dcc16",
+        "role": "Independent native enrollment safety audit B — B-RTL-1 delta",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2027-01-01",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "B-RTL-1 resolved: 42_Acct-X and 9_Team-7 retain order. Empty tenant, scopes, digests, Unix ms, code and reason checked. Display only; raw inputs unchanged. Prior failure preserved. Urdu TextKit leading differs from NSAlert before and after.",
+      "source": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.json",
+      "target": "local_operator/i18n/catalogues/ur/operator.cloud_enrollment.json",
+      "context": "local_operator/i18n/catalogues/en/operator.cloud_enrollment.context.json",
+      "style_guide": "i18n/style-guides/ur.md",
+      "glossary": "i18n/glossary.md",
+      "base": "2d67185ef66437dd2416643c071a193adf14c90d",
+      "scope": "B-RTL-1 and direct native display regressions only; incorporates the unchanged 15-key catalogue review from the pinned first receipt. Not an activation decision.",
+      "keys": [
+        "operator.cloud_enrollment.code",
+        "operator.cloud_enrollment.enroll",
+        "operator.cloud_enrollment.confirm",
+        "operator.cloud_enrollment.cancel",
+        "operator.cloud_enrollment.presence",
+        "operator.cloud_enrollment.account_id",
+        "operator.cloud_enrollment.tenant_id",
+        "operator.cloud_enrollment.fingerprint",
+        "operator.cloud_enrollment.root.presence",
+        "operator.cloud_enrollment.not_after_ms",
+        "operator.cloud_enrollment.policy_digest",
+        "operator.cloud_enrollment.expires_at_ms",
+        "operator.cloud_enrollment.transaction_sha256",
+        "operator.cloud_enrollment.approve_once",
+        "operator.cloud_enrollment.loosen_session"
+      ],
+      "semantic_review": "Respectful آپ; conditional privileges under اگر پالیسی اجازت دے; صرف ایک بار vs صرف ایک سیشن. Logical storage, no manual controls.",
+      "copy_findings": [],
+      "ui_findings": [],
+      "validation": {
+        "catalogue_problems": 0,
+        "repository_check": "Inherited catalogue validator pass on unchanged catalogue bytes; this is a native delta review.",
+        "literal_key_count": 15,
+        "icu_arguments": 0,
+        "plural_select_messages": 0,
+        "manual_bidi_controls": 0,
+        "context_width_caps": 0,
+        "sha256_labels": 3,
+        "unix_millisecond_labels": 2,
+        "native_table_roundtrip_bytes": 2808,
+        "native_renderer_sha256": "13a0d16261556f4bfec380460d006b6ca44810563fcdd544b898c980e4bd55cc",
+        "alert_geometry": "Offscreen NSAlert cell sizes within allocated bounds; not a live prompt or screen fit guarantee.",
+        "review_height_pt": {
+          "once": 551,
+          "session": 573,
+          "both": 594,
+          "long": 700
+        },
+        "rtl_layout_checked": true,
+        "delta": {
+          "native_source": "packaging/macos/lop-keyagent/CloudEnrollment.swift",
+          "projection": "Pinned Review.disclosure and displayValue, Foundation bundle lookup, hidden NSAlert + TextKit glyph positions; synthetic values only. No authentication prompt.",
+          "rtl_environments": [
+            "ar",
+            "ur-PK"
+          ],
+          "technical_values_per_environment": 37,
+          "visual_order_mismatches": 0,
+          "blank_tenant_unchanged": true,
+          "source_inputs_unchanged": true,
+          "scope_lists": [
+            "approve_once",
+            "loosen_session",
+            "both"
+          ],
+          "account": "42_Acct-X",
+          "tenant": "9_Team-7",
+          "maximum_identifier_bytes": 128,
+          "projection_limit": "Separate ur-PK TextKit reconstruction uses more leading than NSAlert; identical with and without isolation. NSAlert cell bounds fit. Live display unverified."
+        }
+      },
+      "resolved_findings": [
+        "B-RTL-1"
+      ],
+      "previous_receipt_sha256": "b095e45347d93fd52239c3130c5859297dcdf2a6fe503b6a1199a07fe3c578cb"
+    }
+  ]
+}

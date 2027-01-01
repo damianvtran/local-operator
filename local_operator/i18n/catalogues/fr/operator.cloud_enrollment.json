@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "N’utilisez ce code à usage unique que pour confirmer l’enregistrement de ce Mac dans votre compte Radient. Ne le communiquez à personne.",
+  "operator.cloud_enrollment.enroll": "Enregistrer la clé Local Operator installée sur ce Mac comme première clé racine de ce compte Radient Cloud ?",
+  "operator.cloud_enrollment.confirm": "Continuer",
+  "operator.cloud_enrollment.cancel": "Annuler",
+  "operator.cloud_enrollment.presence": "Signez cette demande d’enregistrement dans Radient Cloud pour prouver que vous détenez la clé sur ce Mac",
+  "operator.cloud_enrollment.account_id": "ID du compte",
+  "operator.cloud_enrollment.tenant_id": "ID du locataire (vide en l’absence de locataire)",
+  "operator.cloud_enrollment.fingerprint": "Empreinte de la clé (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "La signature seule n’enregistre pas la clé et n’approuve aucune action. La clé privée reste sur ce Mac. Si la clé racine est enregistrée, vous devez être devant ce Mac pour l’utiliser. L’ajout d’un appareil ou le remplacement de la clé racine nécessite une confirmation distincte. Cette clé ne permet pas de vérifier l’authenticité des réponses. L’enregistrement ne donne accès à aucun site. Si la politique le permet, vous pouvez utiliser cette clé pour :",
+  "operator.cloud_enrollment.not_after_ms": "Expiration de la clé racine (temps Unix en millisecondes)",
+  "operator.cloud_enrollment.policy_digest": "Politique en vigueur (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Expiration de la demande d’enregistrement (temps Unix en millisecondes)",
+  "operator.cloud_enrollment.transaction_sha256": "Opération d’enregistrement (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Approuver une seule fois une demande admissible, sans enregistrer l’approbation.",
+  "operator.cloud_enrollment.loosen_session": "Assouplir les règles d’approbation pour une seule session afin que les outils puissent s’exécuter sans demander votre accord à chaque fois."
+}
