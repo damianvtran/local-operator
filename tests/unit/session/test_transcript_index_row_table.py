@@ -314,3 +314,136 @@ def test_transcript_index_shares_ordinals_untracks_preserved_sets_and_estimates_
     assert ti._PARSED_SESSIONS == 16
     assert ti._RESIDENT_MAX_BYTES == 48 * 1024 * 1024
     assert ti._RESIDENT_IN_USE_MAX_BYTES == 96 * 1024 * 1024
+
+
+def _estimate_segment(idx: int, buckets: int = 0) -> Any:
+    from local_operator.session.condensed_projection import (
+        ActionBucket,
+        CondensedSegmentSummary,
+    )
+
+    return CondensedSegmentSummary(
+        id=f"seg-span:a{idx}",
+        run_key="run-1",
+        segment_key=f"seg-{idx}",
+        first_id=f"a{idx}",
+        span_start_id=f"a{idx}",
+        span_end_id=f"b{idx}",
+        first_seq=idx * 2,
+        last_seq=idx * 2 + 1,
+        first_ts=1.0,
+        last_ts=1.5,
+        row_count=2,
+        paintable_count=2,
+        saw_work=True,
+        is_step=False,
+        closes_quietly=False,
+        quiet_close_id=None,
+        after_answer=False,
+        completed=True,
+        has_narration_rows=False,
+        all_cross_session=False,
+        label_kind=None,
+        action_count=buckets,
+        failed_count=0,
+        worked_seconds=1.0,
+        partial=False,
+        complete=True,
+        cross_session_action_count=0,
+        cross_session_worked_seconds=None,
+        action_buckets=tuple(ActionBucket(name="bash", op=None, count=1) for _ in range(buckets)),
+        group=None,
+        internal=None,
+        media_seqs=(),
+        media_count=0,
+        stamp_ts=None,
+        carries_turn_head=False,
+    )
+
+
+def _estimate_run(segments: list[Any]) -> Any:
+    from local_operator.session.condensed_projection import CondensedRunSummary
+
+    return CondensedRunSummary(
+        run_key="run-1",
+        first_seq=0,
+        last_seq=100,
+        first_id="u1",
+        last_id="a1",
+        opening_user_id="u1",
+        closing_answer_id="a1",
+        quiet_close_id=None,
+        settled=True,
+        complete=True,
+        has_narration_rows=False,
+        visible_seqs_by_turn=(0, 1),
+        narration_seqs=(),
+        cross_session_visible_seqs=(),
+        segments_by_turn=tuple(segments),
+    )
+
+
+def test_estimate_index_bytes_charges_condensed_run_segments_and_buckets() -> None:
+    """A condensed run is charged its segments/action buckets, not 512 B flat.
+
+    The old estimate gave one run a flat 512 B whatever it retained: on a real
+    80 MB session 16 runs holding 3,116 ``CondensedSegmentSummary`` objects and
+    6,857 ``ActionBucket``s (6.47 MB measured) were charged 8 KiB.
+    """
+    from local_operator.session.condensed_projection import condensed_run_bytes
+
+    facts = [{"id": "u1", "seq": 0, "source_class": "plain_message", "flags": []}]
+
+    def _idx(runs: list[Any]) -> ti.TranscriptIndex:
+        return ti.TranscriptIndex(
+            checkpoints=[],
+            messages=[],
+            sig={},
+            coverage={},
+            naming={},
+            scan=ti.ScanState(rows=1, offset=10, window_offset=0, window_rows=0),
+            journal_rows={"u1": 0},
+            source_projection_facts=facts,
+            condensed_runs=list(runs),
+        )
+
+    empty = _idx([])
+    plain = _estimate_run([_estimate_segment(i) for i in range(10)])
+    bucketed = _estimate_run([_estimate_segment(i, buckets=4) for i in range(10)])
+    base = ti._estimate_index_bytes(empty)
+    plain_idx = _idx([plain])
+    bucketed_idx = _idx([bucketed])
+
+    assert condensed_run_bytes(plain) >= 10 * 1024
+    assert ti._estimate_index_bytes(plain_idx) >= base + condensed_run_bytes(plain) - 1024
+    assert ti._estimate_index_bytes(plain_idx) >= condensed_run_bytes(plain)
+    bucket_delta = condensed_run_bytes(bucketed) - condensed_run_bytes(plain)
+    assert bucket_delta == 10 * 4 * 208
+    assert ti._estimate_index_bytes(bucketed_idx) - ti._estimate_index_bytes(plain_idx) == (
+        bucket_delta
+    )
+
+
+def test_estimate_index_bytes_charges_pep393_text_storage() -> None:
+    """MessageDoc.text weighs its real str storage (PEP-393), not its codepoint count."""
+    facts = [{"id": "u1", "seq": 0, "source_class": "plain_message", "flags": []}]
+
+    def _idx(text: str) -> ti.TranscriptIndex:
+        return ti.TranscriptIndex(
+            checkpoints=[],
+            messages=[
+                ti.MessageDoc(id="u1", role="user", ts=1.0, seq=0, injected=False, text=text)
+            ],
+            sig={},
+            coverage={},
+            naming={},
+            scan=ti.ScanState(rows=1, offset=10, window_offset=0, window_rows=0),
+            journal_rows={"u1": 0},
+            source_projection_facts=facts,
+        )
+
+    ascii_idx = _idx("a" * 2000)
+    wide_idx = _idx("\u4e2d" * 2000)
+    assert ti._estimate_index_bytes(wide_idx) - ti._estimate_index_bytes(ascii_idx) == (
+        sys.getsizeof("\u4e2d" * 2000) - sys.getsizeof("a" * 2000)
+    )

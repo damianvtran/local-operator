@@ -48,7 +48,10 @@ from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
 from local_operator import procstate
 from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
 from local_operator.session import transcript_index as ti
-from local_operator.session.condensed_projection import CondensedRunSummary
+from local_operator.session.condensed_projection import (
+    CondensedRunSummary,
+    condensed_run_bytes,
+)
 
 #: Bumped whenever the companion's tables/semantics change. An older companion
 #: is then *unsupported* (fallback), never misread.
@@ -2431,9 +2434,20 @@ def frame_facts(
 #: on the packed blob makes hits a pure function of payload bytes (safe across
 #: companion rebuilds and corrupt-payload tests) while skipping zlib
 #: decompression, JSON parsing, and ``CondensedRunSummary.from_dict`` on warm
-#: opens. The per-item byte cap covers a large settled run's payload (hundreds
-#: of KiB, 3k+ collapsed segments, ~0.10-0.13 s to decode every time it was
-#: refused); the publication blobs are immutable so the memo cannot go stale.
+#: opens. The per-item payload cap covers a large settled run's payload
+#: (hundreds of KiB, 3k+ collapsed segments, ~0.10-0.13 s to decode every time
+#: it was refused); the publication blobs are immutable so the memo cannot go
+#: stale.
+#:
+#: THE BYTE BUDGET WEIGHS THE PARSED OBJECT GRAPH, NOT THE PACKED BLOB. A
+#: packed run payload is compressed JSON: a ~300 KiB blob of 3k+ collapsed
+#: segments parses into ~6.5 MB of ``CondensedSegmentSummary``/``ActionBucket``
+#: objects (measured on a real 80 MB session: 16 runs = 0.76 MB of payload /
+#: 6.47 MB retained, ~8.5x). Charging the blob let a 16 MB "budget" retain
+#: 100+ MB of tracked objects. Each entry is now accounted at
+#: :func:`condensed_run_bytes` plus its key blob, and the newest entry is kept
+#: even when it alone exceeds the budget (a single active open must still hit
+#: its parsed run; the next insertion evicts it).
 _CONDENSED_RUN_CACHE_MAX = 4096
 _CONDENSED_RUN_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _CONDENSED_RUN_CACHE_MAX_ITEM_BYTES = 1024 * 1024
@@ -2459,7 +2473,9 @@ def _condensed_run(payload: Any) -> CondensedRunSummary:
         raise ValueError("invalid condensed run projection")
 
     if cacheable:
-        item_bytes = len(payload)
+        # The key blob is retained in the map too, and the value is the parsed
+        # object graph — both belong in the weight.
+        item_bytes = condensed_run_bytes(parsed) + sys.getsizeof(payload)
         with _CONDENSED_RUN_CACHE_LOCK:
             existing = _CONDENSED_RUN_CACHE.get(payload)
             if existing is not None:
@@ -2467,9 +2483,9 @@ def _condensed_run(payload: Any) -> CondensedRunSummary:
             else:
                 _CONDENSED_RUN_CACHE[payload] = (parsed, item_bytes)
                 _CONDENSED_RUN_CACHE_BYTES += item_bytes
-                while (
-                    len(_CONDENSED_RUN_CACHE) > _CONDENSED_RUN_CACHE_MAX
-                    or _CONDENSED_RUN_CACHE_BYTES > _CONDENSED_RUN_CACHE_MAX_BYTES
+                while len(_CONDENSED_RUN_CACHE) > _CONDENSED_RUN_CACHE_MAX or (
+                    len(_CONDENSED_RUN_CACHE) > 1
+                    and _CONDENSED_RUN_CACHE_BYTES > _CONDENSED_RUN_CACHE_MAX_BYTES
                 ):
                     _old_key, (_old_val, old_bytes) = _CONDENSED_RUN_CACHE.popitem(last=False)
                     _CONDENSED_RUN_CACHE_BYTES -= old_bytes

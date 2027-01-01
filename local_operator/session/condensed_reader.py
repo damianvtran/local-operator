@@ -69,6 +69,7 @@ from local_operator.session.condensed_projection import (
     CondensedSegmentSummary,
     CondenseRecord,
     RawRunRow,
+    condensed_run_bytes,
     durable_record_from_entry,
     extract_media_refs,
     find_preceding_job_result_raw_index,
@@ -322,19 +323,15 @@ def _reset_hide_cross_reproject_cache() -> None:
 
 
 def _reproject_summary_units(summary: CondensedRunSummary | None) -> int:
+    """Retained-byte weight of one memoised summary (the budget is bytes).
+
+    Uses :func:`condensed_run_bytes` so the budget tracks the parsed object
+    graph — each ``CondensedSegmentSummary`` plus its ``ActionBucket``s — not
+    just a flat per-segment guess that under-counted a real run ~4x.
+    """
     if summary is None:
         return 16
-    segs = len(summary.segments_by_turn) + len(summary.segments_by_response or ())
-    return (
-        256
-        + 8
-        * (
-            len(summary.visible_seqs_by_turn)
-            + len(summary.narration_seqs)
-            + len(summary.cross_session_visible_seqs)
-        )
-        + 512 * segs
-    )
+    return condensed_run_bytes(summary)
 
 
 def _reproject_run_cache_key(

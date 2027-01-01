@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -425,6 +426,137 @@ def test_condensed_run_lru_caches_immutable_run_summaries(
     second = irm._condensed_run(blob)
     assert first is second
     assert decodes == 1
+
+
+def _retention_segment(idx: int, buckets: int = 0) -> Any:
+    from local_operator.session.condensed_projection import (
+        ActionBucket,
+        CondensedSegmentSummary,
+    )
+
+    return CondensedSegmentSummary(
+        id=f"seg-span:a{idx}",
+        run_key="run-1",
+        segment_key=f"seg-{idx}",
+        first_id=f"a{idx}",
+        span_start_id=f"a{idx}",
+        span_end_id=f"b{idx}",
+        first_seq=idx * 2,
+        last_seq=idx * 2 + 1,
+        first_ts=1.0,
+        last_ts=1.5,
+        row_count=2,
+        paintable_count=2,
+        saw_work=True,
+        is_step=False,
+        closes_quietly=False,
+        quiet_close_id=None,
+        after_answer=False,
+        completed=True,
+        has_narration_rows=False,
+        all_cross_session=False,
+        label_kind=None,
+        action_count=buckets,
+        failed_count=0,
+        worked_seconds=1.0,
+        partial=False,
+        complete=True,
+        cross_session_action_count=0,
+        cross_session_worked_seconds=None,
+        action_buckets=tuple(ActionBucket(name="bash", op=None, count=1) for _ in range(buckets)),
+        group=None,
+        internal=None,
+        media_seqs=(),
+        media_count=0,
+        stamp_ts=None,
+        carries_turn_head=False,
+    )
+
+
+def _retention_run(run_key: str, segments: int, buckets: int = 2) -> Any:
+    from local_operator.session.condensed_projection import CondensedRunSummary
+
+    return CondensedRunSummary(
+        run_key=run_key,
+        first_seq=0,
+        last_seq=1000,
+        first_id="u1",
+        last_id="a1",
+        opening_user_id="u1",
+        closing_answer_id="a1",
+        quiet_close_id=None,
+        settled=True,
+        complete=True,
+        has_narration_rows=False,
+        visible_seqs_by_turn=(0, 1),
+        narration_seqs=(),
+        cross_session_visible_seqs=(),
+        segments_by_turn=tuple(
+            _retention_segment(i * 2 + (0 if run_key == "run-1" else 1), buckets)
+            for i in range(segments)
+        ),
+    )
+
+
+def test_condensed_run_cache_weighs_parsed_object_graph_not_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run cache budget counts parsed segments/buckets, and evicts LRU.
+
+    A packed run blob is compressed JSON (~5 KiB for 40 segments) while the
+    parsed ``CondensedRunSummary`` retains ~57 KiB of ``CondensedSegmentSummary``
+    and ``ActionBucket`` objects. Charging the blob let a 16 MB budget retain
+    100+ MB of tracked objects.
+    """
+    from local_operator.session import condensed_reader as cr
+    from local_operator.session import index_read_model as irm
+    from local_operator.session.condensed_projection import condensed_run_bytes
+
+    run1 = _retention_run("run-1", segments=40, buckets=2)
+    blob1 = irm._packed(run1.to_payload())
+    weight1 = condensed_run_bytes(run1)
+    assert weight1 >= 40 * 1024
+    assert weight1 > 3 * len(blob1), "parsed graph dwarfs the packed blob"
+
+    # One run fits; a second one over the budget evicts the LRU (oldest) entry.
+    monkeypatch.setattr(irm, "_CONDENSED_RUN_CACHE_MAX_BYTES", weight1 + 1024)
+    with irm._CONDENSED_RUN_CACHE_LOCK:
+        irm._CONDENSED_RUN_CACHE.clear()
+        irm._CONDENSED_RUN_CACHE_BYTES = 0
+    first = irm._condensed_run(blob1)
+    assert first.segments_by_turn[0].id == run1.segments_by_turn[0].id
+    assert irm._CONDENSED_RUN_CACHE_BYTES >= weight1
+
+    run2 = _retention_run("run-2", segments=41, buckets=2)
+    blob2 = irm._packed(run2.to_payload())
+    second = irm._condensed_run(blob2)
+    assert second is not run1
+    assert list(irm._CONDENSED_RUN_CACHE) == [blob2]
+    assert irm._CONDENSED_RUN_CACHE_BYTES == condensed_run_bytes(run2) + sys.getsizeof(blob2)
+
+    # The newest entry stays even when it ALONE exceeds the budget (one active
+    # open still hits its parsed run); it is the next insertion that evicts it.
+    with irm._CONDENSED_RUN_CACHE_LOCK:
+        irm._CONDENSED_RUN_CACHE.clear()
+        irm._CONDENSED_RUN_CACHE_BYTES = 0
+    monkeypatch.setattr(irm, "_CONDENSED_RUN_CACHE_MAX_BYTES", max(1, weight1 // 2))
+    irm._condensed_run(blob1)
+    assert list(irm._CONDENSED_RUN_CACHE) == [blob1]
+    assert irm._CONDENSED_RUN_CACHE_BYTES > irm._CONDENSED_RUN_CACHE_MAX_BYTES
+    irm._condensed_run(blob2)
+    assert list(irm._CONDENSED_RUN_CACHE) == [blob2]
+    with irm._CONDENSED_RUN_CACHE_LOCK:
+        irm._CONDENSED_RUN_CACHE.clear()
+        irm._CONDENSED_RUN_CACHE_BYTES = 0
+
+    # The hide-cross reprojection memo weighs the same parsed graph, buckets
+    # included, instead of a flat 512 B per segment.
+    small = _retention_run("run-3", segments=2, buckets=0)
+    big = _retention_run("run-4", segments=2, buckets=2)
+    assert cr._reproject_summary_units(big) - cr._reproject_summary_units(small) == (
+        condensed_run_bytes(big) - condensed_run_bytes(small)
+    )
+    assert cr._reproject_summary_units(big) > 2 * 512 + 4 * 208
 
 
 # ---------------------------------------------------------------------------

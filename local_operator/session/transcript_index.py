@@ -128,6 +128,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import threading
 import time
 import zlib
@@ -148,6 +149,7 @@ from local_operator.session.condensed_projection import (
     CondensedRunSummary,
     CondenseRecord,
     RawRunRow,
+    condensed_run_bytes,
     durable_record_from_entry,
     extend_uncollapsed_mega_run,
     find_preceding_job_result_raw_index,
@@ -1707,11 +1709,18 @@ _PARSED_MAX_BYTES = 48 * 1024 * 1024
 #: is over the resting budget by itself, so each refresh of any other session evicted
 #: it and its next append decoded the whole index again: seconds of GIL, and a larger
 #: peak than keeping it. Above this the oldest goes even if it is in use.
-#: The cap BINDS EVEN FOR A SINGLE ENTRY: since session runtimes no longer keep an
-#: index of their own (#5728), a quiet process holding one huge history has no
-#: reason to keep it past the idle window either -- the companion serves the next
-#: open. The resting budget is what is kept while in use; the ceiling is never kept.
+#: THE LAST ENTRY MAY EXCEED THE CEILING WHILE IT IS THE ACTIVE SESSION, up to
+#: :data:`_SINGLE_SESSION_MAX_BYTES`: one huge history that is being used must not
+#: re-decode its whole snapshot on every refresh (a 330 MB journal weighs 167 MB
+#: under the calibrated estimator). It is still released on the same idle window
+#: as any entry over the resting budget, so a quiet process keeps nothing huge.
 _PARSED_IN_USE_MAX_BYTES = 96 * 1024 * 1024
+#: Hard ceiling for the ONE entry that may stay above the shared in-use budget
+#: while it is in use (the active open). Bounds the worst case a single session
+#: can retain; anything heavier is dropped at once even while in use.
+#: 256 MB mirrors what the old (2.1x under-counting) estimate allowed a single
+#: in-use session to occupy while keeping the multi-session ceiling tight.
+_SINGLE_SESSION_MAX_BYTES = 256 * 1024 * 1024
 #: An entry untouched this long is not in use, and is dropped if over the resting budget.
 _PARSED_IDLE_S = 120.0
 _PARSED_SIZES: dict[str, int] = {}
@@ -1722,17 +1731,49 @@ _PARSED_TRIM: threading.Timer | None = None
 
 
 def _estimate_index_bytes(index: "TranscriptIndex") -> int:
-    """Resident memory weight estimate for one ``TranscriptIndex``."""
-    # Weights follow the packed layout: journal_rows keeps the id strings and
-    # the dict (shared with source_views._ordinals when origins_complete),
-    # message docs retain up to DOC_TEXT_CAP bytes of text each, the row table
-    # holds ~32 B per row, and source_views holds compaction/prune metadata plus
-    # any unshared _ordinals copy.
-    message_text_bytes = sum(len(message.text) for message in index.messages)
+    """Resident memory weight estimate for one ``TranscriptIndex``.
+
+    CALIBRATED AGAINST THE REAL OBJECT GRAPH. The byte budgets below are what
+    bound the serve heap's tracked-object count (a cached ``MessageDoc``, its
+    strings, a ``CondensedSegmentSummary`` and its ``ActionBucket``s each cost
+    GC work), so this has to track what Python actually retains. On a real
+    80 MB session (13,777 messages, 43,800 rows, 16 runs / 3,116 collapsed
+    segments / 6,857 action buckets) the estimate was 15.6 MB for 32.6 MB of
+    retained objects — 2.1x under — because the condensed summaries and
+    buckets were charged 512 B per RUN and message text was charged per
+    codepoint. The budgets therefore admitted twice the sessions they named.
+
+    Every term is measured on that fixture:
+    * messages: ``MessageDoc`` slots object 88 + ts/seq numbers 52 + list slot 8,
+      plus id/role/text via ``getsizeof`` (PEP-393 stores 1/2/4 bytes per
+      codepoint by string kind; ``len()`` under-counts non-ASCII text 2-4x);
+    * ``journal_rows``: dict slot (~44 B) + int value (28 B) + the shared
+      entry-id string (``getsizeof``; the RowTable reuses the same objects);
+    * ``source_projection_facts``: the packed RowTable itself (offsets/flags/
+      classes arrays, ids list, sparse call/result maps — 121 B/row measured);
+    * ``condensed_runs``: :func:`condensed_run_bytes` (segments, buckets,
+      intents, optional dicts) — previously a flat 512 B per run;
+    * runs/checkpoints/views: small, kept at measured per-record cost.
+
+    Cached on the instance: ``_detached()`` copies it with the shallow copy,
+    so the event-loop ``_remember`` reuses the worker's computation and does
+    not walk a large session's object lists on the loop thread.
+    """
+    cached = getattr(index, "_retained_bytes", None)
+    if cached is not None:
+        return cached
+    getsizeof = sys.getsizeof
+    message_bytes = 0
+    for message in index.messages:
+        message_bytes += (
+            148 + getsizeof(message.id) + getsizeof(message.role) + getsizeof(message.text)
+        )
+    journal_rows = index.journal_rows
+    journal_row_bytes = len(journal_rows) * 72 + sum(getsizeof(key) for key in journal_rows)
+    fact_bytes = len(index.source_projection_facts) * 128
+    condensed_bytes = sum(condensed_run_bytes(run) for run in index.condensed_runs)
     views = index.source_views
-    unshared_ordinals_bytes = (
-        0 if views._ordinals is index.journal_rows else len(views._ordinals) * 112
-    )
+    unshared_ordinals_bytes = 0 if views._ordinals is journal_rows else len(views._ordinals) * 112
     views_overhead = (
         unshared_ordinals_bytes
         + sum(len(items) * 64 + 64 for items in views.preserved_sets.values())
@@ -1740,17 +1781,18 @@ def _estimate_index_bytes(index: "TranscriptIndex") -> int:
         + len(views.prunes) * 128
         + len(views.duplicates) * 64
     )
-    return max(
+    total = max(
         1024,
-        len(index.journal_rows) * 112
-        + len(index.messages) * 256
-        + message_text_bytes
-        + len(index.runs) * 512
-        + len(index.condensed_runs) * 512
-        + len(index.checkpoints) * 256
-        + len(index.source_projection_facts) * 32
+        journal_row_bytes
+        + fact_bytes
+        + message_bytes
+        + len(index.runs) * 768
+        + condensed_bytes
+        + len(index.checkpoints) * 512
         + views_overhead,
     )
+    index._retained_bytes = total
+    return total
 
 
 # Reentrant: the resident helpers below call each other while holding it
@@ -2608,8 +2650,13 @@ def _cheapest_parsed_locked() -> str:
 def _trim_parsed_locked() -> None:
     """Evict down to the budgets: oldest over the ceiling, cheapest otherwise.
 
-    THE CAP BINDS FOR THE LAST ENTRY TOO. Over the ceiling (``_PARSED_IN_USE_MAX_BYTES``)
-    the oldest goes at once, even while in use, even when it is the only entry.
+    THE SHARED CEILING BINDS EVERY ENTRY EXCEPT ONE ACTIVE SESSION. Over the
+    ceiling (``_PARSED_IN_USE_MAX_BYTES``) the least-recently-used entry goes at
+    once, even while in use; when it is the ONLY entry it may stay while it is
+    in use if its calibrated weight is within ``_SINGLE_SESSION_MAX_BYTES``
+    (the active open must not re-decode its whole snapshot on every refresh),
+    and it is released on the idle window like any entry over the resting
+    budget. An entry over the hard single-session cap goes immediately.
     Under the ceiling but over the count cap or the resting budget the CHEAPEST
     entry goes first: one 80 MB parse that took ~10 s to hydrate is not dropped
     because a handful of small sessions were refreshed beside it. Over the
@@ -2624,7 +2671,10 @@ def _trim_parsed_locked() -> None:
     now = time.monotonic()
     waits: list[float] = []
     while _PARSED:
-        if _PARSED_BYTES > _PARSED_IN_USE_MAX_BYTES:
+        if _PARSED_BYTES > _PARSED_IN_USE_MAX_BYTES and (
+            len(_PARSED) > 1
+            or _PARSED_SIZES.get(next(iter(_PARSED)), 0) > _SINGLE_SESSION_MAX_BYTES
+        ):
             _drop_parsed_locked(next(iter(_PARSED)))
             continue
         if len(_PARSED) > _PARSED_SESSIONS:
@@ -2656,7 +2706,10 @@ def _trim_parsed_locked() -> None:
         break
     while _RESIDENT:
         key = next(iter(_RESIDENT))
-        if len(_RESIDENT) > _RESIDENT_SESSIONS or _RESIDENT_BYTES > _RESIDENT_IN_USE_MAX_BYTES:
+        if len(_RESIDENT) > _RESIDENT_SESSIONS or (
+            _RESIDENT_BYTES > _RESIDENT_IN_USE_MAX_BYTES
+            and (len(_RESIDENT) > 1 or _RESIDENT_SIZES.get(key, 0) > _SINGLE_SESSION_MAX_BYTES)
+        ):
             _drop_resident_locked(key)
             continue
         if _RESIDENT_BYTES <= _RESIDENT_MAX_BYTES:

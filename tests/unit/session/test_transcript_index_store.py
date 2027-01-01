@@ -1146,13 +1146,40 @@ def test_one_session_over_the_resting_budget_is_released_once_idle(
         assert ti._PARSED_TRIM is None
 
 
-def test_the_ceiling_binds_for_a_single_session(
+def test_a_single_active_session_over_the_shared_ceiling_is_kept_until_idle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Over the ceiling even the only entry goes at once; nothing arms a timer."""
+    """The active session's parse survives even when it alone exceeds the ceiling.
+
+    With the calibrated byte weight a real 330 MB journal is 167 MB, over the
+    96 MB shared in-use ceiling: dropping it at once made every refresh re-decode
+    the whole snapshot (measured 1.1 s warm refresh instead of 0.5 ms). It stays
+    while it is in use, up to the hard single-session cap, and is released on
+    the same idle window as any entry over the resting budget.
+    """
     with _held_indexes(monkeypatch, tmp_path, sessions=1) as (names, weight):
         monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", weight // 2)
         monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", weight // 2)
+        ti.refresh_index(tmp_path, names[0])
+        assert _held(tmp_path, names) == names
+        timer = ti._PARSED_TRIM
+        assert timer is not None and timer.daemon
+        assert 0 < timer.interval <= ti._PARSED_IDLE_S
+        timer.cancel()
+        _let_time_pass(ti._PARSED_IDLE_S * 2)
+        ti._trim_parsed_when_idle()
+        assert _held(tmp_path, names) == []
+        assert ti._PARSED_TRIM is None
+
+
+def test_the_single_session_hard_cap_drops_an_in_use_entry_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past ``_SINGLE_SESSION_MAX_BYTES`` even the only, in-use entry goes; no timer."""
+    with _held_indexes(monkeypatch, tmp_path, sessions=1) as (names, weight):
+        monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", weight // 2)
+        monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", weight // 2)
+        monkeypatch.setattr(ti, "_SINGLE_SESSION_MAX_BYTES", weight - 1)
         ti.refresh_index(tmp_path, names[0])
         assert _held(tmp_path, names) == []
         assert ti._PARSED_BYTES == 0
@@ -1177,6 +1204,7 @@ def test_the_resident_cap_binds_for_a_single_session(
     ti._trim_parsed_when_idle()
     assert key not in ti._RESIDENT
     monkeypatch.setattr(ti, "_RESIDENT_IN_USE_MAX_BYTES", 100)
+    monkeypatch.setattr(ti, "_SINGLE_SESSION_MAX_BYTES", 100)
     ti._remember(key, index, None)
     assert key not in ti._RESIDENT
 
