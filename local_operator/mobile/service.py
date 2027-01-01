@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import signal
+from typing import Any
 
 from local_operator import supervisors
 from local_operator.logger import configure_console_logging, quiet_wire_clients
@@ -25,6 +26,38 @@ from local_operator.mobile.daemon import (
 from local_operator.procstate import install_loop_signal_handlers
 
 logger = logging.getLogger(__name__)
+
+#: Bounded graceful shutdown timeout passed to ``uvicorn.Config`` for the
+#: mobile relay daemon. Active SSE streams are woken synchronously when
+#: shutdown starts; this bound prevents Python 3.12's
+#: ``asyncio.Server.wait_closed()`` from deadlocking if a client socket stalls.
+MOBILE_GRACEFUL_SHUTDOWN_TIMEOUT_S = 3
+
+
+def _build_mobile_uvicorn_server(config: Any, daemon: Any) -> Any:
+    """Wrap ``uvicorn.Server`` so ``SIGTERM``/``SIGINT`` wakes mobile SSE streams first.
+
+    ``uvicorn.Server.capture_signals()`` installs its own ``SIGTERM``/``SIGINT``
+    handler while ``server.serve()`` runs, entering ``shutdown()`` directly
+    before ``amain``'s ``stop`` event fires. Calling ``daemon.begin_shutdown()``
+    at the top of ``shutdown()`` guarantees all four mobile SSE routes drain
+    immediately before ``_wait_tasks_to_complete()``.
+    """
+    import uvicorn
+
+    base = uvicorn.Server
+    if not isinstance(base, type):
+        return base(config)
+
+    class _MobileServer(base):  # type: ignore[misc,valid-type]
+        async def shutdown(self, sockets: Any = None) -> None:
+            begin = getattr(daemon, "begin_shutdown", None)
+            if callable(begin):
+                begin()
+            await super().shutdown(sockets=sockets)
+
+    return _MobileServer(config)
+
 
 #: Steady-state immutable modules imported before ``freeze_startup_heap()`` so
 #: their module/class/function/schema objects move into CPython's permanent
@@ -218,8 +251,9 @@ async def amain(port: int = DEFAULT_PORT) -> int:
         # SSE holds connections open for the phone's whole session; uvicorn's
         # default keepalive timeout would reap them between events.
         timeout_keep_alive=75,
+        timeout_graceful_shutdown=MOBILE_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
-    server = uvicorn.Server(config)
+    server = _build_mobile_uvicorn_server(config, daemon)
 
     scanner = asyncio.ensure_future(daemon.scan_loop())
     # Warm the shared project registry (matching ``lop serve``) and the model
@@ -268,6 +302,7 @@ async def amain(port: int = DEFAULT_PORT) -> int:
         {serve_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
     )
     if stop_task in done:
+        daemon.begin_shutdown()
         server.should_exit = True
         await serve_task
     scanner.cancel()

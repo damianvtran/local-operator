@@ -13956,6 +13956,16 @@ SERVE_ADOPT_BOOT_DEADLINE_ENV = "LOCAL_OPERATOR_SERVE_ADOPT_BOOT_DEADLINE_SECOND
 #: host while still bounding the outage a wedged boot causes.
 SERVE_ADOPT_BOOT_DEADLINE_DEFAULT_SECONDS = 90.0
 
+#: Bounded graceful shutdown timeout passed to ``uvicorn.Config`` / ``uvicorn.run``.
+#: In Python 3.12+, ``asyncio.Server.wait_closed()`` blocks until every active
+#: client connection drops and ignores ``uvicorn.Server.force_exit``; because
+#: uvicorn awaits ``_wait_tasks_to_complete()`` before ``lifespan.shutdown()``,
+#: omitting ``timeout_graceful_shutdown`` (default ``None``) deadlocks
+#: ``lop serve`` forever whenever any SSE stream remains open on ``SIGTERM``.
+#: Active SSE streams are drained synchronously at shutdown start so normal
+#: exits complete in < 200 ms; 3 s is the hard safety ceiling.
+SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S = 3
+
 
 def resolve_adopt_boot_deadline_seconds() -> float:
     """The adopted-listener boot deadline, resolved at call time.
@@ -14302,15 +14312,21 @@ def _serve_command(
             port=resolved_port,
             log_config=None,
             http=http_protocol,
+            timeout_graceful_shutdown=SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         )
         # Retain the Server object so a ready-successor handoff can pause/resume
         # ACCEPTORS on it without a kill: the listener socket lives in this frame
         # and the handoff runs in the lifespan's loop, so app.state is the one
         # channel that reaches both. The owner holds a DUP of the listener, so
         # nothing here can close the bound socket the way a forced restart would.
+        # Wrap ``uvicorn.Server`` so ``shutdown()`` releases ``ListenerOwner``'s
+        # dup master socket and drains open SSE streams BEFORE uvicorn enters
+        # ``_wait_tasks_to_complete()`` (Python 3.12 ``wait_closed()`` deadlock
+        # & orphaned ``LISTEN`` FD guard).
         from local_operator import service_handoff
+        from local_operator.server import shutdown as serve_shutdown
 
-        server = uvicorn.Server(config)
+        server = serve_shutdown.build_graceful_uvicorn_server(config, app=asgi_app)
         asgi_app.state.listener_owner = service_handoff.ListenerOwner(
             asgi_app, servers=[], listener=listener
         )
@@ -14352,6 +14368,7 @@ def _serve_command(
             # An import string: the reloader re-imports the protocol in its
             # child, which resolves the peer-uid policy on its first connection.
             http="local_operator.server.peer_check:PeerCheckedHTTPProtocol",
+            timeout_graceful_shutdown=SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         )
     return 0
 

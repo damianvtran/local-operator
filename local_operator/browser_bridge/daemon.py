@@ -4392,6 +4392,12 @@ def create_app(port: int = DEFAULT_PORT, root: Path | None = None) -> Starlette:
     return app
 
 
+#: Bounded graceful shutdown timeout passed to ``uvicorn.Config``. Prevents
+#: Python 3.12's ``asyncio.Server.wait_closed()`` from deadlocking on shutdown
+#: if a client connection lingers after ``SIGTERM``.
+BRIDGE_GRACEFUL_SHUTDOWN_TIMEOUT_S = 3
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local Operator browser bridge daemon")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -4404,7 +4410,15 @@ def main(argv: list[str] | None = None) -> int:
     # cannot tell "a driver's socket ended because we are stopping" from "a
     # driver's socket ended and a standby should take over", and the wrong answer
     # writes the standby into the durable downgrade record (round 2, R2-1).
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="info"))
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=args.port,
+            log_level="info",
+            timeout_graceful_shutdown=BRIDGE_GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        )
+    )
     app.state.bridge.watch_server_exit(server)
     server.run()
     return 0

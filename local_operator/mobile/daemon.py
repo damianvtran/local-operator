@@ -6532,6 +6532,10 @@ class MobileDaemon:
     ) -> None:
         self.port = port
         self.password = password
+        # Set by ``begin_shutdown()`` at the start of uvicorn shutdown so all
+        # open ``SessionEventResponse`` SSE streams finish cleanly before
+        # Python 3.12's ``asyncio.Server.wait_closed()`` waits on them.
+        self.shutdown_event: asyncio.Event = asyncio.Event()
         # Only the cloud supervisor supplies this capability, and only for its
         # ready, pinned session. A local daemon cannot opt in via request data.
         self.cloud_team_target: Callable[[], tuple[str, Path] | None] | None = None
@@ -6706,6 +6710,10 @@ class MobileDaemon:
         # calls never stall the 2 s registry scan loop while preserving ADR
         # §3.2 literal 3 ordering.
         self._push_maintenance_task: asyncio.Task[None] | None = None
+
+    def begin_shutdown(self) -> None:
+        """Signal all open mobile SSE streams to close cleanly for shutdown."""
+        self.shutdown_event.set()
 
     def transfer_receipts(self) -> TransferReceipts:
         """The one :class:`TransferReceipts` for this daemon's config root.
@@ -9946,9 +9954,58 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             self._release = release
 
         async def stream_response(self, send) -> None:
+            shutdown_event = getattr(daemon, "shutdown_event", None)
+            if not isinstance(shutdown_event, asyncio.Event):
+                try:
+                    await super().stream_response(send)
+                finally:
+                    # async-for does not close its generator when sending a chunk
+                    # raises. Explicit closure also covers cancelled proxy streams;
+                    # otherwise their unseen subscriber can pin a viewer forever.
+                    await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
+                    await _cleanup_stream(self._release)
+                return
+
+            from anyio import CancelScope
+
+            headers_sent = False
+            finished = False
+            shutdown_scope = CancelScope()
+
+            async def _watch_shutdown() -> None:
+                await shutdown_event.wait()
+                shutdown_scope.cancel()
+
+            watcher: asyncio.Task[None] | None = None
+            if shutdown_event.is_set():
+                shutdown_scope.cancel()
+            else:
+                watcher = asyncio.create_task(_watch_shutdown())
+
+            async def tracked_send(message: Any) -> None:
+                nonlocal headers_sent, finished
+                if message["type"] == "http.response.start":
+                    headers_sent = True
+                elif message["type"] == "http.response.body" and not message.get("more_body"):
+                    finished = True
+                await send(message)
+
             try:
-                await super().stream_response(send)
+                with shutdown_scope:
+                    await super().stream_response(tracked_send)
+                if shutdown_scope.cancel_called and not finished:
+                    if not headers_sent:
+                        await send(
+                            {
+                                "type": "http.response.start",
+                                "status": self.status_code,
+                                "headers": self.raw_headers,
+                            }
+                        )
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
             finally:
+                if watcher is not None and not watcher.done():
+                    watcher.cancel()
                 # async-for does not close its generator when sending a chunk
                 # raises. Explicit closure also covers cancelled proxy streams;
                 # otherwise their unseen subscriber can pin a viewer forever.

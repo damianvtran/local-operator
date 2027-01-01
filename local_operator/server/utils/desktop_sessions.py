@@ -2982,6 +2982,10 @@ class DesktopSubscription:
     inline_ui_image_grid_requested: bool | None = None
     expires: float = 0.0
     overflow: bool = False
+    #: True when this stream was ended by server shutdown (``close_streams``)
+    #: rather than backlog overflow: exits cleanly without emitting a bogus
+    #: ``gap`` frame, skips dwell arming and skips the slow ``refresh_watch`` RPC.
+    server_shutdown: bool = False
     #: False until ``events`` has finished the OPEN handshake -- i.e. until the
     #: snapshot, and the frames published after its watermark, have been handed
     #: to the transport. Before that the queue holds only frames the snapshot
@@ -3231,6 +3235,11 @@ class DesktopSessionBridge:
         #: slow-client overflow uses, so the cause is not recoverable from the
         #: subscription alone. No behaviour reads it.
         self._closing = False
+        #: Set by :meth:`DesktopSessions.close_streams` at the start of server
+        #: shutdown so ending SSE connections release immediately without
+        #: blocking HTTP drain on owner-connection disposal (``lifespan.shutdown``
+        #: disposes every bridge right afterwards via ``DesktopSessions.close``).
+        self._server_shutting_down = False
         self._order_pending: dict[str, tuple[dict[str, Any], tuple[int, int, float] | None]] = {}
         self._order_wake_requested = False
         self._order_correction: asyncio.Task[Any] | None = None
@@ -5043,6 +5052,12 @@ class DesktopSessionBridge:
         async with self.lock:
             self.users -= 1
             self.touched = time.monotonic()
+            # During server shutdown, let the HTTP SSE response finish
+            # immediately without stalling on owner-connection disposal;
+            # ``DesktopSessions.close()`` runs in ``lifespan.shutdown()``
+            # right after uvicorn's connections drain.
+            if self._server_shutting_down:
+                return
             # NOT WHILE A DWELL HOLDS THE BRIDGE. A dwelling subscription has
             # already lost its transport and is still holding the facade, the
             # presence assertion and the runtime on the viewer's behalf; a
@@ -12261,6 +12276,8 @@ class DesktopSessionBridge:
         gen_at = time.monotonic()
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
         try:
+            if sub.server_shutdown or self._server_shutting_down:
+                return
             cutoff, ring_epoch = self.sequence, self.epoch
             first = self.replay[0][0]["seq"] if self.replay else cutoff + 1
             # A cursor this bridge issued is good only while the stream those frames
@@ -12458,6 +12475,8 @@ class DesktopSessionBridge:
                     # The stream ended while the snapshot was read, so the frames
                     # picked from the ring above are no longer this viewer's.
                     gap, replay = True, []
+            if sub.server_shutdown or self._server_shutting_down:
+                return
             open_payload: dict[str, Any] = {
                 "subscription_id": sub.id,
                 "gap": gap,
@@ -12586,7 +12605,8 @@ class DesktopSessionBridge:
                     yield {"type": "gap", "session_id": self.session_id}
                     yield resynced
                 if disconnected:
-                    yield {"type": "gap", "session_id": self.session_id}
+                    if not sub.server_shutdown:
+                        yield {"type": "gap", "session_id": self.session_id}
                     return
                 try:
                     item = await asyncio.wait_for(sub.queue.get(), timeout=15)
@@ -12594,7 +12614,8 @@ class DesktopSessionBridge:
                     yield {"type": "heartbeat", "session_id": self.session_id}
                     continue
                 if item is None:
-                    yield {"type": "gap", "session_id": self.session_id}
+                    if not sub.server_shutdown:
+                        yield {"type": "gap", "session_id": self.session_id}
                     return
                 frame, size = item
                 sub.queued_bytes -= size
@@ -12623,6 +12644,8 @@ class DesktopSessionBridge:
             pending = sys.exc_info()[1]
             if self._closing:
                 reason = "bridge dispose"
+            elif sub.server_shutdown:
+                reason = "server shutdown"
             elif sub.overflow:
                 reason = "subscriber overflow"
             elif pending is not None and not isinstance(
@@ -12694,7 +12717,12 @@ class DesktopSessionBridge:
             # closing bridge alive. What dwells is a subscription that lost its
             # transport with nothing against it. `sub.id in self.subscribers`
             # excludes one another path already removed.
-            if RECONNECT_DWELL_S > 0 and not sub.overflow and sub.id in self.subscribers:
+            if (
+                RECONNECT_DWELL_S > 0
+                and not sub.overflow
+                and not sub.server_shutdown
+                and sub.id in self.subscribers
+            ):
                 sub.dwelling = True
                 await self._arm_dwell(sub)
             else:
@@ -12702,8 +12730,11 @@ class DesktopSessionBridge:
             # ASGI disconnect runs inside a cancelled anyio scope. Cleanup must
             # still reach the runtime; otherwise a dead renderer leaves presence
             # asserted until TTL expiry and the bridge never releases its socket.
-            with CancelScope(shield=True), contextlib.suppress(ConnectionError, RuntimeError):
-                await self.refresh_watch()
+            # Skip during server shutdown so a slow runtime watch-ack RPC (up to
+            # 5 s) cannot stall HTTP stream close before ``lifespan.shutdown()``.
+            if not sub.server_shutdown:
+                with CancelScope(shield=True), contextlib.suppress(ConnectionError, RuntimeError):
+                    await self.refresh_watch()
 
 
 @dataclass(frozen=True)
@@ -20564,6 +20595,31 @@ class DesktopSessions:
             return
         await self.forget(session_id)
         raise TemporaryRefusal(CODE_DELETED, session_id, deleted_at=stamp)
+
+    def close_streams(self) -> int:
+        """Disconnect every active SSE stream synchronously without harming runtimes.
+
+        Called at the start of ``uvicorn.Server.shutdown()`` BEFORE uvicorn's
+        ``_wait_tasks_to_complete()`` so open ``GET /v1/desktop/sessions/{id}/events``
+        connections exit cleanly in milliseconds instead of stalling until
+        ``timeout_graceful_shutdown`` (or deadlocking Python 3.12's
+        ``asyncio.Server.wait_closed()``).
+
+        STRICTLY closes in-process SSE subscriber queues and dwell timers —
+        never kills, stops, or mutates detached session runtime daemon processes.
+        ``lifespan.shutdown()`` follows immediately with :meth:`close` to
+        dispose bridges and pools cleanly.
+        """
+        self._closed = True
+        disconnected = 0
+        for bridge in list(self.bridges.values()):
+            bridge._server_shutting_down = True
+            bridge._cancel_dwells()
+            for sub in list(bridge.subscribers.values()):
+                sub.server_shutdown = True
+                bridge._disconnect(sub)
+                disconnected += 1
+        return disconnected
 
     async def close(self) -> None:
         self._closed = True

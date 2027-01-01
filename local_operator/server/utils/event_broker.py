@@ -318,11 +318,17 @@ class EventBroker:
             # (review N-2).
             if not chan.terminal:
                 chan.last_activity = time.monotonic()
-        # Sentinel so a reader parked on `get()` returns promptly.
-        try:
-            sub.queue.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
+        # Sentinel so a reader parked on `get()` returns promptly, even if its
+        # queue was full when shutdown began.
+        while True:
+            try:
+                sub.queue.put_nowait(None)
+                break
+            except asyncio.QueueFull:
+                try:
+                    sub.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
 
     # ------------------------------------------------------------------
     # channel bookkeeping
@@ -469,13 +475,16 @@ class Subscription:
         A timeout is not an error: it is the heartbeat tick. Check
         :attr:`is_closed` to distinguish the two.
         """
+        if self._sub.closed:
+            return None
         try:
             event = await asyncio.wait_for(self._sub.queue.get(), timeout=timeout)
         except asyncio.TimeoutError:
             return None
         # ``None`` on the queue is the detach sentinel pushed by unsubscribe().
-        if event is None:
+        if event is None or self._sub.closed:
             self._sub.closed = True
+            return None
         return event
 
     def close(self) -> None:

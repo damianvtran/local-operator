@@ -730,7 +730,11 @@ def test_serve_command_preserves_the_address_it_was_given() -> None:
             "port": resolved_port,
             "log_config": None,
             "http": peer_check.gated_protocol_class(),
-        }, "uvicorn keeps the serve-only logging config and the peer-checked protocol"
+            "timeout_graceful_shutdown": cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        }, (
+            "uvicorn keeps the serve-only logging config, peer-checked protocol, "
+            "and bounded graceful shutdown timeout"
+        )
         # And the same number is what the app publishes its record with — read
         # off the app OBJECT, which is the channel this path announces on (no
         # environment: nothing this daemon spawns may inherit its address).
@@ -766,6 +770,7 @@ def test_serve_command_still_routes_reload_through_uvicorn_run() -> None:
         # The peer-UID check wiring: the reloader re-imports the app in a child,
         # so the gated protocol travels as an import string, not a class.
         http="local_operator.server.peer_check:PeerCheckedHTTPProtocol",
+        timeout_graceful_shutdown=cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
 
 

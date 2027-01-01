@@ -2501,24 +2501,14 @@ async def _retire_incumbent_after_handoff(
         await asyncio.sleep(min(0.025, remaining))
 
     # Close lingering SSE streams cleanly so clients reconnect to the live successor.
-    streams = getattr(state, UPDATE_STREAMS_ATTR, None)
-    if streams is not None:
-        for scope in tuple(streams):
-            try:
-                scope.cancel()
-            except Exception:  # noqa: BLE001
-                pass
+    from local_operator.server.shutdown import drain_active_streams
+
+    drain_active_streams(app)
     desktop_feed = getattr(state, "desktop_feed", None)
     if desktop_feed is not None:
         try:
             await desktop_feed.close()
             setattr(state, "desktop_feed", None)
-        except Exception:  # noqa: BLE001
-            pass
-    event_broker = getattr(state, "event_broker", None)
-    if event_broker is not None:
-        try:
-            event_broker.close()
         except Exception:  # noqa: BLE001
             pass
 

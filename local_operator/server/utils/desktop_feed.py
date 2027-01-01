@@ -560,6 +560,13 @@ def _db_fingerprint(path: Path) -> tuple[tuple[int, int, int] | None, ...]:
     return (_fingerprint(path), *(_fingerprint(Path(f"{path}{s}")) for s in _DB_SIDECAR_SUFFIXES))
 
 
+class _CloseSentinel:
+    """Dedicated queue marker for clean server shutdown (distinct from ``None`` overflow)."""
+
+
+_CLOSE = _CloseSentinel()
+
+
 @dataclass(eq=False)
 class FeedSubscription:
     """One live SSE client of the feed.
@@ -586,7 +593,9 @@ class FeedSubscription:
 
     id: str
     baseline_completion_sequence: int
-    queue: asyncio.Queue[dict[str, Any] | None] = field(default_factory=asyncio.Queue)
+    queue: asyncio.Queue[dict[str, Any] | _CloseSentinel | None] = field(
+        default_factory=asyncio.Queue
+    )
     #: Serialized size of each queued entry, in step with ``queue`` because the
     #: two are only ever appended to and popped from together. Kept here rather
     #: than recomputed on read so the backlog bound costs one ``json.dumps`` per
@@ -650,6 +659,7 @@ class DesktopFeed:
         self.epoch = secrets.token_hex(8)
         self.sequence = 0
         self.subscribers: dict[str, FeedSubscription] = {}
+        self._closed = False
         self.store = AttentionStore(root / "attention.db")
         #: The delivery lease this process publishes for its own subscribers.
         #: Owned here rather than by the route so its lifetime is the feed's: a
@@ -1096,7 +1106,8 @@ class DesktopFeed:
             baseline_completion_sequence=baseline_completion_sequence,
         )
         self.subscribers[subscription.id] = subscription
-        self._ensure_poller()
+        if not self._closed:
+            self._ensure_poller()
         return subscription
 
     async def subscribe_off_loop(self) -> FeedSubscription:
@@ -1155,15 +1166,24 @@ class DesktopFeed:
         must take two snapshots, or the second one's baseline is a lie.
         """
         try:
-            yield await self._open_frame(subscription)
-            while True:
+            if self._closed:
+                return
+            open_frame = await self._open_frame(subscription)
+            if self._closed:
+                return
+            yield open_frame
+            while not self._closed:
                 try:
                     frame = await asyncio.wait_for(
                         subscription.queue.get(), timeout=HEARTBEAT_INTERVAL_S
                     )
                 except TimeoutError:
+                    if self._closed:
+                        return
                     yield self._frame("heartbeat", {"ts": time.time()})
                     continue
+                if isinstance(frame, _CloseSentinel) or self._closed:
+                    return
                 if frame is None:
                     # The backlog bound tripped. Say so and close: the client
                     # reconnects and takes a fresh snapshot, which is the only
@@ -1178,8 +1198,44 @@ class DesktopFeed:
         finally:
             await self.unsubscribe_off_loop(subscription)
 
+    def begin_shutdown(self) -> None:
+        """Mark the feed closed and wake all open ``events()`` streams synchronously.
+
+        Called at the start of ``uvicorn.Server.shutdown()`` BEFORE uvicorn
+        waits for active connections to drop, and again from :meth:`close`.
+        Clearing ``self.subscribers`` without enqueuing ``_CLOSE`` previously
+        left every open ``GET /v1/desktop/events`` generator parked in
+        ``subscription.queue.get()`` across shutdown. Uses a dedicated sentinel
+        distinct from ``None`` (which signals backlog overflow ``gap``).
+        """
+        self._closed = True
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+        # Unblock any subscriber still waiting on the first-connection baseline
+        # handshake inside ``_open_frame`` before the cancelled poller exits.
+        baseline_ready = self._baseline_ready
+        if baseline_ready is not None and not baseline_ready.done():
+            baseline_ready.set_result(None)
+        for subscription in list(self.subscribers.values()):
+            while True:
+                try:
+                    subscription.queue.put_nowait(_CLOSE)
+                    break
+                except asyncio.QueueFull:
+                    try:
+                        subscription.queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if subscription.queued_sizes:
+                        subscription.queued_bytes = max(
+                            0, subscription.queued_bytes - subscription.queued_sizes.popleft()
+                        )
+        self.subscribers.clear()
+
     async def close(self) -> None:
         """Stop the poller and withdraw the lease. Idempotent."""
+        self.begin_shutdown()
         task = self._task
         self._task = None
         if task is not None:
@@ -1188,7 +1244,6 @@ class DesktopFeed:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown
                 pass
-        self.subscribers.clear()
         # Cancel the asyncio beat task on the event loop before off-loop unlink.
         self.presence.cancel_beat()
         await asyncio.to_thread(self.presence.close)
