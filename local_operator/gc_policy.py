@@ -122,8 +122,12 @@ _GC_LOG_BACKUPS: int = 1
 #: call idempotent per process (a fork inherits the parent's module state, so
 #: compare pids rather than a bool).
 _frozen_pid: int | None = None
-#: Poll cadence (seconds) of the serve's idle-GC scheduler loop.
-SERVE_IDLE_GC_POLL_S: float = 0.2
+#: Poll cadence (seconds) of the serve's idle-GC scheduler loop. 50 ms keeps a
+#: tick cheap (three ints read) while bounding how far Gen-0 can overshoot its
+#: threshold between polls.
+SERVE_IDLE_GC_POLL_S: float = 0.05
+#: Lower bound on the poll interval: a non-positive ``poll_s`` would busy-spin.
+_SERVE_IDLE_GC_MIN_POLL_S: float = 0.005
 #: Seconds without a desktop interaction before a due Gen-2 sweep may run.
 SERVE_IDLE_GC_QUIET_S: float = 20.0
 #: Hard cap (seconds) a due Gen-2 sweep may be deferred by interactions, so
@@ -670,6 +674,9 @@ class _IdleGcHandle:
 _idle_gc_lock = threading.Lock()
 _idle_gc_pid: int | None = None
 _idle_gc_handle: _IdleGcHandle | None = None
+#: True while the installed scheduler is the reason cyclic GC is disabled, so a
+#: forked child or stop can restore the collector; cleared once restored.
+_idle_gc_disabled_by_us: bool = False
 
 
 def note_interaction_started() -> None:
@@ -729,10 +736,12 @@ def _serve_idle_gc_step(
 ) -> tuple[float | None, bool]:
     """One scheduler tick; returns the updated ``(due_since, deferred_logged)``.
 
-    Young generations keep CPython's own comparison (``count > threshold``, see
-    ``gc_collect_generations`` in ``Python/gc.c``), so the Gen-0/Gen-1 cadence is
-    the same one the automatic collector had before the scheduler took over.
-    Gen-2 runs only when quiet, or when a due sweep reaches ``defer_cap_s``.
+    Gen-2 is decided first (a full sweep also collects the young generations),
+    then the young generations get AT MOST ONE collection per tick - the
+    highest one over its threshold, like CPython's ``gc_collect_generations``
+    (``Python/gc.c``), which picks the highest overdue generation and breaks -
+    so a tick never traverses Gen-0 and then Gen-1 again in the same pass.
+    The comparison stays CPython's ``count > threshold``.
     """
     t0, t1, t2 = gc.get_threshold()
     if t0 <= 0:
@@ -744,47 +753,50 @@ def _serve_idle_gc_step(
         # back on somewhere; this scheduler owns collection for the serve.
         gc.disable()
     counts = gc.get_count()
-    if counts[0] > t0:
-        gc.collect(0)
-        counts = gc.get_count()
+    if t2 > 0 and counts[2] > t2:
+        now = time.monotonic()
+        if due_since is None:
+            due_since = now
+        deferred_s = now - due_since
+        in_flight, idle_s = interaction_activity(now)
+        idle = _idle_text(idle_s)
+        quiet = in_flight == 0 and (idle_s is None or idle_s >= quiet_s)
+        if quiet:
+            logger.warning(
+                "idle GC: gen-2 sweep scheduled idle_s=%s deferred_s=%.1f",
+                idle,
+                deferred_s,
+            )
+            _run_gen2_sweep(due_since, forced=False)
+            return None, False
+        if deferred_s >= defer_cap_s:
+            logger.warning(
+                "idle GC: gen-2 sweep forced at defer cap (%.0fs) in_flight=%d idle_s=%s",
+                defer_cap_s,
+                in_flight,
+                idle,
+            )
+            _run_gen2_sweep(due_since, forced=True)
+            return None, False
+        if not deferred_logged:
+            logger.warning(
+                "idle GC: gen-2 sweep deferred in_flight=%d idle_s=%s "
+                "quiet_s=%.0f defer_cap_s=%.0f",
+                in_flight,
+                idle,
+                quiet_s,
+                defer_cap_s,
+            )
+            deferred_logged = True
+    else:
+        due_since = None
+        deferred_logged = False
+    # Young generations: ONE collection per tick, the highest overdue one (a
+    # Gen-1 collection merges and collects Gen-0 with it).
     if counts[1] > t1:
         gc.collect(1)
-        counts = gc.get_count()
-    if t2 <= 0 or counts[2] <= t2:
-        return None, False
-    now = time.monotonic()
-    if due_since is None:
-        due_since = now
-    deferred_s = now - due_since
-    in_flight, idle_s = interaction_activity(now)
-    idle = _idle_text(idle_s)
-    quiet = in_flight == 0 and (idle_s is None or idle_s >= quiet_s)
-    if quiet:
-        logger.warning(
-            "idle GC: gen-2 sweep scheduled idle_s=%s deferred_s=%.1f",
-            idle,
-            deferred_s,
-        )
-        _run_gen2_sweep(due_since, forced=False)
-        return None, False
-    if deferred_s >= defer_cap_s:
-        logger.warning(
-            "idle GC: gen-2 sweep forced at defer cap (%.0fs) in_flight=%d idle_s=%s",
-            defer_cap_s,
-            in_flight,
-            idle,
-        )
-        _run_gen2_sweep(due_since, forced=True)
-        return None, False
-    if not deferred_logged:
-        logger.warning(
-            "idle GC: gen-2 sweep deferred in_flight=%d idle_s=%s quiet_s=%.0f defer_cap_s=%.0f",
-            in_flight,
-            idle,
-            quiet_s,
-            defer_cap_s,
-        )
-        deferred_logged = True
+    elif counts[0] > t0:
+        gc.collect(0)
     return due_since, deferred_logged
 
 
@@ -805,13 +817,9 @@ def _serve_idle_gc_loop(
     except Exception:  # noqa: BLE001 — the scheduler must never raise out of its lane
         logger.warning("serve idle GC scheduler crashed", exc_info=True)
     finally:
-        # Restore the collector this scheduler disabled: a stopped serve (or a
-        # fork that inherited the module state but not the thread) must behave
-        # like stock CPython again.
-        try:
-            gc.enable()
-        except Exception:  # noqa: BLE001 — teardown must never raise
-            pass
+        # Restore the collector this scheduler disabled (unless something else
+        # has since disabled it): see _restore_collector.
+        _restore_collector()
         handle.stopped.set()
         _unregister_idle_gc(handle)
 
@@ -822,6 +830,51 @@ def _unregister_idle_gc(handle: _IdleGcHandle) -> None:
         if _idle_gc_handle is handle and _idle_gc_pid == os.getpid():
             _idle_gc_handle = None
             _idle_gc_pid = None
+
+
+def _restore_collector() -> None:
+    """Re-enable cyclic GC when the scheduler's disable is still in effect.
+
+    Never overrides an interpreter-level disable applied after install:
+    ``gc.set_threshold(0)`` disables collection through the threshold, which is
+    observable, so the collector is left disabled in that case.
+    """
+    global _idle_gc_disabled_by_us
+    if not _idle_gc_disabled_by_us:
+        return
+    _idle_gc_disabled_by_us = False
+    try:
+        if not gc.isenabled() and gc.get_threshold()[0] > 0:
+            gc.enable()
+    except Exception:  # noqa: BLE001 — teardown must never raise
+        pass
+
+
+def _reset_idle_gc_after_fork() -> None:
+    """Give a forked child stock cyclic GC (runs in the child after ``fork``).
+
+    A forked child inherits the parent's ``gc.disable()`` but NOT the scheduler
+    thread, so without this it would run forever with cyclic collection off
+    (and inherited in-flight interaction counters could never reach zero).
+    Fresh locks replace any the parent held at fork time; the scheduler
+    bookkeeping is cleared; the collector the parent's scheduler took over is
+    re-enabled. The parent's own state is untouched.
+    """
+    global _idle_gc_lock, _interaction_lock
+    global _idle_gc_pid, _idle_gc_handle
+    global _interactions_in_flight, _last_interaction_at
+    _idle_gc_lock = threading.Lock()
+    _interaction_lock = threading.Lock()
+    _idle_gc_pid = None
+    _idle_gc_handle = None
+    _interactions_in_flight = 0
+    _last_interaction_at = None
+    _restore_collector()
+
+
+_register_at_fork = getattr(os, "register_at_fork", None)
+if _register_at_fork is not None:  # POSIX only; Windows has no fork
+    _register_at_fork(after_in_child=_reset_idle_gc_after_fork)
 
 
 def install_serve_idle_gc(
@@ -840,7 +893,7 @@ def install_serve_idle_gc(
     explicit choice is never overridden), or when anything fails; on failure
     the collector is left enabled as it was. Never raises.
     """
-    global _idle_gc_pid, _idle_gc_handle
+    global _idle_gc_pid, _idle_gc_handle, _idle_gc_disabled_by_us
     pid = os.getpid()
     try:
         with _idle_gc_lock:
@@ -849,23 +902,25 @@ def install_serve_idle_gc(
             if not gc.isenabled() or gc.get_threshold()[0] <= 0:
                 return False
             handle = _IdleGcHandle()
+            poll = max(float(poll_s), _SERVE_IDLE_GC_MIN_POLL_S)
             gc.disable()
+            _idle_gc_disabled_by_us = True
             try:
                 handle.future = executor.submit(
                     _serve_idle_gc_loop,
                     handle,
-                    float(poll_s),
+                    poll,
                     float(quiet_s),
                     float(defer_cap_s),
                 )
             except Exception:
-                gc.enable()
+                _restore_collector()
                 raise
             _idle_gc_pid = pid
             _idle_gc_handle = handle
         logger.debug(
             "serve idle GC installed: poll=%.2fs quiet=%.1fs defer_cap=%.0fs",
-            poll_s,
+            poll,
             quiet_s,
             defer_cap_s,
         )

@@ -443,6 +443,7 @@ class _FakeGC:
         self.enabled = enabled
         self.calls: list[int] = []
         self.callbacks: list[object] = []
+        self.get_count_calls = 0
 
     def get_threshold(self) -> tuple[int, int, int]:
         return self.thresholds  # type: ignore[return-value]
@@ -451,6 +452,7 @@ class _FakeGC:
         self.thresholds = thresholds  # type: ignore[assignment]
 
     def get_count(self) -> tuple[int, int, int]:
+        self.get_count_calls += 1
         return (self.counts[0], self.counts[1], self.counts[2])
 
     def isenabled(self) -> bool:
@@ -512,9 +514,11 @@ def test_serve_idle_gc_keeps_gen0_gen1_cadence_at_live_thresholds(
         fake.counts[:] = [4001, 0, 0]
         assert _wait_until(lambda: fake.calls == [0])
         assert fake.counts == [0, 1, 0]
-        # Gen-1 crosses its (15) threshold: collect(1) runs, count2 becomes 1
-        # which is still far below the Gen-2 threshold (75).
-        fake.counts[:] = [0, 16, 0]
+        # Both Gen-0 (4001) and Gen-1 (16) are overdue at once: ONE collection,
+        # the highest overdue generation (CPython's gc_collect_generations) -
+        # never collect(0) followed by collect(1) in the same tick. count2
+        # becomes 1, still far below the Gen-2 threshold (75).
+        fake.counts[:] = [4001, 16, 0]
         assert _wait_until(lambda: fake.calls == [0, 1])
         time.sleep(0.05)
         assert fake.calls == [0, 1]
@@ -644,6 +648,96 @@ def test_serve_idle_gc_respects_disabled_collector_and_refusing_executor(
     assert zero.enabled is True
     # Undo the monkeypatch before reset_for_tests touches real gc state.
     monkeypatch.setattr(gc_policy, "gc", gc)
+
+
+def test_serve_idle_gc_clamps_a_non_positive_poll_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    executor = _executor()
+    try:
+        # poll_s <= 0 would busy-spin: the scheduler clamps it to the floor.
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.0) is True
+        time.sleep(0.1)
+        assert 0 < fake.get_count_calls < 60, fake.get_count_calls
+    finally:
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+
+
+def test_serve_idle_gc_stop_respects_an_interpreter_level_disable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    executor = _executor()
+    try:
+        assert gc_policy.install_serve_idle_gc(executor, poll_s=0.005) is True
+        assert fake.enabled is False
+        # An operator's gc.set_threshold(0) after install disables the collector
+        # at the interpreter level: stop must not override it with gc.enable().
+        fake.thresholds = (0, 15, 75)
+        assert gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+        assert fake.enabled is False
+        fake.thresholds = (4_000, 15, 75)
+    finally:
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+
+
+def test_serve_idle_gc_forked_child_gets_its_collector_back() -> None:
+    """A forked child must not inherit gc.disable() without a scheduler.
+
+    Linux's default multiprocessing start method forks; the child inherits the
+    disabled collector but not the scheduler thread, so the at-fork hook must
+    reset the bookkeeping and re-enable GC there (the parent keeps its own).
+    """
+    script = r"""
+import gc
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+from local_operator import gc_policy
+
+ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parent-gc")
+assert gc_policy.install_serve_idle_gc(ex, poll_s=0.01)
+assert not gc.isenabled()
+gc_policy.note_interaction_started()
+pid = os.fork()
+if pid == 0:
+    try:
+        ok = gc.isenabled()
+        ok = ok and gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+        ok = ok and gc_policy.interaction_activity() == (0, None)
+        ex2 = ThreadPoolExecutor(max_workers=1, thread_name_prefix="child-gc")
+        ok = ok and gc_policy.install_serve_idle_gc(ex2, poll_s=0.01) is True
+        ok = ok and gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+        ok = ok and gc.isenabled()
+        os.write(1, b"CHILD_OK\n" if ok else b"CHILD_FAIL\n")
+    except Exception as exc:
+        os.write(2, ("CHILD_ERR %s: %s\n" % (type(exc).__name__, exc)).encode())
+    os._exit(0)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+# The parent keeps its own disabled collector and running scheduler.
+assert not gc.isenabled() and gc_policy.interaction_activity()[0] == 1
+assert gc_policy.stop_serve_idle_gc(timeout=2.0) is True
+assert gc.isenabled()
+ex.shutdown(wait=True)
+print("PARENT_OK")
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "CHILD_OK" in done.stdout, done.stdout + done.stderr
+    assert "PARENT_OK" in done.stdout, done.stdout + done.stderr
 
 
 def test_serve_idle_gc_real_collector_defers_gen2_out_of_an_interaction_window() -> None:
