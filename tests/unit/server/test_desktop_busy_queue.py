@@ -835,6 +835,11 @@ async def test_queue_or_refuse_during_boot_queues_with_raise_reader_and_warm(
         rows = peek_inbox(directory)
         assert len(rows) == 1 and rows[0].command_id == body.request_id
 
+        # ``_raise_reader`` is offloaded to a coalesced background task so
+        # ``launchctl`` never blocks HTTP send(200); wait for it to settle.
+        raise_task = ds._RAISE_READER_TASKS.get(str(tmp_path))
+        if raise_task is not None:
+            await asyncio.wait_for(raise_task, timeout=5.0)
         assert len(raised) == 1 and raised[0][1] == harness.session_id
 
         # Pinned delivery and stopped sessions keep the refusal, unchanged.
@@ -872,7 +877,7 @@ async def _cleanup_cold_queue_warm_tasks() -> Any:
     from local_operator.server.routes import desktop_sessions as ds
 
     yield
-    tasks = list(ds._COLD_QUEUE_WARM_TASKS)
+    tasks = list(ds._COLD_QUEUE_WARM_TASKS) + list(ds._RAISE_READER_TASKS.values())
     for t in tasks:
         t.cancel()
     if tasks:

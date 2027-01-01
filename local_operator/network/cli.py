@@ -16861,8 +16861,13 @@ def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
     import asyncio
 
     from local_operator.remote_compute.cloud_client import CloudComputeClient
+    from local_operator.remote_compute.cloud_speed import (
+        create_terminal_session,
+        speed_argument,
+    )
     from local_operator.remote_compute.cloud_tiers import (
         cloud_refusal_copy_text,
+        tier_label,
         tui_cloud_listing_summary,
     )
     from local_operator.remote_compute.errors import RemoteComputeError
@@ -16873,31 +16878,34 @@ def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
     # than args.json; treat either spelling as JSON mode and never leak it into prompt.
     json_mode = bool(getattr(args, "json", False)) or "--json" in raw_args
     raw_tail = [t for t in raw_args if t != "--json"]
-    mode = "cheap"
-    is_create = False
-    if raw_tail and raw_tail[0].casefold() == "new":
-        is_create = True
+    is_create = bool(raw_tail and raw_tail[0].casefold() == "new")
+    if is_create:
         raw_tail = raw_tail[1:]
-    if raw_tail and raw_tail[0].casefold() in ("cheap", "cheaper", "fast", "faster"):
+    explicit_mode = speed_argument(raw_tail[0]) if raw_tail else None
+    if explicit_mode is not None:
         is_create = True
-        mode = "fast" if raw_tail[0].casefold() in ("fast", "faster") else "cheap"
         raw_tail = raw_tail[1:]
     prompt = " ".join(raw_tail).strip() if raw_tail else None
 
     async def _run() -> int:
-        client = CloudComputeClient()
         try:
             if not is_create:
-                page = await client.list_sessions(limit=100)
+                client = CloudComputeClient()
+                try:
+                    page = await client.list_sessions(limit=100)
+                finally:
+                    await client.aclose()
                 items = list(page.sessions)
                 if json_mode:
                     print(json.dumps({"sessions": [x.to_dict() for x in items]}))
                 else:
                     print(tui_cloud_listing_summary(items))
                 return 0
-            res = await client.create_session(model="default", compute_mode=mode, prompt=prompt)
+            res, mode, _ = await create_terminal_session(
+                mode=explicit_mode, model="default", prompt=prompt
+            )
             sid = str(res.get("session_id") or (res.get("session") or {}).get("session_id") or "")
-            label = "Faster" if mode == "fast" else "Cheaper"
+            label = tier_label(mode)
             if json_mode:
                 print(json.dumps({**res, "cloud_id": f"cloud:{sid}", "compute_mode": mode}))
             else:
@@ -16910,8 +16918,6 @@ def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
         except RemoteComputeError as exc:
             print(cloud_refusal_copy_text(exc, operation="create"), file=sys.stderr)
             return 1
-        finally:
-            await client.aclose()
 
     return asyncio.run(_run())
 

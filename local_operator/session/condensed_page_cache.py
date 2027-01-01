@@ -27,8 +27,13 @@ fields into its answer and the desktop frame filters are copy-on-write). A
 caller that mutates a row must copy it first.
 
 SIZING runs in the read worker that produced the page (``put_sized``), never on
-the event loop, matching ``page_cache._read_and_publish``'s reason: measuring the
-accounted reach of a page is milliseconds of Python on the loop otherwise.
+the event loop, and is a BOUND rather than a walk: the reader already knows an
+upper bound of the page's serialized wire bytes (``CondensedPageResult.wire_bytes``
+from its bounding step), and ``page_cache.retained_bytes`` measures 1.7-2.7x a
+page's serialized size, so the accounted figure is ``3 x wire + 4 KiB``. The old
+full object-graph walk (``retained_bytes``) cost 10-800 ms of foreground Python
+per assembled page (live ``history_size_ms`` p90 89.6 / max 798.7) to refine an
+LRU estimate that only has to stay conservative.
 """
 
 from __future__ import annotations
@@ -38,7 +43,12 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
-from local_operator.session.page_cache import retained_bytes
+#: Fixed per-page overhead (the result dataclass, its lists and the rows'
+#: container objects) and the measured over-estimate factor of the accounted
+#: reach over serialized size (``page_cache.retained_bytes``: 1.7-2.7x over six
+#: real conversations, so 3x plus the fixed base bounds it without a walk).
+_RETAINED_BASE_BYTES = 4096
+_RETAINED_PER_WIRE_BYTE = 3
 
 #: LRU bounds: an assembled page is wire-bounded by the request budget (256 KiB
 #: first-paint, 4 MiB history), and accounted bytes run ~2-3x wire bytes, so
@@ -193,8 +203,18 @@ def reset_condensed_page_cache() -> None:
 
 
 def size_condensed_page(result: Any) -> int | None:
-    """Accounted reach of ``result`` under this cache's per-entry ceiling."""
-    return retained_bytes(result, _CACHE.admit_limit)
+    """Accounted reach of ``result``, bounded from the page's known wire size.
+
+    ``None`` means "over the cache's per-entry ceiling" (the same answer the
+    walk gave), not an error. A page with no measured bound (the empty /
+    cursor-missing early returns: ``wire_bytes`` is ``None``) is accounted at
+    the fixed base alone. No object-graph walk runs here, so a large page costs
+    the caller one attribute read instead of tens to hundreds of milliseconds
+    of foreground Python.
+    """
+    wire = getattr(result, "wire_bytes", None) or 0
+    size = _RETAINED_BASE_BYTES + _RETAINED_PER_WIRE_BYTE * int(wire)
+    return size if size <= _CACHE.admit_limit else None
 
 
 __all__ = [

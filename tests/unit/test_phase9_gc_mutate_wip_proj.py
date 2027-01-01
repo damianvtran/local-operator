@@ -123,14 +123,15 @@ def test_freeze_startup_heap_forwards_optional_thresholds(
     assert seen == [None, gc_policy.RUNTIME_GC_THRESHOLDS]
 
 
-def test_slow_gc_callback_logs_pid_tracked_frozen_only_when_slow(
+def test_slow_gc_callback_logs_pid_counts_frozen_only_when_slow(
     _reset_gc_policy: None,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0) is True
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
 
-    # Fast pause (< 250 ms) must not invoke gc.get_objects().
+    # The stop callback must NEVER call gc.get_objects(): it ran with the GIL
+    # held right after the pause and built a 2-3 M-element list inline.
     get_objects_calls = 0
     real_get_objects = gc.get_objects
 
@@ -148,18 +149,23 @@ def test_slow_gc_callback_logs_pid_tracked_frozen_only_when_slow(
     assert get_objects_calls == 0
     assert caplog.records == []
 
-    # Slow pause (>= 250 ms) emits pid, tracked, and frozen counters.
+    # Slow pause (>= 250 ms, < 1 s) emits pid, tid, counts and frozen counters
+    # only: no heap walk, no histogram thread.
+    get_objects_calls = 0
     slow_ticks = iter([2_000_000_000, 2_450_000_000])  # 450 ms
     monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(slow_ticks))
     with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
         gc_policy._slow_gc_callback("start", {"generation": 2})
         gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 12, "uncollectable": 0})
-    assert get_objects_calls == 1
+    assert get_objects_calls == 0
+    assert gc_policy._histogram_thread is None
     assert len(caplog.records) == 1
     msg = caplog.records[0].getMessage()
     assert f"pid={os.getpid()}" in msg
-    assert "tracked=" in msg
+    assert f"tid={threading.get_ident()}" in msg
+    assert "counts=" in msg
     assert "frozen=" in msg
+    assert "tracked=" not in msg
     assert "elapsed=450.0ms" in msg
 
 

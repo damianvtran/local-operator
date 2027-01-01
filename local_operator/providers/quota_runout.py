@@ -30,6 +30,7 @@ import statistics
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
 
@@ -446,6 +447,48 @@ def _slice_median(
     return statistics.median(pt[0] for pt in vals), statistics.median(pt[1] for pt in vals)
 
 
+def _recent_burn(run: Sequence[tuple[float, float]], min_delta: float) -> float | None:
+    """Confirm a sustained change of pace, not a single jump after a quiet gap."""
+    # Long windows have 15-minute buckets. Use only a continuous recent session;
+    # sparse history across a night is still useful for the diurnal fit below.
+    end = run[-1][0]
+    start = len(run) - 1
+    while start and end - run[start - 1][0] <= 4 * HOUR_MS:
+        # Allow an hourly observation plus bucket alignment and poll jitter.
+        if run[start][0] - run[start - 1][0] > 90 * MIN_MS:
+            break
+        start -= 1
+    recent = run[start:]
+    span = end - recent[0][0]
+    delta_total = recent[-1][1] - recent[0][1]
+    if len(recent) < P_MIN_SAMPLES or span < HOUR_MS or delta_total < 2 * min_delta:
+        return None
+
+    # Even a single jump can straddle a median bucket and look like two.
+    if sum(b[1] > a[1] for a, b in pairwise(recent)) < 3:
+        return None
+    # Require independent rises on either side of the midpoint. A single
+    # staircase step, an idle tail or a noisy final reading cannot set the rate.
+    mid = min(recent, key=lambda pt: abs(pt[0] - (end - span / 2)))
+    rates = []
+    for a, b in ((recent[0], mid), (mid, recent[-1])):
+        delta = b[1] - a[1]
+        if b[0] - a[0] < 30 * MIN_MS or delta <= 0:
+            return None
+        rates.append(delta * HOUR_MS / (b[0] - a[0]))
+    # Bound a sudden step by the slower half rather than switching back
+    # to the day-scale fit when quantization tips their ratio over a cutoff.
+    pace = delta_total * HOUR_MS / span
+    # With repeated polls, a rounded endpoint entering or leaving the window
+    # can shift confidence even at constant burn. Fit across all bucket medians
+    # instead; keep the endpoint estimate for sparse, irregular observations.
+    if len(recent) >= 2 * P_MIN_SAMPLES:
+        pace = statistics.linear_regression(
+            [(t - end) / HOUR_MS for t, _ in recent], [u for _, u in recent]
+        ).slope
+    return min(pace, 1.5 * min(rates))
+
+
 def _decide_pre_reset(
     t_ex_s: float,
     t_reset_s: float | None,
@@ -585,10 +628,14 @@ def estimate_quota_runout(
         and resets_at_ms > now_ms
         and dur is not None
     ):
-        inst_floor = resets_at_ms - dur - max(30 * MIN_MS, 0.10 * dur)
-        if inst_floor <= now_ms - min_obs_span:
-            lb_time = max(lb_time, inst_floor)
-    lb_time = min(lb_time, now_ms - min_obs_span)
+        # A fixed epoch bounds the instance even when an older observation
+        # had no reset metadata. Clock skew is measured in minutes, not a
+        # fraction of a week. Never borrow old samples to meet warm-up.
+        # A nominal start at the poll itself can still be a rolling clock
+        # with too few known epochs to measure drift.
+        nominal_start = resets_at_ms - dur
+        if nominal_start < now_ms - p["clock_tol"]:
+            lb_time = max(lb_time, nominal_start - p["clock_tol"])
     pts = [(t, y) for t, y in dedup if lb_time <= t <= now_ms]
     if len(pts) < 2:
         return None
@@ -710,9 +757,15 @@ def estimate_quota_runout(
         # After an unobserved multi-hour blackout (e.g. offline overnight inside a 5h
         # window), fall back to net change since run start rather than refusing forever.
         med_res = secant(t_now_eff - run[0][0], min_obs_span)
-    if med_res is None or u0 < p["min_used"]:
+    recent = _recent_burn(run, p["min_delta"]) if d_eff >= DAY_MS else None
+    if u0 < p["min_used"]:
         return None
-    s_med = med_res[0]
+    if med_res is None:
+        if recent is None or recent < p["min_delta"]:
+            return None
+        s_med = recent
+    else:
+        s_med = med_res[0]
     if s_med <= 1e-4:
         return None
 
@@ -733,6 +786,15 @@ def estimate_quota_runout(
             slope = 0.75 * s_med + 0.25 * s_short
         else:
             slope = 0.6 * s_med + 0.4 * s_short
+    # Keep the diurnal baseline for ordinary workday variation, but don't
+    # dilute a confirmed acceleration with yesterday's idle hours.
+    if recent is not None and recent > slope:
+        # An ordinary workday can clear the net-rise gate over four hours.
+        # Fade in from the minimum four-hour pace (two deltas over four
+        # hours) to one delta per hour, rather than amplifying rounding.
+        threshold = p["min_delta"]
+        weight = 1.0 if recent >= threshold else max(0.0, 2 * recent / threshold - 1)
+        slope += weight * (recent - slope)
     if slope <= 1e-4:
         return None
 

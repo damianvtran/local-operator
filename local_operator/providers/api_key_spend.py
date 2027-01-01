@@ -239,6 +239,7 @@ def resolve_metered_key_scope(
     secret: str = "",
     account_ref: str | None = None,
     auth_store: Any = None,
+    metered_oauth: bool = False,
 ) -> tuple[tuple[str, ...] | None, str]:
     """Resolve ``(account_ref filters, scope)`` for a metered ledger read.
 
@@ -294,6 +295,26 @@ def resolve_metered_key_scope(
             if ref is not None and ref not in out:
                 out.append(ref)
         return out
+
+    if metered_oauth and (explicit_ref or rows):
+        # An OAuth account digest can be shared across credentials. Only a
+        # single verified stored row with its own ref is attributable; never
+        # fall through to a key match or an unscoped account aggregate.
+        matches = [
+            r
+            for r in rows
+            if getattr(r, "credential_type", None) == "oauth"
+            and (
+                row_ref[r.id] == explicit_ref
+                if explicit_ref
+                else aid and isinstance(r.data, dict) and r.data.get("account_id") == aid
+            )
+        ]
+        if len(matches) == 1:
+            ref = row_ref[matches[0].id]
+            if ref and len(ref_row_ids[ref]) == 1:
+                return (ref,), "account"
+        return None, "account"
 
     if explicit_ref:
         return (explicit_ref,), _ref_scope(explicit_ref)

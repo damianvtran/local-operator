@@ -1555,6 +1555,9 @@ class TitleAcceptance:
     #: these only after re-validating the live registry; a title that was
     #: accepted while its tags were invalid keeps its title and assigns nothing.
     tags: tuple[str, ...] = ()
+    #: A deliberate decline settles this input, unlike an empty response or
+    #: provider failure. Owners can wait for new material instead of retrying.
+    no_topic: bool = False
 
     @property
     def heal(self) -> bool:
@@ -1781,7 +1784,7 @@ async def _accept_generated_title(
             # Explicit ``<title/>`` decline or empty completion: land nothing in
             # the cascade (neither corrective resample nor Tier 3). Bounded
             # naming retry / turn-settled rearm handles transient empty calls.
-            return TitleAcceptance()
+            return TitleAcceptance(no_topic=first.no_topic)
         # Gate-rejected (dirty) OR unparsed for a non-sentinel reason (over-cap,
         # unclosed thinking, chatty preamble, non-empty wrapper with no title):
         # the model produced an unusable non-empty answer, not a decline. Spend

@@ -44,7 +44,6 @@ async def test_bridge_publish_fans_out_to_ten_subscribers_with_single_wire_json_
         return real_wire_json(value)
 
     monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
-    monkeypatch.setattr(routes_mod, "wire_json", spy_wire_json)
 
     bridge = DesktopSessionBridge(tmp_path, "a" * 12, str(tmp_path))
     subs = [bridge.subscribe() for _ in range(10)]
@@ -139,7 +138,6 @@ async def test_feed_publish_fans_out_to_ten_subscribers_with_single_wire_json_ca
         return real_wire_json(value)
 
     monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
-    monkeypatch.setattr(routes_mod, "wire_json", spy_wire_json)
 
     feed = DesktopFeed(tmp_path)
     try:
@@ -182,7 +180,6 @@ def test_pre_encoded_frame_dict_compatibility_and_without_inline_ui_memoization(
         return real_wire_json(value)
 
     monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
-    monkeypatch.setattr(routes_mod, "wire_json", spy_wire_json)
 
     # Frame WITHOUT inline_ui: without_inline_ui() returns self with 0 extra serializations.
     plain_raw = {

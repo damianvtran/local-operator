@@ -101,7 +101,9 @@ def _etag(n: int) -> str:
 class FakeHub:
     """One agent row, served over an ``httpx.MockTransport`` handler."""
 
-    def __init__(self, *, document: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self, *, document: Mapping[str, Any] | None = None, archived: bool = False
+    ) -> None:
         self.document: dict[str, Any] = dict(
             document or {"instructions": "# v1\n", "description": "d"}
         )
@@ -130,11 +132,18 @@ class FakeHub:
             "visibility": "public",
         }
         self.org_via_public_404 = True
+        if archived:
+            # Detail reads stay authorized and carry archived_at; lists exclude
+            # the row unless ?archived=true (hub-history-archive §7).
+            self.skill_public["archived_at"] = "2026-12-31T00:00:00Z"
+            self.skill_public["archived_by"] = "account-1"
 
     # -- transport plumbing --------------------------------------------------
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.method == "GET" and path.rstrip("/").endswith("/skills"):
+            return self._skill_list(request)
         if request.method == "GET" and "/skills/" in path:
             return self._skill_get(request)
         if path.endswith("/publish/preview"):
@@ -155,6 +164,18 @@ class FakeHub:
         monkeypatch.setattr(outbox_mod, "AsyncDispatcher", lambda *a, **kw: hub.dispatcher())
 
     # -- routes --------------------------------------------------------------
+
+    def _skill_list(self, request: httpx.Request) -> httpx.Response:
+        """`GET /skills`: active rows by default, archived-only on `?archived=true`."""
+        archived_only = request.url.params.get("archived") == "true"
+        shows_archived = bool(self.skill_public.get("archived_at"))
+        rows = [dict(self.skill_public)] if archived_only == shows_archived else []
+        base_contract = {"revision_cas": 1, "skills": 1}
+        result: dict[str, Any] = {"skills": rows, "sync_contract": dict(base_contract)}
+        if archived_only:
+            result["archived"] = True
+            result["sync_contract"] = {**base_contract, "history": 1, "archive": 1}
+        return httpx.Response(200, json={"msg": "ok", "result": result})
 
     def _skill_get(self, request: httpx.Request) -> httpx.Response:
         if self.accepts_anonymous_skill_get and not request.headers.get("Authorization"):

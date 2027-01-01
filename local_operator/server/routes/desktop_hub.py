@@ -617,6 +617,9 @@ _PUSH_STATE_REFUSALS = frozenset(
         "hub-moved",
         "local-concurrent-edit",
         "lineage-not-clean",
+        # The hub row is archived (frozen against writes) -- restore it first.
+        "item-archived",
+        "item_archived",
     }
     | _BUNDLE_STATE_REFUSALS
 )

@@ -103,7 +103,9 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Pat
 async def _cleanup_held_warm_tasks() -> Any:
     """Never let a held-warm monitor leak into the next test or pool close."""
     yield
-    tasks = list(desktop_sessions._COLD_QUEUE_WARM_TASKS)
+    tasks = list(desktop_sessions._COLD_QUEUE_WARM_TASKS) + list(
+        desktop_sessions._RAISE_READER_TASKS.values()
+    )
     for t in tasks:
         t.cancel()
     if tasks:
@@ -295,8 +297,11 @@ async def test_a_cold_empty_first_prompt_is_queued_without_awaiting_the_boot(
             assert row.image_refs == () and row.file_refs == ()
             assert not (harness.directory / "transcript.jsonl").exists()
 
-            # The wake supervisor was told about the owed turn, so a warm that
-            # cannot outlive the bridge still has a raiser.
+            # The wake supervisor was told about the owed turn off the HTTP path,
+            # so a warm that cannot outlive the bridge still has a raiser.
+            raise_task = desktop_sessions._RAISE_READER_TASKS.get(str(harness.root))
+            if raise_task is not None:
+                await asyncio.wait_for(raise_task, timeout=5.0)
             assert (harness.root, harness.session_id) in _isolated
 
             # A retry of the same request replays the receipt; no second row
@@ -619,6 +624,9 @@ async def test_a_prewarmed_runtime_record_and_pid_still_queue_subsecond(
         (row,) = peek_inbox(harness.directory)
         assert row.command_id == request_id and row.source == SOURCE_USER
         assert len(warm_calls) == 1
+        raise_task = desktop_sessions._RAISE_READER_TASKS.get(str(harness.root))
+        if raise_task is not None:
+            await asyncio.wait_for(raise_task, timeout=5.0)
         assert (harness.root, harness.session_id) in _isolated
 
 

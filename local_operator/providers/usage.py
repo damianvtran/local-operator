@@ -3611,7 +3611,13 @@ _NATIVE_SPEND_FETCHER_KINDS = frozenset(
 _NATIVE_BALANCE_ONLY_API_KINDS = frozenset({"deepseek-balance", "moonshot-balance"})
 
 
-def _metered_spend_row(storage_id: str, ledger: Any) -> UsageLimit:
+def metered_only_usage(provider: str) -> bool:
+    """Only local token billing, with no native OAuth subscription route."""
+    routes = _FETCHERS.get(provider) or _FETCHERS.get(credential_provider_id(provider))
+    return routes == (None, "metered-api-spend")
+
+
+def _metered_spend_row(storage_id: str, ledger: Any, *, account: bool = False) -> UsageLimit:
     """Non-quota spend row mirroring Radient's ``Key spend`` row shape.
 
     ``used`` only (no ``limit``/``remaining`` and ``used_fraction=None``) makes
@@ -3624,8 +3630,8 @@ def _metered_spend_row(storage_id: str, ledger: Any) -> UsageLimit:
     from local_operator.i18n.messages import render_resolved
 
     return UsageLimit(
-        id=f"{storage_id}:key-spend",
-        label=render_resolved(krs.usage_api_key_spend()),
+        id=f"{storage_id}:user-spend" if account else f"{storage_id}:key-spend",
+        label=render_resolved(kr.usage_user_spend() if account else krs.usage_api_key_spend()),
         amount=UsageAmount(used=ledger.last_30d_usd, unit="usd"),
         window="30d",
         detail=render_resolved(
@@ -3635,7 +3641,7 @@ def _metered_spend_row(storage_id: str, ledger: Any) -> UsageLimit:
                 weekly=_or_usd(ledger.last_7d_usd),
             )
         ),
-        detail_hint=render_resolved(krs.usage_api_key_spend_hint()),
+        detail_hint="" if account else render_resolved(krs.usage_api_key_spend_hint()),
     )
 
 
@@ -3721,6 +3727,7 @@ async def fetch_metered_api_key_report(
     client: httpx.AsyncClient | None = None,
     secret: str = "",
     account_ref: str | None = None,
+    metered_oauth: bool = False,
     allow_plan_label_for_priced: bool | None = None,
     t_ref_ms: int | None = None,
     db_path: Any = None,
@@ -3789,8 +3796,9 @@ async def fetch_metered_api_key_report(
         account_id=account_id,
         secret=secret,
         account_ref=account_ref,
+        metered_oauth=metered_oauth,
     )
-    if refs is None or run_scope != "key":
+    if refs is None or (run_scope != "key" and not metered_oauth):
         return None
 
     ledger = await _safe_metered_ledger_spend(
@@ -3806,7 +3814,7 @@ async def fetch_metered_api_key_report(
     return UsageReport(
         provider=storage_id,
         fetched_at=t_ref_int,
-        limits=[_metered_spend_row(storage_id, ledger)],
+        limits=[_metered_spend_row(storage_id, ledger, account=run_scope == "account")],
         spend_run_rate=ledger.run_rate,
     )
 
@@ -3932,6 +3940,7 @@ async def fetch_usage(
                 client=client,
                 secret=api_key or access_token or "",
                 account_ref=account_ref,
+                metered_oauth=bool(access_token and not api_key),
             )
     elif api_key and api_kind is not None:
         if storage_id == "zai" and api_kind == "zai-quota":
@@ -4079,6 +4088,11 @@ def phone_usage_label(report: UsageReport, limit: UsageLimit) -> str | None:
     if not isinstance(limit.label, str) or not limit.label:
         return None
     limit_id = limit.id if isinstance(limit.id, str) else ""
+    if limit_id.endswith(":user-spend") and metered_only_usage(report.provider):
+        from local_operator.i18n.keys import providers_radient as kr
+        from local_operator.i18n.messages import render_resolved
+
+        return limit.label if limit.label == render_resolved(kr.usage_user_spend()) else None
     if limit_id.endswith(":key-spend"):
         from local_operator.i18n.keys import relay_shell as krs
         from local_operator.i18n.messages import render_resolved

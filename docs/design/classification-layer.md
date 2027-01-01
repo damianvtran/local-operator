@@ -37,7 +37,7 @@ In scope:
 
 1. `local_operator/classification/` — a vendor-agnostic decision client (Jev today, another
    model tomorrow) with a cascade: **Radient → TypeSafe → OpenRouter**.
-2. Skill, guide, MCP-server, tool, project and (new-chat-only) team recommendations,
+2. Skill, guide, MCP-server, tool, project and opt-in team recommendations,
    rendered as a short advisory block, computed once per user message.
 3. An API-key-only login for the TypeSafe (Jev) provider, kept out of the chat model list.
 4. Configuration keys, cost logging, and metering.
@@ -479,7 +479,7 @@ Sequence per user message:
 1. build the candidate list — the same discovered skills/guides the router sees, the configured
    MCP server names with their capability hints, the operator's own project rows, the session's
    own tool roster, and (only while the session's team-suggestion probe holds) team metadata rows.
-   Team rows are offered only on a brand-new chat's opening operator prompt when no team has ever
+   Team rows are offered only in System 1 team modes on early operator turns when no team has ever
    been attached, the session can self-attach `attach` (conversation-owning across
    TUI/desktop/mobile/relay/headless `exec`/SDK/spawned workstreams/mesh peers: not a
    `task` subagent, side conversation, construction-time confined, disposing, or
@@ -563,7 +563,7 @@ The two kind-aware token lines: a project renders as
 readable resource — the line has to carry what the project is. A team renders as
 `- team:<name> — <summary> (attach with team op='attach' name='<name>' if it fits and the user has not declined a team)`,
 because `team:<name>` is likewise not a `read` URL and the model needs the summary plus the
-exact optional tool call. Every other kind stays a bare URL. `team` is asked in the same
+exact optional tool call. Every other kind stays a bare URL. When enabled, `team` is asked in the same
 `DecisionRequest` (`recommend_team`, `QUESTION_KIND_ORDER` = `skill, guide, mcp, team, tool, project`)
 with a team-specific rubric (only substantial multi-step domain work; `none` for simple Q&A,
 casual chat, or when the user asked not to use a team) and drops after `project`/`tool` and before
@@ -616,8 +616,7 @@ All under `values.classification` (`Section` scoped to new sessions, since the s
 per session). The settings-page keys each have an entry in `_consumer_defaults()` in
 `tests/unit/test_settings_io.py`; `teamAutoAttach` and `teamAutoAttachTimeoutMs` are wiring-owned
 config-file keys read in `_attach_classification` (no `/settings` UI row, so no new i18n strings)
-with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
-`DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS` in `session_factory.py`:
+with the timeout default pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS` in `session_factory.py`:
 
 | key | kind | default | meaning |
 | --- | --- | --- | --- |
@@ -629,10 +628,16 @@ with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
 | `maxStateChars` | int | `6000` | hard cap on the serialized state |
 | `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger (`team` rows additionally capped at 6 after shortlist) |
 | `maxRecommendations` | int | `3` | recommendations injected per message |
-| `teamAutoAttach` | bool | `true` | opening-prompt pre-model-call auto-attach of System 1's team pick (armed only when the request contains `team` candidates), awaited and attached synchronously inside the knowledge-block gather before model call #1's `system_blocks` freeze (at most once per session); `false` = suggestion-only advisory `team:` lines with stock `waitMs` wait |
+| `teamAutoAttach` | bool | unset | primary-led selection; `true` opts into System 1 pre-call auto-attach, `false` into advisory lines only |
 | `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` and bounded by classification `timeoutMs` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); the window is admission-anchored AND re-anchored at the vendor phase's actual start (a cold credential probe + roster build can spend the admission-anchored window before the vendor POST begins — the same boundary the vendor POST's own `timeoutMs` is refreshed at), bounded by preflight (`timeoutMs` from admission) + this window; a shielded timeout never cancels the classification call, while turn abort (`session.abort()`) ends the wait and cancels the in-flight call |
 
-`teamAutoAttach` never runs a background watcher and never attaches mid-stream. The opening
+By default, one short instruction lets an eligible primary model investigate the target
+(including attachments), list only as needed, and attach a clear match before implementation.
+No `team` rows, `tool://team` or `recommend_team` question go to System 1. No extended wait
+is armed. The existing scoped `team` tool remains the only agent mutation path.
+`teamAutoAttachTimeoutMs: 0` selects advisory mode even when `teamAutoAttach` is unset.
+
+Opt-in `teamAutoAttach: true` never runs a background watcher and never attaches mid-stream. The opening
 classification leg inside `_select_knowledge_block`'s `asyncio.gather` builds its request
 once and arms auto-attach only if that request carries ≥1 `team` candidate (an empty
 `teams/` registry never arms and pays stock `waitMs`). When armed, it waits up to
@@ -651,7 +656,7 @@ non-skipped team pick (re-checking turn lock/`_operator_turn_open`, not disposed
 matching latest user query), and returns before `_make_system_blocks_provider` snapshots
 `goal_state.team_brief` — so `<team>` is in model call #1's own `request.system_blocks` and
 partial failures roll back via `attach_team(None)` with `_team_ever_attached = True`. The
-attempt latch (`classification_team_auto_attach_attempted`) fires at most once per session.
+attempt is bounded to once per task within the early eligibility window.
 `team:` advisory lines are omitted only when `_is_recommendation_eligible` finds
 `team_suggestions_eligible()` false (e.g. a team IS attached) — never stripped by the static
 `teamAutoAttach` flag — so budget misses, declined attaches, late harvests, and the

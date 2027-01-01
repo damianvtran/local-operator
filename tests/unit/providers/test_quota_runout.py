@@ -814,6 +814,103 @@ def test_multi_account_isolation_in_sqlite_and_no_credential_leak(tmp_path: Path
 # -------------------------------------------
 
 
+def test_weekly_quantized_refresh_inside_confidence_ramp() -> None:
+    samples = [(T0 - h * HOUR_MS, 0.04) for h in range(48, 0, -1)]
+    previous: float | None = None
+    for minute in range(0, 721, 5):
+        now = T0 + minute * MIN_MS
+        used = round(0.04 + 0.025 * minute / 60, 2)
+        samples.append((now, used))
+        # Check every bucket phase once the recent window is fully active.
+        if minute < 300:
+            continue
+        est = estimate_quota_runout(
+            samples,
+            now_ms=now,
+            used_ratio=used,
+            window_duration_ms=7 * DAY_MS,
+            resets_at_ms=T0 + 110 * HOUR_MS,
+        )
+        assert est is not None and est.surface and est.eta_seconds is not None
+        if previous is not None:
+            assert est.eta_seconds == pytest.approx(previous, rel=0.05), minute
+        previous = est.eta_seconds
+
+
+def test_weekly_quantized_refresh_keeps_hourly_session_continuous() -> None:
+    samples = [(T0 - h * HOUR_MS, 0.0) for h in (28, 18, 9)]
+    samples.extend(
+        (T0 - m * MIN_MS, u) for m, u in ((150, 0.06), (115, 0.09), (75, 0.12), (58, 0.14))
+    )
+    # Five-minute refreshes move bucket medians across the one-hour mark.
+    for minute in range(0, 181, 5):
+        now = T0 + minute * MIN_MS
+        used = round(0.18 + 0.05 * minute / 60, 2)
+        samples.append((now, used))
+        est = estimate_quota_runout(
+            samples,
+            now_ms=now,
+            used_ratio=used,
+            window_duration_ms=7 * DAY_MS,
+            resets_at_ms=T0 + 160 * HOUR_MS,
+            anchor_instance_to_reset=False,
+        )
+        assert est is not None and est.surface
+        assert est.burn_per_hour == pytest.approx(0.05, rel=0.15)
+
+
+def test_weekly_acceleration_after_idle_and_cache_countdown() -> None:
+    # A rolling reset during idle can leave zero rows many hours before
+    # first use. Neither those nor the old diurnal slope describe this session.
+    samples = [(T0 - h * HOUR_MS, 0.0) for h in (30, 26, 20, 16, 9)]
+    samples.extend(
+        (T0 - m * MIN_MS, u)
+        for m, u in ((150, 0.06), (110, 0.09), (75, 0.12), (45, 0.14), (0, 0.18))
+    )
+    reset = T0 + 160 * HOUR_MS
+    est = estimate_quota_runout(
+        samples,
+        now_ms=T0,
+        used_ratio=0.18,
+        window_duration_ms=7 * DAY_MS,
+        resets_at_ms=reset,
+        anchor_instance_to_reset=False,
+    )
+    assert est is not None and est.surface
+    assert est.burn_per_hour == pytest.approx(0.12 / 2.5)
+    assert est.eta_seconds == pytest.approx(0.82 / 0.048 * 3600)
+    lim = _limit("openai:7d", resets_ms=reset, window="7 day", label="7 day", used=0.18)
+    lim.quota_runout = est
+    report = UsageReport(provider="openai", limits=[lim], fetched_at=T0)
+    cached = refresh_cached_estimates([report], now_ms=T0 + MIN_MS)[0].limits[0].quota_runout
+    assert cached is not None and cached.surface
+    assert est.eta_seconds is not None
+    assert cached.eta_seconds == pytest.approx(est.eta_seconds - 60)
+
+
+@pytest.mark.parametrize(
+    "levels",
+    [
+        [0.04, 0.08, 0.12],  # sparse
+        [0.04, 0.04, 0.15, 0.15, 0.15],  # one jump, then idle
+        [0.04, 0.09, 0.14, 0.14, 0.14],  # stalled after a sprint
+        [0.04, 0.08, 0.12, 0.16, 0.01, 0.05],  # reset
+    ],
+)
+def test_weekly_recent_burn_requires_sustained_evidence(levels: list[float]) -> None:
+    samples = [(T0 + i * 30 * MIN_MS, u) for i, u in enumerate(levels)]
+    assert (
+        estimate_quota_runout(
+            samples,
+            now_ms=samples[-1][0],
+            used_ratio=levels[-1],
+            resets_at_ms=T0 + 7 * DAY_MS,
+            window_duration_ms=7 * DAY_MS,
+        )
+        is None
+    )
+
+
 def test_signal_gates_suppress_small_sample_and_plateau() -> None:
     base: dict[str, Any] = dict(
         now_ms=T0 + 120 * MIN_MS,
@@ -2043,6 +2140,52 @@ def test_attach_real_sqlite_sliding_and_drifting_resets_match_fixed(tmp_path: Pa
     assert n_k13 >= max(100, int(0.85 * n_fixed)), (n_k13, n_fixed)
     # Strong burn before reset must also produce surfacing estimates on rolling windows.
     assert surf_k1 > 60 and surf_k13 > 60, (surf_fixed, surf_k1, surf_k13)
+
+
+@pytest.mark.parametrize("prior_known", [True, False])
+def test_fixed_reset_excludes_prior_window_even_without_epoch(prior_known: bool) -> None:
+    reset = T0 + 160.25 * HOUR_MS
+    opened = reset - 7 * DAY_MS
+    rows = [(T0 - 24.25 * HOUR_MS, 0.0, opened if prior_known else 0.0)]
+    rows.extend(
+        (T0 - age * HOUR_MS, used, reset)
+        for age, used in ((7.75, 0.0), (4, 0.03), (2, 0.10), (0, 0.17))
+    )
+    samples, anchor = qr.segment_quota_samples(rows, T0)
+    assert anchor
+    est = estimate_quota_runout(
+        samples,
+        now_ms=T0,
+        used_ratio=0.17,
+        window_duration_ms=7 * DAY_MS,
+        resets_at_ms=reset,
+        anchor_instance_to_reset=anchor,
+    )
+    assert est is not None and est.surface and est.eta_seconds is not None
+    assert est.eta_seconds / 3600 == pytest.approx(0.83 * 7.75 / 0.17)
+
+
+def test_fixed_reset_does_not_borrow_samples_during_warmup() -> None:
+    reset = T0 + 166 * HOUR_MS
+    rows = [
+        (T0 - 24 * HOUR_MS, 0.0, 0),
+        (T0 - 2 * HOUR_MS, 0.0, reset),
+        (T0 - HOUR_MS, 0.04, reset),
+        (T0, 0.08, reset),
+    ]
+    samples, anchor = qr.segment_quota_samples(rows, T0)
+    assert anchor
+    assert (
+        estimate_quota_runout(
+            samples,
+            now_ms=T0,
+            used_ratio=0.08,
+            window_duration_ms=7 * DAY_MS,
+            resets_at_ms=reset,
+            anchor_instance_to_reset=anchor,
+        )
+        is None
+    )
 
 
 def test_segment_quota_samples_splits_reset_epoch_jump_not_sliding_gap() -> None:

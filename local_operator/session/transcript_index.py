@@ -7688,6 +7688,10 @@ def start_refresh(
                 returncode = await _run_index_builder_subprocess(config_dir, session_id)
                 if returncode == 0:
                     offloaded = True
+                    # NOT deferred: this run IS the shared refresh task an
+                    # interactive open awaits (``_frame_index`` waits up to its
+                    # remaining snapshot budget), so a deferral here would make
+                    # the open spend that budget on a sleeping task.
                     result = await _run_off_loop(
                         refresh_executors,
                         ("background",),

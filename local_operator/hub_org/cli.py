@@ -70,7 +70,7 @@ def add_parser(subparsers: Any, *, parent_parser: Any, help_locale: str, config_
         subparsers.metavar = "{" + ",".join(visible) + "}"
     org_sub = org.add_subparsers(dest="hub_org_command")
 
-    def common(p: Any) -> None:
+    def common(p: Any, *, with_archived: bool = False) -> None:
         p.add_argument("--org", dest="org", default=None, help=h(_hh.org_flag()))
         p.add_argument(
             "--kind",
@@ -79,11 +79,19 @@ def add_parser(subparsers: Any, *, parent_parser: Any, help_locale: str, config_
             default=None,
             help=h(_hh.kind()),
         )
+        if with_archived:
+            p.add_argument(
+                "--archived",
+                action="store_true",
+                # i18n: ignore hub history CLI copy pending translation
+                help="List archived org rows instead of active ones",
+            )
         p.add_argument("--json", action="store_true", help=h(_hh.json()))
 
     # Bare `lop hub org` == `list`, so the flags also live on the group parser.
-    common(org)
-    common(org_sub.add_parser("list", help=h(_hh.list()), parents=[parent_parser]))
+    common(org, with_archived=True)
+    list_parser = org_sub.add_parser("list", help=h(_hh.list()), parents=[parent_parser])
+    common(list_parser, with_archived=True)
     pull = org_sub.add_parser("pull", help=h(_hh.pull()), parents=[parent_parser])
     common(pull)
     pull.add_argument("--name", action="append", default=None, help=h(_hh.name()))
@@ -296,7 +304,13 @@ def list_command(args: argparse.Namespace, base_dir: Path) -> int:
     kinds = tuple(getattr(args, "kind", None) or cat.KINDS)
     payload: dict[str, Any] = {}
     for target in targets:
-        result = cat.catalogue_result(client, target, kinds, config_dir=config_dir)
+        result = cat.catalogue_result(
+            client,
+            target,
+            kinds,
+            config_dir=config_dir,
+            archived=bool(getattr(args, "archived", False)),
+        )
         payload[target] = {**result.to_json(), "last_enrol": _last_enrol(config_dir).get(target)}
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2))

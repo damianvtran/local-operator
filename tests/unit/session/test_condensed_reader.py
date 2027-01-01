@@ -6987,7 +6987,8 @@ def test_defer_older_runs_materialize_error_takes_eager_select_error_route(
 def test_defer_older_runs_unchanged_paths_never_defer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """around_id, append-prefix and a settled newest run keep today's eager selection."""
+    """around_id and a settled newest run stay eager; append-prefix keeps older eager
+    while enabling tail-only ``raw_ranges`` on unsettled tail runs."""
     selections: list[Any] = []
     orig_window = index_read_model.condensed_window
 
@@ -6998,11 +6999,16 @@ def test_defer_older_runs_unchanged_paths_never_defer(
 
     monkeypatch.setattr(index_read_model, "condensed_window", _window)
 
-    def _both(sdir: Path, sid: str, **kw: Any) -> None:
+    def _both(sdir: Path, sid: str, *, expect_raw_ranges: bool = False, **kw: Any) -> None:
         selections.clear()
         got = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
         assert selections and all(
-            getattr(s, "deferred_older", None) is None and getattr(s, "raw_ranges", None) is None
+            getattr(s, "deferred_older", None) is None
+            and (
+                (getattr(s, "raw_ranges", None) is not None)
+                if expect_raw_ranges
+                else (getattr(s, "raw_ranges", None) is None)
+            )
             for s in selections
         ), kw
         with monkeypatch.context() as m:
@@ -7014,10 +7020,8 @@ def test_defer_older_runs_unchanged_paths_never_defer(
     _both(sdir, sid, around_id="gtr-150", max_wire_bytes=40_000)
     _both(sdir, sid, around_id="dtr-3-1-0")
     # Append-prefix: rows appended after the publication (same inode). The
-    # fixture's last run exceeds the snapshot-budget re-projection row bound, so
-    # raise the bound here: this test pins the append-prefix selection parity
-    # (older runs never defer); the row-bound streaming bailout is covered by
-    # the dedicated append-prefix tests instead.
+    # fixture's last run is unsettled (> raw_batch_rows), so older runs still
+    # never defer while tail-only ``raw_ranges`` IS enabled with exact parity.
     with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
         fh.write(
             _entry_line(
@@ -7029,8 +7033,8 @@ def test_defer_older_runs_unchanged_paths_never_defer(
         )
     with monkeypatch.context() as bound_ctx:
         bound_ctx.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", 10**9)
-        _both(sdir, sid, max_wire_bytes=40_000)
-        _both(sdir, sid, live=True, max_wire_bytes=40_000)
+        _both(sdir, sid, expect_raw_ranges=True, max_wire_bytes=40_000)
+        _both(sdir, sid, expect_raw_ranges=True, live=True, max_wire_bytes=40_000)
     assert selections[0].is_prefix
     # A settled newest run (with and without ``force_tail_raw``).
     sid2 = "sess-defer-settled"
@@ -8480,3 +8484,61 @@ def test_append_continuation_of_unsettled_tail_live_false_stays_indexed(
         assert got.collapsed_segments == ref.collapsed_segments
         assert got.next_before_id == ref.next_before_id
         assert got.has_more == ref.has_more
+
+
+def test_condensed_page_reports_wire_bound_and_assemble_cpu_phase(tmp_path: Path) -> None:
+    """The assembled page carries its wire-size bound and the assemble CPU phase."""
+    from local_operator.session.row_clip import wire_size
+
+    lines: list[bytes] = []
+    for i in range(4):
+        lines.extend(_build_turn_lines(i, num_tools=2))
+    sid = "sess-wire-bound"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    phases: list[Any] = []
+    page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=2,
+        phases_out=phases,
+        max_wire_bytes=condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
+    )
+    assert page.condensed_state == "indexed"
+    assert page.wire_bytes is not None and page.wire_bytes > 0
+    assert page.wire_bytes <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    # The bound is an upper bound of the page's own serialized wire size.
+    assert wire_size(page.entries) + wire_size(page.collapsed_segments) <= page.wire_bytes
+    [phases_result] = phases
+    assert phases_result.state == "indexed"
+    assert phases_result.assemble_s >= 0.0
+    assert phases_result.assemble_cpu_s > 0.0
+    assert phases_result.assemble_cpu_s <= phases_result.assemble_s + 0.05
+
+
+def test_size_condensed_page_bounds_from_the_known_wire_size_without_a_walk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Page-cache accounting is a bound from ``wire_bytes``; retained_bytes never runs."""
+    from local_operator.session import condensed_page_cache as cpc
+    from local_operator.session import page_cache
+
+    def no_walk(*_args: Any, **_kwargs: Any) -> int:
+        raise AssertionError("size_condensed_page walked retained_bytes on the foreground path")
+
+    monkeypatch.setattr(page_cache, "retained_bytes", no_walk)
+    page = condensed_reader.CondensedPageResult(
+        entries=[{"id": "x"}],
+        collapsed_segments=[],
+        has_more=False,
+        cursor_missing=False,
+        has_newer=None,
+        next_before_id=None,
+        condensed_state="indexed",
+        wire_bytes=1000,
+    )
+    assert cpc.size_condensed_page(page) == cpc._RETAINED_BASE_BYTES + 3 * 1000
+    assert cpc.size_condensed_page(replace(page, wire_bytes=None)) == cpc._RETAINED_BASE_BYTES
+    over = replace(page, wire_bytes=cpc.condensed_page_cache().admit_limit)
+    assert cpc.size_condensed_page(over) is None
