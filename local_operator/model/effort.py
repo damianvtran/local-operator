@@ -64,6 +64,32 @@ cycle mid-task.
   model's own default applies until the user picks. A rung a model refuses is
   shed by ``GoogleClient`` (one retry without the key), never a failed turn.
 
+- xAI Grok — https://docs.grok.com/developers/model-capabilities/text/reasoning
+  (read 2026-12-31). Ladders are per model, not per family:
+
+  * ``grok-5-beta`` (beta): low | medium (default) | high | max (``max`` is
+    limited to selected enterprise teams during the beta).
+  * ``grok-4.7`` and ``grok-4.6``: low | medium | high (default) | xhigh.
+  * ``grok-4.5``: low | medium | high (default); ``xhigh`` is treated as
+    ``high`` there, so it is NOT a rung.
+  * ``grok-4.3``: none | low (default) | medium — the only Grok that accepts
+    ``none``; the docs grant ``high`` only to ``grok-4.5`` and later plus
+    ``grok-4.20-multi-agent``.
+  * ``grok-4.20-multi-agent``: low | medium | high | xhigh (controls the
+    number of agents, not thinking depth alone).
+  * ``grok-4.20-0309-reasoning`` does not accept ``reasoning_effort`` at all
+    (live HTTP 400 "Model grok-4.20-0309-reasoning does not support parameter
+    reasoningEffort"), and pre-4.3 Grok exposes no named tier.
+
+  Verified live against ``api.x.ai/v1/chat/completions`` with an ``xai-oauth``
+  token the same day: ``grok-4.7`` at low/high/xhigh and ``grok-4.3``,
+  ``grok-4.7-build-fast`` at low/high/xhigh all answered 200 with reasoning
+  tokens, and a bogus rung answered 400 "Invalid reasoning effort." Suffixed
+  ids (``grok-4.7-build-fast``, dated snapshots) inherit their generation's
+  ladder; the table is keyed on the model id so the ``xai`` API-key and
+  ``xai-oauth`` login routes offer the same ladder. ``grok-5-beta`` is listed
+  so an approved beta account gets its picker before any release here.
+
 Families NOT here offer nothing, which is the honest answer rather than a gap:
 
 - Google Gemini 2.x. Those models express thinking as a token budget
@@ -71,9 +97,10 @@ Families NOT here offer nothing, which is the honest answer rather than a gap:
   offering "medium" would put a level on the band that never reaches the
   request. They report ``reasoning`` and ``/effort`` says there is nothing to
   pick.
-- DeepSeek's reasoner, xAI. They reason at a depth the API does not expose as
-  a named tier, or expose it under a key we have not verified against a live
-  request. An unverified key is a 400 on a turn the user did not ask to risk.
+- DeepSeek's reasoner, Grok 4.20-0309-reasoning and pre-4.3 Grok. They reason
+  at a depth the API does not expose as a named tier, or expose it under a key
+  we have not verified against a live request. An unverified key is a 400 on a
+  turn the user did not ask to risk.
 """
 
 from __future__ import annotations
@@ -329,6 +356,17 @@ _GEMINI_HELIUM = EffortSupport(
     ("minimal", "low", "medium", "high", "xhigh"), hostings=_GOOGLE_NATIVE_HOSTINGS
 )
 
+# xAI Grok (see the xAI bullet in the module docstring for the doc and live
+# probes). Per-model ladders, so no blanket ``grok`` arm: ``grok-4.20-0309-
+# reasoning`` 400s on the parameter and pre-4.3 Grok has no named tier.
+_XAI_GROK5 = EffortSupport(("low", "medium", "high", "max"), default="medium")
+_XAI_GROK_4_7 = EffortSupport(("low", "medium", "high", "xhigh"), default="high")
+_XAI_GROK_4_5 = EffortSupport(("low", "medium", "high"), default="high")
+_XAI_GROK_4_3 = EffortSupport(("none", "low", "medium"), default="low")
+# No default: the docs describe the rungs (the knob controls agent count) and
+# do not state which one omission lands on.
+_XAI_GROK_MULTI_AGENT = EffortSupport(("low", "medium", "high", "xhigh"))
+
 # Together AI's hosted DeepSeek V4.1 Flash checkpoints accept none/low/high/xhigh/max
 # (default high) and reject minimal/medium with HTTP 400 (measured in Radient's
 # together.go poc A3/A4; OpenAICompatClient also translates minimal->low and
@@ -435,6 +473,21 @@ _EFFORT_TABLE: tuple[tuple[re.Pattern[str], EffortSupport], ...] = (
     # 2.x (``gemini-2.5-pro``) is excluded on purpose: it takes
     # ``thinkingBudget``, which this client does not send.
     (re.compile(r"(?:^|/)gemini-(?:[3-9]|[1-9]\d{1,2})(?!\d)"), _GEMINI_3_PLUS),
+    # xAI Grok, per-model ladders from the xAI bullet above. The anchored
+    # ``(?:^|/)`` admits the bare id and an aggregator's ``x-ai/`` spelling,
+    # ``[.-]`` both separators, and ``(?!\d)`` lets a suffixed id through
+    # (``grok-4.7-build-fast``, ``grok-4.20-multi-agent-0309``) while keeping
+    # ``grok-4.30``/``grok-4.70`` out. No ``grok-4`` catch-all: 4.20-0309-
+    # reasoning rejects the parameter outright and only the named rows above
+    # were documented or probed.
+    (re.compile(r"(?:^|/)grok-4[.-]20-multi-agent(?!\d)"), _XAI_GROK_MULTI_AGENT),
+    (re.compile(r"(?:^|/)grok-4[.-]7(?!\d)"), _XAI_GROK_4_7),
+    (re.compile(r"(?:^|/)grok-4[.-]6(?!\d)"), _XAI_GROK_4_7),
+    (re.compile(r"(?:^|/)grok-4[.-]5(?!\d)"), _XAI_GROK_4_5),
+    (re.compile(r"(?:^|/)grok-4[.-]3(?!\d)"), _XAI_GROK_4_3),
+    # Generation 5 and later: grok-5-beta today, forward-reading so the GA id
+    # and later generations keep the documented ladder without an edit.
+    (re.compile(r"(?:^|/)grok-(?:[5-9]|\d{2,})(?!\d)"), _XAI_GROK5),
     # Together AI DeepSeek V4.1 Flash checkpoints (1214, 1214-spot, 1017, undated).
     (re.compile(r"(?:^|/)deepseek-v4\.1-flash(?:[-:]|$)"), _TOGETHER_DEEPSEEK_FLASH),
 )
