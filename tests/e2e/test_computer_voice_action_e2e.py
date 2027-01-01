@@ -302,8 +302,6 @@ async def test_computer_audio_reaches_app_before_background_response(
 
             async def wait_at_turn_open(model: ModelSpec) -> None:
                 async with asyncio.timeout(6):
-                    if case == "resumed":
-                        await queued.wait()
                     # In the confirmed case S1 must finish the receipt before
                     # the turn opens. In the pending case only the foreground
                     # has changed, so S2 may start before S1 can preempt it.
@@ -327,6 +325,23 @@ async def test_computer_audio_reaches_app_before_background_response(
             system_blocks_provider=lambda *_: [],
             cwd=str(workspace),
         )
+        if case == "resumed":
+            # PR #6210 moved ``_refresh_context_metadata`` (``resolve_context_model``)
+            # past ``admitted.set_result(None)`` so send(200) never blocks on
+            # metadata refresh. Hold ``_open_owed_reply_run`` (which runs before
+            # admission completes) on the first turn so the 500ms live ack
+            # timeout expires and exercises the spool + live-inbox drain path.
+            original_open = session._open_owed_reply_run
+            held_admission = False
+
+            async def hold_before_admission() -> None:
+                nonlocal held_admission
+                if not held_admission:
+                    held_admission = True
+                    await asyncio.wait_for(queued.wait(), timeout=6)
+                await original_open()
+
+            monkeypatch.setattr(session, "_open_owed_reply_run", hold_before_admission)
         session.subscribe(on_event)
         session._tier_resolver = ProviderModelTierResolver(config_dir=root)
         session.set_conversation_name("Computer voice", user_set=True)
