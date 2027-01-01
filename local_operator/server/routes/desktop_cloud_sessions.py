@@ -61,6 +61,7 @@ if TYPE_CHECKING:
         CloudComputeClient,
         CloudSessionSummary,
     )
+    from local_operator.server.shutdown import LoopSafeShutdownEvent
 
 logger = logging.getLogger("local_operator.server.routes.desktop_cloud_sessions")
 
@@ -860,7 +861,10 @@ async def cloud_request_answer(request: Request, session_id: str, request_id: st
 
 
 @router.get("/v1/desktop/cloud-sessions/{session_id}/stream")
-async def cloud_session_stream(session_id: str) -> Any:
+async def cloud_session_stream(
+    session_id: str,
+    request: Request = None,  # type: ignore[assignment]
+) -> Any:
     try:
         bare = bare_cloud_session_id(session_id)
     except RemoteComputeError as exc:
@@ -872,7 +876,15 @@ async def cloud_session_stream(session_id: str) -> Any:
     except LoginRequired as exc:
         return _refusal(exc)
 
+    shutdown_event: LoopSafeShutdownEvent | None = None
+    if request is not None:
+        from local_operator.server.shutdown import shutdown_event_for
+
+        shutdown_event = shutdown_event_for(getattr(request, "app", None))
+
     async def _gen():
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         from local_operator.remote_compute.cloud_client import (
             CloudStreamEvent,
             StreamEpochTracker,
@@ -897,17 +909,51 @@ async def cloud_session_stream(session_id: str) -> Any:
             await queue.put(_DONE)
 
         task = asyncio.create_task(_produce())
+        shutdown_task: asyncio.Task[bool] | None = (
+            asyncio.create_task(shutdown_event.wait()) if shutdown_event is not None else None
+        )
         try:
+            if shutdown_event is not None and shutdown_event.is_set():
+                return
             # Flush headers immediately so SSE clients connect without waiting on first frame.
             await _require_login_offloop(login)
             yield ": connected\n\n"
             while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    await _require_login_offloop(login)
-                    yield ": heartbeat\n\n"
-                    continue
+                if shutdown_event is not None and shutdown_event.is_set():
+                    break
+                if shutdown_task is None:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        await _require_login_offloop(login)
+                        yield ": heartbeat\n\n"
+                        continue
+                else:
+                    get_task = asyncio.create_task(queue.get())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {get_task, shutdown_task},
+                            timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        if not get_task.done():
+                            get_task.cancel()
+                        with CancelScope(shield=True):
+                            await asyncio.gather(get_task, return_exceptions=True)
+                        raise
+                    if shutdown_task in done:
+                        if not get_task.done():
+                            get_task.cancel()
+                        await asyncio.gather(get_task, return_exceptions=True)
+                        break
+                    if get_task not in done:
+                        get_task.cancel()
+                        await asyncio.gather(get_task, return_exceptions=True)
+                        await _require_login_offloop(login)
+                        yield ": heartbeat\n\n"
+                        continue
+                    item = get_task.result()
                 # Already queued frames can outlive their account too.
                 await _require_login_offloop(login)
                 if item is _DONE:
@@ -969,9 +1015,14 @@ async def cloud_session_stream(session_id: str) -> Any:
             # closing the upstream even inside that cancelled scope, so reopening
             # or reattaching cannot keep one stream per previous view alive.
             with CancelScope(shield=True):
+                if shutdown_task is not None and not shutdown_task.done():
+                    shutdown_task.cancel()
                 if not task.done():
                     task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                cleanup_tasks: list[asyncio.Task[Any]] = [task]
+                if shutdown_task is not None:
+                    cleanup_tasks.append(shutdown_task)
+                await asyncio.gather(*cleanup_tasks, return_exceptions=True)
                 try:
                     await client.aclose()
                 except Exception:  # noqa: BLE001

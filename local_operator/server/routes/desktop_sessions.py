@@ -10614,7 +10614,7 @@ async def events(
             cloud_session_stream,
         )
 
-        return await cloud_session_stream(session_id)
+        return await cloud_session_stream(session_id, request=request)
     # WHETHER THIS OPEN PAINTS THE PAGE (``open_frame=1`` / ``condensed=1``) OR
     # IS A BARE SUBSCRIPTION. A bare ``GET .../events`` with neither is a
     # headless lease/watch stream -- the desktop main process's computer-use

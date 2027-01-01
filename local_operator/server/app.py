@@ -913,6 +913,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # point (CLI, session host, file logging, relay, mobile) already pins them.
     quiet_wire_clients()
     phases = _BootPhases()
+    from local_operator.server.shutdown import reset_shutdown_event
+
+    reset_shutdown_event(app)
 
     # Initialize on startup by setting up the credential and config managers
     from local_operator.paths import config_dir as resolve_config_dir
