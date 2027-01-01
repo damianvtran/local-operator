@@ -124,6 +124,18 @@ _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # Matches agent-server ``guardTraceMaxLimit = 50`` and user-console ``MAX_TRACES_LIMIT = 50``;
 # higher limits fail with HTTP 400 ``guard_invalid_request``.
 _MAX_TRACES_LIMIT = 50
+# The server pages ``/insights/traces`` by the ``limit`` it receives and returns a
+# ``next_cursor`` past every row of that page. The native tool renders the whole
+# page into TOOL_OUTPUT_LIMIT_CHARS (8192 bytes), so asking for more rows than a
+# page can render would let the display cap silently drop rows that the cursor
+# then skips. Six is the largest page whose ASCII worst-case rendered rows
+# (max-length label/filter fields, four cache-break entries, split costs, a
+# 512-char cursor footer and the page-size note) still fit the output cap whole
+# (~800 B headroom); wider multibyte pages stay lossless through the smaller-page
+# recovery hint in ``_format_traces``. The trade-off of the worst-case guarantee
+# is page count (a 30-row window takes five pages instead of one), never data.
+# See ``test_traces_page_limit_renders_whole_worst_case_page``.
+_TRACES_PAGE_LIMIT = 6
 # Stands in for a server ``next_cursor`` outside the signed cursor grammar, so a
 # paged read still reports more rows without echoing an unparseable value (S-1).
 _UNUSABLE_CURSOR = "<unusable-cursor>"
@@ -483,7 +495,9 @@ class GuardParams(BaseModel):
         ge=1,
         le=200,
         description=(
-            "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50)."
+            "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50). "
+            f"Traces pages are served {_TRACES_PAGE_LIMIT} rows at a time so every row fits "
+            "the output limit; follow cursor= to read the rest without skipping."
         ),
     )
     cursor: str | None = Field(
@@ -2490,6 +2504,9 @@ class _InsightRows:
         self.rows = rows
         self.supplied = supplied
         self.shown: list[str] = []
+        # Set by ``_format_insight_view`` only when it took the display-limited
+        # branch, so callers can tell truncation from prose that merely looks like it.
+        self.truncated = False
 
     def render(self, rows: list[str]) -> list[str]:
         lines = [self.heading, *rows]
@@ -2544,6 +2561,9 @@ def _format_insight_view(
     # Reserve every heading and zero-row notice (including empty/partial
     # scans) before optional detail. Only fixed labels and counts go here.
     sections = [events, *breakdowns] if events else list(breakdowns)
+    # Structural truncation signal: only this branch drops supplied rows.
+    for section in sections:
+        section.truncated = True
     reserved = sum(len(line) + 1 for section in sections for line in section.render([]))
     health_omitted = "Health: omitted by the display limit."
     if health:
@@ -3489,16 +3509,31 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
+def _format_traces(
+    org_name: str,
+    data: Mapping[str, Any],
+    *,
+    requested_limit: int | None = None,
+) -> str:
     lead = [f"Guard traces for {_org_label(org_name)}:"]
     # Rendered after the rows: a continuation hint only for a cursor that passes
     # the strict grammar, otherwise a safe "more rows" notice without the token.
     next_cursor = data.get("next_cursor")
-    footer = [_pagination_hint("traces", next_cursor)] if next_cursor else []
+    hint = [_pagination_hint("traces", next_cursor)] if next_cursor else []
+    notes: list[str] = []
+    if requested_limit is not None and requested_limit > _TRACES_PAGE_LIMIT:
+        # The dispatcher caps the page sent to the server at _TRACES_PAGE_LIMIT:
+        # the server pages by the limit it receives, so a page its cursor moves
+        # past must render whole or rows between pages become unreachable.
+        notes.append(
+            f"Note: native guard returns up to {_TRACES_PAGE_LIMIT} traces per page "
+            "to fit the output size limit; follow cursor= to read every row without skipping."
+        )
+    footer = [*notes, *hint]
     traces = data.get("traces")
     if isinstance(traces, list) and traces:
         rows: list[str] = []
-        for tr in traces[:_MAX_DISPLAY_ROWS]:
+        for tr in traces:
             if not isinstance(tr, Mapping):
                 continue
             day = _safe_text(tr.get("day") or "", cap=16)
@@ -3574,8 +3609,44 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
                 parts.append("est_cost=unknown")
             rows.append(f"- {day} | " + ", ".join(parts))
         # Keep each trace and its counters together; only project trace fields.
-        section = _InsightRows(f"Traces ({len(traces)}):", rows, len(traces))
-        return _format_insight_view({}, lead, section, footer=footer)
+        heading = f"Traces ({len(traces)}):"
+        section = _InsightRows(heading, rows, len(traces))
+        text = _format_insight_view({}, lead, section, footer=footer)
+        if section.truncated and len(section.shown) < len(rows):
+            # Belt and braces: an adversarially wide (multibyte) page can still
+            # overflow the byte cap even at the page limit. The server cursor
+            # points past every row it returned, so printing it would skip the
+            # rows the display omitted. Ask for a smaller page instead: the
+            # server pages by the limit it receives, so the same cursor with a
+            # smaller limit returns rows that fit along with their next cursor.
+            # The suggested limit is the largest page that still renders whole
+            # WITH a worst-case continuation hint reserved, so the re-run always
+            # makes forward progress (a page that fits only without its cursor
+            # would re-print this same hint forever). The normal page-size note
+            # is dropped with the cursor it refers to.
+            worst_hint = _pagination_hint("traces", "a" * 510 + ".b")
+            safe_limit = 0
+            for candidate in range(min(len(rows), _TRACES_PAGE_LIMIT), 0, -1):
+                trial = _InsightRows(f"Traces ({candidate}):", rows[:candidate], candidate)
+                _format_insight_view({}, lead, trial, footer=[worst_hint])
+                if not trial.truncated:
+                    safe_limit = candidate
+                    break
+            if safe_limit:
+                recovery = (
+                    f"Display limit hit: re-run the same filters with limit={safe_limit} "
+                    "(same cursor, if any) to read every row without skipping."
+                )
+                section = _InsightRows(heading, rows[:safe_limit], len(traces))
+                return _format_insight_view({}, lead, section, footer=[recovery])
+            terminal = (
+                "Display limit hit before any row fit with a page cursor: narrow "
+                "from_day/to_day or other filters, request a smaller limit, or review "
+                "Guard in Console."
+            )
+            section = _InsightRows(heading, rows, len(traces))
+            return _format_insight_view({}, lead, section, footer=[terminal])
+        return text
     return "\n".join([*lead, "Traces: none in this window.", *footer])
 
 
@@ -4050,6 +4121,13 @@ def _execute(
             )
 
         # traces
+        # The server pages by the ``limit`` it receives. Cap the page sent to it
+        # at _TRACES_PAGE_LIMIT so the whole page renders within the output cap;
+        # a larger requested limit stays accepted and only shrinks the page, so
+        # the printed cursor always lines up with the rows shown.
+        effective_limit = (
+            _TRACES_PAGE_LIMIT if params.limit is None else min(params.limit, _TRACES_PAGE_LIMIT)
+        )
         return _call_insights_api(
             tool_call_id,
             action="traces",
@@ -4068,10 +4146,10 @@ def _execute(
                 team=params.team,
                 workflow_class=params.workflow_class,
                 outcome=params.outcome,
-                limit=params.limit,
+                limit=effective_limit,
                 cursor=params.cursor,
             ),
-            formatter=_format_traces,
+            formatter=partial(_format_traces, requested_limit=params.limit),
         )
 
     states = surface.org_states(root)
