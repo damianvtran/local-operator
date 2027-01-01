@@ -3651,14 +3651,16 @@ def _slim_frozen_job(frozen: "JobState", source: "JobState") -> "JobState":
     """Shrink a frozen row's Pydantic bookkeeping to what it semantically needs.
 
     ``model_copy(update=values)`` marks EVERY field as set (41 names on
-    ``JobState``) and materialises an empty ``__pydantic_extra__`` dict on each
-    row. Both are collector-visible: the full-heap pass CPython runs every few
-    minutes walks every frozen job's set and dict, and a warm serve holds
+    ``JobState``) — a collector-visible set the full-heap pass CPython runs
+    every few minutes walks on every frozen job, and a warm serve holds
     thousands of these rows (8 prewarmed facades). Restoring the SOURCE row's
     ``__pydantic_fields_set__`` keeps ``exclude_unset`` semantics identical to
     the row that was frozen while dropping the set from 41 names to the handful
-    the producer set; an empty extras mapping becomes ``None`` exactly as on a
-    non-``extra='allow'`` model (a non-empty one is kept untouched).
+    the producer set. Separately (a per-row MEMORY saving, not a traversal
+    cost: the empty dict is not a tracked traversal in CPython 3.14), an empty
+    ``__pydantic_extra__`` dict materialised by ``model_copy`` becomes ``None``
+    exactly as on a non-``extra='allow'`` model; a non-empty one is kept
+    untouched.
     """
     object.__setattr__(frozen, "__pydantic_fields_set__", set(source.__pydantic_fields_set__))
     if not source.model_extra:
@@ -7355,7 +7357,11 @@ def _put_cached_folded_usage(usage: "_FrozenUsage", wire: dict[str, Any]) -> Non
     except TypeError:  # pragma: no cover
         return
     with _FOLDED_USAGE_CACHE_LOCK:
-        if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX and key not in _FOLDED_USAGE_CACHE:
+        # get->compute->put is not atomic: two threads folding the same usage
+        # both miss and put. Drop the existing entry's registration FIRST so
+        # the replaced weakref cannot die with its registry row still behind.
+        _drop_folded_usage_entry(key)
+        if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX:
             _drop_folded_usage_entry(next(iter(_FOLDED_USAGE_CACHE)))
         _FOLDED_USAGE_REF_KEYS[id(ref)] = key
         _FOLDED_USAGE_CACHE[key] = (ref, wire)
@@ -7388,10 +7394,10 @@ def _put_cached_folded_descendants(
     except TypeError:  # pragma: no cover
         return
     with _FOLDED_USAGE_CACHE_LOCK:
-        if (
-            len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX
-            and key not in _FOLDED_DESCENDANT_CACHE
-        ):
+        # Same overwrite race as _put_cached_folded_usage: replace-and-unregister
+        # atomically under the lock so the old weakrefs cannot leak registrations.
+        _drop_folded_descendant_entry(key)
+        if len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX:
             _drop_folded_descendant_entry(next(iter(_FOLDED_DESCENDANT_CACHE)))
         for ref in refs:
             _FOLDED_DESCENDANT_REF_KEYS[id(ref)] = key

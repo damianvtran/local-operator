@@ -4117,7 +4117,7 @@ def test_frozen_canonical_rows_drop_empty_pydantic_extras_and_keep_sparse_fields
     assert detached.__pydantic_extra__ is None
 
     # Extras that DO exist are preserved (never dropped by the slimming).
-    extra_job = JobState(id="gc-2", type="task", future_field={"a": 1})
+    extra_job = JobState.model_validate({"id": "gc-2", "type": "task", "future_field": {"a": 1}})
     frozen_extra = fs._freeze_job(extra_job)
     assert frozen_extra.__pydantic_extra__ is not None
     assert frozen_extra.model_extra is not None
@@ -4173,12 +4173,8 @@ def test_folded_cache_weakref_registries_stay_in_step_with_entries() -> None:
             type="task",
             usage=Usage(input_tokens=2415, output_tokens=480, cost_components=components),
             descendant_usage=[
-                FrontendUsage(
-                    provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=150
-                ),
-                FrontendUsage(
-                    provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=250
-                ),
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=150),
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=250),
             ],
         )
     )
@@ -4193,6 +4189,75 @@ def test_folded_cache_weakref_registries_stay_in_step_with_entries() -> None:
     )
 
     del job
+    gc.collect()
+    assert usage_id not in fs._FOLDED_USAGE_CACHE
+    assert desc_key not in fs._FOLDED_DESCENDANT_CACHE
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+
+def test_folded_cache_overwrite_and_concurrent_put_never_leak_registrations() -> None:
+    """Replace-and-unregister: get->compute->put is not atomic, so a second put for the
+    same key must drop the replaced entry's registry rows before installing its own."""
+    import gc
+    import threading
+
+    from local_operator.session import frontend_state as fs
+
+    components = [Usage(input_tokens=400 + i, output_tokens=80) for i in range(6)]
+    job = fs._freeze_job(
+        JobState(
+            id="fold-race",
+            type="task",
+            usage=Usage(input_tokens=2415, output_tokens=480, cost_components=components),
+            descendant_usage=[
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=150),
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=250),
+            ],
+        )
+    )
+    usage = job.usage
+    descendants = job.descendant_usage
+    assert usage is not None
+
+    # Deterministic overwrite: every put replaces the previous weakref and must
+    # unregister it, so the registry never outgrows the cache.
+    for _ in range(5):
+        fs._put_cached_folded_usage(usage, {"input_tokens": 1})
+        fs._put_cached_folded_descendants(
+            tuple(id(item) for item in descendants), cast(Any, descendants), [{"input_tokens": 1}]
+        )
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+    # Concurrent folding of one frozen job (the reviewer's 4 x 400 repro shape).
+    errors: list[BaseException] = []
+
+    def fold() -> None:
+        try:
+            for _ in range(400):
+                fs._job_summary(job, fold_usage=True)
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fold) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+    usage_id = id(usage)
+    desc_key = tuple(id(item) for item in descendants)
+    del job, usage, descendants
     gc.collect()
     assert usage_id not in fs._FOLDED_USAGE_CACHE
     assert desc_key not in fs._FOLDED_DESCENDANT_CACHE
