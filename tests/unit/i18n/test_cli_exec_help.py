@@ -237,6 +237,7 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
     original_callbacks = list(gc.callbacks)
     original_thresholds = gc.get_threshold()
     real_collect = gc.collect
+    was_enabled = gc.isenabled()
     collections_in_window: list[int] = []
     in_window = False
 
@@ -262,6 +263,10 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
         assert any(
             "slow GC pause" in record.getMessage() for record in caplog.records
         ), "0 ms threshold callback must warn outside isolation"
+        # Cold CLI imports can trigger automatic collections before the guard
+        # starts. Drive only the explicit collections (pre-drain and inside
+        # record_locale) so the zero-threshold probe measures the guard itself.
+        gc.disable()
         caplog.clear()
 
         monkeypatch.setattr(gc, "collect", counting_collect)
@@ -286,6 +291,8 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
         assert not [record for record in caplog.records if "slow GC pause" in record.getMessage()]
     finally:
         _restore_gc_state(original_callbacks, original_thresholds)
+        if was_enabled:
+            gc.enable()
 
 
 def test_real_entrypoint_still_fails_when_entrypoint_emits_log_records(
