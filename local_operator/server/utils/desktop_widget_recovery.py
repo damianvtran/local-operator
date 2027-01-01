@@ -11,19 +11,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import threading
+from dataclasses import dataclass, field
+from functools import lru_cache
+from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 from local_operator.providers.replay import visible_fingerprint
 from local_operator.session import compression, open_io
-from local_operator.session.condensed_reader import CONDENSED_HISTORY_BUDGET_BYTES
-from local_operator.session.inline_ui_text import (
-    INLINE_UI_IMAGE_GRID_V1,
-    INLINE_UI_V1,
-    _parts,
-    _project_parts,
-)
+from local_operator.session.condensed_reader import _MAX_INDEXED_ROW_BYTES
 from local_operator.session.input_classifiers import INPUT_SURFACE_KEY
 from local_operator.session.row_clip import wire_size
 from local_operator.session.runtime.inline_ui_egress import (
@@ -31,22 +30,15 @@ from local_operator.session.runtime.inline_ui_egress import (
     RecoveredGridRow,
     _attach,
     is_text_block,
+    passive_projection,
+    passive_source,
     replace_text_content,
 )
 from local_operator.session.transcript import (
     _read_inline_ui_blocks,
     _resolved_transcript_path,
 )
-from local_operator.stat_cache import StatFileCache
-
-
-def _source(message: dict[str, Any]) -> str:
-    if message.get("role") != "assistant":
-        return ""
-    blocks = message.get("content")
-    if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
-        return ""
-    return "".join(b["text"] for b in blocks if is_text_block(b))
+from local_operator.stat_cache import StatSig, stat_sig
 
 
 def _witnessed(message: dict[str, Any], source: str) -> bool:
@@ -62,7 +54,7 @@ def _witnessed(message: dict[str, Any], source: str) -> bool:
         and usage["provider"] == replay.get("provider")
         and usage.get("model_id")
         and usage["model_id"] == replay.get("model")
-        and _source(message) == source
+        and passive_source(message) == source
     ):
         return False
     calls = [
@@ -107,37 +99,77 @@ def _steer_opted_in(directory: Path, payload: dict[str, Any]) -> bool:
     return receipts.fingerprint(prompt.model_dump()) == stored
 
 
-class _Proofs(NamedTuple):
-    # Every durable id shadows an unpersisted live end, even when its newest
-    # row is now plain text. Only eligible ids carry a source digest.
-    rows: dict[str, bytes | None]
-    pending: bool
+@dataclass
+class _Proofs:
+    # Only ids and offsets survive the read. Every durable id shadows an
+    # unpersisted live end. Only eligible ids carry a source digest.
+    signature: StatSig
+    positions: dict[str, int] = field(default_factory=dict)
+    rows: dict[str, bytes] = field(default_factory=dict)
+    folded: dict[str, tuple[int, bytes]] = field(default_factory=dict)
+    desktop: bool = False
+    marked: bool = False
+    answered: bool = False
+    receipt: bool = False
+    cut: int = 0
+    tail: bytes = b""
+
+    def matches(self, mid: str, source: str) -> bool:
+        digest = self.rows.get(mid)
+        if digest is None and mid in self.folded:
+            position, digest = self.folded[mid]
+            if position >= self.cut:
+                return False
+        return digest is not None and digest == hashlib.sha256(source.encode()).digest()
 
 
-_proofs = StatFileCache[_Proofs](maxsize=32)
+@dataclass
+class _Journal:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    proof: _Proofs | None = None
+
+
+@lru_cache(maxsize=32)
+def _journal(path: Path, directory: Path) -> _Journal:
+    # Local to this adapter, not a durable authority and never shared across
+    # receipt roots. Serialize concurrent readers of one journal, not all opens.
+    return _Journal()
 
 
 def _eligible(
     directory: Path, wanted: dict[str, str], pending_end: dict[str, Any] | None
 ) -> set[str]:
-    """Reuse one bounded generation across snapshot, replay subsets and live ends."""
+    """Reuse one verified prefix across snapshot, replay subsets and live ends."""
     try:
         path = _resolved_transcript_path(directory, read_only=True)
         if path is None:
             return set()
-        proof = _proofs.get_or_load(path, lambda p: _scan(p, directory), extra_key=directory)
-        if not proof:
-            return set()
-        found = {
-            mid
-            for mid, source in wanted.items()
-            if proof.rows.get(mid) == hashlib.sha256(source.encode()).digest()
-        }
-        # The owner emits message_end before persisting the tool-loop batch.
-        if proof.pending and pending_end and (mid := pending_end["id"]) not in proof.rows:
-            if mid in wanted and _witnessed(pending_end, wanted[mid]):
-                found.add(mid)
-        return found
+        cache = _journal(path, directory)
+        with cache.lock:
+            proof = cache.proof
+            # A spend receipt or the tool batch can land during the cold read.
+            # Catch up once from that exact prefix instead of losing the end or
+            # spinning on a busy journal. Never serve an unstable generation.
+            signature = stat_sig(path.stat())
+            for _ in range(2):
+                if proof is not None and proof.signature == signature:
+                    break
+                # _scan extends in place. A failed or torn read must never leave
+                # partially applied replacements or admission evidence cached.
+                cache.proof = None
+                proof = _scan(path, directory, proof)
+                if proof is None:
+                    return set()
+                cache.proof = proof
+                signature = stat_sig(path.stat())
+            if proof is None or proof.signature != signature:
+                return set()
+            found = {mid for mid, source in wanted.items() if proof.matches(mid, source)}
+            # The owner emits message_end before persisting the tool-loop batch.
+            if proof.answered and pending_end and (mid := pending_end["id"]) not in proof.positions:
+                if mid in wanted and _witnessed(pending_end, wanted[mid]):
+                    found.add(mid)
+            return found
     except (
         compression.ArchiveError,
         sqlite3.Error,
@@ -151,24 +183,33 @@ def _eligible(
         return set()
 
 
-def _scan(path: Path, directory: Path) -> _Proofs | None:
-    """Read the unstripped journal: open-frame rows omit usage and native replay."""
-    rows: dict[str, bytes | None] = {}
-    folded: dict[str, tuple[int, bytes]] = {}
-    positions: dict[str, int] = {}
-    desktop = marked = answered = receipt = False
-    cut = 0
-    # Thousands of tool rows share the read lane with the indexer. Read in
-    # chunks instead of repeatedly releasing the GIL for each short line.
+def _scan(path: Path, directory: Path, previous: _Proofs | None) -> _Proofs | None:
+    """Read unstripped rows once, then only appends, not a moving history window.
+
+    The writer appends or replaces the journal atomically. As in the transcript
+    index, check the old boundary before reusing a prefix. A fold, shrink or
+    rewrite resets both the admission state and every old source witness.
+    """
     with path.open("rb", buffering=256 * 1024) as handle:
-        size = handle.seek(0, 2)
-        start = max(0, size - CONDENSED_HISTORY_BUDGET_BYTES)
+        signature = stat_sig(os.fstat(handle.fileno()))
+        size = signature[2]
+        start = 0
+        proof = _Proofs(signature)
+        if previous and signature[:2] == previous.signature[:2] and size > previous.signature[2]:
+            end = previous.signature[2]
+            handle.seek(max(0, end - DEFAULT_BUFFER_SIZE))
+            if hashlib.sha256(handle.read(min(end, DEFAULT_BUFFER_SIZE))).digest() == previous.tail:
+                start = end
+                proof = previous
+        rows, folded, positions = proof.rows, proof.folded, proof.positions
+        desktop, marked = proof.desktop, proof.marked
+        answered, receipt = proof.answered, proof.receipt
         handle.seek(start)
         remaining = size - start
-        if start:
-            remaining -= len(handle.readline(remaining))  # never trust a partial row
         while remaining:
-            line = handle.readline(remaining)
+            # Bound a single physical record like the indexed history reader.
+            # A torn or oversized record cannot silently hide a run boundary.
+            line = handle.readline(min(remaining, _MAX_INDEXED_ROW_BYTES))
             remaining -= len(line)
             if not line.endswith(b"\n"):
                 return None
@@ -184,7 +225,7 @@ def _scan(path: Path, directory: Path) -> _Proofs | None:
             else:
                 row = json.loads(line)
                 mid = row["id"]
-            rows[mid] = None
+            rows.pop(mid, None)
             folded.pop(mid, None)
             position = size - remaining
             positions.setdefault(mid, position)
@@ -202,7 +243,7 @@ def _scan(path: Path, directory: Path) -> _Proofs | None:
                 # Match context_cut_index: only strictly pre-cut messages lose
                 # native_replay to the archive fold, never post-cut rows.
                 anchor = payload.get("first_kept_entry_id")
-                cut = positions.get(anchor, 0) if anchor is not None else position
+                proof.cut = positions.get(anchor, 0) if anchor is not None else position
             if row["type"] != "message":
                 continue
             if payload.get("role") == "user":
@@ -230,7 +271,7 @@ def _scan(path: Path, directory: Path) -> _Proofs | None:
                     answered = False
                 elif (
                     answered
-                    and "lop-ui" in (source := _source(payload))
+                    and "lop-ui" in (source := passive_source(payload))
                     and len(source) <= _MAX_SIDECAR_BYTES
                 ):
                     digest = hashlib.sha256(source.encode()).digest()
@@ -238,10 +279,12 @@ def _scan(path: Path, directory: Path) -> _Proofs | None:
                         rows[mid] = digest
                     elif receipt and _folded_response(payload):
                         folded[mid] = (position, digest)
-    for mid, (position, digest) in folded.items():
-        if position < cut:
-            rows[mid] = digest
-    return _Proofs(rows, answered)
+        handle.seek(max(0, size - DEFAULT_BUFFER_SIZE))
+        proof.tail = hashlib.sha256(handle.read(min(size, DEFAULT_BUFFER_SIZE))).digest()
+        proof.signature = signature
+        proof.desktop, proof.marked = desktop, marked
+        proof.answered, proof.receipt = answered, receipt
+        return proof
 
 
 def _folded_response(payload: dict[str, Any]) -> bool:
@@ -272,6 +315,7 @@ _RELEVANT = (
     b'"completion_attention"',
     b'"ask_response"',
     b'"inline_ui_source_version"',
+    b'"inline_ui_source_blocks"',
 )
 
 
@@ -309,7 +353,7 @@ async def recover_widgets(
         message = row.get("payload") if key == "entries" else row
         if not isinstance(message, dict):
             continue
-        source = _source(message)
+        source = passive_source(message)
         if (
             len(source) <= _MAX_SIDECAR_BYTES
             and "lop-ui" in source
@@ -349,10 +393,7 @@ def _recover(
         if mid not in admitted:
             continue
         row = rows[index]
-        projection = _project_parts(
-            _parts(wanted[mid], streaming=False, passive_only=True),
-            frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
-        )
+        projection = passive_projection(wanted[mid])
         if "inline_ui" not in projection:
             continue
         # Never turn a grid into Markdown image loads for a viewer without

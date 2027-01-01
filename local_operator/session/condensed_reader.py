@@ -89,9 +89,11 @@ from local_operator.session.open_frame import (
 )
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import (
+    _MAX_SIDECAR_BYTES,
     attach_journal_inline_ui,
     fit_optional_carrier,
     journal_inline_ui,
+    passive_widget_reserve,
     restore_optional_carrier,
     strip_durable_inline_ui_nulls,
     strip_null_inline_ui_rows,
@@ -963,13 +965,20 @@ def _bound_condensed_page(
     # trim loop drops non-UI items in O(1) without rebuilding entry/segment
     # lists or re-running attach_journal_inline_ui on every trim step.
     ui_by_idx: dict[int, tuple[str, TranscriptEntry]] = {}
+    # Recovery is viewer-local, after order facts and cache lookup. Reserve
+    # its growth only on the initial slice, then use the SAME anchor and
+    # pagination rules for both wire and aggregate sidecar pressure.
+    late_by_idx: dict[int, int] = {}
     if inline_ui:
         for idx in range(lo, hi + 1):
             it = items[idx]
-            if (
-                it.kind == "entry"
-                and it.raw_entry is not None
-                and it.raw_entry.inline_ui_source_version == 1
+            if it.raw_entry is None:
+                continue
+            if not it.raw_entry.inline_ui_source_version:
+                if cost := passive_widget_reserve(it.payload):
+                    late_by_idx[idx] = cost
+            elif (
+                it.raw_entry.inline_ui_source_version == 1
                 and it.raw_entry.inline_ui_source_blocks
                 and isinstance(it.payload.get("id"), str)
                 and not it.payload.get("truncated")
@@ -993,9 +1002,14 @@ def _bound_condensed_page(
     # If optional ``inline_ui`` pushes a multi-item page over ``max_wire_bytes``,
     # trim farthest non-anchor items and update ``inline_ui`` incrementally so
     # dropped rows never leave orphan sidecar widgets.
-    while hi > lo and inline_ui_sidecar is not None:
-        if total + sidecar_bytes <= max_wire_bytes:
-            break
+    reserve = sum(late_by_idx.values())
+
+    def fits(sidecar: int) -> bool:
+        return total + sidecar + reserve <= max_wire_bytes and (
+            not reserve or sidecar + reserve <= _MAX_SIDECAR_BYTES
+        )
+
+    while hi > lo and not fits(sidecar_bytes):
         if around_id is None:
             dropped_idx = lo
             total -= item_costs[lo]
@@ -1021,8 +1035,9 @@ def _bound_condensed_page(
             capped_newer = True
             dropped_from_hi = True
 
+        reserve -= late_by_idx.pop(dropped_idx, 0)
         dropped_ui = ui_by_idx.pop(dropped_idx, None)
-        if dropped_ui is None:
+        if dropped_ui is None or inline_ui_sidecar is None:
             continue
         dropped_id = dropped_ui[0]
         messages = inline_ui_sidecar.get("messages")
@@ -1076,8 +1091,7 @@ def _bound_condensed_page(
             original,
             provider_login=inline_ui_provider_login,
             image_grid=inline_ui_image_grid,
-            fits=lambda candidate: total + wire_size({"inline_ui": candidate.get("inline_ui")}) - 1
-            <= max_wire_bytes,
+            fits=lambda candidate: fits(wire_size({"inline_ui": candidate.get("inline_ui")}) - 1),
         )
         inline_ui_sidecar = strip_null_inline_ui_rows(restored.get("inline_ui"))
 
@@ -1099,6 +1113,7 @@ def _bound_condensed_page(
         journal_ordinals=ordinals_out,
         inline_ui=inline_ui_sidecar,
         wire_bytes=total
+        + reserve
         + (wire_size({"inline_ui": inline_ui_sidecar}) - 1 if inline_ui_sidecar is not None else 0),
     )
 
@@ -6350,6 +6365,7 @@ def read_history_span(
         emitted_meta: list[tuple[str, int | None, str | None]] = []
         # tuple per emitted stripped row: (raw_entry_id, raw_seq, prev_raw_id_before_this_row)
         total_wire_bytes = 0
+        late_sidecar_bytes = 0
         prev_raw_id: str | None = after_id
         prev_raw_seq: int | None = start_seq if after_id is not None else None
         last_raw_id: str | None = after_id
@@ -6441,10 +6457,16 @@ def read_history_span(
                     stripped = out_row
 
             if stripped is not None:
-                row_size = wire_size(stripped)
+                reserve = (
+                    passive_widget_reserve(stripped)
+                    if inline_ui and not entry.inline_ui_source_version
+                    else 0
+                )
+                row_size = wire_size(stripped) + reserve
                 would_exceed = bool(emitted_rows) and (
                     len(emitted_rows) >= limit_clamped
                     or total_wire_bytes + row_size > max_bytes_clamped
+                    or late_sidecar_bytes + reserve > _MAX_SIDECAR_BYTES
                 )
                 if would_exceed:
                     # Assistant-to-tool-result atomicity: if the overflowing row
@@ -6501,6 +6523,7 @@ def read_history_span(
                 emitted_raw_entries.append(entry)
                 emitted_meta.append((entry.id, this_seq, prev_raw_id))
                 total_wire_bytes += row_size
+                late_sidecar_bytes += reserve
                 if consumes_pending:
                     pending_invocation_start = False
                     pending_start_idx = None

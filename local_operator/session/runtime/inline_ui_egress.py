@@ -209,6 +209,47 @@ def replace_text_content(data: dict[str, Any], text: str) -> None:
         data["content"] = out
 
 
+def passive_source(message: dict[str, Any]) -> str:
+    """Exact, untruncated assistant text; never use a serialized payload as prose."""
+    if message.get("role") != "assistant":
+        return ""
+    blocks = message.get("content")
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
+        return ""
+    return "".join(b["text"] for b in blocks if is_text_block(b))
+
+
+def passive_projection(source: str) -> InlineUiProjection:
+    return _project_parts(
+        _parts(source, streaming=False, passive_only=True),
+        frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
+    )
+
+
+def passive_widget_reserve(row: dict[str, Any]) -> int:
+    """Price a possible *late* projection before picking a contiguous page.
+
+    A legacy row has no marker. Only the desktop adapter can check admission
+    against the local journal and receipt. Budget for either outcome here,
+    independent of viewer capabilities, without changing or admitting the row.
+    A complete envelope per candidate slightly overestimates shared overhead.
+    """
+    from local_operator.session.row_clip import wire_size
+
+    payload = row.get("payload")
+    if row.get("truncated") or not isinstance(payload, dict):
+        return 0
+    source = passive_source(payload)
+    if len(source) > _MAX_SIDECAR_BYTES or "lop-ui" not in source:
+        return 0
+    projection = passive_projection(source)
+    sidecar: dict[str, Any] = {}
+    if not _attach(sidecar, row["id"], projection, include_text=True, image_grid=True):
+        return 0
+    # Basis text can grow, e.g. when a grid expands into Markdown fallback.
+    return wire_size(sidecar) - 1 + max(0, wire_size(projection["text"]) - wire_size(source))
+
+
 class LiveEventPayload(dict[str, Any]):
     """Carry the owner's cut to the socket loop, never into encoded JSON."""
 
