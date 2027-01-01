@@ -2261,7 +2261,7 @@ class CloudRunnerSupervisor:
                         workspace_restored = False
 
         # A contradictory marker must not fall through to paired checkpoint
-        # semantics. A legacy bootstrap without one follows the existing path.
+        # semantics. Only the authenticated original may resume without a workspace.
         marked = _has_seed_marker(session_config)
         session_only_seed = (
             marked
@@ -2280,6 +2280,12 @@ class CloudRunnerSupervisor:
                 )
                 if archive is not None:
                     try:
+                        # A legacy or partial copy remains history_only. Even
+                        # a dormant journal can load schedules directly when
+                        # opened, so project it too, without granting resume.
+                        passive_copy = session_only_seed or (
+                            not workspace_restored and "seed" in session_config
+                        )
                         transcript_restored = await asyncio.to_thread(
                             restore_session_transcript_archive,
                             archive,
@@ -2287,7 +2293,7 @@ class CloudRunnerSupervisor:
                             prior_id,
                             run_token=self._run_token,
                             scratch_dir=Path(dl_tmp) / "restore",
-                            session_only_seed=session_only_seed,
+                            session_only_seed=passive_copy,
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("session snapshot restore refused: %s", type(exc).__name__)
@@ -2332,98 +2338,46 @@ class CloudRunnerSupervisor:
         return names
 
     def _apply_seed_indexes(self, bootstrap: Mapping[str, Any]) -> None:
-        """Rebuild/seed the wakes+monitors indexes of a restored laptop copy (§4.9).
+        """Rebuild indexes only from the restored Cloud checkpoint (§4.9).
 
-        A completed laptop→cloud seed carries ``session_config.seed``
-        ``{source_daemon_session_id, copy_trigger, wakes, monitors}``. The
-        restored transcript is the rows' source of truth, so the indexes are
-        rebuilt cold from it first (``carry.rebuild_indexes``, the mesh
-        move-promote step); the carried rows then fill any index that still has
-        no entry (e.g. the transcript rebuild could not see a row the laptop's
-        index held). Best effort — a transcript still carries the rows.
+        Both legacy and marker-aware services keep returning the laptop's
+        seed metadata after a later checkpoint. It is never a fallback: an
+        absent index also means the last schedule was explicitly cancelled.
         """
         session_config = bootstrap.get("session_config")
-        if not isinstance(session_config, Mapping):
+        if (
+            self.state.restore_state != "restored"
+            or not isinstance(session_config, Mapping)
+            or _has_seed_marker(session_config)
+        ):
             return
-        seed_raw = session_config.get("seed")
-        seed: Mapping[str, Any] = seed_raw if isinstance(seed_raw, Mapping) else {}
-        if _has_seed_marker(session_config):
-            # This copy grants history only. Neither rebuild scheduled work
-            # from the journal nor install the laptop's carried index rows.
-            return
-        prior = session_config.get("prior_daemon_session_id") or seed.get(
-            "source_daemon_session_id"
-        )
+        prior = session_config.get("prior_daemon_session_id")
         if not isinstance(prior, str) or not is_hex_session_id(prior):
             return
-        if self.state.restore_state == "restored":
+        try:
+            from local_operator.network import carry
+
+            # Keep the mesh move-promote order: translate foreign paths
+            # before the derived indexes capture the session's cwd.
+            session_dir = self.config_dir / "sessions" / prior
+            carry.rewrite_host_cwd(session_dir, prior, config_dir=self.config_dir)
             try:
-                import os as _os
-
-                from local_operator.network import carry
-
-                # The copy's desktop marker / cwd.json name the LAPTOP's paths;
-                # remap them onto this host first (the mesh move-promote order:
-                # rewrite_host_cwd -> remap_cwd_record -> rebuild_indexes) so
-                # the rebuilt indexes and the carried rows never pin a foreign
-                # absolute cwd on the runner.
-                session_dir = self.config_dir / "sessions" / prior
-                carry.rewrite_host_cwd(session_dir, prior, config_dir=self.config_dir)
-                try:
-                    carry.remap_cwd_record(
-                        session_dir,
-                        prior,
-                        home=_os.path.expanduser("~"),
-                        config_root=self.config_dir,
-                    )
-                except carry.CwdRecordUntrusted as exc:
-                    logger.warning("restored cwd record left untrusted: %s", type(exc).__name__)
-                report = carry.rebuild_indexes(self.config_dir, prior)
-                logger.info(
-                    "restored session indexes rebuilt: wakes=%s monitors=%s",
-                    report.get("wakes"),
-                    report.get("monitors"),
+                carry.remap_cwd_record(
+                    session_dir,
+                    prior,
+                    home=os.path.expanduser("~"),
+                    config_root=self.config_dir,
                 )
-            except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
-                logger.warning("restored session index rebuild failed: %s", type(exc).__name__)
-        self._apply_carried_seed_rows(prior, seed)
-
-    def _apply_carried_seed_rows(self, prior: str, seed: Mapping[str, Any]) -> None:
-        """Write the seed's carried wake/monitor rows when no index entry exists."""
-        import os as _os
-
-        from local_operator.monitors import store as monitor_store
-        from local_operator.network.carry import resolve_cwd, translate_host_path
-        from local_operator.wakes import store as wake_store
-
-        session_dir = self.config_dir / "sessions" / prior
-        home = _os.path.expanduser("~")
-        for kind, store in (("wakes", wake_store), ("monitors", monitor_store)):
-            rows = seed.get(kind)
-            if not isinstance(rows, list):
-                continue
-            clean = [
-                dict(row)
-                for row in rows
-                if isinstance(row, Mapping)
-                and isinstance(row.get("id"), str)
-                and str(row.get("id")).strip()
-            ]
-            if not clean or store.read_entry(self.config_dir, prior) is not None:
-                continue
-            try:
-                # A carried row names the laptop's cwd; map it onto this host
-                # (translate_host_path) and fall back to this home when the
-                # path does not exist here — the same always-succeeding home
-                # fallback carry.rewrite_host_cwd applies to the marker.
-                recorded = resolve_cwd(session_dir, None)
-                cwd = translate_host_path(recorded, home=home) or home
-                if kind == "wakes":
-                    store.write_entry(self.config_dir, prior, cwd=cwd, schedules=clean)
-                else:
-                    store.write_entry(self.config_dir, prior, cwd=cwd, monitors=clean)
-            except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
-                logger.warning("carried %s rows not written: %s", kind, type(exc).__name__)
+            except carry.CwdRecordUntrusted as exc:
+                logger.warning("restored cwd record left untrusted: %s", type(exc).__name__)
+            report = carry.rebuild_indexes(self.config_dir, prior)
+            logger.info(
+                "restored session indexes rebuilt: wakes=%s monitors=%s",
+                report.get("wakes"),
+                report.get("monitors"),
+            )
+        except Exception as exc:  # noqa: BLE001 — derived state; never abort boot
+            logger.warning("restored session index rebuild failed: %s", type(exc).__name__)
 
     # -- Steps 5–7: daemon, gateway, relay -----------------------------------
 
@@ -4182,7 +4136,7 @@ class CloudRunnerSupervisor:
             t_phase = _log_phase("step4b_repo", t_phase)
 
             # Step 4c: definitions profile -> mcp.json (references only) and the
-            # restored laptop copy's wake/monitor indexes (design §4.8/§4.9).
+            # paired checkpoint's wake/monitor indexes (design §4.8/§4.9).
             self._apply_definitions_profile(bootstrap)
             self._apply_seed_indexes(bootstrap)
             t_phase = _log_phase("step4c_profile", t_phase)
