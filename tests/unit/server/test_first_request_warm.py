@@ -716,12 +716,25 @@ def _stub_dispatch_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: None)
     monkeypatch.setattr(first_request_warm, "warm_threadpool_backend", lambda: None)
+    # The dispatch chunk also compiles the legacy managed-mode gate matchers
+    # (app.py ``_legacy_gate_matchers``), which resolves every lazily-included
+    # route module in a fresh process: measured 1.55 s median, 3.42 s max
+    # sequential and up to 6.5 s under 4-way concurrency. None of these tests
+    # exercise the matchers, and that cold import used to sit under their
+    # warm-start wait budget (round-1 F1: 12/60 TimeoutError at 4-way).
+    monkeypatch.setattr(app_module, "_legacy_gate_matchers", lambda: ())
     # The catalogue chunk reads the configured pair's price row through the
     # catalogue cache; the coordinator tests below exercise its placement and
     # paint gating, never a real catalogue read.
     monkeypatch.setattr(
         first_request_warm, "warm_cold_open_model_catalogue", lambda root, **kwargs: 0
     )
+
+
+#: Deadlock-guard backstop for the paint-hold tests' loop-side waits. Never the
+#: discriminator (the success path waits on an ``asyncio.Event`` the code under
+#: test sets); it only fails a run where the awaited thing will never happen.
+_WARM_START_BACKSTOP_S = 60.0
 
 
 @pytest.mark.asyncio
@@ -870,13 +883,13 @@ async def test_a_paint_hold_pauses_the_model_catalogue_chunk(
                 FastAPI(), tmp_path, executors, cancelled, paint_cap=60.0
             )
         )
-        await asyncio.wait_for(hold_taken.wait(), 5.0)
+        await asyncio.wait_for(hold_taken.wait(), _WARM_START_BACKSTOP_S)
         alpha_may_finish.set()
-        await asyncio.wait_for(boundary_held.wait(), 5.0)
+        await asyncio.wait_for(boundary_held.wait(), _WARM_START_BACKSTOP_S)
         assert calls == ["alpha"], f"catalogue chunk ran behind a live paint hold: {calls}"
         assert not task.done()
         release_box[0]()
-        await asyncio.wait_for(task, 5.0)
+        await asyncio.wait_for(task, _WARM_START_BACKSTOP_S)
         assert calls == ["alpha", "catalogue"]
     finally:
         alpha_may_finish.set()
@@ -968,13 +981,13 @@ async def test_a_paint_hold_pauses_cold_open_chunks_between_module_roots(
                 FastAPI(), tmp_path, executors, cancelled, paint_cap=60.0
             )
         )
-        await asyncio.wait_for(hold_taken.wait(), 5.0)
+        await asyncio.wait_for(hold_taken.wait(), _WARM_START_BACKSTOP_S)
         alpha_may_finish.set()
-        await asyncio.wait_for(boundary_held.wait(), 5.0)
+        await asyncio.wait_for(boundary_held.wait(), _WARM_START_BACKSTOP_S)
         assert calls == ["alpha"], f"cold-open warm ran behind a live paint hold: {calls}"
         assert not task.done()
         release_box[0]()
-        await asyncio.wait_for(task, 5.0)
+        await asyncio.wait_for(task, _WARM_START_BACKSTOP_S)
         assert calls == ["alpha", "beta", "gamma"]
     finally:
         alpha_may_finish.set()
@@ -1036,7 +1049,7 @@ async def test_a_click_during_cold_open_warm_is_not_delayed_by_remaining_chunks(
                 FastAPI(), tmp_path, executors, cancelled, paint_cap=60.0
             )
         )
-        assert await asyncio.to_thread(chunk_one_entered.wait, 5.0)
+        assert await asyncio.to_thread(chunk_one_entered.wait, _WARM_START_BACKSTOP_S)
         # The click arrives mid-chunk: its /events ingress takes the paint hold.
         release_hold = transcript_index.hold_paint(tmp_path, "sess-cold-warm-click")
 
@@ -1055,7 +1068,7 @@ async def test_a_click_during_cold_open_warm_is_not_delayed_by_remaining_chunks(
         assert not task.done()
         release_hold()
         release_hold = None
-        await asyncio.wait_for(task, 5.0)
+        await asyncio.wait_for(task, _WARM_START_BACKSTOP_S)
         assert calls == ["one", "two", "three"]
     finally:
         if release_hold is not None:
