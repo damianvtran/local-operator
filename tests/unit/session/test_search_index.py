@@ -532,11 +532,13 @@ def test_the_index_still_invalidates_after_an_mtime_restore(tmp_path: Path):
 
 def test_soft_search_index_stores_untracked_tuples_without_vocab_and_idle_expires(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """SoftSearchIndex retains no _vocab set, untracks all tuple values, and idle-clears."""
     import gc
 
     from local_operator.session import search_index as si
+    from local_operator.stat_cache import StatFileCache
 
     index = SoftSearchIndex()
     digests = {
@@ -570,11 +572,20 @@ def test_soft_search_index_stores_untracked_tuples_without_vocab_and_idle_expire
     assert not index._tokens and not index._postings and not index._by_len
     assert not index._by_len_masks and not index._resolve_cache
 
-    # _INDEX_CACHE also clears on idle TTL.
+    # The first build writes the file; only a subsequent read caches it. An
+    # unrelated store left warm by another test must not satisfy this check.
+    monkeypatch.setattr(si, "_INDEX_CACHE", StatFileCache(maxsize=1))
+    monkeypatch.setattr(si, "_INDEX_CACHE_LAST_USED", 0.0)
     _write(tmp_path / "sessions" / "idle01", ("user", "cached digest content"))
     build_index(tmp_path, ["idle01"])
-    assert len(si._INDEX_CACHE) >= 1
-    assert si.clear_index_cache_if_idle(now=si._INDEX_CACHE_LAST_USED + si._INDEX_CACHE_IDLE_S + 1)
+    build_index(tmp_path, ["idle01"])
+    assert len(si._INDEX_CACHE) == 1
+    expires = si._INDEX_CACHE_LAST_USED + si._INDEX_CACHE_IDLE_S
+    assert si.clear_index_cache_if_idle(now=expires - 1) is False
+    # A miss must not reload the file and hide an early eviction.
+    cached = si._INDEX_CACHE.get_or_load(index_path(tmp_path), lambda _: None)
+    assert cached is not None and cached["idle01"]["digest"] == "cached digest content"
+    assert si.clear_index_cache_if_idle(now=expires + 1) is True
     assert len(si._INDEX_CACHE) == 0
 
 
