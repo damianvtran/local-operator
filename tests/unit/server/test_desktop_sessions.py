@@ -12678,6 +12678,22 @@ async def test_desktop_keeps_chart_offsets_after_historical_conflicting_grid(mov
                 inline_ui_source_blocks=((0, source),),
             )
         )
+    # The intermediate writer normalized the alias but still emitted an
+    # unpadded Markdown image for an untitled `images` sibling.
+    alias = '```lop-ui\n{"type":"image_grid","items":[{"src":"/tmp/a.png","label":"First"}]}\n```'
+    source = lead + alias + "\n\n" + alias.replace("items", "images") + "\n\n" + bar + "\n\nEnd."
+    first = "\n\n**First**\n\n" + image + "\n\n"
+    stored = lead + first + "\n\n" + image + "\n\n\n\nEnd."
+    rows.append(
+        TranscriptEntry(
+            "mixed",
+            time.time(),
+            ENTRY_MESSAGE,
+            {"role": "assistant", "content": [{"text": stored}]},
+            inline_ui_source_version=1,
+            inline_ui_source_blocks=((0, source),),
+        )
+    )
     with path.open("a", encoding="utf-8") as file:
         for entry in rows:
             file.write(entry.to_json() + "\n")
@@ -12692,6 +12708,14 @@ async def test_desktop_keeps_chart_offsets_after_historical_conflicting_grid(mov
             page = response.json()["result"]
             overlays = page["inline_ui"]["messages"]
             assert "stale" not in overlays
+            mixed = overlays["mixed"]
+            assert mixed["text"] == stored
+            kinds = [w["payload"]["type"] for w in mixed["widgets"]]
+            assert kinds == (["image_grid", "bar"] if grid else ["bar"])
+            assert mixed["widgets"][-1]["offset"] == _utf16_length(stored.removesuffix("\n\nEnd."))
+            if grid:
+                assert mixed["widgets"][0]["offset"] == _utf16_length(lead)
+                assert mixed["widgets"][0]["span"] == _utf16_length(first)
             for entry in rows[:2]:
                 body = next(row["payload"] for row in page["entries"] if row["id"] == entry.id)
                 text = body["content"][0]["text"]
@@ -12916,29 +12940,6 @@ async def test_desktop_legacy_recovery_rechecks_steer_admission_and_fold(tmp_pat
     await check()
 
 
-def test_raw_grid_suffix_waits_for_witness_across_delta_and_seed_boundaries():
-    from local_operator.server.utils.desktop_widget_recovery import PendingFence
-
-    shell = {"role": "assistant", "id": "a", "content": []}
-    event = {"type": "message_update", "message": shell, "delta": ""}
-    for fence in ("```lop-ui", "   ~~~ lop-ui"):
-        source = "Intro.\n" + fence + '\n{"type":"image_grid"}'
-        for cut in range(len(source) + 1):
-            pending = PendingFence()
-            body = {**shell, "content": [{"text": source[:cut]}]}
-            seed = {"snapshot": {"live_events": [{**event, "message": body}]}}
-            safe = pending.frontend(seed)["snapshot"]["live_events"][0]
-            visible = "".join(b["text"] for b in safe["message"]["content"])
-            rest = pending.update({**event, "delta": source[cut:]})
-            assert visible + rest["delta"] == "Intro.\n"
-            assert seed["snapshot"]["live_events"][0]["message"] == body
-    ordinary = PendingFence()
-    parts = ["Intro.\n`", "``py", "thon\nprint(3)\n```\n"]
-    assert "".join(ordinary.update({**event, "delta": part})["delta"] for part in parts) == "".join(
-        parts
-    )
-
-
 @pytest.mark.asyncio
 async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api):
     from local_operator.harness.types import CustomMessage
@@ -12968,12 +12969,14 @@ async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api
             producer_command_id=rid,
         )
 
-    async def run(opener="monitor", *, trigger=None, bad=False):
+    async def run(
+        opener="monitor", *, trigger=None, bad=False, peer=None, stamp: int | None = 1000
+    ):
         await journal.append_custom("attention_started", {"opener": opener})
         result = _legacy_widget_answer(grid, progress=True)
         assert result.provider_payload is not None and result.usage is not None
         result.provider_payload["id"] = "response-" + result.id
-        result.usage.at_ms = 1000
+        result.usage.at_ms = stamp
         if bad:
             result.provider_payload["native_replay"]["visible"] = "changed"
         kind = trigger or ("monitor_prompt" if opener == "monitor" else "wake_prompt")
@@ -12981,22 +12984,33 @@ async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api
             [
                 CustomMessage(custom_type=kind, attribution="user", details={"text": "check"}),
                 Message.user("internal", provider_payload={"harness_injected": True}),
+                *(
+                    [CustomMessage(custom_type="peer_message", attribution="user", details=peer)]
+                    if peer is not None
+                    else []
+                ),
                 result,
             ]
         )
         return result.id
 
     await driver()
-    expected = [await run()]
+    # The response was already issued before this peer arrived during
+    # a pending tool batch. This legacy mailbox append is not a steer.
+    expected = [await run(peer={"text": "mail"})]
     await journal.append_custom("completion_attention", {"eligible": False})
-    expected.append(await run())
+    expected.append(await run(peer={"text": "note", "peer_delivery": "mailbox"}))
+    await driver()
+    denied = [await run(peer={"text": "new task", "peer_delivery": "steer"}), await run()]
     await driver(mode="steer")
     await journal.append_custom("completion_attention", {"kind": "complete", "origin": "desktop"})
     expected.append(await run("resume_catchup"))
     # The driver is outside the page, but a post-cut native mismatch never
     # becomes a valid folded receipt. Nor can a new task borrow the last run.
     await journal.append_custom("completion_attention", {"kind": "closed"})
-    rejected = [await run()]
+    rejected = [*denied, await run()]
+    await driver()
+    rejected.extend([await run(peer={"text": "ambiguous"}, stamp=None), await run()])
     await driver(enabled=False)
     rejected.append(await run())
     await driver(origin="mobile")
@@ -13031,7 +13045,8 @@ async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api
     await check()
     cut = TranscriptEntry("cut", time.time(), "compaction", {"first_kept_entry_id": expected[-1]})
     folded = [
-        _fold_pre_cut_message_entry(e)[0] if e.id in expected[:2] else e for e in journal.entries()
+        _fold_pre_cut_message_entry(e)[0] if e.id in expected[:2] + denied else e
+        for e in journal.entries()
     ]
     (directory / TRANSCRIPT_FILENAME).write_text(
         "".join(e.to_json() + "\n" for e in [*folded, cut])
@@ -13628,6 +13643,61 @@ async def test_desktop_legacy_recovery_indexes_one_generation_and_honors_replace
 
 
 @pytest.mark.asyncio
+async def test_desktop_pending_markdown_is_lossless_across_replay_and_seeds(tmp_path):
+    from local_operator.harness.types import MessageUpdateEvent
+    from local_operator.server.utils.desktop_sessions import REPLAY_COUNT
+
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    shell = Message(role="assistant")
+    intro = "````md\n```lop-ui\n{}\n```\n````\n\nBefore.\n```lop-ui\n"
+    parts = ["    "] * (REPLAY_COUNT + 1)
+    tail = '{"type":"image_grid"}\n```\nAfter.\n```python\nprint(42)\n```'
+    try:
+        async with pool.session(sid, read=True) as bridge:
+
+            def stream(cursor):
+                return bridge.events(
+                    bridge.subscribe(inline_ui=True, inline_ui_image_grid=True),
+                    epoch=bridge.epoch,
+                    after_seq=cursor,
+                    inline_ui=True,
+                    delta_resume=True,
+                )
+
+            async with contextlib.aclosing(stream(bridge.sequence)) as live:
+                assert (await anext(live))["type"] == "open"
+                text = ""
+                for part in [intro, *parts]:
+                    bridge._event(MessageUpdateEvent(message=shell, delta=part))
+                    frame = await anext(live)
+                    if frame["type"] == "snapshot":
+                        frame = await anext(live)
+                    text += frame["payload"]["delta"]
+                assert text == intro + "".join(parts)
+                cursor = bridge.sequence
+                bridge._event(MessageUpdateEvent(message=shell, delta=tail))
+                assert (await anext(live))["payload"]["delta"] == tail
+                async with contextlib.aclosing(stream(cursor)) as resumed:
+                    assert (await anext(resumed))["payload"]["gap"] is False
+                    replay = await anext(resumed)
+                    assert text + replay["payload"]["delta"] == intro + "".join(parts) + tail
+                seed = MessageUpdateEvent(message=Message.assistant(intro, id=shell.id)).model_dump(
+                    mode="json"
+                )
+                state = {"live_events": [seed]}
+                for kind, payload in (
+                    ("frontend.update", {"changes": state}),
+                    ("frontend.replace", {"frontend": {"snapshot": state}}),
+                    ("event", seed),
+                ):
+                    bridge.publish(kind, payload)
+                    assert (await anext(live))["payload"] == payload
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("items", [False, True, None])
 async def test_legacy_widget_live_end_replay_and_catchup(
     tmp_path: Path, items: bool | None
@@ -13717,18 +13787,37 @@ async def test_legacy_widget_live_end_replay_and_catchup(
                 if delta["type"] == "snapshot":
                     delta = await anext(stream)
                 assert "inline_ui" not in delta["payload"]
-                assert delta["payload"]["delta"] == "Look.\n\n"
+                assert delta["payload"]["delta"] == "Look.\n\n```lop-ui"
                 mid_cursor = bridge.sequence
                 bridge._event(MessageUpdateEvent(message=progress, delta=grid[len("```lop-ui") :]))
                 pending = (await anext(stream))["payload"]
-                assert (
-                    not pending["delta"]
-                    and "lop-ui" not in pending["message"]["content"][0]["text"]
-                )
+                assert delta["payload"]["delta"] + pending["delta"] == progress.text
+                assert pending["message"]["content"][0]["text"] == progress.text
                 assert "inline_ui" not in pending
                 cursor = bridge.sequence
                 bridge._event(deserialize_event(end))
                 check(await anext(stream))
+                # The tool batch has not committed the reply yet. A cursor
+                # resume must not replace the verified grid with its source.
+                async with contextlib.aclosing(events(cursor)) as resumed:
+                    await anext(resumed)
+                    check(await anext(resumed))
+                # A valid provider fingerprint alone cannot give another
+                # replayed frame provisional authority under a new cursor.
+                from local_operator.server.utils.desktop_widget_recovery import (
+                    recover_widgets,
+                )
+
+                assert (
+                    await recover_widgets(
+                        journal.directory,
+                        end,
+                        image_grid=True,
+                        budget=65536,
+                        frame_id=(bridge.epoch, cursor + 2),
+                    )
+                    is end
+                )
                 await journal.append_message(progress)
                 for event in (
                     AgentEndEvent(messages=[progress]),
@@ -13739,10 +13828,7 @@ async def test_legacy_widget_live_end_replay_and_catchup(
             async with contextlib.aclosing(events(mid_cursor)) as stream:
                 await anext(stream)
                 replayed = (await anext(stream))["payload"]
-                assert (
-                    not replayed["delta"]
-                    and "lop-ui" not in replayed["message"]["content"][0]["text"]
-                )
+                assert replayed == pending
                 check(await anext(stream))
             async with contextlib.aclosing(events(cursor)) as stream:
                 await anext(stream)

@@ -22,17 +22,12 @@ from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 
+from local_operator.harness.message_types import PEER_DELIVERABLE_CUSTOM_TYPES
 from local_operator.providers.replay import visible_fingerprint
 from local_operator.session import compression, open_io
 from local_operator.session.condensed_reader import (
     _MAX_INDEXED_ROW_BYTES,
     widget_admission,
-)
-from local_operator.session.inline_ui_text import (
-    _LINE_END,
-    _MAYBE_OPENER,
-    _SHORT_OPENER,
-    _TAG,
 )
 from local_operator.session.input_classifiers import INPUT_SURFACE_KEY
 from local_operator.session.row_clip import wire_size
@@ -165,6 +160,13 @@ class _Proofs:
     driver_opted_in: bool | None = None
     trigger: str | None = None
     automatic: bool = False
+    # A legacy peer delivery could be an immediate mailbox append in the
+    # middle of a tool batch, or a steer drained AFTER that batch. Suspend
+    # inheritance until the next provider record distinguishes them.
+    peer_at_ms: int | None = None
+    # At most one provider end awaits its tool batch. Keep only the identity
+    # of the exact live frame admitted in this run, never a reusable grant.
+    pending_frame: tuple[str, int] | None = None
     cut: int = 0
     tail: bytes = b""
 
@@ -191,7 +193,12 @@ def _journal(path: Path, directory: Path) -> _Journal:
 
 
 def _eligible(
-    directory: Path, wanted: dict[str, str], pending_end: dict[str, Any] | None
+    directory: Path,
+    wanted: dict[str, str],
+    pending_end: dict[str, Any] | None,
+    *,
+    live: bool = True,
+    frame_id: tuple[str, int] | None = None,
 ) -> set[str]:
     """Reuse one verified prefix across snapshot, replay subsets and live ends."""
     try:
@@ -230,10 +237,13 @@ def _eligible(
             # The owner emits message_end before persisting the tool-loop batch.
             if (
                 (proof.answered or proof.automatic)
+                and proof.peer_at_ms is None
+                and (live or (frame_id is not None and proof.pending_frame == frame_id))
                 and pending_end
                 and (mid := pending_end["id"]) not in proof.positions
             ):
                 if mid in wanted and _witnessed(pending_end, wanted[mid]):
+                    proof.pending_frame = frame_id
                     found.add(mid)
             return found
     except (
@@ -354,17 +364,23 @@ def _scan(
                 if b'"payload":{"kind":"message","role":"assistant"' in line[:256]:
                     # Avoid scanning provider envelopes for every marker type
                     # when the compact header already identifies the row.
-                    if not (desktop or proof.automatic) or not (
-                        b'"inline_ui_source_' in line
-                        or ((answered or proof.automatic) and b"lop-ui" in line)
-                    ):
-                        continue
+                    if proof.peer_at_ms is None:
+                        if not (desktop or proof.automatic):
+                            continue
+                        if b'"inline_ui_source_' not in line and not (
+                            (answered or proof.automatic) and b"lop-ui" in line
+                        ):
+                            continue
                 elif not any(key in line for key in _RELEVANT):
                     continue
                 row = json.loads(line)
             payload = row["payload"]
             kind = payload.get("custom_type")
             if kind in ("attention_started", "completion_attention"):
+                if proof.peer_at_ms is not None:
+                    proof.driver = None
+                    proof.peer_at_ms = None
+                proof.pending_frame = None
                 desktop = marked = answered = receipt = proof.automatic = False
                 details = payload.get("details", {})
                 proof.trigger = None
@@ -407,9 +423,19 @@ def _scan(
                 if not proof.automatic:
                     proof.driver = None
                 proof.trigger = None
+            if kind in PEER_DELIVERABLE_CUSTOM_TYPES:
+                delivery = payload.get("details", {}).get("peer_delivery")
+                if delivery is None:
+                    if proof.automatic and proof.peer_at_ms is None:
+                        proof.peer_at_ms = int(row["ts"] * 1000)
+                elif delivery != "mailbox":
+                    desktop = marked = answered = receipt = proof.automatic = False
+                    proof.pending_frame = proof.driver = proof.peer_at_ms = None
+                continue
             if payload.get("role") == "user":
                 if _injected(payload):
                     continue
+                proof.pending_frame = proof.peer_at_ms = None
                 desktop = (payload.get("provider_payload") or {}).get(
                     INPUT_SURFACE_KEY
                 ) == "desktop"
@@ -420,6 +446,7 @@ def _scan(
                 proof.driver_opted_in = True if receipt else None
                 answered = proof.automatic = False
             elif kind == "ask_response":
+                proof.pending_frame = None
                 proof.automatic = False
                 details = payload.get("details", {})
                 accepted = (
@@ -431,6 +458,21 @@ def _scan(
                     proof.driver = None
                 answered = desktop and marked and accepted
             elif payload.get("role") == "assistant":
+                proof.pending_frame = None
+                if proof.peer_at_ms is not None:
+                    # Usage is stamped when the response arrives, before tool
+                    # execution. A call already issued before the peer row and
+                    # journaled after it proves inbox delivery, not a steer.
+                    reported = (payload.get("usage") or {}).get("at_ms")
+                    if not (
+                        payload.get("stop_reason") == "toolUse"
+                        and payload.get("tool_calls")
+                        and type(reported) is int
+                        and 0 < reported < proof.peer_at_ms
+                    ):
+                        proof.driver = None
+                        proof.automatic = False
+                    proof.peer_at_ms = None
                 if "inline_ui_source_version" in row or "inline_ui_source_blocks" in row:
                     version = row.get("inline_ui_source_version")
                     marked = (
@@ -492,84 +534,14 @@ _RELEVANT = (
 )
 
 
-@dataclass
-class PendingFence:
-    """Hold a possible raw widget suffix until the authoritative end replaces it.
-
-    Unmarked deltas have no provider witness. Never grant a placement, rewrite
-    a shared frame or parse an ever-growing reply here. Retain just an unfinished
-    opener, then one bit. A rejected example is delivered intact at message_end.
-    """
-
-    mid: str = ""
-    pending: str | None = ""
-    held: bool = False
-
-    def _prefix(self, delta: str) -> str:
-        if self.held:
-            return ""
-        text = (self.pending or "") + delta
-        start = 0
-        for end in _LINE_END.finditer(text):
-            line = text[start : end.start()]
-            if (
-                self.pending is not None
-                and (opener := _MAYBE_OPENER.fullmatch(line))
-                and opener[1] == _TAG
-            ):
-                self.held = True
-                return text[:start]
-            self.pending = ""
-            start = end.end()
-        tail = text[start:]
-        if self.pending is not None and (
-            (len(tail) <= 3 and not tail.strip(" "))
-            or _SHORT_OPENER.fullmatch(tail)
-            or ((partial := _MAYBE_OPENER.fullmatch(tail)) and _TAG.startswith(partial[1]))
-        ):
-            self.pending = tail
-            if len(tail) > _MAX_SIDECAR_BYTES:
-                self.held, self.pending = True, ""
-            return text[:start]
-        self.pending = None if tail else ""
-        return text
-
-    def update(self, event: dict[str, Any], *, seed: bool = False) -> dict[str, Any]:
-        message = event.get("message")
-        if event.get("type") != "message_update" or not isinstance(message, dict):
-            return event
-        if message.get("role") != "assistant" or not (mid := message.get("id")):
-            return event
-        if seed or mid != self.mid:
-            self.mid, self.pending, self.held = mid, "", False
-        body = passive_source(message)
-        if seed:
-            visible = self._prefix(body)
-        else:
-            # Provider shells can contain a cumulative copy as well as a delta.
-            visible = PendingFence()._prefix(body) if "`" in body or "~" in body else body
-        delta = event.get("delta", "")
-        prefix = self._prefix(delta) if delta else delta
-        if visible == body and prefix == delta:
-            return event
-        patched = dict(message)
-        if visible != body:
-            replace_text_content(patched, visible)
-        return {**event, "message": patched, "delta": prefix}
-
-    def frontend(self, frontend: dict[str, Any]) -> dict[str, Any]:
-        snapshot = frontend.get("snapshot") or {}
-        events = snapshot.get("live_events")
-        if not events:
-            return frontend
-        safe = [self.update(event, seed=True) for event in events]
-        if all(a is b for a, b in zip(events, safe, strict=True)):
-            return frontend
-        return {**frontend, "snapshot": {**snapshot, "live_events": safe}}
-
-
 async def recover_widgets(
-    directory: Path, data: dict[str, Any], *, image_grid: bool, budget: int, live: bool = False
+    directory: Path,
+    data: dict[str, Any],
+    *,
+    image_grid: bool,
+    budget: int,
+    live: bool = False,
+    frame_id: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """Only inspect settled assistant rows on a negotiated local desktop read."""
     if "entries" in data:
@@ -617,7 +589,7 @@ async def recover_widgets(
     # The exceptional scan, Markdown parse and final frame measurement all
     # belong on the bounded read lane, never on the shared event loop.
     return await open_io.offload(
-        _recover, directory, data, key, rows, wanted, positions, image_grid, budget, live
+        _recover, directory, data, key, rows, wanted, positions, image_grid, budget, live, frame_id
     )
 
 
@@ -631,9 +603,10 @@ def _recover(
     image_grid: bool,
     budget: int,
     live: bool,
+    frame_id: tuple[str, int] | None,
 ) -> dict[str, Any]:
-    pending_end = data.get("message") if live and key == "message" else None
-    admitted = _eligible(directory, wanted, pending_end)
+    pending_end = data.get("message") if key == "message" else None
+    admitted = _eligible(directory, wanted, pending_end, live=live, frame_id=frame_id)
     if not admitted:
         return data
     result = dict(data)

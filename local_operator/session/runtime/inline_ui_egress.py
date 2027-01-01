@@ -55,10 +55,16 @@ def _project(
         and projection["text"] != stored_text
         and ("image_grid" in text or "lop-ui" in stored_text or "lop-ui" in projection["text"])
     ):
-        old = _project_parts(
-            _parts(text, streaming=False, old_grid_basis=True), frozenset(capabilities)
-        )
-        return old if old["text"] == stored_text else {"text": stored_text}
+        # The intermediate writer already normalized `items`, but still
+        # salvaged untitled `images`. Match one whole historical projection,
+        # never mix spans from different generations or accept edited prose.
+        for basis in ("alias", "literal"):
+            old = _project_parts(
+                _parts(text, streaming=False, grid_basis=basis), frozenset(capabilities)
+            )
+            if old["text"] == stored_text:
+                return old
+        return {"text": stored_text}
     return projection
 
 
