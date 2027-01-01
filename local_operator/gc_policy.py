@@ -122,6 +122,20 @@ _GC_LOG_BACKUPS: int = 1
 #: call idempotent per process (a fork inherits the parent's module state, so
 #: compare pids rather than a bool).
 _frozen_pid: int | None = None
+#: Poll cadence (seconds) of the serve's idle-GC scheduler loop. 50 ms keeps a
+#: tick cheap (three ints read) while bounding how far Gen-0 can overshoot its
+#: threshold between polls.
+SERVE_IDLE_GC_POLL_S: float = 0.05
+#: Lower bound on the poll interval: a non-positive ``poll_s`` would busy-spin.
+_SERVE_IDLE_GC_MIN_POLL_S: float = 0.005
+#: Seconds without a desktop interaction before a due Gen-2 sweep may run.
+SERVE_IDLE_GC_QUIET_S: float = 20.0
+#: Hard cap (seconds) a due Gen-2 sweep may be deferred by interactions, so
+#: cyclic garbage in the oldest generation cannot grow without bound.
+SERVE_IDLE_GC_DEFER_CAP_S: float = 600.0
+#: Seconds :func:`stop_serve_idle_gc` waits for the scheduler loop to exit.
+SERVE_IDLE_GC_STOP_TIMEOUT_S: float = 5.0
+
 #: pid whose GC thresholds and pause callback have already been installed.
 _tuned_pid: int | None = None
 #: Thresholds observed before :func:`tune_serve_gc` first modified them (used
@@ -574,10 +588,15 @@ def freeze_startup_heap(
 
 
 def reset_for_tests() -> None:
-    """Forget per-process guards, remove the GC callback, and restore thresholds."""
+    """Forget per-process guards, stop the idle scheduler, restore GC state."""
     global _frozen_pid, _tuned_pid, _original_thresholds, _slow_pause_ms, _histogram_ms
     global _histogram_cooldown_s, _histogram_sample_max, _histogram_enabled
     global _file_handler, _file_listener, _file_sink
+    global _interactions_in_flight, _last_interaction_at
+    stop_serve_idle_gc()
+    with _interaction_lock:
+        _interactions_in_flight = 0
+        _last_interaction_at = None
     _frozen_pid = None
     _tuned_pid = None
     _slow_pause_ms = SLOW_GC_PAUSE_MS
@@ -607,3 +626,342 @@ def reset_for_tests() -> None:
     if _original_thresholds is not None:
         gc.set_threshold(*_original_thresholds)
         _original_thresholds = None
+
+
+# ---------------------------------------------------------------------------
+# Idle-gated cyclic GC for the serve daemon
+# ---------------------------------------------------------------------------
+# WHY: every multi-second serve event-loop stall measured on 2026-12/2027-01
+# (faulthandler dumps in serve-stall-<pid>.log) landed inside a Gen-2 cyclic-GC
+# pause recorded in gc-pauses-<pid>.log (9.97-22.93 s on pid 89379, 39.81 s on
+# pid 95640, 87.4 s episode). CPython's automatic rule triggers Gen-2 on the
+# allocation threshold OR on heap growth (long_lived_pending > long_lived_total
+# / 4), so raising thresholds cannot schedule a full sweep out of a user's way.
+# Under host memory pressure a Gen-2 pause is 10-1000x its isolated CPU cost and
+# holds the GIL for its whole traversal, so it lands on every in-flight request.
+#
+# WHAT: the serve takes automatic cyclic collection out of the interpreter's
+# hands (``gc.disable()`` after :func:`freeze_startup_heap`) and drives it from
+# a small scheduler on the server's background executor: Gen-0/Gen-1 keep the
+# same cadence CPython had (drained every poll at the live thresholds), while a
+# full Gen-2 sweep runs only when the serve is quiet - no desktop interaction
+# in flight and none finished within :data:`SERVE_IDLE_GC_QUIET_S` - with a
+# hard :data:`SERVE_IDLE_GC_DEFER_CAP_S` backstop so the heap cannot grow
+# unbounded. Every scheduled/deferred/forced sweep is logged on this module's
+# logger, i.e. the existing ``gc-pauses-<pid>.log`` sink attached by
+# :func:`tune_serve_gc`. Other entry points (session runtimes, relay, mobile)
+# keep their existing policy untouched.
+
+#: In-flight desktop interaction requests, and the ``time.monotonic()`` stamp
+#: of the last interaction start/finish. Read only by the idle-GC scheduler,
+#: updated by the interaction layer (``server.interaction_timing``).
+_interaction_lock = threading.Lock()
+_interactions_in_flight: int = 0
+_last_interaction_at: float | None = None
+
+
+class _IdleGcHandle:
+    """Bookkeeping for one running serve idle-GC scheduler."""
+
+    __slots__ = ("shutdown", "stopped", "future")
+
+    def __init__(self) -> None:
+        self.shutdown = threading.Event()
+        self.stopped = threading.Event()
+        self.future: Any = None
+
+
+_idle_gc_lock = threading.Lock()
+_idle_gc_pid: int | None = None
+_idle_gc_handle: _IdleGcHandle | None = None
+#: True while the installed scheduler is the reason cyclic GC is disabled, so a
+#: forked child or stop can restore the collector; cleared once restored.
+_idle_gc_disabled_by_us: bool = False
+
+
+def note_interaction_started() -> None:
+    """Tell the idle-GC gate a desktop interaction request is now in flight."""
+    global _interactions_in_flight, _last_interaction_at
+    with _interaction_lock:
+        _interactions_in_flight += 1
+        _last_interaction_at = time.monotonic()
+
+
+def note_interaction_finished() -> None:
+    """Tell the idle-GC gate an interaction round trip completed (quiet starts)."""
+    global _interactions_in_flight, _last_interaction_at
+    with _interaction_lock:
+        if _interactions_in_flight > 0:
+            _interactions_in_flight -= 1
+        _last_interaction_at = time.monotonic()
+
+
+def interaction_activity(now: float | None = None) -> tuple[int, float | None]:
+    """Snapshot ``(in_flight, seconds_since_last_interaction)`` for the gate.
+
+    ``None`` seconds means no interaction has been seen since process start (or
+    since :func:`reset_for_tests`), i.e. the serve has been quiet all along.
+    """
+    with _interaction_lock:
+        in_flight = _interactions_in_flight
+        last = _last_interaction_at
+    if last is None:
+        return in_flight, None
+    stamp = time.monotonic() if now is None else now
+    return in_flight, max(0.0, stamp - last)
+
+
+def _idle_text(idle_s: float | None) -> str:
+    return "never" if idle_s is None else f"{idle_s:.1f}"
+
+
+def _run_gen2_sweep(due_since: float, *, forced: bool) -> None:
+    started = time.monotonic()
+    collected = gc.collect(2)
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    logger.warning(
+        "idle GC: gen-2 sweep completed collected=%s elapsed_ms=%.1f deferred_s=%.1f forced=%s",
+        collected,
+        elapsed_ms,
+        started - due_since,
+        "yes" if forced else "no",
+    )
+
+
+def _serve_idle_gc_step(
+    due_since: float | None,
+    deferred_logged: bool,
+    quiet_s: float,
+    defer_cap_s: float,
+) -> tuple[float | None, bool]:
+    """One scheduler tick; returns the updated ``(due_since, deferred_logged)``.
+
+    Gen-2 is decided first (a full sweep also collects the young generations),
+    then the young generations get AT MOST ONE collection per tick - the
+    highest one over its threshold, like CPython's ``gc_collect_generations``
+    (``Python/gc.c``), which picks the highest overdue generation and breaks -
+    so a tick never traverses Gen-0 and then Gen-1 again in the same pass.
+    The comparison stays CPython's ``count > threshold``.
+    """
+    t0, t1, t2 = gc.get_threshold()
+    if t0 <= 0:
+        # Threshold 0 disabled the collector at the interpreter level; never
+        # resurrect what the operator turned off.
+        return due_since, deferred_logged
+    if gc.isenabled():
+        # Automatic collection (whose Gen-2 trigger cannot be gated) got turned
+        # back on somewhere; this scheduler owns collection for the serve.
+        gc.disable()
+    counts = gc.get_count()
+    if t2 > 0 and counts[2] > t2:
+        now = time.monotonic()
+        if due_since is None:
+            due_since = now
+        deferred_s = now - due_since
+        in_flight, idle_s = interaction_activity(now)
+        idle = _idle_text(idle_s)
+        quiet = in_flight == 0 and (idle_s is None or idle_s >= quiet_s)
+        if quiet:
+            logger.warning(
+                "idle GC: gen-2 sweep scheduled idle_s=%s deferred_s=%.1f",
+                idle,
+                deferred_s,
+            )
+            _run_gen2_sweep(due_since, forced=False)
+            return None, False
+        if deferred_s >= defer_cap_s:
+            logger.warning(
+                "idle GC: gen-2 sweep forced at defer cap (%.0fs) in_flight=%d idle_s=%s",
+                defer_cap_s,
+                in_flight,
+                idle,
+            )
+            _run_gen2_sweep(due_since, forced=True)
+            return None, False
+        if not deferred_logged:
+            logger.warning(
+                "idle GC: gen-2 sweep deferred in_flight=%d idle_s=%s "
+                "quiet_s=%.0f defer_cap_s=%.0f",
+                in_flight,
+                idle,
+                quiet_s,
+                defer_cap_s,
+            )
+            deferred_logged = True
+    else:
+        due_since = None
+        deferred_logged = False
+    # Young generations: ONE collection per tick, the highest overdue one (a
+    # Gen-1 collection merges and collects Gen-0 with it).
+    if counts[1] > t1:
+        gc.collect(1)
+    elif counts[0] > t0:
+        gc.collect(0)
+    return due_since, deferred_logged
+
+
+def _serve_idle_gc_loop(
+    handle: _IdleGcHandle, poll_s: float, quiet_s: float, defer_cap_s: float
+) -> None:
+    """Scheduler loop body (runs on the serve's background executor)."""
+    due_since: float | None = None
+    deferred_logged = False
+    try:
+        while not handle.shutdown.wait(poll_s):
+            try:
+                due_since, deferred_logged = _serve_idle_gc_step(
+                    due_since, deferred_logged, quiet_s, defer_cap_s
+                )
+            except Exception:  # noqa: BLE001 — one bad tick must not end the scheduler
+                logger.warning("serve idle GC tick failed", exc_info=True)
+    except Exception:  # noqa: BLE001 — the scheduler must never raise out of its lane
+        logger.warning("serve idle GC scheduler crashed", exc_info=True)
+    finally:
+        # Restore the collector this scheduler disabled (unless something else
+        # has since disabled it): see _restore_collector.
+        _restore_collector()
+        handle.stopped.set()
+        _unregister_idle_gc(handle)
+
+
+def _unregister_idle_gc(handle: _IdleGcHandle) -> None:
+    global _idle_gc_pid, _idle_gc_handle
+    with _idle_gc_lock:
+        if _idle_gc_handle is handle and _idle_gc_pid == os.getpid():
+            _idle_gc_handle = None
+            _idle_gc_pid = None
+
+
+def _restore_collector() -> None:
+    """Re-enable cyclic GC when the scheduler's disable is still in effect.
+
+    Never overrides an interpreter-level disable applied after install:
+    ``gc.set_threshold(0)`` disables collection through the threshold, which is
+    observable, so the collector is left disabled in that case.
+    """
+    global _idle_gc_disabled_by_us
+    if not _idle_gc_disabled_by_us:
+        return
+    _idle_gc_disabled_by_us = False
+    try:
+        if not gc.isenabled() and gc.get_threshold()[0] > 0:
+            gc.enable()
+    except Exception:  # noqa: BLE001 — teardown must never raise
+        pass
+
+
+def _reset_idle_gc_after_fork() -> None:
+    """Give a forked child stock cyclic GC (runs in the child after ``fork``).
+
+    A forked child inherits the parent's ``gc.disable()`` but NOT the scheduler
+    thread, so without this it would run forever with cyclic collection off
+    (and inherited in-flight interaction counters could never reach zero).
+    Fresh locks replace any the parent held at fork time; the scheduler
+    bookkeeping is cleared; the collector the parent's scheduler took over is
+    re-enabled. The parent's own state is untouched.
+    """
+    global _idle_gc_lock, _interaction_lock
+    global _idle_gc_pid, _idle_gc_handle
+    global _interactions_in_flight, _last_interaction_at
+    _idle_gc_lock = threading.Lock()
+    _interaction_lock = threading.Lock()
+    _idle_gc_pid = None
+    _idle_gc_handle = None
+    _interactions_in_flight = 0
+    _last_interaction_at = None
+    _restore_collector()
+
+
+_register_at_fork = getattr(os, "register_at_fork", None)
+if _register_at_fork is not None:  # POSIX only; Windows has no fork
+    _register_at_fork(after_in_child=_reset_idle_gc_after_fork)
+
+
+def install_serve_idle_gc(
+    executor: Any,
+    *,
+    poll_s: float = SERVE_IDLE_GC_POLL_S,
+    quiet_s: float = SERVE_IDLE_GC_QUIET_S,
+    defer_cap_s: float = SERVE_IDLE_GC_DEFER_CAP_S,
+) -> bool:
+    """Install idle-gated cyclic GC for the serve daemon (once per PID).
+
+    Disables the automatic collector and schedules :func:`_serve_idle_gc_loop`
+    on ``executor`` (the serve's background lane, any object with ``submit``).
+    Returns ``False`` when already installed in this PID, when the collector is
+    already disabled (threshold 0 or ``gc.isenabled()`` false: an operator's
+    explicit choice is never overridden), or when anything fails; on failure
+    the collector is left enabled as it was. Never raises.
+    """
+    global _idle_gc_pid, _idle_gc_handle, _idle_gc_disabled_by_us
+    pid = os.getpid()
+    try:
+        with _idle_gc_lock:
+            if _idle_gc_pid == pid and _idle_gc_handle is not None:
+                return False
+            if not gc.isenabled() or gc.get_threshold()[0] <= 0:
+                return False
+            handle = _IdleGcHandle()
+            poll = max(float(poll_s), _SERVE_IDLE_GC_MIN_POLL_S)
+            gc.disable()
+            _idle_gc_disabled_by_us = True
+            try:
+                handle.future = executor.submit(
+                    _serve_idle_gc_loop,
+                    handle,
+                    poll,
+                    float(quiet_s),
+                    float(defer_cap_s),
+                )
+            except Exception:
+                _restore_collector()
+                raise
+            _idle_gc_pid = pid
+            _idle_gc_handle = handle
+        logger.debug(
+            "serve idle GC installed: poll=%.2fs quiet=%.1fs defer_cap=%.0fs",
+            poll,
+            quiet_s,
+            defer_cap_s,
+        )
+        return True
+    except Exception:  # noqa: BLE001 — collector policy must never fail startup
+        logger.warning("serve idle GC could not be installed", exc_info=True)
+        return False
+
+
+def stop_serve_idle_gc(*, timeout: float = SERVE_IDLE_GC_STOP_TIMEOUT_S) -> bool:
+    """Stop the serve idle-GC scheduler and restore cyclic GC (idempotent).
+
+    Sets the scheduler's shutdown event and waits up to ``timeout`` seconds for
+    the loop to exit; the loop's ``finally`` re-enables the automatic collector.
+    Returns ``True`` when the scheduler stopped or was not running in this PID,
+    ``False`` when the loop did not exit within ``timeout`` (it still restores
+    the collector when its current tick returns). Never raises.
+    """
+    global _idle_gc_pid, _idle_gc_handle
+    try:
+        pid = os.getpid()
+        with _idle_gc_lock:
+            handle = _idle_gc_handle if _idle_gc_pid == pid else None
+            if handle is None:
+                if _idle_gc_pid != pid:
+                    # A forked child inherits module state but not the thread.
+                    _idle_gc_pid = None
+                    _idle_gc_handle = None
+                return True
+        handle.shutdown.set()
+        if not handle.stopped.wait(timeout):
+            logger.warning(
+                "serve idle GC scheduler still running %.1fs into stop",
+                timeout,
+            )
+            return False
+        with _idle_gc_lock:
+            if _idle_gc_handle is handle:
+                _idle_gc_handle = None
+                _idle_gc_pid = None
+        return True
+    except Exception:  # noqa: BLE001 — teardown must never raise
+        logger.warning("serve idle GC could not be stopped", exc_info=True)
+        return False
