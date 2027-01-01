@@ -190,6 +190,8 @@ def test_user_visible_work_shows_its_images(queued: str) -> None:
         "`read` key images (including subagent frames listed by `wait`/`hub peek`) "
         "to inspect and display them."
     ) in queued
+    # Grid fences need `images`, not the `items` field used by action cards.
+    assert "`image_grid` (`title` required, `columns` 1–4, `images`: 1–16 objects" in queued
     assert "Use `lop-ui` charts (`highlight` key items) for key numbers" in queued
     assert "attach visuals to project milestones (`project` `attach`)." in queued
     # `has_desktop_deliverables` defaults to `has_workspace` in template rendering

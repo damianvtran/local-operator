@@ -549,15 +549,44 @@ def _invalid_constant(token: str) -> None:
 class _Widget(TypedDict):
     payload: dict[str, Any]
     terminal: str
+    literal_grid: NotRequired[str]  # Old marked journal basis only; never a wire field.
 
 
-def _decode(source: str) -> _Widget | None:
+def _decode(source: str, *, old_fence: str | None = None) -> _Widget | None:
     if len(source) > _MAX_SOURCE or _utf16_length(source) > _MAX_SOURCE:
         return None
     try:
         value = json.loads(source, parse_constant=_invalid_constant, parse_float=_decimal_json)
     except (ValueError, RecursionError, DecimalException, OverflowError):
         return None
+    # Older authoring guidance called the images “items”. Normalize that
+    # spelling only in model-authored fences, never in a wire placement. Both
+    # projection and raster pinning must see the same canonical payload.
+    if isinstance(value, dict) and value.get("type") == "image_grid" and "items" in value:
+        if set(value) - {"type", "title", "columns", "items"}:
+            return None  # In particular, never choose between two image arrays.
+        images = value.pop("items")
+        if not isinstance(images, list) or not 1 <= len(images) <= _MAX_GRID_IMAGES:
+            return None
+        value["images"] = images
+        if "title" not in value:
+            # Reuse complete captions, never paths or invented copy. An explicit
+            # blank or invalid title still fails the normal schema below.
+            labels = [
+                label
+                for item in images
+                if isinstance(item, dict) and (label := _grid_label_text(item.get("label")))
+                # A standalone slash separates captions, not path components.
+                and not re.search(r"(?<!\s)/|/(?!\s)|\\", label)
+            ]
+            if not labels:
+                return None
+            title = " · ".join(labels)
+            value["title"] = title if _label(title) else labels[0]
+        widget = _validate_widget(value)
+        if widget and old_fence is not None:
+            widget["literal_grid"] = old_fence.strip("\r\n")
+        return widget
     return _validate_widget(value)
 
 
@@ -870,7 +899,9 @@ def _cap_utf16(value: str, limit: int) -> str:
     return value.encode("utf-16-le")[: limit * 2].decode("utf-16-le", "ignore")
 
 
-def _invalid_image_grid_replacement(raw_content: str, literal_fence: str) -> str | None:
+def _invalid_image_grid_replacement(
+    raw_content: str, literal_fence: str, *, old_grid_basis: bool = False
+) -> str | None:
     """Recover fallback ``F`` (or literal fence) for a rejected ``image_grid``.
 
     ``image_grid`` is assistant text, so a rejected grid gives the model no tool
@@ -885,6 +916,15 @@ def _invalid_image_grid_replacement(raw_content: str, literal_fence: str) -> str
         return None
     if not isinstance(value, dict) or value.get("type") != "image_grid":
         return None
+    if "items" in value:
+        if not old_grid_basis:
+            # Never introduce Markdown image loads for a rejected alias.
+            return literal_fence.strip("\r\n")
+        # Older writers ignored `items`. Reconstruct only the existing prose,
+        # never a placement for a conflicting grid. A valid `images` fallback
+        # had block padding; invalid ones used the unpadded salvage below.
+        if _utf16_length(raw_content) <= _MAX_SOURCE and (grid := _validate_widget(value)):
+            return "\n\n" + grid["terminal"] + "\n\n"
 
     images = value.get("images")
     markdown_images: list[str] = []
@@ -1379,7 +1419,9 @@ def _widget(
     return {"payload": payload, "terminal": terminal}
 
 
-def _parts(source: str, *, streaming: bool, passive_only: bool = False) -> Iterator[str | _Widget]:
+def _parts(
+    source: str, *, streaming: bool, passive_only: bool = False, old_grid_basis: bool = False
+) -> Iterator[str | _Widget]:
     """Yield prose and complete validated widgets in source order."""
     if "`" not in source and "~" not in source:
         yield source
@@ -1435,7 +1477,11 @@ def _parts(source: str, *, streaming: bool, passive_only: bool = False) -> Itera
         # At EOF a live closing marker is still provisional: the next delta
         # can append a non-whitespace character and make it ordinary content.
         confirmed = not streaming or end < len(starts)
-        widget = _decode(token.content) if closed and confirmed and info == _TAG else None
+        widget = (
+            _decode(token.content, old_fence=source[low:high] if old_grid_basis else None)
+            if closed and confirmed and info == _TAG
+            else None
+        )
         # Recovery has no advertised source marker. Only promote a complete,
         # valid data visualization. Leave malformed examples and every action
         # (including future interactive types) byte-for-byte in the prose.
@@ -1459,7 +1505,9 @@ def _parts(source: str, *, streaming: bool, passive_only: bool = False) -> Itera
             # Invalid image_grid fences degrade to fallback F (or literal fence)
             # in basis text for ALL viewers, so `overlay.text == text` and
             # capability-independent `text` stay intact with zero placements.
-            salvage = _invalid_image_grid_replacement(token.content, source[low:high])
+            salvage = _invalid_image_grid_replacement(
+                token.content, source[low:high], old_grid_basis=old_grid_basis
+            )
             if salvage is not None:
                 yield salvage
         yield separator
@@ -1540,7 +1588,9 @@ def _project_parts(
             # without it, a single `\n` between the fence and following prose
             # makes CommonMark merge `Tail` into F's last `<p><img>` paragraph,
             # so replacing whole HAST blocks by span would leak `<img>` or eat Tail.
-            padded = "\n\n" + part["terminal"] + "\n\n"
+            # Previously rejected grids occupied their literal fence instead.
+            # Replacing exactly that range keeps subsequent UTF-16 offsets valid.
+            padded = part.get("literal_grid") or "\n\n" + part["terminal"] + "\n\n"
             span = _utf16_length(padded)
             if image_grid:
                 widgets.append({"offset": offset, "payload": payload, "span": span})

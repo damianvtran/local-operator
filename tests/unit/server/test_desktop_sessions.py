@@ -12643,6 +12643,66 @@ def _legacy_widget_answer(source: str, *, progress: bool = False) -> Message:
 
 
 @pytest.mark.asyncio
+async def test_desktop_keeps_chart_offsets_after_historical_conflicting_grid(move_api) -> None:
+    from local_operator.session.inline_ui_text import _utf16_length
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    path = root / "sessions" / sid / TRANSCRIPT_FILENAME
+    lead = "Progress \U0001f4ca.\n\n"
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    image = "![First](/tmp/a.png)"
+    # Historical cores ignored `items`. They padded a valid titled `images`
+    # fallback, but salvaged an untitled one without any padding. Neither
+    # conflicting array should now become an image placement.
+    rows = []
+    for mid, title, old in (
+        ("salvaged", "", image),
+        ("padded", '"title":"Old",', "\n\n**Old**\n\n" + image + "\n\n"),
+        ("stale", "", "Edited prose."),
+    ):
+        source = (
+            lead
+            + '```lop-ui\n{"type":"image_grid",'
+            + title
+            + '"images":[{"src":"/tmp/a.png","label":"First"}],'
+            '"items":[{"src":"/tmp/other.png","label":"Other"}]}\n```\n\n' + bar + "\n\nEnd."
+        )
+        rows.append(
+            TranscriptEntry(
+                mid,
+                time.time(),
+                ENTRY_MESSAGE,
+                {"role": "assistant", "content": [{"text": lead + old + "\n\n\n\nEnd."}]},
+                inline_ui_source_version=1,
+                inline_ui_source_blocks=((0, source),),
+            )
+        )
+    with path.open("a", encoding="utf-8") as file:
+        for entry in rows:
+            file.write(entry.to_json() + "\n")
+    before = path.read_bytes()
+    url = f"/v1/desktop/sessions/{sid}/history"
+    for opts in ({}, {"open_frame": 1}, {"open_frame": 1, "condensed": 1}):
+        for grid in (0, 1):
+            response = await client.get(
+                url, params={**opts, "inline_ui": 1, "inline_ui_image_grid": grid}
+            )
+            assert response.status_code == 200, response.text[:200]
+            page = response.json()["result"]
+            overlays = page["inline_ui"]["messages"]
+            assert "stale" not in overlays
+            for entry in rows[:2]:
+                body = next(row["payload"] for row in page["entries"] if row["id"] == entry.id)
+                text = body["content"][0]["text"]
+                assert text == entry.payload["content"][0]["text"] == overlays[entry.id]["text"]
+                (widget,) = overlays[entry.id]["widgets"]
+                assert widget["payload"]["type"] == "bar"
+                assert widget["offset"] == _utf16_length(text.removesuffix("\n\nEnd."))
+    assert path.read_bytes() == before
+
+
+@pytest.mark.asyncio
 async def test_desktop_recovers_provider_witnessed_passive_widgets(move_api, monkeypatch) -> None:
     from local_operator.harness.types import CustomMessage
 
@@ -12903,7 +12963,8 @@ async def test_desktop_legacy_recovery_indexes_one_generation_and_honors_replace
 
 
 @pytest.mark.asyncio
-async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("items", [False, True])
+async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: bool) -> None:
     from local_operator.harness.types import (
         AgentEndEvent,
         CustomMessage,
@@ -12925,6 +12986,11 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None
         custom_type="ask_response", attribution="user", details={"status": "answered"}
     )
     await journal.append_messages([user, control, answer])
+    if items:
+        grid = (
+            '```lop-ui\n{"type":"image_grid","columns":2,"items":'
+            '[{"src":"/tmp/b.png","label":"Before"},{"src":"/tmp/a.png","label":"After"}]}\n```'
+        )
     progress = _legacy_widget_answer("Look.\n\n" + grid, progress=True)
     owner = InlineUiEvents(sidecars=True, image_grid=True)
     end = owner.dump(MessageEndEvent(message=progress))

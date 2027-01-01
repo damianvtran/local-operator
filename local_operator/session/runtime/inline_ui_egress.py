@@ -19,6 +19,8 @@ from local_operator.session.inline_ui_text import (
     INLINE_UI_V1,
     InlineUiProjection,
     InlineWidgetPlacement,
+    _parts,
+    _project_parts,
     _validate_widget,
     project_inline_ui,
 )
@@ -32,18 +34,32 @@ def _project(
     sidecars: bool,
     provider_login: bool = False,
     image_grid: bool = False,
+    stored_text: str | None = None,
 ) -> InlineUiProjection:
     capabilities = {INLINE_UI_V1} if sidecars else set()
     if sidecars and provider_login:
         capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
     if sidecars and image_grid:
         capabilities.add(INLINE_UI_IMAGE_GRID_V1)
-    return project_inline_ui(
+    projection = project_inline_ui(
         text,
         streaming=streaming,
         source_version=1,
         capabilities=frozenset(capabilities),
     )
+    # Old writers kept items-only grids literal, but could turn conflicting
+    # arrays into Markdown. Either basis can be the one with the literal fence.
+    # Don't reinterpret unrelated source-only projections.
+    if (
+        stored_text is not None
+        and projection["text"] != stored_text
+        and ("lop-ui" in stored_text or "lop-ui" in projection["text"])
+    ):
+        old = _project_parts(
+            _parts(text, streaming=False, old_grid_basis=True), frozenset(capabilities)
+        )
+        return old if old["text"] == stored_text else {"text": stored_text}
+    return projection
 
 
 _MAX_SIDECAR_BYTES = 48 * 1024
@@ -373,9 +389,18 @@ def journal_inline_ui(
             continue
         blocks = entry.inline_ui_source_blocks
         if blocks:
+            source = "".join(text for _, text in blocks)
+            # Source-only callers have no persisted payload to compare.
+            content = getattr(entry, "payload", {}).get("content")
+            stored = None
+            if isinstance(content, list):
+                stored = "".join(
+                    b["text"] for b in content if isinstance(b, dict) and is_text_block(b)
+                )
             projection = _project(
-                "".join(text for _, text in blocks),
+                source,
                 streaming=False,
+                stored_text=stored,
                 sidecars=True,
                 provider_login=provider_login,
                 image_grid=image_grid,
