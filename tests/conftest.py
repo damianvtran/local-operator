@@ -465,6 +465,9 @@ _AMBIENT_VARS = (
     # cell that means to exercise the opt-in sets it through ``monkeypatch``,
     # which is also where the reason is written down.
     "LOCAL_OPERATOR_ALLOW_TEST_STORE_DELETIONS",
+    # An inherited activity descriptor could name a real observer or an unrelated
+    # socket after descriptor reuse. Only a test's own explicit pair may opt in.
+    "LOP_PUBLIC_ACTIVITY_FD",
     # Tests launched from a detached operator inherit these runtime-only flags.
     # They turn strict --resume validation into adoption of a brand-new id.
     "LOP_RUNTIME_ADOPT_SESSION",

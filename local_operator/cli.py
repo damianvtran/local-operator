@@ -20450,6 +20450,14 @@ def _prepare_startup_channels(args: argparse.Namespace) -> IdleUpdateChannel | N
     if idle_update_control is None:
         _maybe_brand_process(args)
 
+    # After the possible macOS branding exec, before even the login-shell
+    # probe. Neither tools nor a detached worker may inherit this channel.
+    raw_activity_fd = os.environ.pop("LOP_PUBLIC_ACTIVITY_FD", None)
+    if raw_activity_fd is not None and args.subcommand == "exec":
+        from local_operator.exec_activity import claim_fd
+
+        args.activity_fd = claim_fd(raw_activity_fd, getattr(args, "supervisor_fd", None))
+
     if args.subcommand == "serve" and not getattr(args, "reload", False):
         # (``--reload`` is excluded: uvicorn's reloader re-imports the app in a CHILD
         # whose only inherited channel is the environment, so it keeps today's env
@@ -20944,9 +20952,6 @@ def main() -> int:
     # callers such as Windows launcher tests).
     if sys.argv[1:] == ["--version"]:
         try:
-            # Write the non-translatable version tag directly rather than via
-            # ``print()`` so the i18n prose scanner does not count it as an
-            # uncatalogued literal.
             sys.stdout.write(f"v{_fast_installed_version()}\n")
             sys.stdout.flush()
         except BrokenPipeError:
@@ -21736,6 +21741,7 @@ def main() -> int:
                 # handoff`), which is why that cell exists rather than an in-process
                 # probe (agent review round 6, R6-5).
                 supervisor_fd=getattr(args, "supervisor_fd", None),
+                activity_fd=getattr(args, "activity_fd", None),
                 # THE OPERATOR'S OWN REQUEST THAT THIS RUN BE A WORKSTREAM
                 # (`lop exec --workstream`), carried to `session_factory._prepare`
                 # through the narrow namespace: absent, the run is ephemeral and

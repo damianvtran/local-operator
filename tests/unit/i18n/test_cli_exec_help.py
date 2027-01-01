@@ -161,10 +161,14 @@ def _run_real_entrypoint(
         assert result.value.code == 0
         output = capsys.readouterr()
     assert output.out and not output.err
-    # PR #6214 fast-paths bare ``--version`` before parser construction and
-    # ``help_locale()`` resolution; all startup side-effect guards above still
-    # apply to every case.
-    assert resolved == ([] if argv == ["--version"] else [expected])
+    if argv == ["--version"]:
+        # Bare ``lop --version`` fast-paths before parser construction and
+        # locale resolution: version output (``v<X.Y.Z>``) is locale-independent
+        # and avoids touching config/YAML/argparse entirely.
+        assert resolved == []
+        assert output.out.startswith("v")
+    else:
+        assert resolved == [expected]
     assert text.active_locale() == previous
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == payload
@@ -250,10 +254,16 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
             collections_in_window.append(collected)
         return collected
 
-    # A worker can inherit a root handler pointing at a closed capture stream.
-    # Give the 0 ms probe a fresh sink before even automatic collections can
-    # warn. cli.main() still replaces it with its real stderr handler below.
+    # A worker can inherit a root or package logger handler pointing at a closed
+    # capture stream. Give the 0 ms probe a fresh sink before even automatic
+    # collections can warn, clearing any stale handlers on ancestor package
+    # loggers so records propagate cleanly to root ``[caplog.handler]``.
+    # cli.main() still replaces the root handler with its real stderr handler below.
     monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
+    for logger_name in ("local_operator", "local_operator.gc_policy"):
+        pkg_logger = logging.getLogger(logger_name)
+        if pkg_logger.handlers:
+            monkeypatch.setattr(pkg_logger, "handlers", [])
     try:
         gc_policy.tune_serve_gc(force=True, slow_pause_ms=0.0)
         assert gc_policy._slow_gc_callback in gc.callbacks
@@ -271,6 +281,7 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
         # record_locale) so the zero-threshold probe measures the guard itself.
         gc.disable()
         caplog.clear()
+        capsys.readouterr()
 
         monkeypatch.setattr(gc, "collect", counting_collect)
         in_window = True
