@@ -444,6 +444,7 @@ async def test_builder_spawn_passes_the_curated_env_and_detaches(tmp_path, monke
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["stdout"] is subprocess.DEVNULL
     assert kwargs["stderr"] is subprocess.DEVNULL
+    assert kwargs["record_spawn_chain"] is False
 
 
 @pytest.mark.asyncio
@@ -488,12 +489,20 @@ async def test_cancelled_builder_child_is_terminated_and_reaped(tmp_path, monkey
     try:
         task = asyncio.create_task(keeper._run_child())
         assert await asyncio.to_thread(proc.waiting.wait, 10.0)
+        # Ensure run_detached_index_builder has finished spawn handoff and is
+        # parked on awaiting the shielded exit_future before cancelling.
+        await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     finally:
         keeper.close()
-    assert proc.terminated and proc.reaped
+    assert proc.terminated and proc.reaped and proc.returncode == -15
+    # Verify the reap-idx-424243 daemon thread exited cleanly (no thread leak).
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while any(t.name == f"reap-idx-{proc.pid}" and t.is_alive() for t in threading.enumerate()):
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -549,6 +558,62 @@ async def test_cancelled_builder_during_inflight_spawn_terminates_and_reaps_with
         release.set()
         keeper.close()
     assert proc.terminated and proc.reaped and proc.returncode == -15
+
+
+@pytest.mark.asyncio
+async def test_double_cancel_during_inflight_spawn_still_reaps_late_builder(tmp_path, monkeypatch):
+    from local_operator import macos_disclaim
+
+    entered = threading.Event()
+    release = threading.Event()
+    reaped_event = threading.Event()
+
+    class FakeProcess:
+        pid = 424246
+        returncode = None
+
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            reaped_event.set()
+            return self.returncode if self.returncode is not None else -15
+
+    proc = FakeProcess()
+
+    def slow_spawn(argv, **kwargs):
+        entered.set()
+        release.wait(timeout=10.0)
+        return proc
+
+    monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", slow_spawn)
+    keeper = journal_order.IndexKeeper(tmp_path, SID)
+    try:
+        task = asyncio.create_task(keeper._run_child())
+        assert await asyncio.to_thread(entered.wait, 10.0)
+        # First cancel enters the in-flight cancel handler; second cancel
+        # interrupts awaiting the shielded spawn_task before spawn returns.
+        task.cancel()
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        assert await asyncio.to_thread(reaped_event.wait, 5.0)
+    finally:
+        release.set()
+        keeper.close()
+    assert proc.terminated and proc.returncode == -15
 
 
 @pytest.mark.asyncio

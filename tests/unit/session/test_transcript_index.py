@@ -3491,12 +3491,21 @@ async def test_start_refresh_subprocess_cancellation_terminates_and_reaps_child(
     task, started = ti.start_refresh(tmp_path, SID)
     assert started is True
     assert await asyncio.to_thread(started_event.wait, 5.0)
+    # Wait briefly so run_detached_index_builder finishes spawn handoff and is
+    # genuinely parked in the shielded exit_future wait before cancellation.
+    await asyncio.sleep(0.05)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=5.0)
     assert off_main == [True], "spawn_disclaimed must run off MainThread"
     assert len(spawned) == 1
     assert spawned[0].returncode is not None, "cancelled builder subprocess must be reaped"
+    assert spawned[0].poll() is not None
+    reaper_name = f"reap-idx-{spawned[0].pid}"
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while any(t.name == reaper_name and t.is_alive() for t in threading.enumerate()):
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio

@@ -950,7 +950,10 @@ class DesktopReceipts:
                     self._close_locked()
                     return
                 self._check_sidecars_safety_locked(fast=True)
-            except (ReceiptStoreError, sqlite3.Error, OSError):
+            except ReceiptStoreError:
+                self._close_locked()
+                return
+            except (sqlite3.Error, OSError):
                 return
             self._maybe_maintain_locked(db)
 

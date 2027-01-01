@@ -1732,9 +1732,16 @@ def test_successor_env_strips_leaked_session_and_runtime_vars(tmp_path: Path) ->
         "LOCAL_OPERATOR_SCRATCHPAD": "/tmp/leaked-scratch",
         "LOCAL_OPERATOR_GUARD_HOST_CAN_ANSWER": "1",
         "LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "2048",
+        "LOCAL_OPERATOR_HEAVY_LEASE": "slot:4",
         "LOP_MOBILE_CHILD_CWD": "/tmp/leaked-cwd",
         "LOP_MOBILE_CHILD_RESUME": "sess-leaked-resume",
+        "LOP_MOBILE_CHILD_PROVIDER": "openai",
+        "LOP_MOBILE_CHILD_MODEL": "gpt-5",
+        "LOP_MOBILE_CHILD_EFFORT": "high",
+        "LOP_MOBILE_CHILD_FAST": "1",
         "LOP_RUNTIME_ADOPT_SESSION": "1",
+        "LOP_RUNTIME_DEFER_MATERIALISE": "1",
+        "LOP_RUNTIME_GOAL_WAKE_DUE": "1700000000",
         "LOP_SPAWN_CHAIN": '[{"pid":123,"argv0":"lop"}]',
     }
     legitimate = {
@@ -1765,18 +1772,21 @@ def test_successor_env_strips_leaked_session_and_runtime_vars(tmp_path: Path) ->
 
 
 @POSIX_ONLY
+@pytest.mark.parametrize("double_cancel", [False, True])
 def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, double_cancel: bool
 ) -> None:
     """``_perform_ready_successor`` spawns via ``spawn_disclaimed`` off MainThread.
 
-    On mid-spawn cancellation, ``bearer_fd`` stays open until ``spawn_disclaimed``
-    finishes, is closed afterwards, and any spawned successor is reaped cleanly.
+    On single OR double mid-spawn cancellation, ``bearer_fd`` stays open until
+    ``spawn_disclaimed`` finishes, is closed afterwards, ``record_spawn_chain``
+    is disabled, and any spawned successor is reaped cleanly.
     """
     from local_operator import macos_disclaim
 
     entered = threading.Event()
     release = threading.Event()
+    reaped_event = threading.Event()
     observed: dict[str, Any] = {}
     reaped: list[Any] = []
 
@@ -1793,10 +1803,11 @@ def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel
         observed["off_main_thread"] = threading.current_thread() is not threading.main_thread()
         observed["pass_fds"] = tuple(kwargs.get("pass_fds", ()))
         observed["env"] = dict(kwargs.get("env") or {})
+        observed["record_spawn_chain"] = kwargs.get("record_spawn_chain")
         entered.set()
         release.wait(timeout=10.0)
         # Verify bearer_fd is STILL open inside spawn_disclaimed even after
-        # the reload coroutine was cancelled while spawn was in flight.
+        # single or double cancellation of the reload coroutine mid-spawn.
         fds = observed["pass_fds"]
         assert len(fds) == 1
         os.fstat(fds[0])
@@ -1806,6 +1817,7 @@ def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel
     def _fake_reap(proc: Any) -> None:
         proc.returncode = -15
         reaped.append(proc)
+        reaped_event.set()
 
     r_fd, w_fd = os.pipe()
     os.close(w_fd)
@@ -1862,9 +1874,19 @@ def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel
             assert await asyncio.to_thread(entered.wait, 5.0)
             task.cancel()
             await asyncio.sleep(0.02)
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=5.0)
+            if double_cancel:
+                # Second cancellation aborts awaiting spawn_task BEFORE worker finishes;
+                # bearer_fd must STILL stay open until the worker exits.
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5.0)
+                os.fstat(r_fd)
+                release.set()
+                assert await asyncio.to_thread(reaped_event.wait, 5.0)
+            else:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5.0)
         finally:
             release.set()
             srv.close()
@@ -1875,9 +1897,10 @@ def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel
     asyncio.run(scenario())
     assert observed["off_main_thread"] is True
     assert observed["fd_open_during_spawn"] is True
+    assert observed["record_spawn_chain"] is False
     assert "LOCAL_OPERATOR_SESSION_ID" not in observed["env"]
     assert "LOP_MOBILE_CHILD_RESUME" not in observed["env"]
     assert reaped == [fake_proc]
-    # bearer_fd must be closed after the worker exits.
+    # bearer_fd must be closed once the worker exits.
     with pytest.raises(OSError):
         os.fstat(r_fd)

@@ -31,6 +31,7 @@ import asyncio
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Collection, Mapping
@@ -359,6 +360,7 @@ async def run_detached_index_builder(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
+            record_spawn_chain=False,
         )
         with state_lock:
             abort_now = cancelled_before_handoff
@@ -372,28 +374,50 @@ async def run_detached_index_builder(
             raise
         return proc
 
+    def _reap_late_spawn(fut: asyncio.Future[Any]) -> None:
+        if fut.cancelled():
+            return
+        try:
+            late = fut.result()
+        except BaseException:
+            return
+        if late is not None:
+            if not exit_future.done():
+                exit_future.add_done_callback(_consume_future_exception)
+            else:
+                _consume_future_exception(exit_future)
+            threading.Thread(
+                target=_terminate_and_reap_sync,
+                args=(late,),
+                kwargs={"timeout_s": reap_timeout_s},
+                name=f"reap-late-idx-{getattr(late, 'pid', 'x')}",
+                daemon=True,
+            ).start()
+
     async def _terminate_and_await_reap(proc: Any) -> None:
         # A cancelled build is stopped and reaped here: a publication is written
         # beside the old one and moved into place, so a stopped build leaves the
         # previous index, and a slow child must not stay a zombie.
-        if not exit_future.done():
-            if getattr(proc, "returncode", None) is None:
-                with suppress(ProcessLookupError, OSError):
-                    proc.terminate()
-            try:
-                await asyncio.wait_for(asyncio.shield(exit_future), reap_timeout_s)
-            except TimeoutError:
-                if not exit_future.done() and getattr(proc, "returncode", None) is None:
+        try:
+            if not exit_future.done():
+                if getattr(proc, "returncode", None) is None:
                     with suppress(ProcessLookupError, OSError):
-                        proc.kill()
-                with suppress(TimeoutError, OSError):
+                        proc.terminate()
+                try:
                     await asyncio.wait_for(asyncio.shield(exit_future), reap_timeout_s)
-            except OSError:
-                pass
-        if not exit_future.done():
-            exit_future.add_done_callback(_consume_future_exception)
-        else:
-            _consume_future_exception(exit_future)
+                except TimeoutError:
+                    if not exit_future.done() and getattr(proc, "returncode", None) is None:
+                        with suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                    with suppress(TimeoutError, OSError):
+                        await asyncio.wait_for(asyncio.shield(exit_future), reap_timeout_s)
+                except OSError:
+                    pass
+        finally:
+            if not exit_future.done():
+                exit_future.add_done_callback(_consume_future_exception)
+            else:
+                _consume_future_exception(exit_future)
 
     spawn_task: asyncio.Future[Any] = asyncio.ensure_future(asyncio.to_thread(_spawn_off_loop))
     try:
@@ -401,19 +425,33 @@ async def run_detached_index_builder(
     except asyncio.CancelledError:
         with state_lock:
             cancelled_before_handoff = True
+        reap_handled = False
         try:
-            late_proc = await spawn_task
-        except BaseException:
-            late_proc = None
-        if late_proc is not None:
-            await _terminate_and_await_reap(late_proc)
+            try:
+                late_proc = await asyncio.shield(spawn_task)
+            except BaseException:
+                late_proc = None
+                if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                    raise
+            if late_proc is not None:
+                reap_handled = True
+                await _terminate_and_await_reap(late_proc)
+            else:
+                reap_handled = True
+        finally:
+            if not reap_handled:
+                spawn_task.add_done_callback(_reap_late_spawn)
         raise
 
     if proc is None:  # pragma: no cover - defensive: only reachable if cancelled
         raise asyncio.CancelledError
 
     try:
-        return await exit_future
+        # Shield ``exit_future`` so cancelling this coroutine does NOT cancel
+        # ``exit_future`` itself: ``_terminate_and_await_reap`` relies on
+        # ``exit_future`` staying pending until the reaper thread observes the
+        # terminated/killed child exit.
+        return await asyncio.shield(exit_future)
     except asyncio.CancelledError:
         await _terminate_and_await_reap(proc)
         raise

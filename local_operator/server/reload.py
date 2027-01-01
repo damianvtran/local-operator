@@ -177,9 +177,16 @@ _SESSION_LEAK_ENV_KEYS: tuple[str, ...] = (
     "LOCAL_OPERATOR_SCRATCHPAD",
     "LOCAL_OPERATOR_GUARD_HOST_CAN_ANSWER",
     "LOCAL_OPERATOR_RESOLVED_MEMORY_MB",
+    "LOCAL_OPERATOR_HEAVY_LEASE",
     "LOP_MOBILE_CHILD_CWD",
     "LOP_MOBILE_CHILD_RESUME",
+    "LOP_MOBILE_CHILD_PROVIDER",
+    "LOP_MOBILE_CHILD_MODEL",
+    "LOP_MOBILE_CHILD_EFFORT",
+    "LOP_MOBILE_CHILD_FAST",
     "LOP_RUNTIME_ADOPT_SESSION",
+    "LOP_RUNTIME_DEFER_MATERIALISE",
+    "LOP_RUNTIME_GOAL_WAKE_DUE",
     "LOP_SPAWN_CHAIN",
 )
 
@@ -1411,12 +1418,15 @@ class ReloadWatch:
 
         try:
             bearer_env, bearer_fd = desktop.spawn_bearer_handoff()
-            bearer_lock = threading.Lock()
+            spawn_lock = threading.Lock()
             bearer_closed = False
+            worker_entered = False
+            worker_exited = False
+            spawn_cancelled = False
 
             def _close_bearer_once() -> None:
                 nonlocal bearer_closed
-                with bearer_lock:
+                with spawn_lock:
                     if bearer_fd is None or bearer_closed:
                         return
                     bearer_closed = True
@@ -1425,7 +1435,21 @@ class ReloadWatch:
                 except OSError:
                     pass
 
-            spawn_task: asyncio.Future[Any] | None = None
+            def _reap_late_successor(fut: asyncio.Future[Any]) -> None:
+                if fut.cancelled():
+                    return
+                try:
+                    late = fut.result()
+                except BaseException:
+                    return
+                if late is not None:
+                    threading.Thread(
+                        target=_reap_successor,
+                        args=(late,),
+                        name=f"reap-late-succ-{getattr(late, 'pid', 'x')}",
+                        daemon=True,
+                    ).start()
+
             try:
                 extra_env = {
                     HANDOFF_SOCKET_ENV: str(sock_path),
@@ -1449,28 +1473,32 @@ class ReloadWatch:
                 ]
                 env = successor_env(plan.interpreter, extra=extra_env)
                 pass_fds = (bearer_fd,) if bearer_fd is not None else ()
-                spawn_lock = threading.Lock()
-                spawn_cancelled = False
 
                 def _spawn_successor_off_loop() -> Any:
                     # Spawn off MainThread via spawn_disclaimed (kernel posix_spawn
                     # with SETSID + CLOEXEC_DEFAULT + pass_fds on macOS) so rolling
                     # reloads never fork() the multi-hundred-MiB lop serve process on
-                    # the event loop. Close bearer_fd in THIS worker's finally: so a
-                    # mid-spawn cancellation never closes the FD out from under an
-                    # active posix_spawn call.
+                    # the event loop. Once entered, THIS worker owns closing bearer_fd
+                    # in its finally: so even double coroutine cancellation can never
+                    # close bearer_fd out from under an active posix_spawn call.
+                    nonlocal worker_entered, worker_exited
+                    with spawn_lock:
+                        if spawn_cancelled:
+                            worker_exited = True
+                            return None
+                        worker_entered = True
                     try:
-                        with spawn_lock:
-                            if spawn_cancelled:
-                                return None
                         child = macos_disclaim.spawn_disclaimed(
                             argv,
                             env=env,
                             stdin=subprocess.DEVNULL,
                             pass_fds=pass_fds,
+                            record_spawn_chain=False,
                         )
                     finally:
                         _close_bearer_once()
+                        with spawn_lock:
+                            worker_exited = True
                     with spawn_lock:
                         abort_now = spawn_cancelled
                     if abort_now:
@@ -1478,7 +1506,9 @@ class ReloadWatch:
                         return None
                     return child
 
-                spawn_task = asyncio.ensure_future(asyncio.to_thread(_spawn_successor_off_loop))
+                spawn_task: asyncio.Future[Any] = asyncio.ensure_future(
+                    asyncio.to_thread(_spawn_successor_off_loop)
+                )
                 try:
                     proc = await asyncio.shield(spawn_task)
                 except OSError as exc:
@@ -1489,22 +1519,31 @@ class ReloadWatch:
                 except asyncio.CancelledError:
                     with spawn_lock:
                         spawn_cancelled = True
+                    reap_handled = False
                     try:
-                        late_proc = await spawn_task
-                    except BaseException:
-                        late_proc = None
-                    if late_proc is not None:
-                        await asyncio.to_thread(_reap_successor, late_proc)
-                    if not spawn_task.done():
-                        spawn_task.add_done_callback(
-                            lambda fut: fut.exception() if not fut.cancelled() else None
-                        )
+                        try:
+                            late_proc = await asyncio.shield(spawn_task)
+                        except BaseException:
+                            late_proc = None
+                            if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                                raise
+                        if late_proc is not None:
+                            reap_handled = True
+                            await asyncio.to_thread(_reap_successor, late_proc)
+                        else:
+                            reap_handled = True
+                    finally:
+                        if not reap_handled:
+                            spawn_task.add_done_callback(_reap_late_successor)
                     raise
             finally:
-                # Close bearer_fd here only if setup failed before scheduling the
-                # worker or the worker task already finished without running. While
-                # spawn_task is still in flight, the worker owns closing bearer_fd.
-                if spawn_task is None or spawn_task.done():
+                # Close bearer_fd here ONLY if the worker never started (e.g.
+                # setup failed before scheduling or was cancelled before entry)
+                # or has already exited. While worker_entered and not
+                # worker_exited, the worker thread owns closing bearer_fd.
+                with spawn_lock:
+                    can_close_here = (not worker_entered) or worker_exited
+                if can_close_here:
                     _close_bearer_once()
 
             if proc is None:  # pragma: no cover - defensive: only reachable if cancelled

@@ -540,3 +540,32 @@ async def test_reopen_existing_db_schedules_initial_background_prune_and_close_i
         if receipts2 is not None:
             receipts2.close()
         executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_background_maintenance_closes_handle_on_receipt_store_safety_error(
+    tmp_path: Path,
+) -> None:
+    """``_run_background_maintenance`` drops ``_conn`` fail-closed on ``ReceiptStoreError``."""
+    receipts = DesktopReceipts(tmp_path)
+    try:
+
+        async def op() -> dict[str, Any]:
+            return {"ok": True}
+
+        await receipts.run("safe:1", {"n": 1}, op)
+        assert receipts._conn is not None
+        gen = receipts._conn_generation
+
+        # Plant a symlink at -wal while the handle is open.
+        wal_path = Path(f"{receipts.path}-wal")
+        if wal_path.exists():
+            wal_path.unlink()
+        decoy = tmp_path / "decoy-wal"
+        decoy.write_text("decoy", encoding="utf-8")
+        wal_path.symlink_to(decoy)
+
+        receipts._run_background_maintenance(gen)
+        assert receipts._conn is None
+    finally:
+        receipts.close()
