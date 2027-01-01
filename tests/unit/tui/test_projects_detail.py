@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,6 @@ from local_operator.projects import (
     ProjectMilestone,
     ProjectRegistry,
 )
-from local_operator.tui import projects_render
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.projects_render import (
     detail_meta_line,
@@ -109,12 +109,12 @@ async def test_format_short_date_says_dates_the_way_a_person_does() -> None:
     assert format_short_date("sometime") == "sometime"
 
 
+@pytest.mark.parametrize(("today", "year"), [(date(2026, 12, 31), ""), (date(2027, 1, 1), " 2026")])
 async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, today: date, year: str
 ) -> None:
-    # Pin `today_iso` to 2026 so yearless short-date assertions stay stable past
-    # year rollover (matches `test_format_short_date_says_dates_the_way_a_person_does`).
-    monkeypatch.setattr(projects_render, "today_iso", lambda: "2026-09-29")
+    # The same fixed dates gain a year at the operator's local New Year.
+    monkeypatch.setattr("local_operator.projects._local_today", lambda: today)
     view = _row(
         owner="damian",
         team="core",
@@ -125,8 +125,8 @@ async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set(
     )
     full = detail_meta_line(view, width=200).plain
     assert (
-        full
-        == "owner: damian · team: core · target 4 Oct · start 20 Sep · est 5pt · tags tui · spec"
+        full == f"owner: damian · team: core · target 4 Oct{year} · start 20 Sep{year} · "
+        "est 5pt · tags tui · spec"
     )
     # Narrow: clauses drop from the TAIL, whole, until the line fits — and the
     # DEADLINE outlives the start date (design review round 1, D2).
@@ -135,7 +135,7 @@ async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set(
     assert "tags" not in narrow and "est 5pt" not in narrow
     assert len(narrow) <= 30
     mid = detail_meta_line(view, width=50).plain
-    assert "target 4 Oct" in mid and "start 20 Sep" not in mid
+    assert f"target 4 Oct{year}" in mid and "start 20 Sep" not in mid
     assert detail_meta_line(_row(), width=80).plain == "no estimate or dates"
     # Nothing set but a name/status: still the shipped sentence, not a blank.
     assert detail_meta_line(_row(team=None), width=80).plain == "no estimate or dates"
@@ -168,6 +168,13 @@ async def test_detail_section_heading_is_two_aligned_lines() -> None:
     assert detail_section_heading("todos")[0] == "todos"
 
 
+@pytest.fixture
+def past_milestone_dates(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The September deadlines in both the composed row and the store are past.
+    monkeypatch.setattr("local_operator.projects._local_today", lambda: date(2026, 9, 29))
+
+
+@pytest.mark.usefixtures("past_milestone_dates")
 async def test_detail_milestone_rows_carry_the_timeline_glyph_trio() -> None:
     # The row builders read COMPOSED rows (dicts), like every renderer.
     done = detail_milestone_row_text(
@@ -347,6 +354,7 @@ async def test_the_detail_cursor_walks_selectables_and_the_hint_names_the_verb(
         assert page.selected_index == 0  # clamped at the start
 
 
+@pytest.mark.usefixtures("past_milestone_dates")
 async def test_enter_toggles_a_milestone_through_the_store(tmp_path: Path) -> None:
     session = _ProjectSession()
     registry = _rich_registry(tmp_path)
