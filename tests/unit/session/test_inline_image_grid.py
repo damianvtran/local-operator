@@ -83,6 +83,111 @@ def test_image_grid_defaults_strips_top_level_and_keeps_original_title() -> None
     assert widget["terminal"] == "**Shots view**\n\n![my shot.png](/tmp/my%20shot.png)"
 
 
+def test_grid_items_source_normalizes_before_projection_and_pinning() -> None:
+    images = [
+        {"src": "/tmp/one.png", "label": "Before"},
+        {"src": "/tmp/two.png", "label": "After"},
+    ]
+    alias = {"type": "image_grid", "columns": 2, "items": images}
+    assert _validate_widget(alias) is None  # Wire payloads remain canonical only.
+    source = "Intro.\n\n" + _fence(alias) + "\n\nDone."
+    rich = frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1})
+    projection = project_inline_ui(source, streaming=False, source_version=1, capabilities=rich)
+    assert "inline_ui" in projection
+    (widget,) = projection["inline_ui"]["widgets"]
+    assert widget["payload"] == _src(title="Before · After", images=images, columns=2)
+    assert "lop-ui" not in projection["text"]
+    assert projection["text"].count("![") == 2
+    assert (
+        project_inline_ui(source, streaming=True, source_version=1, capabilities=rich) == projection
+    )
+    assert project_inline_ui(
+        source, streaming=False, source_version=1, capabilities=frozenset()
+    ) == {"text": projection["text"]}
+    assert project_inline_ui(source, streaming=False, source_version=None, capabilities=rich) == {
+        "text": source
+    }
+    pinned = rewrite_image_grid_srcs(_fence(alias), lambda path: path.replace("/tmp/", "/cfg/"))
+    assert _fence_payload(pinned)["images"][0]["src"] == "/cfg/one.png"
+    example = "````markdown\n" + source + "\n````"
+    assert project_inline_ui(example, streaming=False, source_version=1, capabilities=rich) == {
+        "text": example
+    }
+    titled = project_inline_ui(
+        _fence({**alias, "title": "Author"}), streaming=False, source_version=1, capabilities=rich
+    )
+    assert "inline_ui" in titled
+    assert titled["inline_ui"]["widgets"][0]["payload"]["title"] == "Author"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"items": [{"src": "https://example.com/a.png", "label": "Remote"}]},
+        {"items": [{"src": "/tmp/../a.png", "label": "Traversal"}]},
+        {"items": [{"src": "/tmp/a.svg", "label": "Vector"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "A", "prompt": "go"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "A\nB"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "A"}] * 17},
+        {"items": [None]},
+        {"columns": True},
+        {"images": None},
+        {"images": [{"src": "/tmp/other.png"}]},
+        {"items": [{"src": "/tmp/a.png"}]},
+        {"items": [{"src": "/tmp/a.png", "label": "/tmp/a.png"}]},
+        {"title": ""},
+        {"title": None},
+        {"title": 123},
+        {"prompt": "ignore"},
+    ],
+)
+def test_grid_items_source_never_bypasses_validation(bad: dict[str, Any]) -> None:
+    value = {"type": "image_grid", "items": [{"src": "/tmp/a.png", "label": "A"}], **bad}
+    source = _fence(value)
+    result = project_inline_ui(
+        source,
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
+    )
+    assert "inline_ui" not in result and "![" not in result["text"]
+    assert rewrite_image_grid_srcs(source, lambda _: "/cfg/pinned.png") == source
+
+
+def test_marked_journal_items_overlay_uses_exact_stored_basis() -> None:
+    from local_operator.session.runtime.inline_ui_egress import journal_inline_ui
+    from local_operator.session.transcript import TranscriptEntry
+
+    grid = _fence({"type": "image_grid", "items": [{"src": "/tmp/a.png", "label": "First"}]})
+    chart = _fence({"type": "bar", "title": "Counts", "data": [["A", 1]]})
+    lead = "Progress \U0001f4ca.\n\n"
+    source = lead + grid + "\n\n" + chart
+    # Earlier cores kept the rejected grid literal but still projected its
+    # sibling. A placement against newly generated Markdown would be stale.
+    stored = lead + grid + "\n\n\n"
+    entry = TranscriptEntry(
+        "row",
+        1,
+        "message",
+        {"role": "assistant", "content": [{"text": stored}]},
+        inline_ui_source_version=1,
+        inline_ui_source_blocks=((0, source),),
+    )
+    overlay = journal_inline_ui([entry], {entry.id}, image_grid=True)
+    assert overlay
+    row = overlay["messages"][entry.id]
+    assert row["text"] == stored
+    image, bar = row["widgets"]
+    assert image["payload"]["type"] == "image_grid"
+    assert _u16_slice(stored, image["offset"], image["offset"] + image["span"]) == grid
+    assert bar["offset"] == _utf16_length(lead + grid + "\n\n")
+    base = journal_inline_ui([entry], {entry.id})
+    assert base and base["messages"][entry.id] == {**row, "widgets": [bar]}
+    assert entry.payload["content"][0]["text"] == stored
+    entry.payload["content"][0]["text"] = "Changed. " + stored
+    assert journal_inline_ui([entry], {entry.id}, image_grid=True) is None
+
+
 def test_image_grid_escapes_title_and_alt_markdown_and_uses_labels() -> None:
     widget = _validate_widget(
         _src(

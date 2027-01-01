@@ -12812,7 +12812,8 @@ async def test_desktop_legacy_recovery_indexes_one_generation_and_honors_replace
 
 
 @pytest.mark.asyncio
-async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("items", [False, True])
+async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path, items: bool) -> None:
     from local_operator.harness.types import (
         AgentEndEvent,
         CustomMessage,
@@ -12834,6 +12835,11 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None
         custom_type="ask_response", attribution="user", details={"status": "answered"}
     )
     await journal.append_messages([user, control, answer])
+    if items:
+        grid = (
+            '```lop-ui\n{"type":"image_grid","columns":2,"items":'
+            '[{"src":"/tmp/b.png","label":"Before"},{"src":"/tmp/a.png","label":"After"}]}\n```'
+        )
     progress = _legacy_widget_answer("Look.\n\n" + grid, progress=True)
     owner = InlineUiEvents(sidecars=True, image_grid=True)
     end = owner.dump(MessageEndEvent(message=progress))

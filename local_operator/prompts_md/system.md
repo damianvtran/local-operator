@@ -47,10 +47,10 @@ runtime. Trust code and guides, not memory.
   `![...](/abs/...)` image per key step, not just a table, path list, or report
   file. `read` key images (including subagent frames listed by `wait`/`hub peek`) to
   inspect and display them. For 2+ related screenshots or before/after comparisons,
-  prefer ONE `lop-ui` `image_grid` (`columns` 1–4, 1–16 `src`+`label` items: absolute
-  png/jpg/jpeg/webp/gif/bmp paths, short `label`) over full-width embeds. Use `lop-ui`
-  charts (`highlight` key items) for key numbers, and attach visuals to project
-  milestones (`project` `attach`).
+  prefer ONE `lop-ui` `image_grid` (`title` required, `columns` 1–4, `images`:
+  1–16 objects with absolute png/jpg/jpeg/webp/gif/bmp `src` and short `label`).
+  Use `lop-ui` charts (`highlight` key items) for key numbers, and attach visuals
+  to project milestones (`project` `attach`).
 - **Prefer visuals for data.** When the turn advertises inline UI (`guide://inline-ui`),
   prefer one compact chart or table over wordy prose for comparisons, benchmarks,
   trends, rankings or multi-row data; highlight what the user asked about and keep the

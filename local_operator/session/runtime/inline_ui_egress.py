@@ -19,6 +19,8 @@ from local_operator.session.inline_ui_text import (
     INLINE_UI_V1,
     InlineUiProjection,
     InlineWidgetPlacement,
+    _parts,
+    _project_parts,
     _validate_widget,
     project_inline_ui,
 )
@@ -32,18 +34,27 @@ def _project(
     sidecars: bool,
     provider_login: bool = False,
     image_grid: bool = False,
+    stored_text: str | None = None,
 ) -> InlineUiProjection:
     capabilities = {INLINE_UI_V1} if sidecars else set()
     if sidecars and provider_login:
         capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
     if sidecars and image_grid:
         capabilities.add(INLINE_UI_IMAGE_GRID_V1)
-    return project_inline_ui(
+    projection = project_inline_ui(
         text,
         streaming=streaming,
         source_version=1,
         capabilities=frozenset(capabilities),
     )
+    if stored_text is not None and projection["text"] != stored_text:
+        # A pre-compatibility reader kept items-only grids as literal code.
+        # Never rebase a placement onto edited or truncated prose.
+        old = _project_parts(
+            _parts(text, streaming=False, old_grid_basis=True), frozenset(capabilities)
+        )
+        return old if old["text"] == stored_text else {"text": stored_text}
+    return projection
 
 
 _MAX_SIDECAR_BYTES = 48 * 1024
@@ -373,9 +384,15 @@ def journal_inline_ui(
             continue
         blocks = entry.inline_ui_source_blocks
         if blocks:
+            source = "".join(text for _, text in blocks)
+            # Only a literal fence surviving in the public row can require
+            # an old basis. Do not assume a particular JSON spelling in it.
+            content = getattr(entry, "payload", {}).get("content", [])
+            stored = "".join(b["text"] for b in content if isinstance(b, dict) and is_text_block(b))
             projection = _project(
-                "".join(text for _, text in blocks),
+                source,
                 streaming=False,
+                stored_text=stored if "lop-ui" in stored else None,
                 sidecars=True,
                 provider_login=provider_login,
                 image_grid=image_grid,
