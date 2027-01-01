@@ -1376,7 +1376,11 @@ def test_guard_trace_outcome_is_a_closed_admin_only_filter(insight_wire: SimpleN
             {"tenant_id": [ORG_A], "outcome": [outcome], "team_label": ["App Dev"], "limit": ["3"]},
         )
     assert not _run_tool({"action": "traces"}).is_error
-    assert insight_wire.requests[-1][2] == {"tenant_id": [ORG_A]}
+    # The tool always sends its page limit (server default 20 would outgrow the output cap).
+    assert insight_wire.requests[-1][2] == {
+        "tenant_id": [ORG_A],
+        "limit": [str(guard_tool._TRACES_PAGE_LIMIT)],
+    }
 
     insight_wire.requests.clear()
     for bad in (None, "", "failed", "DONE", " done", "dropped&limit=50", True, ["done"]):
@@ -1426,7 +1430,9 @@ def test_guard_cursor_continues_the_traces_and_diagnostics_pages(
         "model_id": ["unknown"],
         "provider": ["unknown"],
         "team_label": ["Platform"],
-        "limit": ["50"],
+        # limit=50 is still accepted, but the page sent is capped so its cursor
+        # lines up with the rows the output renders.
+        "limit": [str(guard_tool._TRACES_PAGE_LIMIT)],
         "cursor": [CURSOR_TOKEN],
     }
     # The unknown/unknown bucket still travels as model_id/provider, never the
@@ -1609,21 +1615,31 @@ def test_guard_trace_retries_fit_whole_rows_within_byte_budget(team: str) -> Non
         "input_tokens": 12345,
         "output_tokens": 12345,
     }
-    # The ASCII page fits until retries are reported. A multibyte label can
-    # exceed the byte budget even when the character count would fit.
-    if team.isascii():
-        legacy = guard_tool._format_traces("AB", {"traces": [trace] * 25})
-        assert legacy.count("outcome=dropped") == 25 and "Showing" not in legacy
     retried = {**trace, "retry_count": 3}
     row = guard_tool._format_traces("AB", {"traces": [retried]}).splitlines()[-1]
     assert "retries=3" in row
-    text = guard_tool._format_traces("AB", {"traces": [retried] * 25})
+    # A page at the page limit renders every row whole, retries included, even
+    # with a multibyte team label — the server pages by the limit it receives.
+    text = guard_tool._format_traces(
+        "AB", {"traces": [retried] * guard_tool._TRACES_PAGE_LIMIT}
+    )
     assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS and truncate_output(text) == text
-    assert "Display limited." in text
-    rows = text.split("Traces (25):\n", 1)[1].splitlines()
-    shown = len(rows) - 1
-    assert 0 < shown < 25 and rows[:-1] == [row] * shown
-    assert rows[-1] == f"Showing {shown} of 25 rows."
+    assert "Display limited." not in text and "Showing" not in text
+    assert text.splitlines()[2:] == [row] * guard_tool._TRACES_PAGE_LIMIT
+    # An over-wide page that ignores the page cap still truncates whole rows
+    # with a visible count and a no-skip recovery hint, never a partial row.
+    over = guard_tool._format_traces("AB", {"traces": [retried] * 25})
+    assert len(over.encode()) <= TOOL_OUTPUT_LIMIT_CHARS and truncate_output(over) == over
+    assert "Display limited." in over
+    rows = over.split("Traces (25):\n", 1)[1].splitlines()
+    shown_idx = next(i for i, ln in enumerate(rows) if ln.startswith("Showing "))
+    shown = shown_idx
+    assert 0 < shown < 25 and rows[:shown] == [row] * shown
+    assert rows[shown] == f"Showing {shown} of 25 rows."
+    assert rows[-1].startswith(
+        "Rows omitted by the display limit: re-run the same filters with limit="
+    )
+    assert f"limit={shown} (same cursor, if any)" in rows[-1]
 
 
 def test_guard_usage_reports_capped_days_even_when_they_fit() -> None:
@@ -1670,7 +1686,9 @@ def test_guard_tool_insights_query_param_contract_and_local_validation(
     props = tool.parameters["properties"]
     assert props["account_id"]["description"] == "Admin filter: member account id."
     assert props["limit"]["description"] == (
-        "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50)."
+        "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50). "
+        f"Traces pages are served {guard_tool._TRACES_PAGE_LIMIT} rows at a time so every row "
+        "fits the output limit; follow cursor= to read the rest without skipping."
     )
     assert props["harness"]["description"] == (
         "Admin filter (security_events, usage_adoption, diagnostics, traces): "
@@ -1718,7 +1736,10 @@ def test_guard_tool_insights_query_param_contract_and_local_validation(
     tr_max = _run_tool({"action": "traces", "limit": 50})
     assert not tr_max.is_error
     assert guard_server.get_requests[-1][0] == "/v1/guard/insights/traces"
-    assert guard_server.get_requests[-1][1] == {"tenant_id": [ORG_A], "limit": ["50"]}
+    assert guard_server.get_requests[-1][1] == {
+        "tenant_id": [ORG_A],
+        "limit": [str(guard_tool._TRACES_PAGE_LIMIT)],
+    }
 
     sec_ok = _run_tool(
         {
@@ -1820,7 +1841,8 @@ def test_guard_tool_insights_query_param_contract_and_local_validation(
         "effort": ["medium"],
         "team_label": ["Platform"],
         "workflow_class": ["coder"],
-        "limit": ["25"],
+        # limit=25 is accepted; the page sent is capped so it renders whole.
+        "limit": [str(guard_tool._TRACES_PAGE_LIMIT)],
     }
     assert "model" not in guard_server.get_requests[-1][1]
     assert "team" not in guard_server.get_requests[-1][1]
