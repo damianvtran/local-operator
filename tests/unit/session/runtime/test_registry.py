@@ -763,6 +763,27 @@ def test_a_record_from_an_older_runtime_defaults_the_build_stamp() -> None:
     assert restored.source_ref == ""
 
 
+def test_the_parent_hint_round_trips_and_malformed_values_become_no_hint() -> None:
+    """Issue #6215: the record's OS-parent hint is additive and fail-closed.
+
+    A Windows venv redirector makes the launcher the runtime's OS parent, so the
+    record publishes ``parent_pid`` for a spawner whose capability is keyed by
+    that launcher pid. It is only a lookup hint: an older record without the
+    key, or a rewritten record carrying a non-pid value, reads as 0 (no hint)
+    rather than failing the scan or reaching the capability table unvalidated.
+    """
+    record = make_record()
+    record.parent_pid = 8024
+    assert SessionRecord.from_json(record.to_json()).parent_pid == 8024
+    payload = make_record().to_json()
+    payload.pop("parent_pid")
+    assert SessionRecord.from_json(payload).parent_pid == 0
+    for malformed in (None, True, "8024", [8024], -1, 1.5):
+        payload = make_record().to_json()
+        payload["parent_pid"] = malformed
+        assert SessionRecord.from_json(payload).parent_pid == 0, malformed
+
+
 def test_the_heartbeat_republishes_the_build_stamp(tmp_path: Path) -> None:
     """The stamp rides every rewrite because the publisher owns the dataclass.
 

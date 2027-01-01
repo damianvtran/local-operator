@@ -891,6 +891,67 @@ def test_windows_venv_launcher_spawns_a_real_grandchild(
     assert Path(info["module"]).exists()
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="the --operator-fd inherited handle handoff is the Windows spawn shape",
+)
+def test_windows_venv_redirector_passes_the_operator_capability_handle(
+    opcap_venv: tuple[Path, Path],
+) -> None:
+    """Issue #6215 leg (b): the redirector must pass the inherited handle through.
+
+    ``launch`` hands the runtime an inheritable anonymous-pipe handle and turns
+    ``close_fds`` off on Windows. On a real venv ``Scripts\\python.exe`` is a
+    redirector that then CreateProcess's the real interpreter; CPython's
+    launcher passes ``bInheritHandles=TRUE``, so the grandchild sees the same
+    handle number in its argv. This drives that exact two-stage hop with the
+    real handoff object and a real venv launcher: the child reads the
+    capability back through ``read_operator_cap_from_argv`` and returns it over
+    an in-memory pipe for comparison -- the value is never printed or logged.
+    """
+    from local_operator.harness import approval
+
+    _root, python = opcap_venv
+    cap = approval.mint_operator_cap()
+    probe = (
+        "import os, sys\n"
+        "from local_operator.harness.approval import read_operator_cap_from_argv\n"
+        "sys.stderr.write(str(os.getpid()) + chr(10))\n"
+        "cap = read_operator_cap_from_argv(sys.argv[1:])\n"
+        "sys.stdout.buffer.write(b'\\x01' + cap if cap is not None else b'\\x00')\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    handoff = approval.open_operator_cap_handoff()
+    proc = subprocess.Popen(
+        [str(python), "-c", probe, *handoff.argv],
+        executable=str(python),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=handoff.close_fds,
+    )
+    try:
+        handoff.deliver(cap)
+        received, err = proc.communicate(timeout=120)
+    finally:
+        handoff.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, err.decode(errors="replace")[-2000:]
+    lines = err.decode(errors="replace").strip().splitlines()
+    pid_lines = [int(line) for line in lines if line.strip().isdigit()]
+    child_pid = pid_lines[0] if pid_lines else proc.pid
+    assert child_pid != proc.pid, (
+        "expected the venv launcher to spawn a real CPython grandchild, but the process "
+        f"reported pid {child_pid} under launcher pid {proc.pid}"
+    )
+    assert received == b"\x01" + cap, (
+        "the venv redirector's grandchild did not receive the operator capability over "
+        f"the inherited --operator-fd handle ({len(received)} bytes came back)"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.slow
 async def test_local_desktop_answers_carry_the_operator_capability_proof(
@@ -1007,6 +1068,12 @@ async def test_local_desktop_answers_carry_the_operator_capability_proof(
             "the spawned runtime's live discovery record",
             log_path,
         )
+        expected_parent = child.pid if sys.platform == "win32" else os.getpid()
+        assert record.parent_pid == expected_parent, (
+            "the runtime record must publish its OS parent as the capability lookup hint "
+            f"(spawn pid {child.pid}, record pid {record.pid}, "
+            f"record parent {record.parent_pid}, expected {expected_parent})"
+        )
         projections: list[Any] = []
         disconnects: list[str] = []
         client = AttachClient(
@@ -1018,7 +1085,8 @@ async def test_local_desktop_answers_carry_the_operator_capability_proof(
         proof_held = client.operator_ask_proof_held()
         print(
             f"OPCAP spawn_pid={child.pid} record_pid={record.pid} "
-            f"two_stage={child.pid != record.pid} proof_held={proof_held}"
+            f"parent_pid={record.parent_pid} two_stage={child.pid != record.pid} "
+            f"proof_held={proof_held}"
         )
 
         seen_asks: set[str] = set()

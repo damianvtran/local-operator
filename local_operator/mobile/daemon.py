@@ -92,7 +92,7 @@ from local_operator.harness.approval import (
     handshake_proof,
     handshake_proof_ok,
     is_wire_hex,
-    operator_cap_for,
+    operator_cap_for_runtime,
     operator_nonce,
     request_proof,
 )
@@ -4237,7 +4237,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         # makes the surface table's "works iff the relay spawned that runtime"
         # true rather than aspirational: this frame carried no nonce before, so
         # NO phone command could ever loosen a gate its own relay owned.
-        entry.operator_cap = operator_cap_for(record.pid)
+        # The record's parent hint covers the Windows venv-redirector shape
+        # where the relay's Popen pid is the runtime's OS parent, not its own
+        # pid; the welcome handshake still has to prove whatever this selects.
+        entry.operator_cap = operator_cap_for_runtime(record.pid, getattr(record, "parent_pid", 0))
         # STAGE D also resolves the DEVICE tier here: whether this relay has an
         # operator-signed certificate for the phone answering right now, and which
         # challenge the runtime minted for it. The capability above stays as it is
