@@ -57,6 +57,14 @@ from local_operator.team_bridge.types import (
     parse_conversation_ref_value,
 )
 
+# Pre-imported for the handler-level imports below (``operator.sign`` /
+# ``operator.keychain``, named inside the window-grant helpers): importing the
+# MODULES here keeps the closure on the route module's off-loop hydration turn
+# while each in-function ``from ... import ...`` stays a resident ``sys.modules``
+# hit resolving the attribute at call time.
+from local_operator.operator import keychain as _pre_operator_keychain  # noqa: F401
+from local_operator.operator import sign as _pre_operator_sign  # noqa: F401
+
 #: Hold codes the person is told about as "the screener was unsure / could not
 #: answer"; anything else that is not releasable is "waiting" (infrastructure).
 _SCREENING_KIND = frozenset(

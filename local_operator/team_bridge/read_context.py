@@ -54,9 +54,10 @@ the ROUTE through a closed table of fixed sentences, because the underlying
 server-supplied text (upstream codes are passed through the existing
 ``_raise_bridge`` mapping, which is where §6.5 codes belong).
 
-IMPORT DISCIPLINE. This module is imported INSIDE the route handler, never at the
-route module's scope: it reaches ``client``/``httpx`` through its callers'
-imports, and the route rides ``lop serve``'s boot path.
+IMPORT DISCIPLINE. This module is imported INSIDE the route handler, and the
+route module pre-imports it at module scope so that handler-time import runs on
+that module's off-loop hydration turn, not on the event loop of the first
+request (see ``routes/desktop_team_bridge.py``'s IMPORT DISCIPLINE).
 """
 
 from __future__ import annotations

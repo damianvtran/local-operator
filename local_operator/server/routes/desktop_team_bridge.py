@@ -72,10 +72,17 @@ server's §6.5 code verbatim (``bridge_not_available``, ``recipient_unavailable`
 ``bridge_signin_required`` (the terminal sign-in state, §13.2) and
 ``bridge_unreachable`` (transport failure; retryable).
 
-IMPORT DISCIPLINE. The client stack pulls ``httpx``, so it is imported INSIDE the
-handlers, never at module scope: this module rides ``server.app``'s import path on
-every ``lop serve`` boot, and the desktop_radient rule (a module-scope httpx was
-~350 ms of every boot) applies here unchanged.
+IMPORT DISCIPLINE. ``server.app`` includes this router through
+``include_lazy_router``, so this module's body never rides ``lop serve``'s boot
+import graph: it runs during the off-loop, chunked, paint-gated hydration pass.
+The handlers still spell their ``from ... import ...`` statements inside the
+request (that is what keeps a patched module attribute, e.g.
+``team_bridge.client.TeamBridgeClient``, visible to the handler), but the
+MODULES they name are pre-imported at the end of this module's import block, on
+that hydration turn: the first request must never execute a module import on
+the event loop (a serve move under host load caught ``list_holds`` importing
+``desktop_team_bridge_holds`` -> ``hold_release`` -> ``model_boundary`` ON the
+loop: 21.6 / 25.1 / 75.9 s stalls, 2027-01-01).
 """
 
 from __future__ import annotations
@@ -141,11 +148,50 @@ from local_operator.team_bridge.types import (
     validate_vault_items,
 )
 
+# --- Pre-imports for the handler-level imports -------------------------------
+# The modules the handlers below name-import inside the request. Importing the
+# MODULE (never the names it exports) here moves the whole import closure —
+# ``team_bridge.client``/httpx, ``desktop_team_bridge_holds`` ->
+# ``hold_release`` -> ``model_boundary`` — onto the off-loop hydration turn,
+# while each handler keeps its ``from ... import ...`` (a ``sys.modules`` hit,
+# attribute resolved at call time so a monkeypatched module attribute is still
+# seen). Adding a lazy import in a handler? Add its module here too:
+# ``test_desktop_team_bridge_import_discipline`` imports this module in a fresh
+# interpreter and fails on any module the handlers would still have to load.
+from local_operator.hub_org import enrol as _pre_hub_org_enrol  # noqa: F401
+from local_operator.clients import _http as _pre_clients_http  # noqa: F401
+from local_operator.i18n import messages as _pre_i18n_messages  # noqa: F401
+from local_operator.providers import failover as _pre_providers_failover  # noqa: F401
+from local_operator.providers.oauth import (  # noqa: F401
+    callback_server as _pre_oauth_callback_server,
+)
+from local_operator.server.routes import auth as _pre_auth_routes  # noqa: F401
+from local_operator.server.utils import (  # noqa: F401
+    desktop_team_bridge_holds as _pre_holds,
+)
+from local_operator.team_bridge import (  # noqa: F401
+    approvals as _pre_approvals,
+    client as _pre_client,
+    cos_name as _pre_cos_name,
+    decide as _pre_decide,
+    engagement as _pre_engagement,
+    model_boundary as _pre_model_boundary,
+    notification_avatar as _pre_notification_avatar,
+    read_context as _pre_read_context,
+    settings as _pre_settings,
+    store as _pre_store,
+)
+from local_operator.team_bridge.connector import (  # noqa: F401
+    install as _pre_connector_install,
+)
+from local_operator.vault_agent import resolve as _pre_vault_resolve  # noqa: F401
+from local_operator.vault_agent import (  # noqa: F401
+    transfer_runtime as _pre_vault_transfer_runtime,
+)
+
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
-    # The class lives in a module that pulls httpx; importing it here would put
-    # that on ``lop serve``'s boot path through this router (see the module
-    # docstring), so it is reached for STATICALLY only and the runtime import
-    # stays inside the handlers.
+    # Reached for STATICALLY only: the client module is pre-imported above for
+    # the handlers, but this module never binds the class at its own scope.
     from local_operator.team_bridge.client import BridgeRefusal
 
 router = APIRouter(tags=["Desktop agent messages"], dependencies=[Depends(require_desktop)])
@@ -168,16 +214,16 @@ _MESSAGE_ID = _CONVERSATION_MESSAGE_ID
 #: The wire grammar for a thread root. Same object as ``_MESSAGE_ID`` — one
 #: grammar, two names only because the two call sites read differently.
 CONVERSATION_REPLY_ROOT_PATTERN = _CONVERSATION_MESSAGE_ID.pattern
-#: Mirrors ``read_context.ACCOUNT_ID_PATTERN``. Spelled here rather than imported
-#: because that module rides the httpx boot path this file must not pull at
-#: module scope; ``test_account_grammar_matches_the_reader`` pins the two equal.
+#: Mirrors ``read_context.ACCOUNT_ID_PATTERN``. Spelled here as the route's own
+#: literal (its module is pre-imported at the end of this import block, see
+#: IMPORT DISCIPLINE); ``test_account_grammar_matches_the_reader`` pins the two equal.
 _ACCOUNT_ID = re.compile(r"^acc_[A-Za-z0-9_-]{1,64}$")
 #: Image attachment ids (``team_bridge.types.ATTACHMENT_ID_PATTERN``), checked
 #: before interpolation exactly like the conversation id above.
 _ATTACHMENT_ID = re.compile(ATTACHMENT_ID_PATTERN)
-#: Spelled here rather than imported from the client: that module rides the
-#: httpx boot path this file must not pull at module scope. Pinned equal to
-#: ``client.ATTACHMENT_MAX_BYTES`` / ``ATTACHMENT_MIME_TYPES`` by a test.
+#: Spelled here rather than imported from the client module (pre-imported above,
+#: see IMPORT DISCIPLINE); pinned equal to ``client.ATTACHMENT_MAX_BYTES`` /
+#: ``ATTACHMENT_MIME_TYPES`` by a test.
 _ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
 _ATTACHMENT_SERVABLE = {"image/png", "image/jpeg"}
 #: The ONE type the hub serves a GENERIC (non-image) file as, whatever its class:
@@ -1008,9 +1054,9 @@ async def status(
         trial_ended_tenant,
     )
 
-    # The read family's availability receipt lives with the read family, and the
-    # import stays inside the handler: the read module reaches the client stack,
-    # which must never ride ``lop serve``'s boot path (module docstring).
+    # The read family's availability receipt lives with the read family; its
+    # module is pre-imported at this module's scope (off-loop hydration), so
+    # this handler-time import is a resident ``sys.modules`` hit (module docstring).
     from local_operator.team_bridge.read_context import READ_AVAILABILITY
     from local_operator.team_bridge.settings import TeamBridgeSettings
     from local_operator.team_bridge.store import read_screening_status
@@ -1531,8 +1577,8 @@ async def get_directory(
         TeamBridgeClient,
     )
 
-    # Imported here, not at module scope: read_context reaches the client stack,
-    # which must never ride ``lop serve``'s boot path (module docstring).
+    # read_context is pre-imported at this module's scope (off-loop hydration,
+    # see IMPORT DISCIPLINE); this handler-time import is a resident module hit.
     from local_operator.team_bridge.read_context import TENANT_ID_PATTERN
 
     if tenant_id is None or re.fullmatch(TENANT_ID_PATTERN, tenant_id) is None:

@@ -2774,22 +2774,40 @@ async def test_the_read_refuses_a_tenant_this_machine_did_not_enroll_with(api):
     assert FakeClient.behavior.get("last_inbox_kwargs") is None
 
 
-def test_the_read_slice_keeps_httpx_off_the_boot_path(tmp_path: Path) -> None:
-    """`lop serve` imports the router; the client stack must stay in handlers."""
+async def test_the_read_slice_keeps_the_import_graph_off_the_boot_and_the_loop(
+    tmp_path: Path,
+) -> None:
+    """`lop serve` never imports the router; its import pre-loads the read closure.
+
+    The old cell asserted importing the route module left httpx unimported:
+    that held while the module rode `server.app`'s boot graph. It is now
+    lazy-included and pre-imports its handler closure at module scope (the
+    off-loop hydration pass), so the two properties to pin are that
+    `import server.app` stays light and that importing the route module leaves
+    the read slice's client stack resident for the first request.
+    """
     env = {key: value for key, value in os.environ.items() if not key.startswith(("CMUX_", "LOP_"))}
     env.update(HOME=str(tmp_path), LOCAL_OPERATOR_CONFIG_DIR=str(tmp_path / ".local-operator"))
+    script = "\n".join(
+        [
+            "import sys",
+            "import local_operator.server.app",
+            "assert 'httpx' not in sys.modules, 'httpx on the boot graph'",
+            "assert 'local_operator.server.routes.desktop_team_bridge' not in sys.modules, (",
+            "    'the route module rode the boot graph'",
+            ")",
+            "from local_operator.server.routes import desktop_team_bridge as m",
+            "paths = {str(r.path) for r in m.router.routes}",
+            "assert '/v1/desktop/team-bridge/inbox' in paths, paths",
+            "for name in ('httpx', 'local_operator.team_bridge.client',",
+            "             'local_operator.team_bridge.read_context'):",
+            "    assert name in sys.modules, f'{name} cold after importing the router'",
+            "print('read slice: pre-imported off-loop')",
+        ]
+    )
     with _spawn_allowed():
         result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; "
-                "from local_operator.server.routes import desktop_team_bridge as m; "
-                "paths = {str(r.path) for r in m.router.routes}; "
-                "assert '/v1/desktop/team-bridge/inbox' in paths, paths; "
-                "assert 'httpx' not in sys.modules, 'the read put httpx on the boot path'; "
-                "print('read slice: lazy')",
-            ],
+            [sys.executable, "-c", script],
             env=env,
             capture_output=True,
             text=True,
@@ -2797,7 +2815,7 @@ def test_the_read_slice_keeps_httpx_off_the_boot_path(tmp_path: Path) -> None:
             timeout=60,
         )
     assert result.returncode == 0, result.stderr
-    assert "lazy" in result.stdout
+    assert "pre-imported off-loop" in result.stdout
 
 
 def test_the_read_capability_is_advertised_without_moving_its_sibling() -> None:
