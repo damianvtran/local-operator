@@ -6,6 +6,7 @@ import asyncio
 import os
 import secrets
 import threading
+import time
 from typing import Any
 
 from local_operator.asks import store
@@ -123,8 +124,13 @@ class OwnerIdle:
                     and h._retiring_cause == "cloud-idle" and not h._draining
                     and not h._disposing and not h._updating and not h._gates_closed_for_exit
                 )
+                # This private deadline is independent of the request-write
+                # preamble, which stays zero for a read-only session. Release
+                # above remains possible after expiry to undo a reservation.
+                cutoff = op.get("idle_cutoff_ns")
                 if (
-                    self._admissions or live._disconnected or not live._writable()
+                    type(cutoff) is not int or time.monotonic_ns() >= cutoff
+                    or self._admissions or live._disconnected
                     or not (held if action == "seal" else live._live()) or not _quiet(live)
                 ):
                     self._epoch = None

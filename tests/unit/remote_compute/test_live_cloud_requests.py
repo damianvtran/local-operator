@@ -493,6 +493,7 @@ async def test_committed_owner_receipt_precedes_drain(tmp_path, monkeypatch, act
     [
         {"segment_run_id": None},
         {"segment_run_id": "invalid"},
+        {"segment_run_id": None, "idle_protocol": "quiet-v1", "idle_segment_run_id": "2" * 32},
         {"deadline_at": None},
         {"deadline_at": "2099-12-31T12:00:00"},
         {"server_time": None},

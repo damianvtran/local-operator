@@ -17,7 +17,13 @@ from local_operator.mobile.daemon import SessionEntry
 from local_operator.session.errors import RuntimeRetiring
 from local_operator.session.runtime.types import SessionRecord
 from tests.unit.remote_compute.test_cloud_runner import _HistoryLoopback
-from tests.unit.remote_compute.test_live_cloud_requests import DAEMON, SID, enqueue, supervised
+from tests.unit.remote_compute.test_live_cloud_requests import (
+    DAEMON,
+    SCOPE,
+    SID,
+    enqueue,
+    supervised,
+)
 
 OFFER = "c" * 32
 NORMAL = {"should_hibernate": False, "should_drain_for_roll": False}
@@ -26,9 +32,15 @@ ABORTED = {**NORMAL, "idle_offer": OFFER, "idle_result": "aborted"}
 
 
 @asynccontextmanager
-async def owner(tmp_path, monkeypatch, *, protocol: str | None = "quiet-v1", matched=True):
+async def owner(
+    tmp_path, monkeypatch, *, protocol: str | None = "quiet-v1", matched=True,
+    writable=True, idle_id=SCOPE["segment_run_id"],
+):
+    changes: dict[str, object] = {"idle_protocol": protocol}
+    if idle_id is not None:
+        changes["idle_segment_run_id"] = idle_id
     async with supervised(
-        tmp_path, monkeypatch, changes={"idle_protocol": protocol}, pid=os.getpid()
+        tmp_path, monkeypatch, changes=changes, pid=os.getpid(), include_segment=writable
     ) as (_, h, _, _, sup):
         relay = sup._daemon.cloud_requests
         record = SessionRecord(os.getpid(), "daemon", DAEMON, "fixture", str(tmp_path), "", 0, "")
@@ -54,6 +66,7 @@ async def beat(sup):
 @pytest.mark.asyncio
 async def test_old_server_cannot_tell_quiet_from_waiting(tmp_path, monkeypatch):
     async with owner(tmp_path, monkeypatch, protocol=None) as (sup, h):
+        assert sup._daemon.cloud_requests.idle_segment is None
         now = 1_800_000_000
         monkeypatch.setattr("local_operator.remote_compute.runner.time.time", lambda: now)
         passive = {}
@@ -124,7 +137,7 @@ async def test_new_boot_requires_matched_live_owner(tmp_path, monkeypatch):
             (h._session.monitor_scheduler, "_check_tasks", {asyncio.current_task()}),
             (h._session.jobs, "_deliveries_in_flight", 1),
             (h._session.jobs, "list", lambda: None),
-            (relay, "segment", None), (relay, "gateway_cutoff", lambda: 0),
+            (relay, "idle_segment", None), (relay, "gateway_cutoff", lambda: 0),
         ):
             with monkeypatch.context() as m:
                 m.setattr(obj, attr, value)
@@ -133,6 +146,33 @@ async def test_new_boot_requires_matched_live_owner(tmp_path, monkeypatch):
         h._cloud_requests.idle.enter()
         assert (await beat(sup))["idle_quiet"] is False
         h._cloud_requests.idle.leave()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable", [False, True])
+async def test_idle_deadline_is_not_request_authority(tmp_path, monkeypatch, writable):
+    async with owner(tmp_path, monkeypatch, writable=writable) as (sup, h):
+        relay = sup._daemon.cloud_requests
+        live = h._cloud_requests
+        assert live._writable() is writable and (relay.segment is not None) is writable
+        assert (await beat(sup))["idle_quiet"] is True
+        if not writable:
+            assert live.page()["capabilities"] == ["read"]
+        op = {"idle": "probe", "sid": DAEMON, "pid": os.getpid(), "cloud": SID, "generation": 3}
+        assert not await relay.dispatch(DAEMON, op)
+        assert not await relay.dispatch(DAEMON, {**op, "idle_cutoff_ns": time.monotonic_ns() - 1})
+        relay.idle_segment = replace(relay.idle_segment, roll_ns=time.time_ns() - 1)
+        assert (await beat(sup))["idle_quiet"] is False
+        assert live._writable() is writable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_id", [None, "invalid", "9" * 32])
+async def test_missing_invalid_or_mismatched_idle_id_vetoes(tmp_path, monkeypatch, idle_id):
+    async with owner(tmp_path, monkeypatch, idle_id=idle_id) as (sup, h):
+        assert h._cloud_requests._writable()
+        body = await beat(sup)
+        assert body["idle_quiet"] is False and "idle_epoch" not in body
 
 
 @pytest.mark.asyncio
@@ -189,7 +229,7 @@ async def test_settled_child_delivering_is_not_quiet(tmp_path, monkeypatch):
 
 
 @asynccontextmanager
-async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
+async def checkpoint(tmp_path, monkeypatch, decisions, *, failure="", writable=True):
     # Only the services are inert. Exercise a real local turn, owner latch,
     # archive creation, checksums and supervisor drain, never a live account.
     from local_operator.analytics import recorder
@@ -199,14 +239,14 @@ async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
     transcript = test_session.Transcript
     directory = tmp_path / "cfg" / "sessions" / DAEMON
     monkeypatch.setattr(test_session, "Transcript", lambda _: transcript(directory))
-    async with owner(tmp_path, monkeypatch) as (sup, h):
+    async with owner(tmp_path, monkeypatch, writable=writable) as (sup, h):
         assert await h.run_headless_prompt("fixture")
         if h._completion_task:
             await h._completion_task
         sup.state.turn_counter = 1
         monkeypatch.setattr(sup, "_loopback_client", _HistoryLoopback())
         ctl = sup.control
-        posts = []
+        posts: list[tuple[str, dict]] = []
         saved = {}
 
         async def put(url, path, size):
@@ -262,9 +302,12 @@ async def test_changed_owner_or_bad_pair_cannot_commit(tmp_path, monkeypatch, fa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [COMMITTED, ABORTED])
-async def test_known_checkpoint_only_and_lost_commit(tmp_path, monkeypatch, result):
+@pytest.mark.parametrize("writable", [False, True])
+async def test_known_checkpoint_only_and_lost_commit(tmp_path, monkeypatch, result, writable):
     wrong = {**ABORTED, "idle_offer": "f" * 32}
-    async with checkpoint(tmp_path, monkeypatch, [None, wrong, result]) as (sup, h, posts):
+    async with checkpoint(
+        tmp_path, monkeypatch, [None, wrong, result], writable=writable
+    ) as (sup, h, posts):
         await sup._heartbeat_once()
         assert [name for name, _ in posts] == [
             "heartbeat", "sync", "snapshot-url", "snapshot-complete",
@@ -282,6 +325,7 @@ async def test_known_checkpoint_only_and_lost_commit(tmp_path, monkeypatch, resu
         with pytest.raises(RuntimeRetiring):
             await h.prompt("late prompt", command_id=str(uuid.uuid4()), wait_complete=True)
         await sup._heartbeat_once()
+        assert h._cloud_requests._writable() is writable
         beats = [body for path, body in posts if path == "heartbeat"]
         assert [b.get("idle_action") for b in beats] == [None, "commit", "abort", "abort"]
         assert [b["idle_seq"] for b in beats] == [1, 2, 3, 4]

@@ -2734,6 +2734,12 @@ class CloudRunnerSupervisor:
                 generation=self.state.active_generation,
                 tunnel_version=tunnel["version"],
                 segment=segment,
+                idle_segment=RequestSegment.from_bootstrap(
+                    bootstrap,
+                    started_ns=self._bootstrap_started_ns,
+                    roll_lead=ROLL_DRAIN_BEFORE_DEADLINE_S,
+                    idle=True,
+                ),
                 gateway_cutoff=gateway_cutoff,
                 hosts=frozenset(
                     h["hostname"] for h in tunnel.get("harnesses", ()) if h.get("enabled")

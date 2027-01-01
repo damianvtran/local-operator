@@ -48,9 +48,19 @@ class RequestSegment:
 
     @classmethod
     def from_bootstrap(
-        cls, bootstrap: Mapping[str, Any], *, started_ns: int | None, roll_lead: float
+        cls, bootstrap: Mapping[str, Any], *, started_ns: int | None, roll_lead: float,
+        idle: bool = False,
     ) -> RequestSegment | None:
         segment = bootstrap.get("segment_run_id")
+        if idle:
+            # A read-only runner has no request segment. It still needs its
+            # own bounded lease; never substitute one capability for the other.
+            idle_id = bootstrap.get("idle_segment_run_id")
+            if bootstrap.get("idle_protocol") != "quiet-v1" or started_ns is None:
+                return None
+            if segment is not None and segment != idle_id:
+                return None
+            segment = idle_id
         if not isinstance(segment, str) or not re.fullmatch("[0-9a-f]{32}", segment):
             return None
         try:
@@ -209,11 +219,13 @@ class RunnerRequests:
         target: Callable[[], str | None],
         control: Any,
         pending_restore: str | None = None,
+        idle_segment: RequestSegment | None = None,
     ) -> None:
         self.session_id = session_id
         self.generation = generation
         self.tunnel_version = tunnel_version
         self.segment = segment
+        self.idle_segment = idle_segment
         self.gateway_cutoff = gateway_cutoff
         self._stopping = False
         self._exchanges: set[asyncio.Task[dict[str, Any]]] = set()
@@ -255,6 +267,12 @@ class RunnerRequests:
     async def idle(self, sid: str, pid: int, action: str, **proof: str) -> dict[str, Any]:
         """Only the exact ready owner, on the same unexpired private channel."""
         channel = self._channels.get(sid)
+        segment = self.idle_segment
+        # The matched private reader checks this same monotonic bound after
+        # socket queuing. A lapsed proof must not prevent undo after abort.
+        cutoff = 0
+        if segment and action != "release":
+            cutoff = min(segment.cutoff(), self.gateway_cutoff())
 
         def current() -> bool:
             if type(pid) is not int or pid <= 0 or not self.owns(sid, pid):
@@ -262,16 +280,19 @@ class RunnerRequests:
             if self._channels.get(sid) is not channel:
                 return False
             return action == "release" or (
-                self.segment is not None and not self._exchanges
-                and time.monotonic_ns() < min(self.segment.cutoff(), self.gateway_cutoff())
+                segment is not None and self.idle_segment is segment and not self._exchanges
+                and time.monotonic_ns() < min(cutoff, segment.cutoff(), self.gateway_cutoff())
             )
 
         if not current():
             return {}
-        result = await self.dispatch(sid, {
-            "idle": action, "sid": sid, "pid": pid, "cloud": self.session_id,
-            "generation": self.generation, **proof,
-        })
+        result = await self.dispatch(
+            sid,
+            {
+                **proof, "idle": action, "sid": sid, "pid": pid, "cloud": self.session_id,
+                "generation": self.generation, "idle_cutoff_ns": cutoff,
+            },
+        )
         return result if current() else {}
 
     async def confirm_restore(self, sid: str, pid: int) -> None:
