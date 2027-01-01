@@ -27621,7 +27621,10 @@ def _conversation_image(directory: Path, digest: str) -> AttachmentContent | Non
 async def _propose_background(
     tool_call_id: str, value: Any, context: ToolContext | None
 ) -> ToolResult:
-    from local_operator.background_proposal import BackgroundProposal, parse_background_proposal
+    from local_operator.background_proposal import (
+        BackgroundProposal,
+        parse_background_proposal,
+    )
 
     try:
         proposal = parse_background_proposal(value)

@@ -3661,7 +3661,10 @@ def _has_background_proposal(details: Mapping[str, Any], refs: Sequence[MediaRef
     """
     if details.get("key") != "desktop.background":
         return False
-    from local_operator.background_proposal import VisibilityProposal, parse_background_proposal
+    from local_operator.background_proposal import (
+        VisibilityProposal,
+        parse_background_proposal,
+    )
 
     try:
         proposal = parse_background_proposal(details.get("background"))
