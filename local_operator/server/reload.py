@@ -440,6 +440,16 @@ def _is_desktop_owned(app: Any) -> bool:
     reloaded identity when ``probe.identity.pid === attachedPid`` while that
     handle is still alive. Owned daemons therefore keep PID continuity via
     in-place ``os.execve`` unless explicitly opted in.
+
+    That refusal is the default for a supervisor that cannot follow a PID
+    change, NOT an invariant of the handoff. A supervisor that CAN re-anchor
+    onto the successor opts the daemon in with
+    ``LOCAL_OPERATOR_RELOAD_ALLOW_PID_CHANGE=1`` (``can_use_ready_successor``
+    checks the explicit opt-in BEFORE this predicate, so the detection logic
+    here is unchanged). A desktop-owned successor's announced record then
+    carries ``handoff_from_pid == predecessor pid`` — the predecessor is the
+    child Desktop spawned — which is the exact provenance Desktop matches
+    against ``child.pid`` before re-anchoring.
     """
     state = getattr(app, "state", None)
     if hasattr(state, "desktop_idle_update_control"):
@@ -506,12 +516,18 @@ class HandoffCommitHandle:
         instance_id: str,
         listener_ino: str,
         hot_session_ids: tuple[str, ...] = (),
+        predecessor_pid: int = 0,
     ) -> None:
         self._channel: socket.socket | None = channel
         self.token = token
         self.instance_id = instance_id
         self.listener_ino = listener_ino
         self.hot_session_ids = hot_session_ids
+        # The ``from_pid`` the predecessor put in its COMMIT frame: the PID this
+        # successor's listener was handed off from, published on the successor's
+        # serve record as ``handoff_from_pid`` so a supervisor that spawned the
+        # predecessor can verify the successor descends from its child.
+        self.predecessor_pid = predecessor_pid
         self._settled = False
 
     def send_ack(self) -> None:
@@ -746,6 +762,29 @@ async def await_successor_handoff_commit(
     channel, transferred, commit = await asyncio.to_thread(
         _exchange_successor_ready_and_commit, handoff, instance_id
     )
+    # Provenance, validated BEFORE adopting the listener: the COMMIT frame's
+    # ``from_pid`` is the incumbent's own PID, and the handoff env's
+    # predecessor_pid was set by that same process, so they must agree. A
+    # frame that omits it (a predecessor built before the field existed) falls
+    # back to the validated env value rather than losing provenance.
+    predecessor_pid = handoff.predecessor_pid
+    raw_from_pid = commit.get("from_pid")
+    if raw_from_pid is not None and (
+        isinstance(raw_from_pid, bool)
+        or not isinstance(raw_from_pid, int)
+        or raw_from_pid != handoff.predecessor_pid
+    ):
+        try:
+            transferred.close()
+        except OSError:
+            pass
+        try:
+            channel.close()
+        except OSError:
+            pass
+        raise HandoffAborted(f"commit predecessor pid mismatch ({raw_from_pid!r})")
+    if raw_from_pid is not None:
+        predecessor_pid = raw_from_pid
     try:
         owner.adopt_listener(transferred)
     finally:
@@ -765,6 +804,7 @@ async def await_successor_handoff_commit(
         instance_id=instance_id,
         listener_ino=owner.listener_ino,
         hot_session_ids=hot_session_ids,
+        predecessor_pid=predecessor_pid,
     )
 
 

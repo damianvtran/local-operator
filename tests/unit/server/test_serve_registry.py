@@ -123,9 +123,17 @@ def test_publish_is_atomic_and_0600_under_a_0700_directory(tmp_path: Path) -> No
         # tail; the seed and signing key behind them are never published.
         "access_token",
         "boot_generation",
+        # Ready-successor provenance: the predecessor PID whose listener this
+        # daemon adopted (0 for a normally started daemon). Pinned because a
+        # supervisor that re-anchors onto a new serving PID (Desktop identity
+        # re-anchor) reads THIS field to prove the successor descends from the
+        # child it spawned; a missing key would read as "no predecessor" and
+        # refuse a legitimate handoff, or worse, trust one it cannot prove.
+        "handoff_from_pid",
     }
     assert (data["retiring_from"], data["retiring_to"]) == ("", "")
     assert data["reloadable"] is False
+    assert data["handoff_from_pid"] == 0
     # A record built without the caller's minted keys publishes empties, not a
     # regenerated credential: a reader must be able to tell "no Phase A keys on
     # this boot" from a token to present.
@@ -155,6 +163,23 @@ def test_serve_record_round_trips_and_ignores_unknown_keys() -> None:
     restored = serve_registry.ServeRecord.from_json(data)
     assert restored == record
     assert not hasattr(restored, "a_field_from_the_future")
+
+
+def test_handoff_from_pid_round_trips_and_defaults_to_zero() -> None:
+    """Successor provenance is additive: default 0, JSON round-trip, old readers ok."""
+    plain = make_record()
+    assert plain.handoff_from_pid == 0
+    assert plain.to_json()["handoff_from_pid"] == 0
+
+    successor = make_record(handoff_from_pid=4242)
+    restored = serve_registry.ServeRecord.from_json(successor.to_json())
+    assert restored == successor
+    assert restored.handoff_from_pid == 4242
+
+    # A record written by a binary that predates the field reads with no provenance.
+    legacy = successor.to_json()
+    del legacy["handoff_from_pid"]
+    assert serve_registry.ServeRecord.from_json(legacy).handoff_from_pid == 0
 
 
 def test_absent_keys_fall_back_to_their_defaults() -> None:
@@ -377,6 +402,7 @@ def test_build_record_reads_this_processs_identity(monkeypatch) -> None:
     )
     assert record.desktop is True, "the desktop plane's own predicate is the env"
     assert record.claim_key == "", "reserved for the claim handshake, empty until then"
+    assert record.handoff_from_pid == 0, "a normally started daemon has no predecessor"
 
 
 def test_a_wildcard_bind_is_recorded_as_the_loopback_it_is_dialable_on() -> None:
@@ -439,6 +465,23 @@ def test_a_daemon_the_app_started_publishes_no_claim_key(monkeypatch) -> None:
     record = serve_registry.build_record(instance_id="appowned", announced=("127.0.0.1", 1234))
     assert record.desktop is True
     assert record.claim_key == ""
+
+
+def test_a_desktop_owned_successor_record_keeps_desktop_and_provenance(monkeypatch) -> None:
+    """A desktop-owned ready successor publishes provenance without gaining a claim key."""
+    from local_operator.server import desktop
+
+    monkeypatch.setenv(desktop.TOKEN_ENV, "desktop-token")
+    monkeypatch.setattr(desktop, "_CLAIMED", None)
+
+    record = serve_registry.build_record(
+        instance_id="appowned-successor",
+        announced=("127.0.0.1", 1234),
+        handoff_from_pid=4242,
+    )
+    assert record.desktop is True
+    assert record.claim_key == ""
+    assert record.handoff_from_pid == 4242
 
 
 def test_the_claim_key_is_never_logged(monkeypatch, caplog) -> None:
