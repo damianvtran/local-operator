@@ -400,6 +400,16 @@ RETIRING_BRIDGE_MAX = 8
 #: open that was itself stretched by the contention this removes.
 INTERACTIVE_ADMISSION_WAIT_S = 2.0
 
+#: How long the boot first-paint gate keeps the handoff tail parked for a
+#: CARRIED handoff id's ``/events`` reopen that is still framing after a paint
+#: open already credited the gate (``_await_first_interactive_open``). The
+#: reopen's admission hold ends when its snapshot frame is written; a stalled
+#: snapshot send must not park the tail forever (review round 1 MINOR), so the
+#: guard gives up after this bound. Releasing the tail never races the reopen:
+#: the pass's build-site ``_wait_for_interactive_idle`` still yields to the
+#: live hold itself.
+HANDOFF_REOPEN_GUARD_S = 1.0
+
 #: How long a READ waits for its attach when the conversation is ANOTHER DEVICE'S.
 #:
 #: ``AttachedSession.READ_FIRST_FRAME_GRACE_S`` (50 ms) is the right envelope for a
@@ -14474,6 +14484,51 @@ _DEFAULT_BRIDGE_PUBLISH = DesktopSessionBridge.publish
 _DEFAULT_BRIDGE_EMIT_FRONTEND_PAYLOAD = DesktopSessionBridge._emit_frontend_payload
 
 
+class OpenAdmissionHold:
+    """One ``/events`` open's in-flight admission hold (see ``hold_interactive_open``).
+
+    Calling it releases the hold (idempotent). ``admit()`` marks the open PAST
+    admission -- idempotent, and a no-op once released. A paint open
+    (``open_frame`` / ``condensed``) is admitted from entry (it never waits at
+    the door); a bare lease open is admitted when its own acquire's admission
+    wait returns (``session(..., own_admission_hold=hold)``).
+
+    WHY THE DISTINCTION (review round 1 MAJOR): an ``/events`` open's own
+    acquire must not wait on another bare open that is still PARKED at
+    admission. Each holds one count, so counting each other's parked hold
+    parked both until the bounded admission timeout -- two bare opens arriving
+    behind one gated paint open measured 2.01 s / 2.02 s against the 2 s bound
+    (a burst that framed in ~0.25 s without the hold). Only ADMITTED holds
+    delay an ``/events`` open's own acquire; every other caller (background
+    reads, speculative prewarms) waits on EVERY live hold, parked or admitted.
+    """
+
+    __slots__ = ("session_id", "paint", "admitted", "_admit", "_release")
+
+    def __init__(
+        self,
+        *,
+        session_id: str | None,
+        paint: bool,
+        admitted: bool,
+        admit: Callable[[], None],
+        release: Callable[[], None],
+    ) -> None:
+        self.session_id = session_id
+        self.paint = paint
+        self.admitted = admitted
+        self._admit = admit
+        self._release = release
+
+    def admit(self) -> None:
+        """Mark this open past admission (idempotent; no-op after release)."""
+        self._admit()
+
+    def __call__(self) -> None:
+        """Release the hold (idempotent)."""
+        self._release()
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -14544,6 +14599,14 @@ class DesktopSessions:
         #: future bound to a dead loop. Loop-only mutation, never across an await.
         self._interactive_opens = 0
         self._interactive_idle: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+        #: Subset of ``_interactive_opens`` that is PAST admission: paint opens
+        #: (admitted from entry) and bare opens whose admission wait returned
+        #: (:meth:`OpenAdmissionHold.admit`). An ``/events`` open's own acquire
+        #: waits on these only, so two bare opens parked behind one paint open
+        #: do not block each other until the admission timeout; every other
+        #: waiter (background reads, speculative prewarms) counts ALL live
+        #: holds through ``_interactive_opens``.
+        self._interactive_admitted_opens = 0
         #: Session ids of the ``/events`` opens currently between route entry
         #: and their snapshot frame, counted per id (a renderer paint open and
         #: a bare lease stream can overlap on one session). Attributed by
@@ -17935,19 +17998,27 @@ class DesktopSessions:
             held = self._interactive_idle = (loop, event)
         return held[1]
 
-    def _pending_interactive_opens(self, own_hold: bool) -> int:
+    def _pending_interactive_opens(self, own_hold: OpenAdmissionHold | None) -> int:
         """In-flight ``/events`` opens a caller must yield to.
 
-        ``own_hold`` drops the one admission count the caller itself holds
-        (:meth:`hold_interactive_open`): an ``/events`` open never waits on its
-        own hold, only on the other opens in flight beside it.
+        With ``own_hold`` -- an ``/events`` open's own admission hold -- only
+        opens PAST admission count: paint opens (admitted from entry; they
+        never wait at the door) and bare opens whose admission wait already
+        returned, minus the caller's own hold if it is one of them. A bare open
+        still PARKED at admission must not delay another bare open's acquire:
+        each holds one count, so counting each other's parked hold parked both
+        until the bounded admission timeout (review round 1 MAJOR). Every other
+        caller (background reads, speculative prewarms) waits on EVERY live
+        hold, parked or admitted.
         """
-        return self._interactive_opens - (1 if own_hold else 0)
+        if own_hold is None:
+            return self._interactive_opens
+        return self._interactive_admitted_opens - (1 if own_hold.admitted else 0)
 
     def hold_interactive_open(
         self, session_id: str | None = None, *, paint: bool = True
-    ) -> Callable[[], None]:
-        """Mark one ``/events`` open in flight; returns its idempotent release.
+    ) -> OpenAdmissionHold:
+        """Mark one ``/events`` open in flight; returns its idempotent release handle.
 
         WHY (interactive-first admission, 2026-11-25). A sidebar click waited on
         a DIFFERENT session's cold build. Trace on v0.113.1 (12 real opens,
@@ -17988,7 +18059,9 @@ class DesktopSessions:
         in-flight window to the session being opened, so that gate can also
         hold the tail while a CARRIED id's reopen is still framing
         (``_carried_reopen_in_flight``); ``None`` takes the admission count
-        without attribution (test callers).
+        without attribution (test callers). A paint open is ADMITTED from
+        entry (it never waits at the door); a bare open's ``session()`` acquire
+        admits it once its admission wait returns (``OpenAdmissionHold.admit``).
 
         The caller (the ``/events`` route) takes this at entry and releases it
         once the snapshot frame is written, and on every other exit (refusal,
@@ -18001,14 +18074,43 @@ class DesktopSessions:
             self._interactive_open_sessions[session_id] = (
                 self._interactive_open_sessions.get(session_id, 0) + 1
             )
+        admitted = paint
+        if admitted:
+            self._interactive_admitted_opens += 1
         released = False
 
+        def wake_waiters() -> None:
+            # WAKE EVERY WAITER ON ANY RELEASE OR ADMIT AND LET IT RE-CHECK. A
+            # paint release advances the first-paint gate serial; a bare
+            # release can lift the carried-reopen guard; and an ``/events``
+            # open waiting with its own hold excluded becomes satisfied when an
+            # admitted hold drops and parks when another bare open is admitted
+            # ahead of it. One signal re-checked by each loop, so no waiter
+            # sleeps through the change it is waiting on.
+            served = self._interactive_served_event
+            if served is not None:
+                served[1].set()
+            held = self._interactive_idle
+            if held is not None:
+                held[1].set()
+
+        def admit() -> None:
+            nonlocal admitted
+            if released or admitted:
+                return
+            admitted = True
+            self._interactive_admitted_opens += 1
+            wake_waiters()
+
         def release() -> None:
-            nonlocal released
+            nonlocal released, admitted
             if released:
                 return
             released = True
             self._interactive_opens = max(0, self._interactive_opens - 1)
+            if admitted:
+                admitted = False
+                self._interactive_admitted_opens = max(0, self._interactive_admitted_opens - 1)
             if session_id is not None:
                 remaining = self._interactive_open_sessions.get(session_id, 0) - 1
                 if remaining > 0:
@@ -18017,23 +18119,18 @@ class DesktopSessions:
                     self._interactive_open_sessions.pop(session_id, None)
             if paint:
                 self._interactive_served += 1
-            # WAKE EVERY WAITER ON ANY RELEASE AND LET IT RE-CHECK. A paint
-            # release advances the first-paint gate serial; a bare release can
-            # lift the carried-reopen guard; and a caller waiting with its own
-            # hold excluded is satisfied when ITS hold drops even while other
-            # opens are still in flight. One signal re-checked by each loop, so
-            # no waiter sleeps through the change it is waiting on.
-            served = self._interactive_served_event
-            if served is not None:
-                served[1].set()
-            held = self._interactive_idle
-            if held is not None:
-                held[1].set()
+            wake_waiters()
 
-        return release
+        return OpenAdmissionHold(
+            session_id=session_id,
+            paint=paint,
+            admitted=paint,
+            admit=admit,
+            release=release,
+        )
 
     async def _yield_to_interactive_opens(
-        self, session_id: str, *, patient: bool = False, own_hold: bool = False
+        self, session_id: str, *, patient: bool = False, own_hold: OpenAdmissionHold | None = None
     ) -> None:
         """Wait (bounded, or outright for a speculative prewarm) for in-flight ``/events`` opens.
 
@@ -18042,8 +18139,10 @@ class DesktopSessions:
         facade is built (``remote``): a pooled bridge that detached at
         ``users == 0`` rebuilds its facade on the next acquire, which is exactly
         the cold cost this rule defers. ``own_hold`` is the caller's own
-        admission count (an ``/events`` open that took the hold at route
-        entry): its own hold never delays it, every OTHER open in flight does.
+        admission hold (an ``/events`` open that took it at route entry): its
+        own hold never delays it, and neither does another bare open still
+        parked at admission -- only opens PAST admission do
+        (``_pending_interactive_opens``).
 
         ``patient`` is for background speculation (``prewarm=True``): a prewarm
         cold build has no deadline of its own, so it waits until the in-flight
@@ -18065,7 +18164,7 @@ class DesktopSessions:
         *,
         session_id: str | None = None,
         patient: bool = False,
-        own_hold: bool = False,
+        own_hold: OpenAdmissionHold | None = None,
     ) -> None:
         """Wait until no ``/events`` open is in flight — unconditionally.
 
@@ -18075,8 +18174,10 @@ class DesktopSessions:
         frame exactly as a cold build does. Bounded by
         :data:`INTERACTIVE_ADMISSION_WAIT_S`: delay, never starve.
 
-        ``own_hold`` drops the caller's own admission count (see
-        :meth:`_pending_interactive_opens`). ``patient`` keeps waiting for as
+        ``own_hold`` narrows the wait to opens PAST admission minus the caller's
+        own hold (see :meth:`_pending_interactive_opens`); with ``None`` (the
+        prewarm pass and every background read) EVERY live hold counts.
+        ``patient`` keeps waiting for as
         long as any other open is in flight instead of proceeding when that
         bound expires. Every speculative prewarm passes it (the boot-handoff
         tail, the warm page read and the prewarm door gate): a prewarmed build
@@ -18237,20 +18338,48 @@ class DesktopSessions:
         written, so this guard ends with that frame, never with its long-lived
         stream.
         """
-        while (
-            self._interactive_served <= self._handoff_served_gate
-            or self._carried_reopen_in_flight()
-        ):
+        reopen_deadline: float | None = None
+        while True:
             if self._closed or self.retiring_probe():
                 return
+            remaining: float | None = None
+            if self._interactive_served > self._handoff_served_gate:
+                if not self._carried_reopen_in_flight():
+                    return
+                # The paint credit landed, but a carried id's reopen is still
+                # framing. Hold the tail for it -- BOUNDED: the reopen's hold
+                # ends when its snapshot frame is written, and a stalled send
+                # on that stream must not park the tail forever (review round
+                # 1 MINOR). Past the bound the tail proceeds; its build-site
+                # ``_wait_for_interactive_idle`` still yields to the hold.
+                now = time.monotonic()
+                if reopen_deadline is None:
+                    reopen_deadline = now + HANDOFF_REOPEN_GUARD_S
+                remaining = reopen_deadline - now
+                if remaining <= 0:
+                    return
+            else:
+                reopen_deadline = None
             event = self._served_event()
             event.clear()
+            # Re-check after clearing: a release before the clear must not be
+            # slept through.
             if (
                 self._interactive_served > self._handoff_served_gate
                 and not self._carried_reopen_in_flight()
             ):
-                break
-            await event.wait()
+                return
+            if self._interactive_served <= self._handoff_served_gate:
+                await event.wait()
+                continue
+            if remaining is None:
+                # The paint credit landed inside the window above; re-evaluate
+                # the carried-reopen guard (and start its bound) next pass.
+                continue
+            try:
+                await asyncio.wait_for(event.wait(), remaining)
+            except TimeoutError:
+                return
 
     async def _resident_bridge(self, session_id: str) -> DesktopSessionBridge | None:
         """The bridge this session ALREADY has, or ``None`` — never a new one.
@@ -19429,7 +19558,7 @@ class DesktopSessions:
         prewarm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
         interactive_open: bool = False,
-        own_admission_hold: bool = False,
+        own_admission_hold: OpenAdmissionHold | None = None,
         timing: OpenFrameTiming | None = None,
     ) -> AsyncIterator[DesktopSessionBridge]:
         """Hand out this session's bridge — or refuse, once the daemon has LATCHED.
@@ -19538,15 +19667,21 @@ class DesktopSessions:
         # read that would cold-build yields to an /events open's first frame.
         # Keyed on ``interactive_open`` -- the flag the /events route passes --
         # never on ``ingress_trace``, which exists only when tracing is on.
-        # ``own_admission_hold`` is for the ``/events`` route's own bare open:
-        # it DID take the admission hold at route entry (so speculative builds
+        # ``own_admission_hold`` is the ``/events`` route's own admission hold
+        # handle: it DID take the hold at route entry (so speculative builds
         # and other cold reads yield to its frame), but its own acquire must
-        # not wait on that hold -- only on the other opens in flight beside it,
-        # exactly as ``interactive_open=False`` always made it yield.
+        # not wait on that hold -- nor on another bare open still parked at
+        # admission -- only on opens PAST admission
+        # (``_pending_interactive_opens``), exactly as ``interactive_open=False``
+        # always made it yield.
         if (read or prewarm) and not interactive_open:
             await self._yield_to_interactive_opens(
                 session_id, patient=prewarm, own_hold=own_admission_hold
             )
+        if own_admission_hold is not None:
+            # Past admission: from here this open's hold counts against other
+            # bare opens' acquires and against every non-``/events`` waiter.
+            own_admission_hold.admit()
         bridge: DesktopSessionBridge | None = None
         flight: asyncio.Task[_LocatedSession] | None = None
         located: _LocatedSession | None = None

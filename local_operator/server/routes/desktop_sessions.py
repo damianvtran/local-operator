@@ -10716,9 +10716,10 @@ async def events(
         read=True,
         allow_draft=True,
         interactive_open=paint_open,
-        # This open took its own admission hold above; its acquire must yield
-        # to every OTHER in-flight open, never to its own count.
-        own_admission_hold=True,
+        # This open took its own admission hold above; its acquire yields to
+        # every open PAST admission but never to that hold or to another bare
+        # open still parked at admission, and admits this hold once it passes.
+        own_admission_hold=release_admission,
         timing=open_timing,
         **session_options,
     )

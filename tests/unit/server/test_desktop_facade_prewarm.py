@@ -24,6 +24,7 @@ import contextlib
 import logging
 import os
 import shutil
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2627,6 +2628,50 @@ async def test_the_handoff_tail_gate_waits_for_a_carried_ids_reopen(
                     await gate
         await _drain_prewarm(pool)
         assert builds == ids, "the tail warms once the carried reopen's frame landed"
+    finally:
+        await pool.close()
+
+
+async def test_the_carried_reopen_guard_is_bounded_for_a_stalled_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled carried reopen send must not park the tail gate forever.
+
+    Review round 1 MINOR: the carried-reopen guard had no bound, so a carried
+    id's /events stream whose snapshot send stalls kept the gate parked
+    indefinitely after the paint credit. The guard gives up after
+    ``HANDOFF_REOPEN_GUARD_S``; the pass's build-site wait still yields to the
+    live hold, so releasing the tail never races the reopen.
+    """
+    monkeypatch.setattr(module, "HANDOFF_REOPEN_GUARD_S", 0.15)
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(2)]
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        assert pool.seed_prewarm_handoff(ids) == len(ids)
+        for _ in range(100):
+            if builds:
+                break
+            await asyncio.sleep(0.01)
+        assert builds == [ids[0]]
+        release_reopen = pool.hold_interactive_open(ids[1], paint=False)
+        pool.hold_interactive_open(ids[0])()  # paint open: snapshot written
+        started = time.monotonic()
+        gate = asyncio.create_task(pool._await_first_interactive_open())
+        await asyncio.wait_for(gate, 2.0)
+        elapsed = time.monotonic() - started
+        assert 0.1 <= elapsed < 1.5, f"the guard released after {elapsed:.2f}s of a 0.15 s cap"
+        assert pool._interactive_opens == 1, "the stalled reopen's hold is still live"
+        release_reopen()  # the stalled snapshot frame finally landed
+        await _drain_prewarm(pool)
+        assert builds == ids
     finally:
         await pool.close()
 

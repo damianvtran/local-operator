@@ -394,6 +394,54 @@ async def test_a_bare_lease_yields_to_an_in_flight_paint_open_instead_of_cold_bu
     assert pool._interactive_opens == 0
 
 
+@pytest.mark.asyncio
+async def test_two_bare_opens_behind_a_paint_open_do_not_block_each_other(api, monkeypatch):
+    """Two bare opens parked behind one paint open must not wait on each other.
+
+    Review round 1 MAJOR: every ``/events`` open takes an admission hold, and
+    when a bare open's acquire excluded only its own count, two bare opens
+    arriving behind an in-flight paint open each counted the OTHER's parked
+    hold -- neither could reach its own snapshot frame until the bounded
+    admission timeout (measured paint 0.24 s, bare1 2.01 s, bare2 2.02 s
+    against INTERACTIVE_ADMISSION_WAIT_S = 2.0). Only opens PAST admission
+    delay another bare open's acquire now.
+    """
+    client, app, root = api
+    second_bare = "abcabc000003"
+    _write_session(root, second_bare)
+    log: list[tuple[str, str]] = []
+    gates = {CLICKED: asyncio.Event()}
+    _record_builds(monkeypatch, log)
+    _gated_events(monkeypatch, log, gates)
+    pool: DesktopSessions = app.state.desktop_sessions
+    paint = asyncio.create_task(_open_until_snapshot(client, CLICKED, asyncio.Event()))
+    await asyncio.wait_for(_until(lambda: pool._interactive_opens == 1), 10)
+    bare1 = asyncio.create_task(
+        _open_until_snapshot(client, BACKGROUND, asyncio.Event(), paint=False)
+    )
+    await asyncio.wait_for(_until(lambda: pool._interactive_opens == 2), 10)
+    bare2 = asyncio.create_task(
+        _open_until_snapshot(client, second_bare, asyncio.Event(), paint=False)
+    )
+    await asyncio.wait_for(_until(lambda: pool._interactive_opens == 3), 10)
+    await asyncio.sleep(0.2)
+    assert ("snapshot", BACKGROUND) not in log and (
+        "snapshot",
+        second_bare,
+    ) not in log, f"a bare open framed inside the paint open's window: {log}"
+    started = time.monotonic()
+    gates[CLICKED].set()
+    for sid in (CLICKED, BACKGROUND, second_bare):
+        await asyncio.wait_for(_until(lambda sid=sid: ("snapshot", sid) in log), 5)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f"the bare burst took {elapsed:.2f}s behind the paint release"
+    await _cancel(bare1)
+    await _cancel(bare2)
+    await _cancel(paint)
+    assert pool._interactive_opens == 0
+    assert pool._interactive_admitted_opens == 0
+
+
 async def _until(predicate: Any) -> None:
     while not predicate():
         await asyncio.sleep(0.01)
