@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Any
 
 from local_operator.server.utils.lazy_routes import hydrate_lazy_routers
@@ -183,8 +184,27 @@ _COLD_OPEN_IMPORTS: tuple[str, ...] = (
     "local_operator.session.mcp_status",
     "local_operator.session.roster_sidecar",
     "local_operator.session.tail_anchor",
+    "local_operator.settings_io",
+    "local_operator.secrets.access",
+    # ``access.retrieve_secret`` imports these two inside the call (the broker
+    # client and the session-lineage probe) whenever a provider key is read,
+    # which the cold build's catalogue credential lookup does — the subprocess
+    # guard in ``test_first_request_warm`` keeps this list honest.
+    "local_operator.secrets.client",
+    "local_operator.secrets.session",
+    "local_operator.providers.auth_store",
+    "local_operator.providers.failover",
+    "local_operator.providers.shared_catalogue",
     "local_operator.providers.registry",
     "local_operator.model.discovery",
+    # ``discovery.available_models`` imports these inside the call (the shared
+    # deadline and its HTTP transport); a cold build whose provider listing is
+    # not cached reaches them on the first resolution.
+    "local_operator.model.deadline",
+    "local_operator.model.deadline_http",
+    "local_operator.model.effort",
+    "local_operator.model.prices",
+    "local_operator.model.costs",
     "local_operator.model.configure",
     "local_operator.skills",
     "local_operator.teams",
@@ -239,3 +259,54 @@ def warm_cold_open_imports(*, cancelled: threading.Event | None = None) -> int:
             break
         loaded += warm_cold_open_import(name, cancelled=cancelled)
     return loaded
+
+
+def warm_cold_open_model_catalogue(
+    config_dir: Path, *, cancelled: threading.Event | None = None
+) -> int:
+    """Price the configured model once on a boot thread; returns 1 when it landed.
+
+    WHY (0.136.25 live receipt, 21:49:20 serve move: ``cold_ms`` 474.8 on the
+    first open after a daemon start). ``AttachedSession.cold`` ->
+    ``synthesise_cold_state`` resolves the model through ``configure``'s
+    catalogue chain, whose FIRST call in a fresh process pays two one-off costs
+    that have nothing to do with the request: the lazy imports behind it (~83
+    modules) and the first parse of the models.dev cache document (two
+    ``json.loads`` of the projected catalogue plus the row scan, ~50 ms).
+    Measured 223 ms first cold build vs 5-10 ms warm; with the import roots in
+    ``_COLD_OPEN_IMPORTS`` resident and this one row priced ahead of time it
+    is ~19 ms.
+
+    Both are pure ahead-of-time work on the CONFIGURED pair — the open reads
+    the same row a moment later — so the boot coordinator pays them on its
+    background lane, behind the same paint hold and per-chunk granularity as
+    the cold-open imports. The cold path is unchanged: it still reads the
+    catalogue and now finds the parse warm.
+
+    The pair comes from ``cold_model.configured_model_pair``, the same
+    authority the cold open resolves through, so the warmed row cannot
+    disagree with the one the frame resolves. Idempotent and best-effort:
+    ``cancelled`` is honoured before each step (an already-resident catalogue
+    is a plain cache hit) and any failure is logged and skipped — the open
+    resolves its row itself exactly as before.
+    """
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    from local_operator.model.prices import price_catalogue_row
+    from local_operator.session.cold_model import configured_model_pair
+
+    try:
+        provider, model_id = configured_model_pair(config_dir)
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("cold-open model catalogue warm could not read the pair", exc_info=True)
+        return 0
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    try:
+        price_catalogue_row(provider, model_id)
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug(
+            "cold-open model catalogue warm skipped %s/%s", provider, model_id, exc_info=True
+        )
+        return 0
+    return 1
