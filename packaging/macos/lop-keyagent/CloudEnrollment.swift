@@ -10,7 +10,6 @@ import Security
 private let maxBytes = 64 << 10
 private let maxInteger: Int64 = (1 << 53) - 1
 private let lifetime: Int64 = 30_000
-private let appID = "SHA2U6KT7V.com.local-operator.lopkeyagent"
 private enum Refusal: Error { case unavailable }
 private func require(_ condition: Bool) throws {
     guard condition else { throw Refusal.unavailable }
@@ -18,7 +17,6 @@ private func require(_ condition: Bool) throws {
 
 extension Data {
     fileprivate var digest: Data { Data(SHA256.hash(data: self)) }
-    fileprivate var hex: String { map { String(format: "%02x", $0) }.joined() }
     fileprivate var url64: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
@@ -129,7 +127,7 @@ private func canonical(_ object: [String: Any]) throws -> Data {
             [b.loginDigest, b.ownerPublicKey, b.anchorDigest, b.policyDigest, b.appAttestID]
                 .allSatisfy { $0.count == 32 })
         try require(
-            !b.scopes.isEmpty && b.scopes == ["approve_once", "loosen_session"].filter(b.scopes.contains))
+            !b.scopes.isEmpty && b.scopes == CloudHostRelease.scopes.filter(b.scopes.contains))
         let owner = try Curve25519.Signing.PublicKey(rawRepresentation: b.ownerPublicKey)
         try device.validate(b)
         let point = try Installed.point(device.installed(), expected: b.anchorDigest)
@@ -284,8 +282,6 @@ enum InstalledOperatorFile {
     }
 }
 
-// Pin the running slice as well as the static bundle. Apple's SecCodeCopyStaticCode
-// alone does not guarantee a secure link to the executable loaded by the kernel.
 enum MacEnrollmentIdentity {
     // Accept only the two policies used by the native agent's main-key ladder.
     static func requiresPresence(_ acl: CFTypeRef) -> Bool {
@@ -300,21 +296,6 @@ enum MacEnrollmentIdentity {
             return CFEqual(acl, expected)
         }
     }
-
-    static func requirement(for hash: Data) throws -> SecRequirement {
-        try require(hash.count == 20)
-        let identity =
-            "anchor apple generic and identifier \"com.local-operator.lopkeyagent\" "
-            + "and certificate leaf[subject.OU] = \"SHA2U6KT7V\" "
-            + "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
-            + "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
-            + "and cdhash H\"\(hash.hex)\""
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(identity as CFString, [], &requirement) == errSecSuccess,
-            let requirement
-        else { throw Refusal.unavailable }
-        return requirement
-    }
 }
 
 @MainActor private struct MacEnrollmentDevice: EnrollmentDevice {
@@ -322,40 +303,10 @@ enum MacEnrollmentIdentity {
     var elapsed: UInt64 { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) }
 
     func validate(_ binding: CloudEnrollment.Binding) throws {
-        // WWDC26 session 201: macOS 27+ only; SDK symbol availability alone
-        // is not support. Verify identity before invoking any system service.
-        guard #available(macOS 27, *), Bundle.main.bundleIdentifier == "com.local-operator.lopkeyagent" else {
-            throw Refusal.unavailable
-        }
-        var code: SecCode?
-        var disk: SecStaticCode?
-        var info: CFDictionary?
-        let requirement = try MacEnrollmentIdentity.requirement(for: binding.codeDirectoryHash)
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-            SecCodeCheckValidity(code, [], requirement) == errSecSuccess,
-            SecCodeCopyStaticCode(code, [], &disk) == errSecSuccess, let disk,
-            SecStaticCodeCheckValidity(disk, SecCSFlags(rawValue: kSecCSStrictValidate), requirement)
-                == errSecSuccess,
-            SecCodeCopySigningInformation(disk, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
-                == errSecSuccess,
-            let signed = info as? [String: Any],
-            signed[kSecCodeInfoUnique as String] as? Data == binding.codeDirectoryHash,
-            let flags = signed[kSecCodeInfoFlags as String] as? UInt32,
-            SecCodeSignatureFlags(rawValue: flags).contains(.runtime),
-            let claims = signed[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
-            claims["com.apple.application-identifier"] as? String == appID,
-            claims["com.apple.security.get-task-allow"] == nil,
-            claims["com.apple.security.cs.disable-library-validation"] == nil,
-            claims["com.apple.security.cs.allow-dyld-environment-variables"] == nil,
-            DCAppAttestService.shared.isSupported
-        else { throw Refusal.unavailable }
+        try CloudHostRelease.validateRunningHost(binding.codeDirectoryHash)
         // Never render fallback English, an opaque operation or caller-supplied
         // text. The independently approved build must include audited native copy.
-        for key in [
-            "code", "enroll", "confirm", "cancel", "presence", "account_id", "tenant_id",
-            "fingerprint", "root.presence", "not_after_ms", "policy_digest", "expires_at_ms",
-            "transaction_sha256",
-        ] + binding.scopes {
+        for key in CloudHostRelease.disclosure + binding.scopes {
             _ = try text(key)
         }
     }
@@ -369,7 +320,7 @@ enum MacEnrollmentIdentity {
     }
 
     private func text(_ key: String) throws -> String {
-        let value = Bundle.main.localizedString(forKey: key, value: nil, table: "CloudEnrollment")
+        let value = Bundle.main.localizedString(forKey: key, value: nil, table: CloudHostRelease.table)
         try require(!value.isEmpty && value != key)
         return value
     }

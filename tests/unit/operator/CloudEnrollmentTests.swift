@@ -158,8 +158,69 @@ private func check(_ ok: Bool, _ name: String) {
     }
 }
 
+private func releaseChecks() throws {
+    let hash = Data(repeating: 2, count: 20)
+    let app = "com.apple.application-identifier"
+    let identity = "SHA2U6KT7V.com.local-operator.lopkeyagent"
+    let metadata: [String: Any] = [
+        kSecCodeInfoUnique as String: hash,
+        kSecCodeInfoFlags as String: SecCodeSignatureFlags.runtime.rawValue,
+        kSecCodeInfoEntitlementsDict as String: [app: identity],
+    ]
+    check(CloudHostRelease.diagnosticSupport(reviewedHash: hash) == nil, "unknown host is not eligible")
+    check(CloudHostRelease.matches(metadata, hash: hash), "hardened slice metadata")
+    check(!CloudHostRelease.matches(metadata, hash: Data(repeating: 3, count: 20)), "wrong slice")
+    var weak = metadata
+    weak[kSecCodeInfoFlags as String] = UInt32(0)
+    check(!CloudHostRelease.matches(weak, hash: hash), "missing hardened runtime")
+    for claims in [[app: "other"], [app: identity, "com.apple.security.get-task-allow": "yes"]] {
+        weak = metadata
+        weak[kSecCodeInfoEntitlementsDict as String] = claims
+        check(!CloudHostRelease.matches(weak, hash: hash), "unsafe or mismatched identity")
+    }
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        .resolvingSymlinksInPath().appendingPathComponent("Resources", isDirectory: true)
+    let first = root.appendingPathComponent("en.lproj", isDirectory: true)
+    let another = root.appendingPathComponent("fr.lproj", isDirectory: true)
+    try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+    let keys = CloudHostRelease.disclosure + CloudHostRelease.scopes
+    let complete = Dictionary(uniqueKeysWithValues: keys.map { ($0, "synthetic:" + $0) })
+    func put(_ content: [String: String], in directory: URL) throws {
+        let data = try PropertyListSerialization.data(fromPropertyList: content, format: .binary, options: 0)
+        try data.write(to: directory.appendingPathComponent("CloudEnrollment.strings"))
+    }
+    check(!CloudHostRelease.hasDisclosure(in: root), "absent disclosure")
+    try put(complete, in: first)
+    check(CloudHostRelease.hasDisclosure(in: root), "complete disclosure")
+    try FileManager.default.createDirectory(at: another, withIntermediateDirectories: true)
+    check(!CloudHostRelease.hasDisclosure(in: root), "locale fallback not evidence")
+    for key in keys {
+        var partial = complete
+        partial.removeValue(forKey: key)
+        try put(partial, in: another)
+        check(!CloudHostRelease.hasDisclosure(in: root), "missing disclosure field")
+    }
+    for value in [" ", "enroll"] {
+        var placeholder = complete
+        placeholder["enroll"] = value
+        try put(placeholder, in: another)
+        check(!CloudHostRelease.hasDisclosure(in: root), "placeholder disclosure")
+    }
+    try put(complete, in: another)
+    check(CloudHostRelease.hasDisclosure(in: root), "all tables present")
+    try put(["enroll": "enroll"], in: root)
+    check(!CloudHostRelease.hasDisclosure(in: root), "incomplete root table")
+    try put(complete, in: root)
+    let path = another.appendingPathComponent("CloudEnrollment.strings")
+    try FileManager.default.removeItem(at: path)
+    try FileManager.default.createSymbolicLink(
+        at: path, withDestinationURL: root.appendingPathComponent("CloudEnrollment.strings"))
+    check(!CloudHostRelease.hasDisclosure(in: root), "symlinked disclosure")
+}
+
 @main struct NativeTests {
     @MainActor static func main() async throws {
+        try releaseChecks()
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let vector = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let anchor = try Data(contentsOf: URL(fileURLWithPath: "anchor.json"))
@@ -168,8 +229,8 @@ private func check(_ ok: Bool, _ name: String) {
         check(fd >= 0 && (try? InstalledOperatorFile.contents(fd)) == nil, "refuse staging file")
         // Parse the actual Developer ID and exact cdhash requirement without
         // consulting credentials or signing any executable.
-        _ = try MacEnrollmentIdentity.requirement(for: Data(repeating: 2, count: 20))
-        check((try? MacEnrollmentIdentity.requirement(for: Data())) == nil, "missing code hash")
+        _ = try CloudHostRelease.requirement(for: Data(repeating: 2, count: 20))
+        check((try? CloudHostRelease.requirement(for: Data())) == nil, "missing code hash")
         // In-memory ACL objects, not keychain queries or key creation.
         for protection in [
             kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
