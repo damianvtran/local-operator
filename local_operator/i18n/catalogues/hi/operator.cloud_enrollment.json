@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "इस एक बार इस्तेमाल होने वाले कोड से सिर्फ़ अपने Radient खाते में इस Mac के रजिस्ट्रेशन की पुष्टि करें। यह कोड कभी किसी को न बताएँ।",
+  "operator.cloud_enrollment.enroll": "क्या इस Mac पर पहले से इंस्टॉल की गई Local Operator की कुंजी को इस Radient Cloud खाते की पहली रूट कुंजी के तौर पर रजिस्टर करें?",
+  "operator.cloud_enrollment.confirm": "जारी रखें",
+  "operator.cloud_enrollment.cancel": "रद्द करें",
+  "operator.cloud_enrollment.presence": "यह साबित करने के लिए कि इस Mac पर कुंजी आपके पास है, Radient Cloud में रजिस्ट्रेशन के इस अनुरोध पर हस्ताक्षर करें",
+  "operator.cloud_enrollment.account_id": "खाते का ID",
+  "operator.cloud_enrollment.tenant_id": "टेनेंट का ID (टेनेंट न होने पर खाली रहता है)",
+  "operator.cloud_enrollment.fingerprint": "कुंजी का फ़िंगरप्रिंट (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "सिर्फ़ हस्ताक्षर करने से न तो कुंजी रजिस्टर होती है, न ही किसी कार्रवाई को स्वीकृति मिलती है। निजी कुंजी इसी Mac पर रहती है। अगर रूट कुंजी रजिस्टर होती है, तो उसका इस्तेमाल करने के लिए आपको इस Mac के सामने मौजूद रहना होगा। डिवाइस जोड़ने या रूट कुंजी बदलने के लिए अलग से पुष्टि ज़रूरी है। इस कुंजी से जवाबों की प्रामाणिकता की पुष्टि नहीं की जा सकती। रजिस्ट्रेशन से किसी भी वेबसाइट का एक्सेस नहीं मिलता। अगर नीति अनुमति देती है, तो इस कुंजी का इस्तेमाल किया जा सकता है:",
+  "operator.cloud_enrollment.not_after_ms": "रूट कुंजी की वैधता समाप्त होने का समय (Unix समय, मिलीसेकंड में)",
+  "operator.cloud_enrollment.policy_digest": "मौजूदा नीति (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "रजिस्ट्रेशन के अनुरोध की वैधता समाप्त होने का समय (Unix समय, मिलीसेकंड में)",
+  "operator.cloud_enrollment.transaction_sha256": "रजिस्ट्रेशन की कार्रवाई (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "शर्तें पूरी करने वाले अनुरोध को बिना स्वीकृति सहेजे सिर्फ़ एक बार स्वीकृत करने के लिए।",
+  "operator.cloud_enrollment.loosen_session": "सिर्फ़ एक सत्र के लिए स्वीकृति के नियमों में ढील देने के लिए, ताकि टूल हर बार आपसे अनुमति माँगे बिना चल सकें।"
+}

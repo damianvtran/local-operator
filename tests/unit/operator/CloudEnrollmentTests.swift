@@ -1,4 +1,5 @@
 // Offline OS/account boundaries; no private key, UI, service or trust source.
+import CoreText
 import CryptoKit
 import Foundation
 import Security
@@ -65,7 +66,7 @@ private func check(_ ok: Bool, _ name: String) {
             policyDigest: changed || fault == "policy" ? login : policy,
             scopes: [
                 "overgrant": ["attest_answer"], "duplicate scope": ["approve_once", "approve_once"],
-                "scope": ["loosen_session"], "empty scope": [],
+                "scope": ["loosen_session"], "both": CloudHostRelease.scopes, "empty scope": [],
             ][fault] ?? ["approve_once"],
             notAfter: fault == "long lifetime" ? issued + 91 * 86_400_000 : 1_798_754_400_000,
             appAttestID: fault == "no admission" ? Data() : Data(repeating: 1, count: 32),
@@ -158,6 +159,100 @@ private func check(_ ok: Bool, _ name: String) {
     }
 }
 
+// Logical string equality misses bidi transpositions. Measure glyph order in
+// native layout, without showing a dialog or depending on an operator's locale.
+private func checkDisplayOrder(_ row: String, _ value: String) {
+    // Check the rendered text, not an approximation with the controls removed.
+    let run = value.map(String.init).joined(separator: "\u{200B}")
+    let range = (row as NSString).range(of: run, options: .backwards)
+    check(range.location != NSNotFound, "break opportunities between literal characters")
+    let font = CTFontCreateUIFontForLanguage(.system, 13, nil)!
+    let text = NSAttributedString(string: row, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+    let path = CGPath(rect: CGRect(x: 0, y: 0, width: 408, height: 400), transform: nil)
+    let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(text), CFRange(), path, nil)
+    check(CTFrameGetVisibleStringRange(frame).length == text.length, "complete wrapped field")
+    var order: [Int] = []
+    for line in CTFrameGetLines(frame) as! [CTLine] {
+        var glyphs: [(CGFloat, Int)] = []
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let count = CTRunGetGlyphCount(run)
+            var indices = [CFIndex](repeating: 0, count: count)
+            var points = [CGPoint](repeating: .zero, count: count)
+            CTRunGetStringIndices(run, CFRange(), &indices)
+            CTRunGetPositions(run, CFRange(), &points)
+            for i in indices.indices where NSLocationInRange(indices[i], range)
+                && (row as NSString).character(at: indices[i]) != 0x200B
+            {
+                glyphs.append((points[i].x, indices[i]))
+            }
+        }
+        order += glyphs.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+    check(order == Array(stride(from: range.location, to: NSMaxRange(range), by: 2)), "visual identifier order")
+}
+
+@MainActor private func packagedDisclosure(_ vector: [String: Any], _ anchor: Data) throws {
+    let resources = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        .resolvingSymlinksInPath()
+    check(CloudHostRelease.hasDisclosure(in: resources), "packaged release inventory")
+    let directories = try FileManager.default.contentsOfDirectory(
+        at: resources, includingPropertiesForKeys: nil)
+    for directory in directories where directory.pathExtension == "lproj" {
+        let file = directory.appendingPathComponent("CloudEnrollment.strings")
+        let entries = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: file))
+        check(Set(entries.keys) == Set(CloudHostRelease.disclosure + CloudHostRelease.scopes), "exact keys")
+        let bundle = Bundle(url: directory)!
+        for (key, value) in entries {
+            let native = bundle.localizedString(forKey: key, value: nil, table: CloudHostRelease.table)
+            check(native == value, "Foundation lookup")
+        }
+        // AppKit previously synthesized a hyphen at 408 pt, making the real
+        // dash in each second identifier visually indistinguishable.
+        let letters = String(repeating: "internationalfinance", count: 4)
+        let hex = "c0d4c2ccc9791ae5c44aa9e3cc21c95224e758092fb6a5f218745b3a615d78a"
+        for (account, tenant) in [
+            ("42_Acct-X", "9_Team-7"), ("_Acct-123_", "-9--5_B_"), ("123-Mac_A-6", ""),
+            (letters, hex),
+            (letters.prefix(65) + "-" + letters.dropFirst(65), hex.prefix(42) + "-" + hex.dropFirst(42)),
+        ] {
+            let binding = CloudEnrollment.Binding(
+                account: account, tenant: tenant, loginDigest: Data(), ownerPublicKey: Data(),
+                anchorDigest: Data(), policyDigest: anchor.hash256, scopes: ["approve_once"],
+                notAfter: 1_798_754_400_000, appAttestID: Data(), codeDirectoryHash: Data())
+            let review = CloudEnrollment.Review(
+                binding: binding, point: anchor, transaction: Data(), expires: 1_798_750_830_000)
+            let rows = review.disclosure { entries[$0]! }.components(separatedBy: "\n")
+            for (row, field) in zip(rows, review.fields) {
+                let (key, raw) = field
+                let logical = row.replacingOccurrences(of: "\u{200B}", with: "")
+                let isolated = raw.isEmpty ? "" : "\u{2066}\(raw)\u{2069}"
+                check(logical == entries[key]! + ": " + isolated, "isolated display field")
+                if !raw.isEmpty { checkDisplayOrder(row, raw) }
+            }
+            check(review.fields[0].1 == account && review.fields[1].1 == tenant, "unmodified IDs")
+        }
+    }
+    // Review rights, not a live dialog. A one-scope plan cannot imply both privileges.
+    let english = resources.appendingPathComponent("en.lproj", isDirectory: true)
+    let bundle = Bundle(url: english)!
+    for (variant, scopes) in [
+        ("none", ["approve_once"]), ("scope", ["loosen_session"]),
+        ("both", CloudHostRelease.scopes),
+    ] {
+        let device = try Synthetic(vector, anchor, variant)
+        let review = CloudEnrollment.Review(
+            binding: try device.current(), point: Data(), transaction: device.tx,
+            expires: device.issued + 30_000)
+        check(review.rights == ["root.presence"] + scopes, "only requested rights")
+        let lines = review.rights.map {
+            bundle.localizedString(forKey: $0, value: nil, table: CloudHostRelease.table)
+        }
+        check(lines[0].contains("does not enroll") && lines[0].contains("cannot verify answers"), "limits")
+        check(lines.contains { $0.contains("without saving") } == scopes.contains("approve_once"), "once")
+        check(lines.contains { $0.contains("one session") } == scopes.contains("loosen_session"), "loosen")
+    }
+}
+
 private func releaseChecks() throws {
     let hash = Data(repeating: 2, count: 20)
     let app = "com.apple.application-identifier"
@@ -224,6 +319,7 @@ private func releaseChecks() throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let vector = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let anchor = try Data(contentsOf: URL(fileURLWithPath: "anchor.json"))
+        try packagedDisclosure(vector, anchor)
         let fd = open("anchor.json", O_RDONLY)
         defer { close(fd) }
         check(fd >= 0 && (try? InstalledOperatorFile.contents(fd)) == nil, "refuse staging file")

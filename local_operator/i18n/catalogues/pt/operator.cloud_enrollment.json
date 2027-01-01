@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "Use este código de uso único apenas para confirmar o registro deste Mac na sua conta Radient. Nunca compartilhe o código com ninguém.",
+  "operator.cloud_enrollment.enroll": "Registrar a chave do Local Operator instalada neste Mac como a primeira chave raiz desta conta do Radient Cloud?",
+  "operator.cloud_enrollment.confirm": "Continuar",
+  "operator.cloud_enrollment.cancel": "Cancelar",
+  "operator.cloud_enrollment.presence": "Assine esta solicitação de registro no Radient Cloud para comprovar que você tem a chave neste Mac",
+  "operator.cloud_enrollment.account_id": "ID da conta",
+  "operator.cloud_enrollment.tenant_id": "ID do tenant (em branco se não houver tenant)",
+  "operator.cloud_enrollment.fingerprint": "Impressão digital da chave (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "Assinar, por si só, não registra a chave nem aprova nenhuma ação. A chave privada fica neste Mac. Se a chave raiz for registrada, você precisará estar diante deste Mac para usá-la. Adicionar um dispositivo ou substituir a chave raiz exige uma confirmação à parte. Esta chave não pode atestar a autenticidade das respostas. O registro não dá acesso a nenhum site. Se a política permitir, você pode usar esta chave para:",
+  "operator.cloud_enrollment.not_after_ms": "Expiração da chave raiz (tempo Unix em milissegundos)",
+  "operator.cloud_enrollment.policy_digest": "Política em vigor (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Expiração da solicitação de registro (tempo Unix em milissegundos)",
+  "operator.cloud_enrollment.transaction_sha256": "Operação de registro (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Aprovar uma solicitação elegível uma única vez, sem salvar a aprovação.",
+  "operator.cloud_enrollment.loosen_session": "Flexibilizar as regras de aprovação em uma única sessão para que as ferramentas possam ser executadas sem pedir sua permissão a cada vez."
+}

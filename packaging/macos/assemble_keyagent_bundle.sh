@@ -184,6 +184,9 @@ fi
 mkdir -p "$APP/Contents/Resources"
 cp "$ICON_SRC" "$APP/Contents/Resources/icon.icns"
 chmod 0644 "$APP/Contents/Resources/icon.icns"
+# Seal the disclosure tables with the icon, before signing. Only copy is
+# packaged: the enrollment producer remains unlinked and has no helper verb.
+python3 -IBS "$HERE/stage_cloud_disclosures.py" "$APP/Contents/Resources"
 
 # --- 3. the profile must authorize exactly what we claim --------------------
 # Read with python3 + plistlib rather than `plutil -extract Entitlements.

@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "Используйте этот одноразовый код только для подтверждения регистрации этого Mac в вашей учётной записи Radient. Никому не сообщайте код.",
+  "operator.cloud_enrollment.enroll": "Зарегистрировать установленный на этом Mac ключ Local Operator как первый корневой ключ этой учётной записи Radient Cloud?",
+  "operator.cloud_enrollment.confirm": "Продолжить",
+  "operator.cloud_enrollment.cancel": "Отмена",
+  "operator.cloud_enrollment.presence": "Подпишите этот запрос на регистрацию в Radient Cloud, чтобы подтвердить, что у вас есть ключ на этом Mac",
+  "operator.cloud_enrollment.account_id": "ID учётной записи",
+  "operator.cloud_enrollment.tenant_id": "ID тенанта (пусто, если тенанта нет)",
+  "operator.cloud_enrollment.fingerprint": "Отпечаток ключа (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "Сама по себе подпись не регистрирует ключ и не означает одобрения каких-либо действий. Закрытый ключ остаётся на этом Mac. Если ключ зарегистрируют как корневой, использовать его можно будет только в вашем присутствии за этим Mac. Добавление устройства или замена корневого ключа требует отдельного подтверждения. Этим ключом нельзя подтвердить подлинность ответов. Регистрация не даёт доступа ни к одному сайту. Если политика позволяет, с помощью этого ключа можно:",
+  "operator.cloud_enrollment.not_after_ms": "Срок действия корневого ключа истекает (время Unix в миллисекундах)",
+  "operator.cloud_enrollment.policy_digest": "Действующая политика (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Срок действия запроса на регистрацию истекает (время Unix в миллисекундах)",
+  "operator.cloud_enrollment.transaction_sha256": "Операция регистрации (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Один раз одобрить запрос, который соответствует требованиям, не сохраняя одобрение.",
+  "operator.cloud_enrollment.loosen_session": "Смягчить правила одобрения для одной сессии, чтобы инструменты могли запускаться, не спрашивая разрешения каждый раз."
+}

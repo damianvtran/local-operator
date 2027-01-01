@@ -1,0 +1,77 @@
+{
+  "operator.cloud_enrollment.code": {
+    "role": "First native dialog title, above a one-use code",
+    "tone": "Direct, protective",
+    "note": "The owner needs the code in the next account step. Never suggest sharing it or sending it to an agent. This stage does not enroll anything."
+  },
+  "operator.cloud_enrollment.enroll": {
+    "role": "Native review title, before the Mac asks for user presence",
+    "tone": "Explicit question",
+    "note": "Initial enrollment only: the already installed main key would become the account's first Cloud root of trust. Not a system administrator, login, replacement, new key or approval. Keep Local Operator and Radient Cloud."
+  },
+  "operator.cloud_enrollment.confirm": {
+    "role": "Non-default button on both dialogs",
+    "tone": "Short, neutral",
+    "note": "Continues to account review or a Mac authentication step. Neither click grants approval or completes enrollment."
+  },
+  "operator.cloud_enrollment.cancel": {
+    "role": "Default button on both dialogs",
+    "tone": "Short, neutral",
+    "note": "Stops this attempt."
+  },
+  "operator.cloud_enrollment.presence": {
+    "role": "macOS authentication reason above the account and fingerprint",
+    "tone": "Direct, concise",
+    "note": "A fresh local gesture proves possession for this specific enrollment request. Not permission for a tool, not a successful enrollment."
+  },
+  "operator.cloud_enrollment.account_id": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "Exact account identifier. The native dialog adds the colon and value for every field."
+  },
+  "operator.cloud_enrollment.tenant_id": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "The tenant identifier is separate from the account. An empty value means no tenant, not every tenant."
+  },
+  "operator.cloud_enrollment.fingerprint": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "SHA-256 of the installed public key, not a biometric fingerprint. Preserve SHA-256."
+  },
+  "operator.cloud_enrollment.root.presence": {
+    "role": "Always shown after the review fields and before only the requested privileges",
+    "tone": "Plain, explicit about limits",
+    "note": "Signing only proves possession. If independently enrolled, this root needs local user presence. Device addition or root rotation needs separate confirmation. No verified answers by a root, no implicit site access. Each of the following rights is conditional on policy. The list may contain either right alone or both, never assume both."
+  },
+  "operator.cloud_enrollment.not_after_ms": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "Expiry of the enrolled root's authority, not the request. Value is raw Unix milliseconds, not seconds."
+  },
+  "operator.cloud_enrollment.policy_digest": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "Digest of the current effective policy. Preserve SHA-256."
+  },
+  "operator.cloud_enrollment.expires_at_ms": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "Short-lived request expiry, distinct from the root's lifetime. Raw Unix milliseconds, not seconds."
+  },
+  "operator.cloud_enrollment.transaction_sha256": {
+    "role": "Review field label",
+    "tone": "Precise",
+    "note": "Digest of the exact enrollment operation, not a payment. Preserve SHA-256."
+  },
+  "operator.cloud_enrollment.approve_once": {
+    "role": "Optional privilege on its own line",
+    "tone": "Specific, conditional on the preceding policy notice",
+    "note": "Only when requested. Future one-time approval of an eligible ordinary request. Not remembered, not granted now. Does not imply permission to relax a session's rules."
+  },
+  "operator.cloud_enrollment.loosen_session": {
+    "role": "Optional privilege on its own line",
+    "tone": "Specific, conditional on the preceding policy notice",
+    "note": "Only when requested. A separate future decision can relax the approval gate for one session. Explain the consequence for tools. No global change or automatic change at enrollment."
+  }
+}

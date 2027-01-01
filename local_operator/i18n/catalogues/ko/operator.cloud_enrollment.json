@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "이 일회용 코드는 본인의 Radient 계정에 이 Mac 기기를 등록할 때 확인용으로만 사용하세요. 절대 다른 사람에게 알려 주지 마세요.",
+  "operator.cloud_enrollment.enroll": "이 Mac에 설치된 Local Operator 키를 이 Radient Cloud 계정의 첫 번째 루트 키로 등록할까요?",
+  "operator.cloud_enrollment.confirm": "계속",
+  "operator.cloud_enrollment.cancel": "취소",
+  "operator.cloud_enrollment.presence": "이 Mac에 있는 키를 보유하고 있음을 증명하려면 이 Radient Cloud 등록 요청에 서명하세요.",
+  "operator.cloud_enrollment.account_id": "계정 ID",
+  "operator.cloud_enrollment.tenant_id": "테넌트 ID(테넌트가 없으면 빈칸)",
+  "operator.cloud_enrollment.fingerprint": "키 지문(SHA-256)",
+  "operator.cloud_enrollment.root.presence": "서명만 해서는 키가 등록되지 않고 어떤 작업도 승인되지 않아요. 개인 키는 이 Mac에 남아요. 루트 키가 등록되면 이 Mac 앞에서 본인이 직접 확인해야 사용할 수 있어요. 기기를 추가하거나 루트 키를 교체하려면 별도로 확인해야 해요. 이 키로는 답변을 인증할 수 없고, 키를 등록한다고 해서 사이트 접근 권한이 생기지는 않아요. 정책에서 허용하는 경우 이 키로 다음 작업을 할 수 있어요.",
+  "operator.cloud_enrollment.not_after_ms": "루트 키 만료 시각(Unix 시간, 밀리초 단위)",
+  "operator.cloud_enrollment.policy_digest": "현재 정책(SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "등록 요청 만료 시각(Unix 시간, 밀리초 단위)",
+  "operator.cloud_enrollment.transaction_sha256": "등록 작업(SHA-256)",
+  "operator.cloud_enrollment.approve_once": "승인을 저장하지 않고 조건에 맞는 요청을 한 번만 승인할 수 있어요.",
+  "operator.cloud_enrollment.loosen_session": "한 세션에만 승인 규칙을 완화해 도구가 매번 허락을 구하지 않고도 실행되도록 할 수 있어요."
+}

@@ -83,6 +83,17 @@ def test_native_ceremony(tmp_path: Path) -> None:
     )
     (tmp_path / "expected-hash").write_bytes(hashlib.sha256(expected).digest())
     env = {"HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    # Exercise the actual unsigned resources with Foundation, without launching
+    # the bundle. Copy alone must not make this untrusted app eligible.
+    untrusted = tmp_path / "unverified.app"
+    resources = untrusted / "Contents" / "Resources"
+    resources.mkdir(parents=True)
+    subprocess.run(
+        [sys.executable, "-IBS", _MAC / "stage_cloud_disclosures.py", resources],
+        env=env,
+        check=True,
+        cwd=tmp_path,
+    )
     binary = tmp_path / "ceremony"
     # Only the test executable targets 14: CLT 27 lacks x86_64 slices in its
     # Swift concurrency backdeployment archives. The shipping C helper is unchanged.
@@ -118,7 +129,7 @@ def test_native_ceremony(tmp_path: Path) -> None:
     )
     assert sorted(slices.split()) == ["arm64", "x86_64"]
     checked = subprocess.run(
-        [str(binary), str(_VECTOR)], env=env, check=True, cwd=tmp_path, capture_output=True
+        [binary, _VECTOR, resources], env=env, check=True, cwd=tmp_path, capture_output=True
     )
     assert checked.stdout == b"offline enrollment checks passed\n"
     assert checked.stderr == b""
@@ -143,7 +154,6 @@ def test_native_ceremony(tmp_path: Path) -> None:
         check=True,
         cwd=tmp_path,
     )
-    untrusted = tmp_path / "unverified.app"
     exe = untrusted / "Contents" / "MacOS" / "lop-keyagent"
     exe.parent.mkdir(parents=True)
     info = (_SOURCE.parent / "Info.plist").read_bytes()

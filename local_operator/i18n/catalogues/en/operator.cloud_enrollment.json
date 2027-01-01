@@ -1,0 +1,17 @@
+{
+  "operator.cloud_enrollment.code": "Use this one-time code only to confirm this Mac's enrollment in your Radient account. Never share it.",
+  "operator.cloud_enrollment.enroll": "Register this Mac's installed Local Operator key as the first root key for this Radient Cloud account?",
+  "operator.cloud_enrollment.confirm": "Continue",
+  "operator.cloud_enrollment.cancel": "Cancel",
+  "operator.cloud_enrollment.presence": "Sign this Cloud enrollment request to prove you have the key on this Mac",
+  "operator.cloud_enrollment.account_id": "Account ID",
+  "operator.cloud_enrollment.tenant_id": "Tenant ID (blank if none)",
+  "operator.cloud_enrollment.fingerprint": "Key fingerprint (SHA-256)",
+  "operator.cloud_enrollment.root.presence": "Signing alone does not enroll the key or approve any action. The private key stays on this Mac. If enrolled, the root key requires your presence here. Adding a device or replacing the root requires separate confirmation. This key cannot verify answers, and enrollment grants no site access. Where policy allows, you can use this key to:",
+  "operator.cloud_enrollment.not_after_ms": "Root key expires (Unix time in milliseconds)",
+  "operator.cloud_enrollment.policy_digest": "Current policy (SHA-256)",
+  "operator.cloud_enrollment.expires_at_ms": "Enrollment request expires (Unix time in milliseconds)",
+  "operator.cloud_enrollment.transaction_sha256": "Enrollment transaction (SHA-256)",
+  "operator.cloud_enrollment.approve_once": "Approve an eligible request once, without saving the approval.",
+  "operator.cloud_enrollment.loosen_session": "Relax approval rules for one session so tools can run without asking each time."
+}
