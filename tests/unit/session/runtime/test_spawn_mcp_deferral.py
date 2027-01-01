@@ -238,13 +238,13 @@ async def test_mcp_read_wait_does_not_own_wiring_or_grant_access(
     try:
         # An unrelated URL must not wait for startup, even in this same turn.
         guide = await asyncio.wait_for(
-            execute_read("guide", {"path": "guide://test"}, signal, context=context), GUARD_S
+            execute_read("guide", {"path": "guide://test"}, signal, None, context), GUARD_S
         )
         assert not guide.is_error and not started.is_set()
         resolved.clear()
         if outcome == "timeout":
             monkeypatch.setattr(declared_mcp_ready, "DECLARED_MCP_READY_TIMEOUT_S", 0)
-        read = asyncio.create_task(execute_read("read", {"path": target}, signal, context=context))
+        read = asyncio.ensure_future(execute_read("read", {"path": target}, signal, None, context))
         if outcome != "timeout":
             await asyncio.wait_for(started.wait(), GUARD_S)
             assert not read.done() and not resolved
