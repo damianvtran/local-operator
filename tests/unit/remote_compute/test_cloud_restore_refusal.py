@@ -245,6 +245,7 @@ async def test_restore_boot_fences_execution(
                 if case != "mismatched_channel_ack":
                     assert await channel.read() == {"activate": PRIOR, **identity}
                     await channel.send({"active": PRIOR, **identity})
+                    assert await channel.read() == {"confirmed": PRIOR, **identity}
 
             async def ready() -> int:
                 assert await receive_cutoff(child) == 0
@@ -474,7 +475,18 @@ async def test_prune_cannot_leave_only_empty_blocks(tmp_path: Path, seed: bool) 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    ["bad_wakes", "bad_monitors", "invalid_row", "load", "init", "cancel", "reply", "success"],
+    [
+        "bad_wakes",
+        "bad_monitors",
+        "invalid_row",
+        "load",
+        "init",
+        "cancel",
+        "reply",
+        "lost_confirmation",
+        "wrong_confirmation",
+        "success",
+    ],
 )
 async def test_cloud_schedule_activation_is_all_or_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -552,14 +564,26 @@ async def test_cloud_schedule_activation_is_all_or_nothing(
         async with asyncio.timeout(15):
             assert await channel.read() == {"constructed": PRIOR, "pid": os.getpid()}
             await channel.send({"activate": PRIOR, "pid": os.getpid()})
-            if failure == "success":
+            if failure in {"success", "lost_confirmation", "wrong_confirmation"}:
                 assert await channel.read() == {"active": PRIOR, "pid": os.getpid()}
+                # Even a delivered active frame is not a supervisor decision.
+                assert session._schedules_deferred and not wake.exists()
+                assert monitor.read_bytes() == prior
+                if failure == "lost_confirmation":
+                    parent.close()
+                else:
+                    pid = os.getpid() + int(failure == "wrong_confirmation")
+                    await channel.send({"confirmed": PRIOR, "pid": pid})
+            if failure == "success":
+                # EOF after the decision lets the child finish before inspection.
+                parent.close()
+                await task
                 assert not session._schedules_deferred
                 assert json.loads(wake.read_bytes())["schedules"][0]["id"] == "w1"
                 assert json.loads(monitor.read_bytes())["monitors"][0]["id"] == "m1"
             else:
-                if failure == "reply":
-                    await task  # a closed peer is normal EOF to the serving loop
+                if failure in {"reply", "lost_confirmation", "wrong_confirmation"}:
+                    await task  # a refused or closed peer ends the serving loop
                 elif failure == "cancel":
                     with pytest.raises(asyncio.CancelledError):
                         await task
@@ -576,9 +600,9 @@ async def test_cloud_schedule_activation_is_all_or_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("restore,abort", [(True, False), (False, False), (True, True)])
 async def test_daemon_ready_keeps_the_actual_ask_owner_until_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool, abort: bool
 ) -> None:
     """The daemon's actual ready race must not cancel the private socket reaper."""
     from local_operator import procname
@@ -665,6 +689,17 @@ async def test_daemon_ready_keeps_the_actual_ask_owner_until_exit(
         )
     finally:
         _defer_schedules_for.reset(token)
+    initialized = asyncio.Event()
+    resume_init = asyncio.Event()
+    if abort:
+        original_init = session.async_init
+
+        async def held_init() -> None:
+            await original_init()
+            initialized.set()
+            await resume_init.wait()
+
+        monkeypatch.setattr(session, "async_init", held_init)
     handle = ServingSessionHandle(
         session, loop, cwd=str(tmp_path), config_dir=tmp_path, cloud_owner=True
     )
@@ -699,11 +734,31 @@ async def test_daemon_ready_keeps_the_actual_ask_owner_until_exit(
             assert (await client.post(path, json=payload)).status_code == 409
             release.set()
             assert await start == pid
+            if abort:
+                assert confirm is not None
+                await initialized.wait()
+                # Cancel the supervisor, not the child: the latter completes
+                # successfully while refusal work could still be yielding.
+                candidate = requests._channels[PRIOR]
+                confirm.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await confirm
+                assert candidate.sock.fileno() == -1 and PRIOR not in requests._channels
+                resume_init.set()
+                assert handle._cloud_request_task is not None
+                await handle._cloud_request_task
+                assert not requests.owns(PRIOR, pid) and session._schedules_deferred
+                assert session._wake._timer is None and not wake.exists()
+                assert await session._wake.pump(4102444800001) == 0
+                assert (await client.post(path, json=payload)).status_code == 409
+                return
             if confirm:
                 await confirm
-            assert requests.owns(PRIOR, pid) and wake.exists() == restore
+            assert requests.owns(PRIOR, pid)
             ask = enqueue(handle)
             response = await client.get(BASE)
+            # On the same socket, this response follows receipt of the decision.
+            assert wake.exists() == restore
             assert (
                 response.status_code == 200 and response.json()["items"][0]["ask"]["ask_id"] == ask
             )
@@ -715,6 +770,7 @@ async def test_daemon_ready_keeps_the_actual_ask_owner_until_exit(
             assert (await client.get(BASE)).status_code == 409
             assert (await client.post(path, json=payload)).status_code == 409
     finally:
+        resume_init.set()
         release.set()
         if exited.done() and not exited.cancelled() and not exited.result().done():
             exited.result().set_result(0)

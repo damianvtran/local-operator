@@ -84,11 +84,15 @@ class _Channel:
         self.start: asyncio.Task[int] | None = None
         self.pid: int | None = None
 
-    async def send(self, data: dict[str, Any]) -> None:
+    @staticmethod
+    def frame(data: dict[str, Any]) -> bytes:
         raw = wire.encode(data)
         if len(raw) > wire.MAX_RESPONSE + 1024:
             raise Refused("request_too_large")
-        await asyncio.get_running_loop().sock_sendall(self.sock, len(raw).to_bytes(4, "big") + raw)
+        return len(raw).to_bytes(4, "big") + raw
+
+    async def send(self, data: dict[str, Any]) -> None:
+        await asyncio.get_running_loop().sock_sendall(self.sock, self.frame(data))
 
     async def _read(self, size: int) -> bytes:
         result = bytearray()
@@ -149,7 +153,13 @@ async def serve_owner(sock: socket.socket, live: Any) -> None:
                 await session.async_init()
                 if not live._live():
                     raise Refused("session_not_running")
+                # Writing to the socket only proves that the kernel accepted
+                # bytes. The supervisor may already be refusing this boot.
                 await channel.send({"active": sid, "pid": os.getpid()})
+                async with asyncio.timeout(wire.RPC_SECONDS):
+                    confirmed = await channel.read()
+                if confirmed != {"confirmed": sid, "pid": os.getpid()} or not live._live():
+                    raise Refused("session_not_running")
         while True:
             operation = await channel.read()
             try:
@@ -241,14 +251,24 @@ class RunnerRequests:
     async def confirm_restore(self, sid: str, pid: int) -> None:
         """Early /resume only admits construction. Join that constructor, never respawn."""
         channel = self._channels.get(sid)
-        if (
-            self._stopping
-            or sid != self._pending_restore
-            or channel is None
-            or channel.pid != pid
-            or not channel.start
-            or channel.start.done()
-        ):
+        if sid != self._pending_restore or channel is None:
+            raise Refused("session_not_running")
+        try:
+            await self._prepare_restore(channel, sid, pid)
+            # Commit in the same loop turn as validation. This socket is
+            # nonblocking: backpressure or a partial frame fails closed, never
+            # a cancellable wait after permission may already have arrived.
+            channel.sock.sendall(channel.frame({"confirmed": sid, "pid": pid}))
+            self._pending_restore = None
+        except BaseException:
+            # Revoke this candidate before /sync or cancellation cleanup yields.
+            if self._channels.get(sid) is channel:
+                del self._channels[sid]
+            channel.sock.close()
+            raise
+
+    async def _prepare_restore(self, channel: _Channel, sid: str, pid: int) -> None:
+        if self._stopping or channel.pid != pid or not channel.start or channel.start.done():
             raise Refused("session_not_running")
         await channel.send(self._preamble())
         # The daemon's startup task already bounds registration and the live
@@ -267,9 +287,8 @@ class RunnerRequests:
             await channel.send({"activate": sid, "pid": pid})
             if await channel.read() != {"active": sid, "pid": pid}:
                 raise Refused("session_not_running")
-        if self._channels.get(sid) is not channel or channel.exited.done():
+        if self._channels.get(sid) is not channel or channel.exited.done() or self._stopping:
             raise Refused("session_not_running")
-        self._pending_restore = None
 
     @contextlib.contextmanager
     def child(
