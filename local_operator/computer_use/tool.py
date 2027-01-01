@@ -1360,6 +1360,7 @@ class _OpContext:
     effective_allowed_apps: list[str] | None
     record_event: Callable[..., None]
     navigation: NavigationTurn | None = None
+    navigation_title: str | None = None
     parent_allowed_app_ids: tuple[str, ...] | None = None
 
     @property
@@ -2251,15 +2252,76 @@ async def _maybe_auto_switch_worker_desktop_lease(
     return None
 
 
-async def _navigation_in_foreground(oc: _OpContext, target: Target) -> bool:
+async def _focused_window_identity(
+    oc: _OpContext, target: Target, title: str | None
+) -> tuple[int, str] | None:
+    """Correlate an app-only AX capture with the host's physical window roster."""
+    if not title:
+        return None
+    try:
+        roster = await oc.client.apps(
+            operation="list",
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            cursor_scope=oc.cursor_scope,
+            auto_start=False,
+            timeout_s=COMMAND_PLAN_TIMEOUT_S,
+        )
+    except (ComputerHostError, ComputerHostUnreachable):
+        return None
+    focused = roster.get("focused_window_id")
+    front = [
+        a for a in roster.get("apps") or () if isinstance(a, Mapping) and a.get("frontmost") is True
+    ]
+    if len(front) != 1 or not isinstance(focused, str) or not focused.strip():
+        return None
+    app = front[0]
+    pid = app.get("pid")
+    if (
+        type(pid) is not int
+        or pid <= 0
+        or normalize_app_id(str(app.get("app_id"))) != normalize_app_id(target.app_id)
+    ):
+        return None
+    # The app-only AX root has no CG ID. A second matching title (or a
+    # contradictory focus flag) leaves no unique physical correspondence.
+    candidates = [
+        w
+        for w in app.get("windows") or ()
+        if isinstance(w, Mapping)
+        and (w.get("focused") or w.get("title") == title or w.get("window_id") == focused)
+    ]
+    if len(candidates) != 1:
+        return None
+    window = candidates[0]
+    if (
+        window.get("focused") is not True
+        or window.get("window_id") != focused
+        or window.get("title") != title
+        or window.get("minimized")
+        or not window.get("onscreen", True)
+    ):
+        return None
+    return pid, focused
+
+
+async def _navigation_in_foreground(
+    oc: _OpContext, target: Target, *, post_title: str | None = None
+) -> bool:
     """A valid lease does not imply that physical input left focus alone."""
     status = await oc.client.status(
         session_id=oc.session_id, turn_id=oc.turn_id, worker_id=oc.worker_id
     )
-    return (
-        not status.secure_input
-        and bool(status.frontmost_app_id)
-        and normalize_app_id(status.frontmost_app_id or "") == normalize_app_id(target.app_id)
+    if (
+        status.secure_input
+        or not status.frontmost_app_id
+        or (normalize_app_id(status.frontmost_app_id) != normalize_app_id(target.app_id))
+    ):
+        return False
+    anchor = oc.navigation.focused_window if oc.navigation else None
+    return anchor is None or anchor == await _focused_window_identity(
+        oc, target, post_title or oc.navigation_title
     )
 
 
@@ -5432,17 +5494,55 @@ def _window_ref(observation: Observation) -> str | None:
     return None
 
 
+def _titled_window(obs: Observation) -> bool:
+    return bool(
+        _window_ref(obs)
+        and obs.tree
+        and obs.tree.kind == "full"
+        and obs.window_title
+        and obs.tree.nodes[0].name == obs.window_title
+    )
+
+
+async def _anchor_navigation_window(oc: _OpContext, obs: Observation) -> None:
+    """Only a titled, unpinned AX window can need a ref-transition witness."""
+    turn = oc.navigation
+    if not turn or not obs.target or obs.target.window_id or not _titled_window(obs):
+        return
+    oc.navigation_title = obs.window_title
+    if turn.focused_window is None:
+        identity = await _focused_window_identity(oc, obs.target, obs.window_title)
+        if identity is None or turn.focused_window not in (None, identity):
+            raise TargetingError("The active window could not be uniquely identified.")
+        turn.focused_window = identity
+
+
 def _fresh_destination_observation(
-    previous: Sequence[Observation], current: Observation, *, require_root: bool = False
+    previous: Sequence[Observation],
+    current: Observation,
+    *,
+    require_root: bool = False,
+    verified_retitle: bool = False,
 ) -> bool:
     """Reject stale or replayed evidence, including the latest preflight."""
     # An unpinned target identifies the app, not its window. Keep the same
     # AXWindow through the postcondition, even across intervening OCR frames.
     if current.target and not current.target.window_id and current.mode == "ax":
-        roots = [_window_ref(s) for s in previous if s.mode == "ax" or s.tree]
+        windows = [s for s in previous if s.mode == "ax" or s.tree]
+        roots = {_window_ref(s) for s in windows}
         if require_root or any(roots):
             root = _window_ref(current)
-            if not root or not roots or any(ref != root for ref in roots):
+            if not root or None in roots or len(roots) != 1:
+                return False
+            # AXControl equality includes the title. Only bridge the exact
+            # title transition after activation, never a changed preflight.
+            if root not in roots and not (
+                verified_retitle
+                and _titled_window(current)
+                and all(
+                    _titled_window(s) and s.window_title != current.window_title for s in windows
+                )
+            ):
                 return False
     return (
         current.target is not None
@@ -5805,6 +5905,7 @@ async def _direct_navigation(
                 turn.guard_unbound_picker(proposal)
                 return None
             turn.bind(destination, live.target)
+            await _anchor_navigation_window(oc, live)
             if selecting is None:
                 # A display frame (or a keyboard-only proposal) did not
                 # establish the type. Classify against this same live AX read
@@ -5890,12 +5991,24 @@ async def _command_verify_destination(
         if _command_interrupt_refusal(oc) is not None:
             break
         post = await _command_capture_ax(oc, target, title_only=True)
-        if post is None or not _fresh_destination_observation(evidence, post):
+        if post is None:
+            break
+        reached = destination.matches(post.window_title)
+        turn = oc.navigation
+        if (
+            reached
+            and turn
+            and not await _navigation_in_foreground(oc, target, post_title=post.window_title)
+        ):
+            return False
+        if not _fresh_destination_observation(
+            evidence,
+            post,
+            verified_retitle=bool(reached and turn and turn.attempted and turn.focused_window),
+        ):
             break
         evidence.append(post)
-        if destination.matches(post.window_title):
-            if oc.navigation and not await _navigation_in_foreground(oc, target):
-                return False
+        if reached:
             return _command_interrupt_refusal(oc) is None
     return False
 
@@ -6265,6 +6378,17 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 # fresh plan instead of aborting the whole command.
                 esc_row["error"] = code or "action_failed"
             continue
+
+        # Anchor before the model round, not after it: focus can move to a
+        # sibling showing the same title while the planner is running.
+        if oc.navigation and not target.window_id and _titled_window(evidence[-1]):
+            try:
+                if oc.navigation.requested(step_title):
+                    await _anchor_navigation_window(oc, evidence[-1])
+            except TargetingError as exc:
+                stop_reason = "unverified_target"
+                stop_error = _error_result(ErrorCode.ACTION_FAILED.value, str(exc))
+                break
 
         # Re-sample AFTER the observe: a round only buys a vision call when one
         # can still finish inside the wall budget.

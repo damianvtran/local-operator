@@ -584,6 +584,127 @@ async def test_scoped_literal_requires_live_location(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["act", "batch", "command"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "retitled",
+        "before",
+        "after",
+        "ambiguous",
+        "no_root",
+        "lost_focus",
+        "scope",
+        "unnamed",
+        "stale_roster",
+        "edit",
+        "switch_before_edit",
+    ],
+)
+async def test_app_only_title_change_requires_continuous_physical_focus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, state: str
+) -> None:
+    # Native AXControl retires the root ref when the same window changes
+    # title. A sibling can display *the same title*, even on the same PID.
+    planned = False
+
+    def plan() -> dict[str, Any]:
+        nonlocal planned
+        planned = True
+        return {"done": True, "actions": [{"kind": "click", "x": 0.085, "y": 0.7963}]}
+
+    async with _command_env(tmp_path, monkeypatch, replies=[plan]) as env:
+        host, controller, tool, ctx, _, _ = env
+        editing = state in {"edit", "switch_before_edit"}
+        request = "In #general, type hello" if editing else "Go to the general channel"
+        _turn(monkeypatch, controller, request)
+        initial = "lobby (Channel) - Island"
+        final = "general (Channel) - " + ("Other" if state == "scope" else "Island")
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("#lobby", "#general", "#general-news"),
+            start_title=initial,
+            post_title=final,
+        )
+        dispatch = host._dispatch
+        roster: list[str] = []
+        ocr_seen = False
+        selected = False
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal ocr_seen
+            status, body = dispatch(path, env)
+            if status != 200:
+                return status, body
+            params, result = env["params"], body["result"]
+            title = final if hits else initial
+            if path == "/observe":
+                assert not result["target"].get("window_id")
+                ocr_seen |= bool(params.get("include_ocr"))
+                if params["mode"] == "ax":
+                    result["tree"] = {
+                        "kind": "full",
+                        "nodes": [
+                            {
+                                "ref": "e9" if hits else "e1",
+                                "role": "AXApplication" if state == "no_root" else "AXWindow",
+                                "name": None if state == "unnamed" else title,
+                            }
+                        ],
+                    }
+            if path == "/apps":
+                switched = (
+                    (state == "before" and (planned or ocr_seen))
+                    or (state == "after" and hits)
+                    or (state == "switch_before_edit" and selected)
+                )
+                wid = "sibling" if switched else "original"
+                roster.append(wid)
+                reported = initial if state == "stale_roster" else title
+                windows = [dict(window_id=wid, title=reported, focused=True, onscreen=True)]
+                if state == "ambiguous":
+                    windows.append(
+                        dict(window_id="other", title=title, focused=False, onscreen=True)
+                    )
+                result.update(
+                    focused_window_id=wid,
+                    apps=[
+                        dict(
+                            app_id=APP_A,
+                            pid=42,
+                            frontmost=not (state == "lost_focus" and hits),
+                            windows=windows,
+                        )
+                    ],
+                )
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        click = {"kind": "click", "x": 87, "y": 468}
+        params = {
+            "act": {"action": click},
+            "batch": {"actions": [click]},
+            "command": {"command": "Open the requested channel"},
+        }[op]
+        result = await tool.execute("row", dict(op=op, app_id=APP_A, **params), None, None, ctx)
+        assert result.is_error == (state != "retitled" and not editing), (result.text, roster)
+        expected = [] if state in {"before", "ambiguous", "no_root"} else ["#general"]
+        assert hits == expected and len(_wire(host)) == len(hits), (result.text, roster, hits)
+        if state == "retitled":
+            assert roster == ["original"] * 3
+        if state == "unnamed":
+            assert not roster
+        if editing:
+            selected = True
+            edit = dict(op="act", app_id=APP_A, action={"kind": "type", "text": "hello"})
+            result = await tool.execute("edit", edit, None, None, ctx)
+            assert result.is_error == (state == "switch_before_edit"), (result.text, roster)
+            writes = [a["text"] for a in _wire(host) if a["kind"] == "type"]
+            assert writes == (["hello"] if state == "edit" else [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["verified", "visible", "continuation"])
 async def test_verified_turn_rechecks_instead_of_scrolling_past_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str

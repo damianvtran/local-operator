@@ -446,6 +446,9 @@ class NavigationTurn:
     attempted: bool = False
     verified: bool = False
     view_type: str = ""
+    # The native host retires AX refs on title changes. Only an independent
+    # foreground (process, physical window) pair can bridge such a change.
+    focused_window: tuple[int, str] | None = None
 
     def __post_init__(self) -> None:
         self.text = " ".join(self.text.casefold().split())
