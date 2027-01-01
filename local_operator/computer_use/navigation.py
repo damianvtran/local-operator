@@ -193,6 +193,20 @@ def edit_payload(action: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _edit_instruction(command: str) -> str:
+    """Separate an explicit edit from mentions inside the authored payload."""
+    if command.startswith("in "):
+        command = command.partition(", ")[2]
+    return command.removeprefix("please ")
+
+
+def _authored_edit(command: str) -> bool:
+    verb, _, rest = _edit_instruction(command).partition(" ")
+    return verb in {"type", "paste", "draft", "escribe"} or (
+        verb == "add" and " to " in rest and _mentions(rest, "draft")
+    )
+
+
 def _literal_edit(
     command: str, action: Mapping[str, Any], names: set[str], *, typed: set[str], verified: bool
 ) -> bool:
@@ -221,9 +235,7 @@ def _literal_edit(
     instruction = before.rstrip(" \"“'‘")
     if verified:
         instruction = re.split(r"(?:,|\b(?:and|then)) ", instruction)[-1]
-    elif instruction.startswith("in "):
-        instruction = instruction.partition(", ")[2]
-    instruction = instruction.removeprefix("please ")
+    instruction = _edit_instruction(instruction)
     if instruction == "escribe":
         instruction = "type"
     if instruction == operation or instruction == "draft":
@@ -329,12 +341,23 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     return True
 
 
+def _selection_operand(text: str) -> str:
+    """Only a positive selection directive may drive a plan without the planner.
+
+    Keep the entire object, including any continuation. A mention, field
+    payload or quoted instruction is not evidence of a terminal selection.
+    """
+    instruction = text.removeprefix("please ")
+    match = re.match(r"(?:(?:find and )?(?:open|select)|(?:go|navigate|switch) to) ", instruction)
+    return instruction[match.end() :].removeprefix("the ") if match else ""
+
+
 def _requested_names(text: str, category: str) -> tuple[set[str], set[str], str]:
     """Extract literal labels, never instructions, from the caller's own words."""
     marked = {s.rstrip(".") for s in re.findall(r"(?<![\w#])#([\w][\w.-]*)", text)}
-    # The type must be a whole token, not the end of the instruction. Ignore
-    # bare articles in control descriptions ("the channel header"), while
-    # allowing a deliberately quoted or marked name such as #the.
+    # Parse a whole noun phrase, not the word nearest the type. In particular,
+    # a visible suffix of a missing multi-word name is never a substitute.
+    operand = _selection_operand(text) or text
     typed: set[str] = set()
     # A #identifier denotes a channel in a named-view selection, even when
     # the current view is a different type. Match the same type when spoken.
@@ -343,15 +366,14 @@ def _requested_names(text: str, category: str) -> tuple[set[str], set[str], str]
     for view_type in dict.fromkeys((category, "channel")):
         if not view_type:
             continue
-        typed.update(
-            re.findall(
-                r"""(?<![\w.-])(?!(?:an?|the)\s)["“'‘]?#?([\w][\w.-]*)["”'’]?\s+"""
-                + re.escape(view_type)
-                + r"(?![\w-]|\.\w)",
-                text,
-            )
-        )
-        typed.update(name for name in marked if _mentions(text, name + " " + view_type))
+        for match in re.finditer(r"\s+" + re.escape(view_type) + r"(?![\w-]|\.\w)", operand):
+            phrase = operand[: match.start()]
+            # A bare article describes the control ("the channel header"),
+            # whereas a quoted or marked article is an explicit name.
+            if phrase.rpartition(" ")[2] not in {"a", "an", "the"}:
+                name = _label(phrase.strip("\"“”'‘’"))
+                if name:
+                    typed.add(name)
         if typed:
             kind = view_type
             break
@@ -377,12 +399,28 @@ class NavigationTurn:
     verified: bool = False
     view_type: str = ""
 
+    def __post_init__(self) -> None:
+        self.text = " ".join(self.text.casefold().split())
+
     def note_context(self, title: str | None) -> None:
         # The speech-onset title is a hint for classifying the request only.
         # Always bind the request to a live target before activation.
         self.view_type = _title_parts(title)[1]
 
+    @property
+    def editing(self) -> bool:
+        return _authored_edit(self.text)
+
+    @property
+    def needs_context(self) -> bool:
+        # A transitive instruction may contain a label and a view type we
+        # won't know until we see the window. This safety check must not
+        # depend on recognizing a verb from the narrower planning fast path.
+        return not self.editing and " " in self.text.partition(" ")[2]
+
     def requested(self, title: str | None) -> Destination | None:
+        if self.editing:
+            return None
         active, category, scope = _title_parts(title)
         marked, typed, kind = _requested_names(self.text, category or self.view_type)
         names = marked | typed
@@ -397,9 +435,36 @@ class NavigationTurn:
         """Only coalesce a terminal name, never discard an explicit continuation."""
         if not self.verified or not self.destination:
             return None
-        _, name, suffix = self.text.rpartition(self.destination.name)
-        tail = suffix.strip(" .,!?:;’”'\"")
-        return self.destination if name and tail in {"", self.destination.category} else None
+        return self.destination if self._terminal(self.destination) else None
+
+    def _terminal(self, destination: Destination) -> bool:
+        operand = _selection_operand(self.text).rstrip(" .!?")
+        literal = operand.removesuffix(" " + destination.category).strip("\"“”'‘’")
+        return _label(literal) == destination.name
+
+    def visible_plan(self, title: str | None, tree: Tree | None) -> CommandStepDecision | None:
+        """Skip positioning only for a complete, unambiguous selection.
+
+        This is a proposal, not dispatch evidence. The usual live row, policy
+        and postcondition checks must still succeed before reporting success.
+        """
+        if not title or not tree or tree.kind != "full" or self.verified:
+            return None
+        try:
+            requested = self.requested(title)
+            if not requested or not self._terminal(requested):
+                return None
+            if requested.matches(title):
+                return CommandStepDecision(done=True, destination=requested.name)
+            ref = picker_row(tree, requested, title)
+        except TargetingError:
+            # Inconclusive evidence cannot originate a plan.
+            return None
+        if not ref:
+            return None
+        return CommandStepDecision(
+            done=True, destination=requested.name, actions=[{"kind": "click", "ref": ref}]
+        )
 
     def bind(self, destination: Destination, target: Target) -> None:
         if self.destination is not None and (
@@ -490,14 +555,17 @@ def command_destination(
     actions = plan.actions
     text = " ".join(command.casefold().split())
     active, category, scope = _title_parts(title)
+    editing = _authored_edit(text)
     marked, typed, kind = _requested_names(text, category)
 
     if plan.destination:
+        if editing:
+            raise TargetingError("An edit payload cannot select a destination.")
         name = _label(plan.destination)
         if (
             not _mentions(text, name)
             or (marked and name not in marked)
-            or (typed and name not in typed)
+            or (typed and typed != {name})
         ):
             raise TargetingError("The selection conflicts with the requested name.")
         declared_type = _label(plan.destination_type or "")
@@ -506,8 +574,17 @@ def command_destination(
         ):
             raise TargetingError("The selection conflicts with the requested view type.")
         if not kind:
-            suffix = re.search(re.escape(name) + r"""["”'’]?\s+([\w-]+)(?=\s*[,.;!?]|$)""", text)
-            kind = declared_type or (suffix.group(1) if suffix else "")
+            # Without a known view type the planner cannot silently split a
+            # multi-word label into a name and an inferred type. A declared
+            # cross-view type still has to delimit the complete literal.
+            kind = declared_type
+            if kind:
+                _, typed, _ = _requested_names(text, kind)
+            operand = _selection_operand(text).rstrip(" .!?")
+            if not typed and operand:
+                typed = {_label(operand.strip("\"“”'‘’"))}
+            if typed and typed != {name}:
+                raise TargetingError("The selection conflicts with the requested name.")
         selection = Destination(name, kind, scope)
     else:
         first = actions[0] if actions else {}
@@ -526,8 +603,15 @@ def command_destination(
         if not actions and (previously_entered or (not candidates and previously_completed)):
             return None
         if candidates and not picker and actions:
-            if len(steps) == 1 and _literal_edit(
-                text, steps[0], typed | marked, typed=typed, verified=previously_verified
+            # Focusing for an authored edit does not select a view. Keep
+            # literal validation for the write, including a combined batch.
+            payload = steps
+            if editing and plan.destination_supplied and first.get("kind") == "click":
+                payload = steps[1:]
+                if not payload and not plan.done:
+                    return None
+            if len(payload) == 1 and _literal_edit(
+                text, payload[0], typed | marked, typed=typed, verified=previously_verified
             ):
                 return None
             # Check the whole batch before dispatch: a click cannot authorize
@@ -568,6 +652,8 @@ def command_destination(
                 if not candidates and control and control.role in {"AXTextArea", "AXSlider"}:
                     return None
 
+        if editing:
+            raise TargetingError("An edit payload cannot select a destination.")
         if not candidates:
             if title or tree is None or re.search(r'["“”]', text):
                 raise TargetingError("Specify a destination or identify this step as a control.")

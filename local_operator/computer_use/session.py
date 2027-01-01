@@ -65,6 +65,7 @@ from local_operator.computer_use.hud_tool import (
     build_computer_hud_tool,
     plain_hud_text,
 )
+from local_operator.computer_use.navigation import NavigationTurn
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.turn_bus import ACTION_OWNER_REFLEX, TurnBus, TurnEvent
 from local_operator.computer_use.turn_bus import close as close_turn_bus
@@ -3350,6 +3351,15 @@ class ComputerSession(Session):
         except RuntimeError:
             return []
         epoch = self._abort_epoch
+        # Capture one trusted turn for all workers now. The parent ledger may
+        # already have settled, or may change before the scheduled steer runs.
+        navigation = None
+        if widen_desktop_scope:
+            navigation = (
+                self._active_ledger.navigation
+                if self._active_ledger is not None
+                else NavigationTurn(instruction)
+            )
         steered_ids: list[str] = []
         for row in controller.list_workers():
             state = str(row.get("state") or "")
@@ -3368,6 +3378,7 @@ class ComputerSession(Session):
                         instruction=instruction,
                         steer_id=steer_id,
                         widen_desktop_scope=widen_desktop_scope,
+                        navigation=navigation,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -3445,7 +3456,7 @@ class ComputerSession(Session):
             #    the parent session's desktop scope ceiling so the user can pivot
             #    across apps (e.g. Steam -> Slack) seamlessly.
             is_human_user_steer = bool(
-                owner_typed and not machine_input and not harness_injected and not mesh_origin
+                owner_typed and not machine_input and not harness_injected and mesh_origin is None
             )
             steered_ids = self._schedule_worker_steers(
                 text,

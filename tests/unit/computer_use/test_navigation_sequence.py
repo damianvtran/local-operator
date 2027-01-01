@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -248,4 +249,59 @@ async def test_navigation_sequence(
             if not result.is_error:
                 assert host.post[(result.details or {})["observation_id"]] == "random"
     finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["human", "generated"])
+async def test_steer_after_parent_settlement(
+    host: _Desktop, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    host.rows[504] = "random"
+    host.draft = _CORRECTION
+    sdir = host.config_root / "sessions" / "nav000000002"
+    sdir.mkdir(parents=True)
+    ready = asyncio.get_running_loop().create_future()
+    hold = asyncio.Event()
+
+    async def runner(record: Any, tool: Any) -> str:
+        ready.set_result((record, tool))
+        await hold.wait()
+        return "done"
+
+    start = {"op": "worker_start", "app_id": APP_A, "goal": "Select the item", "max_steps": 15}
+    stream = s2._scripted_stream([s2._tool_call("start", "computer", start), s2._text("Done.")])
+    session = s2._computer_session(sdir, stream)
+    controller = session._ensure_computer_worker()
+    monkeypatch.setattr(controller, "_runner_factory", runner)
+    monkeypatch.setattr("local_operator.analytics.record_tool_call", lambda *args: None)
+    tool = build_computer_tool(None)
+    assert tool is not None
+    session.refresh_tools([tool])
+    try:
+        await session.prompt(_REQUEST, on_screen=True)
+        record, worker_tool = await asyncio.wait_for(ready, 5)
+        assert session.active_ledger is None
+
+        async def run(name: str, **params: Any) -> ToolResult:
+            return await worker_tool.execute(name, dict(app_id=APP_A, **params), None, None, None)
+
+        assert not (await run("lease", op="lease_acquire", lease_mode="input")).is_error
+        instruction = "Go to the design channel"
+        if scenario == "human":
+            session.steer(instruction, on_screen=True)
+            await asyncio.gather(*session._bg_tasks)
+        else:
+            await controller.steer(record.worker_id, command="instruct", instruction=instruction)
+        stale = await run("old", op="observe", mode="ax")
+        assert stale.details and stale.details["code"] == "stale_observation"
+        assert not (await run("fresh", op="observe", mode="ax")).is_error
+        for action in [{"kind": "type", "text": "random"}, {"kind": "key", "keys": ["backspace"]}]:
+            assert (await run(action["kind"], op="act", action=action)).is_error
+        selected = await run("row", op="act", action={"kind": "click", "x": 95, "y": 537})
+        assert not selected.is_error, selected.text
+        assert host.hits == ["design" if scenario == "human" else "random"]
+        assert host.active == host.hits[0] and not host.edits and host.draft == _CORRECTION
+    finally:
+        hold.set()
         await session.dispose()

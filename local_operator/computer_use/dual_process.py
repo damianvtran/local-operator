@@ -1743,7 +1743,7 @@ class TurnActionLedger:
         self.turn_id = turn_id
         self.generation = generation
         self.utterance = utterance
-        self.navigation = NavigationTurn(" ".join(utterance.casefold().split()))
+        self.navigation = NavigationTurn(utterance)
         self.receipts: list[ReflexActionReceipt] = []
         self._focus_start = 0
         self.steered_worker_ids: list[str] = []

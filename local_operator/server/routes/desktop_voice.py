@@ -1791,7 +1791,7 @@ class _LiveStream:
         #: Ended-turn generations (``_episode_gen`` -> episode id) closed by a
         #: visible outcome. A transcript bound to one of them is dropped: the
         #: client was already returned to listening / shown the retry cue.
-        self._closed_turns: dict[int, int | None] = {}
+        self._closed_turns: dict[int, int] = {}
         self._fallback_turns: dict[asyncio.Task[None], tuple[int, int | None]] = {}
         self._max_segment_seq: int = 0
         self._fallback_seq_counter: int = 0
@@ -1839,8 +1839,7 @@ class _LiveStream:
         buffered predates the gap and must not bleed into this episode.
         """
         if self._gap_pending_reset:
-            self._scrub_pcm(self._pcm_buffer)
-            self._gap_pending_reset = False
+            self.clear_rolling_pcm()
 
     @staticmethod
     def _scrub_pcm(pcm: bytearray) -> None:
@@ -1848,11 +1847,15 @@ class _LiveStream:
             pcm[:] = bytes(len(pcm))
             pcm.clear()
 
+    def clear_rolling_pcm(self) -> None:
+        """Discard uncommitted audio without disturbing a numbered segment in verification."""
+        self._scrub_pcm(self._pcm_buffer)
+        self._gap_pending_reset = False
+
     def clear_pcm_buffer(self) -> None:
         """Scrub both sides of the speech-end boundary on teardown or rejection."""
-        self._scrub_pcm(self._pcm_buffer)
+        self.clear_rolling_pcm()
         self._scrub_pcm(self._verifying_pcm)
-        self._gap_pending_reset = False
 
     def take_pcm_snapshot(self) -> bytearray:
         """Transfer one segment to its caller, which owns scrubbing the bytes.
@@ -1991,10 +1994,16 @@ class _LiveStream:
         a transcript can still arrive; the watchdog's ``listening`` +
         ``reason: turn_timeout`` fires only at the deadline, when none can.
         """
+        if self._client_state == "verifying" and self._matches_episode(episode_id):
+            # A repeated commit (including after resume) is not a second speech
+            # boundary. Only a consumed verdict plus fresh PCM can start another
+            # same-id segment without an intervening speech_detected or resolution.
+            if not self._pcm_buffer or not self.verdict_pending(self._episode_gen):
+                return self._episode_gen
         self._scrub_pcm(self._verifying_pcm)
         self._verifying_pcm, self._pcm_buffer = self._pcm_buffer, bytearray()
         self._gap_pending_reset = False
-        if not (self._client_state == "speech_detected" and self._active_episode_id == episode_id):
+        if not (self._client_state == "speech_detected" and self._matches_episode(episode_id)):
             self._drop_carried_turn()
             self._episode_gen += 1
             self._active_episode_id = episode_id
@@ -2019,7 +2028,7 @@ class _LiveStream:
         fires exactly when the fallback STT can no longer yield — never while
         its ``_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S`` budget still has time left.
         """
-        if not (self._client_state == "verifying" and self._active_episode_id == episode_id):
+        if not (self._client_state == "verifying" and self._matches_episode(episode_id)):
             self._drop_carried_turn()
             self._episode_gen += 1
             self._active_episode_id = episode_id
@@ -2055,7 +2064,8 @@ class _LiveStream:
         """
         if episode_gen is None:
             return
-        self._closed_turns[episode_gen] = episode_id
+        # LiveTranscript uses 0 for an omitted id, including after a timeout.
+        self._closed_turns[episode_gen] = episode_id or 0
         while len(self._closed_turns) > _LIVE_CLOSED_TURNS_MAX:
             self._closed_turns.pop(next(iter(self._closed_turns)))
 
@@ -2078,15 +2088,19 @@ class _LiveStream:
         live_episode = (
             self._client_state in {"speech_detected", "verifying"}
             and self._episode_gen not in self._closed_turns
-            and self._active_episode_id == episode_id
+            and self._matches_episode(episode_id)
         )
         if live_episode:
             return False
         return episode_id in self._closed_turns.values()
 
+    def _matches_episode(self, episode_id: int | None) -> bool:
+        """Missing status id (None) and transcript id (0) match only one another."""
+        return (self._active_episode_id or 0) == (episode_id or 0)
+
     def fallback_gen(self, episode_id: int | None) -> int | None:
         """A numbered hub verdict can race a previous turn's still-running STT."""
-        if episode_id is None:
+        if not episode_id:
             return None
         matches = [
             gen for gen, pending_id in self._fallback_turns.values() if pending_id == episode_id
@@ -2096,7 +2110,7 @@ class _LiveStream:
 
     def episode_gen_for_transcript(self, episode_id: int | None) -> int | None:
         """Bind competing hub and fallback transcripts to the same admission fence."""
-        if self._client_state == "verifying" and self._active_episode_id == episode_id:
+        if self._client_state == "verifying" and self._matches_episode(episode_id):
             return self._episode_gen
         return self.fallback_gen(episode_id)
 
@@ -2111,9 +2125,8 @@ class _LiveStream:
 
     def conflicts_with_episode(self, episode_id: int | None) -> bool:
         """The hub omits the id for pre-gate rejections, not as a wildcard."""
-        return (
-            self._client_state in {"speech_detected", "verifying"}
-            and self._active_episode_id != episode_id
+        return self._client_state in {"speech_detected", "verifying"} and not self._matches_episode(
+            episode_id
         )
 
     def episode_gen_for_status(self, episode_id: int | None) -> int | None:
@@ -2125,7 +2138,7 @@ class _LiveStream:
         """
         if self._client_state not in {"speech_detected", "verifying"}:
             return None
-        if self._active_episode_id == episode_id:
+        if self._matches_episode(episode_id):
             return self._episode_gen
         return None
 
@@ -2199,8 +2212,8 @@ class _LiveStream:
         ``reconnecting``, so the utterance can still be admitted once the hub
         resumes and, when none can arrive, the turn deadline still ends it with
         the visible ``turn_timeout`` outcome. The reconnect itself never extends
-        the deadline; a hub that replays ``status: verifying`` after the resume
-        starts the episode anew through ``begin_verifying_episode``.
+        the deadline; a replayed ``status: verifying`` on resume preserves
+        the pending commit and its original watchdog.
         """
         async with self._send_lock:
             self._suppressed_listening = False
@@ -3053,25 +3066,35 @@ async def _on_live_event(
         elif event.state in {"filtered_bystander", "insufficient_audio"} and (
             stream.conflicts_with_episode(event.episode_id)
         ):
-            # A delayed verdict for another numbered episode owns neither the
-            # active segment nor its watchdog. A pre-gate rejection has NO id:
-            # scrub ambiguous audio, but don't close a numbered turn that can
-            # still receive its own verified transcript. Never retry this cue.
-            if event.episode_id is None:
+            # A known older verdict owns no current audio. An unfamiliar id
+            # may instead reject the *next* burst already in the rolling buffer.
+            # Only a distinct numbered commit is safe to keep across that cue.
+            previous = stream.fallback_gen(event.episode_id)
+            if previous is not None:
+                if event.state == "filtered_bystander":
+                    stream.resolve_episode(previous, event.episode_id)
+            elif not event.episode_id or not stream._active_episode_id:
                 stream.clear_pcm_buffer()
-            elif event.state == "filtered_bystander":
-                stream.resolve_episode(stream.fallback_gen(event.episode_id), event.episode_id)
+            elif not stream.turn_is_over(None, event.episode_id):
+                stream.clear_rolling_pcm()
             await stream.send(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
-        elif event.state == "filtered_bystander":
+        elif event.state == "filtered_bystander" or (
+            event.state == "insufficient_audio" and not event.episode_id
+        ):
+            # Unnumbered insufficient_audio is a pre-gate rejection, even at
+            # idle. It never grants permission to transcribe unowned rolling PCM.
             stream.live_state = event.state
             stream.clear_pcm_buffer()
-            stream.resolve_episode(
-                stream.episode_gen_for_status(event.episode_id), event.episode_id
-            )
+            status_gen = stream.episode_gen_for_status(event.episode_id)
+            # A pre-gate cue cannot veto a verified transcript already queued
+            # without an id. Its admission owns the outcome, not the next burst.
+            if event.episode_id or not stream.verdict_pending(status_gen):
+                stream.resolve_episode(status_gen, event.episode_id)
             logger.info(
-                "voice live: bystander verdict episode_id=%s; pcm scrubbed, no fallback",
+                "voice live: %s episode_id=%s; pcm scrubbed, no fallback",
+                event.state,
                 event.episode_id,
             )
             await stream.send(

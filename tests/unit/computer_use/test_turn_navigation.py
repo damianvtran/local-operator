@@ -391,14 +391,128 @@ async def test_fresh_turn_allows_intentional_edit_and_no_unrelated_replay(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["act", "batch", "command"])
+async def test_focus_before_literal_edit_never_selects_the_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    focus = {"kind": "click", "x": 500, "y": 480}
+    edit = {"kind": "type", "text": "#harbor"}
+    replies = [
+        {"done": False, "actions": [dict(focus, x=0.5, y=0.8)], "destination": None},
+        {"done": True, "actions": [edit], "destination": None},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as env:
+        host, controller, tool, ctx, _, _ = env
+        _turn(monkeypatch, controller, "Type #harbor in the current draft")
+        _install_list_window(monkeypatch, host, labels=("#general-news", "#harbor", "#other"))
+        proposals = {
+            "act": [{"action": focus}, {"action": edit}],
+            "batch": [{"actions": [focus, edit]}],
+            "command": [{"command": "Focus the composer and type the literal text"}],
+        }[op]
+        for i, params in enumerate(proposals):
+            result = await tool.execute(
+                str(i), dict(op=op, app_id=APP_A, **params), None, None, ctx
+            )
+            assert not result.is_error, result.text
+        click, write = _wire(host)
+        assert click["kind"] == "click" and click["x"] >= 490
+        assert write["kind"] == "type" and write["text"] == "#harbor"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "op", ["act", "batch", "command", "suffix", "untyped", "key", "paraphrase", "unknown"]
+)
+async def test_complete_label_from_titleless_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    plan = {"done": True, "actions": [{"kind": "click", "x": 0.1, "y": 0.8}]}
+    if op in {"suffix", "untyped"}:
+        plan["destination"] = "york"
+    async with _command_env(tmp_path, monkeypatch, replies=[plan]) as env:
+        host, controller, tool, ctx, _, _ = env
+        request = {
+            "paraphrase": "Take me to the New York album",
+            "untyped": "Open New York",
+        }.get(op, "Open the New York album")
+        _turn(monkeypatch, controller, request)
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("inland", "york", "new york"),
+            start_title="inland (Album) - Photos",
+            post_title="New York (Album) - Photos",
+        )
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if path == "/observe" and status == 200:
+                mode = env["params"]["mode"]
+                if mode == "ax":
+                    body["result"]["tree"] = _sparse_window_tree()
+                if mode == "screenshot":
+                    # Match the model-visible geometry, not the default tiny
+                    # transport placeholder (which would resize the frame).
+                    body["result"]["frame"]["data_b64"] = make_tiny_png_b64(800, 500)
+                if mode == "screenshot" or op == "unknown":
+                    body["result"]["window_title"] = None
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+
+        async def run(operation: str, **params: Any) -> Any:
+            return await tool.execute(
+                operation, dict(op=operation, app_id=APP_A, **params), None, None, ctx
+            )
+
+        if op in {"key", "paraphrase"}:
+            for action in [
+                {"kind": "key", "keys": ["meta", "f"]},
+                {"kind": "type", "text": "new york"},
+                {"kind": "key", "keys": ["backspace"]},
+            ]:
+                assert (await run("act", action=action)).is_error
+            assert not _wire(host)
+            return
+        if op in {"command", "suffix", "untyped"}:
+            result = await run("command", command="Open the album")
+        else:
+            display = await run("observe", mode="screenshot")
+            assert not display.is_error
+            click = dict(
+                kind="click", x=95, y=484, observation_id=display.details["observation_id"]
+            )
+            result = (
+                await run("batch", actions=[click])
+                if op == "batch"
+                else await run("act", action=click)
+            )
+        if op in {"unknown", "suffix", "untyped"}:
+            assert result.is_error and not _wire(host)
+            assert result.details["details"]["stop_reason"] == "unverified_target"
+        else:
+            assert not result.is_error and hits == ["new york"], (result.text, _wire(host))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["verified", "visible", "continuation"])
 async def test_verified_turn_rechecks_instead_of_scrolling_past_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     scroll = {"kind": "scroll", "delta_x": 0, "delta_y": -4, "x": 0.1, "y": 0.5}
     replies = [{"done": False, "actions": [scroll]}] * 2 + [{"done": True, "actions": []}]
+    request = "Go to the harbor channel"
+    if state == "continuation":
+        request += ", then type hello"
+        replies = [
+            {"done": False, "actions": [{"kind": "click", "x": 0.1, "y": 0.8}]},
+            {"done": True, "actions": [{"kind": "type", "text": "hello"}], "destination": None},
+        ]
     async with _command_env(tmp_path, monkeypatch, replies=replies) as env:
         host, controller, tool, ctx, calls, _ = env
-        _turn(monkeypatch, controller, "Go to the harbor channel")
+        _turn(monkeypatch, controller, request)
         hits = _install_list_window(
             monkeypatch,
             host,
@@ -411,18 +525,33 @@ async def test_verified_turn_rechecks_instead_of_scrolling_past_selection(
         def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             status, body = dispatch(path, env)
             if path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
-                body["result"]["tree"] = _sparse_window_tree()
+                tree = _sparse_window_tree()
+                if state != "verified":
+                    tree["nodes"].append({"ref": "e4", "role": "AXList", "parent": "e1"})
+                    for i, label in enumerate(("#lobby", "#harbor")):
+                        tree["nodes"].append(
+                            {
+                                "ref": f"e{5+i}",
+                                "parent": "e4",
+                                "role": "AXRow",
+                                "name": label,
+                                "actions": ["AXPress"],
+                                "bounds": {"x": 95, "y": 812 + 27 * i, "width": 135, "height": 20},
+                            }
+                        )
+                body["result"]["tree"] = tree
             return status, body
 
         monkeypatch.setattr(host, "_dispatch", serve)
-        shortcut = await tool.execute(
-            "shortcut",
-            {"op": "act", "app_id": APP_A, "action": {"kind": "key", "keys": ["meta", "k"]}},
-            None,
-            None,
-            ctx,
-        )
-        assert not shortcut.is_error and hits == ["#harbor"], shortcut.text
+        if state == "verified":
+            shortcut = await tool.execute(
+                "shortcut",
+                {"op": "act", "app_id": APP_A, "action": {"kind": "key", "keys": ["meta", "k"]}},
+                None,
+                None,
+                ctx,
+            )
+            assert not shortcut.is_error and hits == ["#harbor"], shortcut.text
         repeated = await tool.execute(
             "replan",
             {"op": "command", "app_id": APP_A, "command": "Find and open the harbor channel"},
@@ -431,6 +560,10 @@ async def test_verified_turn_rechecks_instead_of_scrolling_past_selection(
             ctx,
         )
         assert not repeated.is_error and repeated.details, repeated.text
-        assert repeated.details["steps"][-1]["verified_by"] == "window_title"
-        assert [a["kind"] for a in _wire(host)] == ["click"]
-        assert not calls
+        assert repeated.details["steps"][0]["verified_by"] == "window_title"
+        assert hits == ["#harbor"]
+        if state == "continuation":
+            assert len(calls) == 2 and _wire(host)[-1]["text"] == "hello"
+        else:
+            assert [a["kind"] for a in _wire(host)] == ["click"]
+            assert not calls

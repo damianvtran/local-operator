@@ -1275,6 +1275,157 @@ def test_live_pre_gate_rejection_does_not_end_a_numbered_verification(
     assert [r["text"] for r in live.pool.remote.admissions] == expected
 
 
+@pytest.mark.parametrize("rejection", ["other_episode", "pre_gate", "pre_gate_idle"])
+def test_live_unowned_rolling_audio_never_reaches_short_stt(
+    live: Any, short_pcm: list[bytes], rejection: str
+) -> None:
+    """Only the committed and fresh commands can cross STT, never the burst between."""
+    from local_operator.stt.radient_live import AUDIO_HEADER_BYTES
+
+    _computer(live)
+    first, offset = _voiced_pcm_frames(duration_ms=280, sample_value=800)
+    rejected, offset = _voiced_pcm_frames(
+        duration_ms=320, start_offset_samples=offset, sample_value=1700
+    )
+    fresh, _ = _voiced_pcm_frames(duration_ms=240, start_offset_samples=offset, sample_value=2500)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in first:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        for _ in rejected:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        if rejection == "other_episode":
+            await conn.send({"type": "status", "state": "filtered_bystander", "episode_id": 2})
+            await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        else:
+            await conn.send(verified(conn.session_id, 1, "first"))
+            # Wait for the receipt so the pre-gate rejection arrives after resolution.
+            await conn.receive_until(lambda item: item == {"type": "session.flush"})
+            if rejection == "pre_gate_idle":
+                await conn.send({"type": "status", "state": "listening", "episode_id": 1})
+            await conn.send({"type": "status", "state": "insufficient_audio"})
+        for _ in fresh:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 3})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 3})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 3})
+        await conn.close(1000)
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in first:
+            ws.send_bytes(frame)
+        assert ws.receive_json()["state"] == "verifying"
+        for frame in rejected:
+            ws.send_bytes(frame)
+        if rejection == "other_episode":
+            assert ws.receive_json()["state"] == "filtered_bystander"
+        assert ws.receive_json()["type"] == "transcript.admitted"
+        if rejection != "other_episode":
+            ws.send_json({"type": "session.flush"})
+            if rejection == "pre_gate_idle":
+                assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json().get("state") == "insufficient_audio"
+        for frame in fresh:
+            ws.send_bytes(frame)
+        _collect_until(ws, lambda frame: frame["type"] == "session.closed")
+
+    expected = [first, fresh] if rejection == "other_episode" else [fresh]
+    assert short_pcm == [b"".join(f[AUDIO_HEADER_BYTES:] for f in burst) for burst in expected]
+    assert len(live.pool.remote.admissions) == 2
+
+
+@pytest.mark.parametrize("sequence", ["rejected", "queued", "admitted"])
+def test_live_anonymous_verification_is_not_a_wildcard(
+    live: Any, short_pcm: list[bytes], sequence: str
+) -> None:
+    """Missing IDs match each other, but can't rescue anonymously rejected PCM."""
+    frames, _ = _voiced_pcm_frames(duration_ms=280)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying"})
+        if sequence == "rejected":
+            await conn.send({"type": "status", "state": "filtered_bystander", "episode_id": 1})
+        else:
+            transcript = verified(conn.session_id, 1, "verified once")
+            del transcript["episode_id"]
+            await conn.send(transcript)
+            if sequence == "admitted":
+                await conn.receive_until(lambda item: item == {"type": "session.flush"})
+        await conn.send({"type": "status", "state": "insufficient_audio"})
+        await conn.close(1000)
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json()["state"] == "verifying"
+        if sequence == "admitted":
+            assert ws.receive_json()["type"] == "transcript.admitted"
+            stream = getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR)
+            assert stream._verifying_watchdog_task is None
+            ws.send_json({"type": "session.flush"})
+        _collect_until(ws, lambda frame: frame["type"] == "session.closed")
+
+    assert short_pcm == []
+    expected = [] if sequence == "rejected" else ["verified once"]
+    assert [r["text"] for r in live.pool.remote.admissions] == expected
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_live_replayed_verifying_keeps_pcm_and_deadline(
+    live: Any, short_pcm: list[bytes], rotate: bool
+) -> None:
+    """Repeated status, locally or across a 1012, cannot replace a pending commit."""
+    from local_operator.stt.radient_live import AUDIO_HEADER_BYTES
+
+    frames, _ = _voiced_pcm_frames(duration_ms=280)
+    cue = {"type": "status", "state": "verifying", "episode_id": 1}
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        if conn.index == 0:
+            for _ in frames:
+                await conn.receive_until(lambda item: isinstance(item, bytes))
+            await conn.send(cue)
+            await conn.receive_until(lambda item: item == {"type": "session.flush"})
+            if rotate:
+                await conn.close(1012, reason="server_shutdown", reconnect_after_ms=1)
+                return
+        await conn.send(cue)
+        await conn.receive_until(lambda item: item == {"type": "session.flush"})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        await conn.close(1000)
+
+    live.hub.scripts.extend([script, script])
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == cue
+        stream = getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR)
+        deadline = stream._turn_deadline_at
+        assert deadline is not None
+        ws.send_json({"type": "session.flush"})
+        if rotate:
+            assert ws.receive_json()["type"] == "session.reconnecting"
+            assert ws.receive_json()["resumed"] is True
+        assert ws.receive_json() == cue
+        assert stream._turn_deadline_at == deadline
+        ws.send_json({"type": "session.flush"})
+        assert ws.receive_json()["type"] == "transcript.admitted"
+
+    assert short_pcm == [b"".join(f[AUDIO_HEADER_BYTES:] for f in frames)]
+    assert len(live.pool.remote.admissions) == 1
+
+
 def test_live_late_episode_events_cannot_take_the_next_commands_audio(
     live: Any, short_pcm: list[bytes]
 ) -> None:

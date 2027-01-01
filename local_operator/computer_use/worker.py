@@ -3176,6 +3176,7 @@ class ComputerUseWorkerController:
         escalation_id: str | None = None,
         steer_id: str | None = None,
         widen_desktop_scope: bool = False,
+        navigation: NavigationTurn | None = None,
     ) -> dict[str, Any]:
         """Mid-flight steer a live worker (instruct / pause / resume / cancel).
 
@@ -3267,8 +3268,8 @@ class ComputerUseWorkerController:
             gen = record.generation
             if clean_instruction is not None:
                 record.latest_instruction = clean_instruction
-            if widen_desktop_scope and command in ("instruct", "resume"):
-                record.navigation = self.navigation_turn()
+            if navigation is not None and command in ("instruct", "resume"):
+                record.navigation = navigation
             scope_widened = False
             if (
                 widen_desktop_scope

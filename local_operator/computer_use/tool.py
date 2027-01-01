@@ -5762,13 +5762,15 @@ async def _direct_navigation(
         return None
     completed: list[str] = []
     try:
-        requested = turn.requested(observed.window_title if observed else None)
+        title = observed.window_title if observed else None
+        requested = turn.requested(title)
         proposal = [a.model_dump(mode="json", exclude_none=True) for a in actions]
-        if requested is None:
+        if requested is None and (title or not turn.needs_context):
             turn.guard_unbound_picker(proposal)
             return None
-        selecting = turn.direct_selection(proposal, requested)
-        if not selecting and not turn.verified:
+        selecting = turn.direct_selection(proposal, requested) if requested else None
+        scrolling = any(a.kind == "scroll" for a in actions)
+        if selecting is False and not turn.verified and not scrolling:
             return None
         if refusal := _command_interrupt_refusal(oc):
             return refusal
@@ -5797,10 +5799,21 @@ async def _direct_navigation(
             ):
                 raise TargetingError("Re-observe the active window before selecting a row.")
             destination = turn.requested(live.window_title)
-            if not destination or destination.name != requested.name:
+            if requested and (not destination or destination.name != requested.name):
                 raise TargetingError("The requested view could not be identified.")
+            if not destination:
+                turn.guard_unbound_picker(proposal)
+                return None
             turn.bind(destination, live.target)
-            if not selecting:
+            if selecting is None:
+                # A display frame (or a keyboard-only proposal) did not
+                # establish the type. Classify against this same live AX read
+                # before allowing *any* input, not just a known shortcut.
+                selecting = turn.direct_selection(proposal, destination)
+            if not selecting and not turn.verified:
+                if not scrolling or not turn.visible_plan(live.window_title, live.tree):
+                    return None
+            elif not selecting:
                 if not destination.matches(live.window_title):
                     raise TargetingError("The active view changed after selection.")
                 if not turn.completed_request or any(edit_payload(a) is not None for a in proposal):
@@ -6262,10 +6275,14 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         # The other lane may already have finished this exact request. Run
         # the usual live title/window verification below, without buying a
         # new plan that can scroll away from a confirmed selection.
-        completed_view = oc.navigation.completed_request if oc.navigation else None
-        if completed_view and not steps:
-            plan = CommandStepDecision(done=True, destination=completed_view.name)
-        else:
+        plan = None
+        if oc.navigation:
+            completed_view = oc.navigation.completed_request
+            if completed_view and not steps:
+                plan = CommandStepDecision(done=True, destination=completed_view.name)
+            elif not ax_stale:
+                plan = oc.navigation.visible_plan(step_title, ax_tree)
+        if plan is None:
             plan = await adapter.plan_command_step(
                 command_text,
                 image_bytes=image_bytes,
@@ -6340,6 +6357,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 # or authorize a new write on the user's behalf.
                 turn = oc.navigation
                 constraint = turn.requested(step_title) if turn else None
+                if turn and not step_title and (constraint or turn.needs_context):
+                    raise TargetingError("Observe the active window before navigation.")
                 if turn and not constraint and not plan.destination:
                     turn.guard_unbound_picker(plan.actions)
                 if turn and constraint and observation.target:
@@ -6347,7 +6366,11 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     if turn.verified and not constraint.matches(step_title):
                         raise TargetingError("The active view changed after selection.")
                 check = command_destination(
-                    turn.text if turn and (constraint or plan.destination) else command_text,
+                    (
+                        turn.text
+                        if turn and (constraint or plan.destination or turn.editing)
+                        else command_text
+                    ),
                     step_title,
                     plan,
                     ax_tree,
