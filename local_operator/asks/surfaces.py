@@ -207,6 +207,18 @@ def note_minted(session_id: str, ask_id: str) -> None:
     _MINTED_HERE.add((str(session_id), str(ask_id)))
 
 
+def forget_minted(session_id: str, ask_id: str) -> None:
+    """Withdraw a minted-here note when the queued row was a verified zero-write.
+
+    ``AskQueue.enqueue`` notes the ask BEFORE appending because the queued row
+    is readable the instant it is written and an answer can race in before the
+    enqueue call resumes. A refusal that wrote nothing means no such ask exists,
+    so the note must not outlive it (an ask this process never enqueued must
+    never be trusted as its own).
+    """
+    _MINTED_HERE.discard((str(session_id), str(ask_id)))
+
+
 def minted_here(session_id: str, ask_id: str) -> bool:
     """Whether this runtime process minted the ask (see :data:`_MINTED_HERE`)."""
     return (str(session_id), str(ask_id)) in _MINTED_HERE

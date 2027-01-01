@@ -134,6 +134,117 @@ def test_enqueue_returns_a_receipt_and_writes_the_log(tmp_path: Path):
     assert [event["kind"] for event in events] == [store.EVENT_QUEUED]
 
 
+def test_minted_here_and_bookkeeping_exist_before_the_row_is_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #6215 follow-up: state an answer needs is recorded BEFORE append.
+
+    ``store.append_event_outcome`` publishes the queued row to asks.jsonl, where
+    a file watcher/poller (or another thread) can observe it and answer while
+    ``enqueue`` has not yet resumed. The F2 Part C minted-here marker, the
+    settled-pause timestamp and the host hub-consent ownership proof must all be
+    in place by the moment the row is visible; a proved answer racing in between
+    must be stamped ``desktop`` (not unverified) and the local hub consent
+    answer must count. This wrapper checks the state at exactly that moment --
+    immediately after the real append returns -- and answers the ask there.
+    """
+    from local_operator.asks import surfaces
+
+    queue = _queue(tmp_path, FakeSession())
+    real_append = store.append_event_outcome
+    observed: list[dict[str, Any]] = []
+
+    def append_then_check_and_answer(session_dir, event):
+        outcome = real_append(session_dir, event)
+        if event.get("kind") == store.EVENT_QUEUED:
+            ask_id = str(event["ask_id"])
+            observed.append(
+                {
+                    "ask_id": ask_id,
+                    "minted": surfaces.minted_here("s1", ask_id),
+                    "queue_minted": queue.minted_here(ask_id),
+                    "mono": ask_id in queue._enqueue_mono_ns,
+                    "hub_owned": queue.owns_hub_consent_ask(event),
+                }
+            )
+            answered = queue.respond(ask_id, {"q0": ["yes"]}, by="desktop")
+            assert answered.get("ok"), answered
+        return outcome
+
+    monkeypatch.setattr(store, "append_event_outcome", append_then_check_and_answer)
+    receipt = queue.enqueue(
+        _questions(), "1h", consent={"op": "hub_pull", "tenant": "t", "local_hub": True}
+    )
+    assert receipt.get("ok"), receipt
+    assert observed, "the queued append never ran"
+    seen = observed[-1]
+    assert seen["minted"] is True, "minted-here was not recorded before the queued row was visible"
+    assert seen["queue_minted"] is True
+    assert seen["mono"] is True, "the enqueue timestamp was missing while the row was visible"
+    assert seen["hub_owned"] is True, "hub consent ownership was missing while the row was visible"
+    ask_id = seen["ask_id"]
+    assert surfaces.minted_here("s1", ask_id) is True
+    # The immediate answer's settled bookkeeping ran; the enqueue must not leave
+    # a stale timestamp behind for an ask that is already terminal.
+    assert ask_id not in queue._enqueue_mono_ns
+    record = next(r for r in queue.records() if r["ask_id"] == ask_id)
+    assert record["answered_by"] == {"surface": "desktop"}
+    assert queue.has_hub_consent_answer(record) is True
+
+
+def test_a_refused_queued_append_withdraws_the_pre_append_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verified zero-write refusal means no ask exists, so no marker may stay."""
+    from local_operator.asks import surfaces
+
+    queue = _queue(tmp_path, FakeSession())
+    seen: list[str] = []
+
+    def refuse_queued(session_dir, event):
+        if event.get("kind") == store.EVENT_QUEUED:
+            seen.append(str(event["ask_id"]))
+            return store.APPEND_REFUSED
+        return store.append_event_outcome(session_dir, event)
+
+    monkeypatch.setattr(store, "append_event_outcome", refuse_queued)
+    receipt = queue.enqueue(
+        _questions(), "1h", consent={"op": "hub_pull", "tenant": "t", "local_hub": True}
+    )
+    assert receipt.get("ok") is False
+    assert seen, "the queued append never ran"
+    ask_id = seen[-1]
+    assert surfaces.minted_here("s1", ask_id) is False
+    assert ask_id not in queue._enqueue_mono_ns
+    assert ask_id not in queue._hub_questions
+
+
+def test_an_unconfirmed_append_keeps_the_marker_because_the_row_may_be_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UNCONFIRMED bytes may be in the log and answerable: keeping the marker is truthful."""
+    from local_operator.asks import surfaces
+
+    queue = _queue(tmp_path, FakeSession())
+    real_append = store.append_event_outcome
+    seen: list[str] = []
+
+    def unconfirmed_queued(session_dir, event):
+        outcome = real_append(session_dir, event)
+        if event.get("kind") == store.EVENT_QUEUED:
+            seen.append(str(event["ask_id"]))
+            return store.APPEND_UNCONFIRMED
+        return outcome
+
+    monkeypatch.setattr(store, "append_event_outcome", unconfirmed_queued)
+    receipt = queue.enqueue(_questions(), "1h")
+    assert receipt.get("ok") is False and receipt.get("unconfirmed") is True
+    assert seen, "the queued append never ran"
+    ask_id = seen[-1]
+    assert [e["kind"] for e in store.read_events(queue.session_dir)] == [store.EVENT_QUEUED]
+    assert surfaces.minted_here("s1", ask_id) is True
+
+
 def test_an_unreachable_session_gets_the_honest_receipt(tmp_path: Path):
     session = FakeSession()  # no surfaces attached
     queue = _queue(tmp_path, session)
