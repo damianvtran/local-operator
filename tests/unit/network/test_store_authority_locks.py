@@ -884,7 +884,8 @@ def test_io_lock_secrets_store_raises_path_free_oserror_and_keeps_closed_codes(
         for fn in (store.load_secrets, store.require_secrets):
             with pytest.raises(OSError) as err:
                 fn(NET, root)
-            assert type(err.value) is OSError
+            assert isinstance(err.value, store.NetworkStoreBusyError)
+            assert isinstance(err.value, OSError)
             assert err.value.errno is None and err.value.filename is None
             assert not isinstance(err.value, (types.MeshRefusal, FileNotFoundError))
             assert str(sfile) not in str(err.value) and str(root) not in str(err.value)
@@ -948,8 +949,7 @@ def test_io_lock_dial_returns_connect_failed_reason_and_never_peer_refusal(
             assert dwords != resume._BARE_CODE_WORDS, (label, dwords)  # noqa: SLF001
             assert "refused" not in words and "refused" not in dwords
             assert str(rig.root) not in words and str(rig.root) not in dwords
-            if label == "secrets":
-                assert reason == "connect_failed:OSError"
+            assert reason == "connect_failed:OSError"
         finally:
             ctl["locked"] = False
             p_sock.close()
@@ -979,17 +979,37 @@ def test_io_lock_control_dispatch_and_network_cli_main_return_clean_busy(
     finally:
         ctl["locked"] = False
 
-    # network/cli.py main converts a path-free OSError from a local verb into a
-    # clean busy refusal (exit 1 + --json body) instead of re-raising a traceback.
-    real_handler = net_cli._HANDLERS.get("ls")  # noqa: SLF001
-    assert real_handler is not None
+    # network/cli.py main converts a real store read-lock NetworkStoreBusyError
+    # into a clean busy refusal (exit 1 + --json body). Lock a store record read
+    # via Path.read_text so the real store retry loop produces NetworkStoreBusyError.
+    rec_target = store.record_path(NET, rig.root)
+    store._JSON_FILE_CACHE.clear()
 
     def locked_ls(args: Any) -> int:
-        raise OSError("network secrets are temporarily unreadable") from None
+        store.load(NET, rig.root)
+        return 0
 
+    real_handler = net_cli._HANDLERS.get("ls")  # noqa: SLF001
+    assert real_handler is not None
     monkeypatch.setitem(net_cli._HANDLERS, "ls", locked_ls)  # noqa: SLF001
-    rc = net_cli.main(argparse.Namespace(network_command="ls", json=True))
+    ctl2 = _deny_target(monkeypatch, rec_target)
+    try:
+        rc = net_cli.main(argparse.Namespace(network_command="ls", json=True))
+    finally:
+        ctl2["locked"] = False
+        store._JSON_FILE_CACHE.clear()
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False and out["code"] == "busy"
     assert str(rig.root) not in json.dumps(out)
+
+    # Negative pin (credential-inherit replay contract): an unrelated persistence
+    # OSError('disk went away') must propagate, never convert to busy/exit 1.
+    def disk_went_away(args: Any) -> int:
+        raise OSError("disk went away")
+
+    monkeypatch.setitem(net_cli._HANDLERS, "ls", disk_went_away)  # noqa: SLF001
+    with pytest.raises(OSError) as disk_err:
+        net_cli.main(argparse.Namespace(network_command="ls", json=True))
+    assert type(disk_err.value) is OSError
+    assert "network state is temporarily unreadable" not in capsys.readouterr().err

@@ -30,6 +30,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from local_operator.network.audit import AuditEvent
+from local_operator.network.store import NetworkStoreBusyError
 from local_operator.network.types import (
     INNER_OP_CAPABILITY,
     LOCAL_OPS,
@@ -233,9 +234,9 @@ class Authorizer:
 
         try:
             session_id = self._session_scope(link, effective, frame, outer_op=outer_op)
-        except OSError:
-            # Session-scope readers (replica cursor / tombstone store) may hit a
-            # transient file lock too: never leak OSError into PeerLink._read_loop.
+        except NetworkStoreBusyError:
+            # Only transient network-store read locks become busy; unrelated
+            # write/persistence OSErrors behave exactly as on origin/main.
             refusal = Refusal("busy", _BUSY_RECORD_SENTENCE)
             self._refused(link, effective, refusal, frame)
             raise refusal from None
@@ -257,7 +258,7 @@ class Authorizer:
             return self._networks.network(network_id)
         except (FileNotFoundError, NotADirectoryError):
             return None
-        except OSError:
+        except NetworkStoreBusyError:
             raise Refusal("busy", _BUSY_RECORD_SENTENCE) from None
 
     def _device_label(self, link: LinkContext) -> str:
@@ -272,7 +273,7 @@ class Authorizer:
         """
         try:
             record = self._network_for(link.network_id)
-        except (OSError, Refusal):
+        except (NetworkStoreBusyError, Refusal):
             return link.device_id
         row = record.member(link.device_id) if record is not None else None
         return str(getattr(row, "name", "") or "") or link.device_id

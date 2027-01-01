@@ -1061,16 +1061,9 @@ def load_raw(network_id: str, root: Path | None = None) -> dict[str, Any] | None
 
 def load_secrets(network_id: str, root: Path | None = None) -> SecretState:
     path = secrets_path(network_id, root)
-    try:
-        data = _read_json(path, raise_oserror=True)
-    except OSError:
-        # Non-absent OSError after bounded retries (ENOENT/ENOTDIR becomes None
-        # in _read_json, never reaching here). Raise a PATH-FREE OSError, never
-        # FileNotFoundError and never MeshRefusal('busy'): resume maps the closed
-        # MeshRefusal code set of load_secrets/require_secrets via
-        # PEER_REASON_WORDS (R11-6, GH #6216). Network boundaries (ServerPolicy,
-        # dial, _run_handler) translate OSError to a clean busy refusal.
-        raise OSError("network secrets are temporarily unreadable") from None
+    # Non-absent OSError past retries raises path-free NetworkStoreBusyError from
+    # _read_json (an OSError subclass, never FileNotFoundError and never MeshRefusal).
+    data = _read_json(path, raise_oserror=True)
     if data is None:
         raise FileNotFoundError(f"no epoch secrets at {path}")
     state = SecretState.from_json(data)
@@ -1151,6 +1144,19 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
 #: edits immediately.
 _JSON_FILE_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=512)
 
+
+class NetworkStoreBusyError(OSError):
+    """Transient non-absent READ lock on a network store record after bounded retries.
+
+    Subclasses ``OSError`` so callers that already catch ``OSError`` for store I/O
+    stay compatible, while outer boundaries can catch ONLY transient store read
+    locks and never swallow persistence/write ``OSError``s (disk-full, failed
+    ``mark_connected`` write, etc.). Raised with fixed path-free text and no
+    ``errno``/``filename``; never a ``MeshRefusal`` (keeps the closed refusal code
+    set of ``require_secrets``/``load_secrets`` intact for ``resume``).
+    """
+
+
 #: Backoff sleeps before retrying a non-absent ``OSError`` on ``read_text``: one
 #: initial read plus two retries = at most 75 ms slept, and ONLY after real
 #: ``OSError``s (never after a decode error or ENOENT). Rides out brief Windows
@@ -1195,8 +1201,15 @@ def _read_text_with_retry(path: Path) -> str:
         try:
             return path.read_text(encoding="utf-8")
         except OSError as exc:
-            if _is_absent_error(exc) or attempt == attempts - 1:
+            if _is_absent_error(exc):
+                # Deletion (ENOENT/ENOTDIR) is genuine absence, never a lock.
                 raise
+            if attempt == attempts - 1:
+                # Narrow subtype + fixed path-free text: outer boundaries catch
+                # NetworkStoreBusyError only, never unrelated write OSErrors.
+                raise NetworkStoreBusyError(
+                    "network store is temporarily unreadable; retry shortly"
+                ) from None
             time.sleep(_READ_RETRY_DELAYS_S[attempt])
     raise AssertionError("unreachable")
 
@@ -1504,7 +1517,11 @@ def _read_json(path: Path, *, raise_oserror: bool = False) -> dict[str, Any] | N
         if _is_absent_error(exc):
             return None
         if raise_oserror:
-            raise
+            if isinstance(exc, NetworkStoreBusyError):
+                raise
+            raise NetworkStoreBusyError(
+                "network store is temporarily unreadable; retry shortly"
+            ) from None
         return None
     except (TypeError, ValueError):
         _JSON_FILE_CACHE.invalidate(path)

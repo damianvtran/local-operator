@@ -778,13 +778,15 @@ def test_load_secrets_and_require_secrets_retry_then_fail_closed_on_lock(
     )
     with pytest.raises(OSError) as raised:
         store.load_secrets(NETWORK, root)
-    assert type(raised.value) is OSError and raised.value.errno is None
+    assert isinstance(raised.value, store.NetworkStoreBusyError)
+    assert isinstance(raised.value, OSError) and raised.value.errno is None
     assert str(secrets_file) not in str(raised.value)
     # require_secrets keeps its closed MeshRefusal set (resume maps it); locks
     # raise path-free OSError, never no_network_secret and never MeshRefusal(busy).
     with pytest.raises(OSError) as req_lock:
         store.require_secrets(NETWORK, root)
-    assert type(req_lock.value) is OSError and req_lock.value.errno is None
+    assert isinstance(req_lock.value, store.NetworkStoreBusyError)
+    assert isinstance(req_lock.value, OSError) and req_lock.value.errno is None
     assert not isinstance(req_lock.value, types.MeshRefusal)
     assert str(secrets_file) not in str(req_lock.value)
     assert secrets_file.exists()
@@ -811,10 +813,11 @@ def test_secrets_cold_persistent_lock_is_not_filenotfound_and_deletion_still_win
     with pytest.raises(OSError) as raised:
         store.load_secrets(NETWORK, root)
     assert not isinstance(raised.value, FileNotFoundError)
-    assert type(raised.value) is OSError and str(secrets_file) not in str(raised.value)
+    assert isinstance(raised.value, store.NetworkStoreBusyError)
+    assert str(secrets_file) not in str(raised.value)
     with pytest.raises(OSError) as req_lock:
         store.require_secrets(NETWORK, root)
-    assert type(req_lock.value) is OSError
+    assert isinstance(req_lock.value, store.NetworkStoreBusyError)
     assert not isinstance(req_lock.value, (FileNotFoundError, types.MeshRefusal))
     assert str(secrets_file) not in str(req_lock.value)
 

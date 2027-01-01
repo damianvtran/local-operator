@@ -1524,6 +1524,7 @@ def main(args: argparse.Namespace) -> int:
     try:
         return int(handler(args))
     except Exception as exc:  # noqa: BLE001 — a CLI reports, it does not traceback
+        from local_operator.network import store as network_store
         from local_operator.network.types import JoinParkUnanswered, MeshRefusal
 
         if isinstance(exc, MeshRefusal):
@@ -1553,10 +1554,10 @@ def main(args: argparse.Namespace) -> int:
             # it is checked BEFORE the generic 1 so a caller can tell "nobody answered
             # in time" from "the network said no" without matching on English.
             return 3 if isinstance(exc, JoinParkUnanswered) else 1
-        if isinstance(exc, OSError):
-            # Store loaders raise path-free OSError on a lock past retries (never
-            # MeshRefusal('busy'), whose codes are a closed set for resume). Report
-            # a clean busy refusal with exit code 1 — never a traceback or str(exc).
+        if isinstance(exc, network_store.NetworkStoreBusyError):
+            # Only transient store READ locks raise NetworkStoreBusyError. Unrelated
+            # persistence/write OSErrors must still propagate so crash-replay logic
+            # (e.g. credential inherit card recovery) runs as on origin/main.
             refusal = MeshRefusal("busy", "network state is temporarily unreadable; retry shortly")
             if _json_mode(args):
                 print(json.dumps({"ok": False, "code": refusal.code, "message": refusal.sentence}))
@@ -6528,7 +6529,7 @@ def _explain_member_checks(token: str, envelope: Any, invite_mod: Any) -> list[d
         return entries
     try:
         secrets = store.require_secrets(envelope.network_id)
-    except (MeshRefusal, OSError) as exc:
+    except (MeshRefusal, FileNotFoundError, store.NetworkStoreBusyError) as exc:
         # THE REFUSAL'S CODE, NOT ITS SENTENCE (design round 1, D4): the inherited
         # sentence names terminal commands (`§2.9`) and belongs to the refusal
         # surface; here the code is the reading. Only a code-less failure (the
