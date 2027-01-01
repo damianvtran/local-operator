@@ -1,0 +1,436 @@
+"""Scripted desktop, real Computer tool, policy, client and host transport."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from local_operator.computer_use.dual_process import TurnActionLedger
+from tests.computer_use.conftest import make_tiny_png_b64
+from tests.unit.computer_use.test_command_op import (
+    APP_A,
+    _command_env,
+    _install_list_window,
+    _sparse_window_tree,
+)
+
+
+def _turn(monkeypatch: pytest.MonkeyPatch, controller: Any, text: str) -> Any:
+    ledger = TurnActionLedger(turn_id="ct-nav", generation=1, utterance=text)
+    parent = SimpleNamespace(active_ledger=ledger)
+    monkeypatch.setattr(controller, "_parent_session", lambda: parent)
+    return parent
+
+
+def _wire(host: Any) -> list[dict[str, Any]]:
+    result = []
+    for req in host.requests:
+        params = req["envelope"]["params"]
+        if req["path"] == "/act":
+            result.append(params["action"])
+        elif req["path"] == "/batch":
+            result.extend(params["actions"])
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["act", "batch", "command"])
+async def test_failed_picker_never_edits_or_cleans_up_a_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    actions = [
+        {"kind": "key", "keys": ["meta", "k"]},
+        {"kind": "type", "text": "harbor"},
+        {"kind": "key", "keys": ["meta", "a"]},
+        {"kind": "key", "keys": ["backspace"]},
+    ]
+    replies = [{"actions": actions[:2], "destination": None, "done": True}]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as env:
+        host, controller, tool, ctx, _, _ = env
+        _turn(monkeypatch, controller, "Go to the harbor channel")
+        _install_list_window(monkeypatch, host, composer=True)
+        observed = await tool.execute(
+            "look", {"op": "observe", "app_id": APP_A, "mode": "ax"}, None, None, ctx
+        )
+        assert not observed.is_error, observed.text
+        bound = [dict(a, observation_id="obs-1") for a in actions]
+        proposals = {
+            "act": [{"action": a} for a in bound],
+            "batch": [{"actions": bound}],
+            "command": [{"command": "Use the open picker to enter the query"}],
+        }[op]
+        results = [
+            await tool.execute(str(i), {"op": op, "app_id": APP_A, **params}, None, None, ctx)
+            for i, params in enumerate(proposals)
+        ]
+        assert not _wire(host), _wire(host)
+        assert all(r.is_error for r in results), [r.text for r in results]
+
+
+@pytest.mark.asyncio
+async def test_expired_lease_after_partial_batch_never_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _command_env(tmp_path, monkeypatch) as (host, _, tool, ctx, _, _):
+        dispatch = host._dispatch
+        executions = []
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            if path == "/batch":
+                executions.append(env["params"]["actions"][0]["text"])
+                return host._err(
+                    409,
+                    env["request_id"],
+                    "lease_expired",
+                    "expired mid-batch",
+                    details={"completed": 1, "failed_index": 1, "remaining": 1},
+                )
+            return dispatch(path, env)
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        result = await tool.execute(
+            "batch",
+            {
+                "op": "batch",
+                "app_id": APP_A,
+                "actions": [
+                    {"kind": "type", "text": "draft"},
+                    {"kind": "key", "keys": ["enter"]},
+                ],
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert executions == ["draft"]
+        assert result.is_error and result.details and result.details["details"]["completed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_registering_speech_frame_again_keeps_newest_keyboard_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _command_env(tmp_path, monkeypatch) as (host, controller, tool, ctx, _, _):
+        for _ in range(2):
+            result = await tool.execute(
+                "look", {"op": "observe", "app_id": APP_A, "mode": "ax"}, None, None, ctx
+            )
+            assert not result.is_error
+        warm = SimpleNamespace(
+            observation_id="obs-1", observation_dict=controller.get_cached_observation("obs-1")
+        )
+        controller.register_warm_observation(warm)
+        result = await tool.execute(
+            "draft",
+            {"op": "act", "app_id": APP_A, "action": {"kind": "type", "text": "draft"}},
+            None,
+            None,
+            ctx,
+        )
+        assert not result.is_error
+        assert _wire(host)[0]["observation_id"] == "obs-2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["act", "batch", "command"])
+@pytest.mark.parametrize(
+    "state", ["delayed", "stuck", "offscreen", "drift", "lagging_ax", "focus_loss", "superseded"]
+)
+async def test_exact_selection_ignores_display_guess_and_waits_for_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, state: str
+) -> None:
+    plan = {"done": True, "actions": [{"kind": "click", "x": 95 / 1023, "y": 563 / 661}]}
+    async with _command_env(tmp_path, monkeypatch, replies=[plan]) as env:
+        host, controller, tool, ctx, _, _ = env
+        parent = _turn(
+            monkeypatch, controller, "Go to the harbor channel" if op != "batch" else "Open #harbor"
+        )
+        dispatch = host._dispatch
+        png = make_tiny_png_b64(1024, 662)
+        labels = {
+            422: "museum" if state == "offscreen" else "lobby",
+            504: "harbor",
+            521: "harbor-east",
+            537: "plaza",
+            554: "shops",
+            571: "north",
+        }
+        hits: list[str] = []
+        post_reads = 0
+        ocr_reads = 0
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal post_reads, ocr_reads
+            status, body = dispatch(path, env)
+            if status != 200:
+                return status, body
+            params = env["params"]
+            if path == "/status" and ocr_reads:
+                if state == "focus_loss":
+                    body["result"]["frontmost_app_id"] = "com.example.Other"
+                if state == "superseded":
+                    parent.active_ledger = TurnActionLedger(
+                        turn_id="ct-new", generation=2, utterance="Stop"
+                    )
+            if path in {"/batch", "/act"}:
+                for a in params.get("actions", [params.get("action")]):
+                    if a["kind"] == "click":
+                        y = a["v"] * 662 if "v" in a else a["y"]
+                        hits.append(
+                            next((name for cy, name in labels.items() if abs(y - cy) <= 8), "miss")
+                        )
+                    else:
+                        hits.append("north")  # stale AX ref now activates a different row
+            if path == "/observe":
+                obs = body["result"]
+                mode = params["mode"]
+                if hits:
+                    post_reads += 1
+                current = hits[-1] if hits and state != "stuck" and post_reads > 2 else "lobby"
+                obs["tree"] = None
+                if mode != "screenshot":
+                    obs["window_title"] = f"{current} (Channel) - Island"
+                if mode == "ax":
+                    tree = _sparse_window_tree()
+                    if state == "lagging_ax":
+                        tree["nodes"].extend(
+                            [
+                                {"ref": "e40", "role": "AXList", "parent": "e1"},
+                                *[
+                                    {
+                                        "ref": ref,
+                                        "role": "AXRow",
+                                        "name": name,
+                                        "parent": "e40",
+                                        "actions": ["AXPress"],
+                                        "bounds": {"x": 120, "y": y, "width": 100, "height": 20},
+                                    }
+                                    for ref, name, y in [
+                                        ("e41", "#lobby", 700),
+                                        ("e42", "#harbor", 950),
+                                    ]
+                                ],
+                            ]
+                        )
+                    obs["tree"] = tree
+                if mode in {"screenshot", "window_screenshot"}:
+                    frame = obs["frame"]
+                    frame["data_b64"] = png
+                    geom = frame["geometry"]
+                    geom["native"].update(width=3456, height=2234)
+                    geom["model_visible"].update(width=1024, height=662)
+                    geom["capture_bounds"] = {"x": 0, "y": 0, "width": 1728, "height": 1117}
+                    if params.get("include_ocr"):
+                        ocr_reads += 1
+                        if state == "drift":
+                            obs["target"]["window_id"] = "sibling"
+                        obs["ocr_blocks"] = [
+                            {
+                                "text": f"#{label}",
+                                "confidence": 0.98,
+                                "bounds": {"x": 60, "y": cy - 5, "width": 70, "height": 10},
+                                "normalized_bounds": {
+                                    "x": 60 / 1024,
+                                    "y": (cy - 5) / 662,
+                                    "width": 70 / 1024,
+                                    "height": 10 / 662,
+                                },
+                            }
+                            for cy, label in labels.items()
+                        ]
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        look = await tool.execute(
+            "display", {"op": "observe", "mode": "screenshot"}, None, None, ctx
+        )
+        assert not look.is_error, look.text
+        click = {
+            "kind": "click",
+            "x": 95,
+            "y": 563,
+            "observation_id": "obs-1",
+            "frame_id": "frame-1",
+        }
+        params = {
+            "act": {"action": click},
+            "batch": {"actions": [click]},
+            "command": {"command": "Click the requested row"},
+        }[op]
+        result = await tool.execute(
+            "select", {"op": op, "app_id": APP_A, **params}, None, None, ctx
+        )
+        if state in {"drift", "focus_loss", "superseded"}:
+            assert not hits and result.is_error
+            return
+        assert hits == ["harbor"], (result.text, _wire(host))
+        assert result.is_error == (state == "stuck"), result.text
+        assert ocr_reads == 1 and post_reads >= 3
+        actual = _wire(host)[0]
+        assert actual["observation_id"] != "obs-1" and actual["frame_id"] != "frame-1"
+        assert actual["y"] == pytest.approx(504, abs=1)
+        if op != "command":
+            await tool.execute(
+                "stale",
+                {"op": "act", "app_id": APP_A, "action": dict(click, x=92, y=510)},
+                None,
+                None,
+                ctx,
+            )
+            assert hits == ["harbor"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["act", "batch", "command"])
+async def test_selection_after_reveal_uses_one_current_window_and_never_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    scroll = {"kind": "scroll", "delta_x": 0, "delta_y": -4, "x": 0.1, "y": 0.5}
+    picker = {"kind": "key", "keys": ["meta", "k"]}
+    replies = [
+        {"done": False, "actions": [scroll]},
+        {"done": False, "actions": [scroll]},
+        {"done": True, "actions": [picker]},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as env:
+        host, controller, tool, ctx, calls, _ = env
+        _turn(monkeypatch, controller, "Open the coastal album")
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("inland", "coastal", "coastal-road"),
+            start_title="inland (Album) - Photos",
+            post_title="coastal (Album) - Photos",
+        )
+        dispatch = host._dispatch
+        reads = []
+        position = 0
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal position
+            status, body = dispatch(path, env)
+            params = env["params"]
+            if path in {"/act", "/batch"}:
+                position += sum(
+                    a["kind"] == "scroll" for a in params.get("actions", [params.get("action")])
+                )
+            if path == "/observe" and status == 200:
+                if params["mode"] == "ax":
+                    body["result"]["tree"] = _sparse_window_tree()
+                if params.get("include_ocr"):
+                    reads.append(position)
+                    if position != 2:
+                        body["result"]["ocr_blocks"] = []
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+
+        async def run(operation: str, **kwargs: Any) -> Any:
+            return await tool.execute(
+                operation, {"op": operation, "app_id": APP_A, **kwargs}, None, None, ctx
+            )
+
+        if op == "command":
+            selected = await run(op, command="Reveal and select the requested row")
+        else:
+            assert not (await run("observe", mode="ax")).is_error
+            for _ in range(2):
+                assert not (await run("act", action=dict(scroll, x=150, y=480))).is_error
+            selected = await run(
+                op,
+                **(
+                    {"action": picker}
+                    if op == "act"
+                    else {
+                        "actions": [
+                            picker,
+                            {"kind": "type", "text": "coastal"},
+                            {"kind": "key", "keys": ["enter"]},
+                        ]
+                    }
+                ),
+                return_screenshot=True,
+            )
+        assert not selected.is_error, selected.text
+        assert hits == ["coastal"] and reads == [2]
+        assert [a["kind"] for a in _wire(host)] == ["scroll", "scroll", "click"]
+        assert len(calls) == (3 if op == "command" else 0)
+        if op != "command":
+            assert (
+                selected.details["frame_id"] and selected.details["verified_by"] == "window_title"
+            )
+
+
+@pytest.mark.asyncio
+async def test_fresh_turn_allows_intentional_edit_and_no_unrelated_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _command_env(tmp_path, monkeypatch) as (host, controller, tool, ctx, _, _):
+        parent = _turn(monkeypatch, controller, "Go to the harbor channel")
+        _install_list_window(monkeypatch, host, composer=True)
+        for verb in ({"kind": "paste_text", "text": "harbor"}, {"kind": "key", "keys": ["enter"]}):
+            result = await tool.execute(
+                "reject", {"op": "act", "app_id": APP_A, "action": verb}, None, None, ctx
+            )
+            assert result.is_error
+        parent.active_ledger = TurnActionLedger(
+            turn_id="ct-edit", generation=2, utterance="Type #harbor"
+        )
+        result = await tool.execute(
+            "edit",
+            {"op": "act", "app_id": APP_A, "action": {"kind": "type", "text": "#harbor"}},
+            None,
+            None,
+            ctx,
+        )
+        assert not result.is_error, result.text
+        assert [a["text"] for a in _wire(host)] == ["#harbor"]
+
+
+@pytest.mark.asyncio
+async def test_verified_turn_rechecks_instead_of_scrolling_past_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scroll = {"kind": "scroll", "delta_x": 0, "delta_y": -4, "x": 0.1, "y": 0.5}
+    replies = [{"done": False, "actions": [scroll]}] * 2 + [{"done": True, "actions": []}]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as env:
+        host, controller, tool, ctx, calls, _ = env
+        _turn(monkeypatch, controller, "Go to the harbor channel")
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("#lobby", "#harbor", "#harbor-east"),
+            start_title="lobby (Channel) - Island",
+            post_title="harbor (Channel) - Island",
+        )
+        dispatch = host._dispatch
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, body = dispatch(path, env)
+            if path == "/observe" and env["params"]["mode"] == "ax" and status == 200:
+                body["result"]["tree"] = _sparse_window_tree()
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+        shortcut = await tool.execute(
+            "shortcut",
+            {"op": "act", "app_id": APP_A, "action": {"kind": "key", "keys": ["meta", "k"]}},
+            None,
+            None,
+            ctx,
+        )
+        assert not shortcut.is_error and hits == ["#harbor"], shortcut.text
+        repeated = await tool.execute(
+            "replan",
+            {"op": "command", "app_id": APP_A, "command": "Find and open the harbor channel"},
+            None,
+            None,
+            ctx,
+        )
+        assert not repeated.is_error and repeated.details, repeated.text
+        assert repeated.details["steps"][-1]["verified_by"] == "window_title"
+        assert [a["kind"] for a in _wire(host)] == ["click"]
+        assert not calls

@@ -43,6 +43,7 @@ from local_operator.computer_use.backend import (
     ComputerHostUnreachable,
     host_supports_capability,
 )
+from local_operator.computer_use.navigation import NavigationTurn
 from local_operator.computer_use.pointer_context import (
     POINTER_TRAIL_WINDOW_MS,
     REFLEX_TRAIL_SUMMARY_POINTS,
@@ -1742,6 +1743,7 @@ class TurnActionLedger:
         self.turn_id = turn_id
         self.generation = generation
         self.utterance = utterance
+        self.navigation = NavigationTurn(" ".join(utterance.casefold().split()))
         self.receipts: list[ReflexActionReceipt] = []
         self._focus_start = 0
         self.steered_worker_ids: list[str] = []

@@ -17,6 +17,7 @@ from local_operator.computer_use.protocol import (
     Node,
     OcrBlock,
     Rect,
+    Target,
     Tree,
 )
 from local_operator.computer_use.system1 import CommandStepDecision
@@ -328,28 +329,8 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     return True
 
 
-def command_destination(
-    command: str,
-    title: str | None,
-    plan: CommandStepDecision,
-    tree: Tree | None,
-    geometry: FrameGeometry,
-    *,
-    previously_verified: bool,
-    previously_completed: bool,
-    previously_entered: bool,
-    input_label: str,
-) -> Destination | DirectControl | None:
-    """Bind a named selection to the command before interpreting its actions.
-
-    Current planners distinguish a control or text operation (explicit null)
-    from selecting a named view. For old responses we can recover a literal
-    paired with a type shown by the current window. Never treat an incidental
-    word in the instruction as permission to activate a different AX element.
-    """
-    actions = plan.actions
-    text = " ".join(command.casefold().split())
-    active, category, scope = _title_parts(title)
+def _requested_names(text: str, category: str) -> tuple[set[str], set[str], str]:
+    """Extract literal labels, never instructions, from the caller's own words."""
     marked = {s.rstrip(".") for s in re.findall(r"(?<![\w#])#([\w][\w.-]*)", text)}
     # The type must be a whole token, not the end of the instruction. Ignore
     # bare articles in control descriptions ("the channel header"), while
@@ -376,6 +357,140 @@ def command_destination(
             break
     if marked and not typed:
         kind = "channel"
+    return marked, typed, kind
+
+
+@dataclass
+class NavigationTurn:
+    """Intent shared by both Computer lanes and their workers, never tool arguments.
+
+    The observation can establish the current view type and scope. It cannot
+    supply a new goal or turn a failed selection into permission to edit.
+    Keep only identity and progress; re-read controls before every mutation.
+    """
+
+    text: str
+    destination: Destination | None = None
+    target: Target | None = None
+    picker_started: bool = False
+    attempted: bool = False
+    verified: bool = False
+    view_type: str = ""
+
+    def note_context(self, title: str | None) -> None:
+        # The speech-onset title is a hint for classifying the request only.
+        # Always bind the request to a live target before activation.
+        self.view_type = _title_parts(title)[1]
+
+    def requested(self, title: str | None) -> Destination | None:
+        active, category, scope = _title_parts(title)
+        marked, typed, kind = _requested_names(self.text, category or self.view_type)
+        names = marked | typed
+        if not names:
+            return self.destination
+        if len(names) != 1:
+            raise TargetingError("The requested destination is ambiguous.")
+        return Destination(next(iter(names)), kind, scope, active)
+
+    @property
+    def completed_request(self) -> Destination | None:
+        """Only coalesce a terminal name, never discard an explicit continuation."""
+        if not self.verified or not self.destination:
+            return None
+        _, name, suffix = self.text.rpartition(self.destination.name)
+        tail = suffix.strip(" .,!?:;’”'\"")
+        return self.destination if name and tail in {"", self.destination.category} else None
+
+    def bind(self, destination: Destination, target: Target) -> None:
+        if self.destination is not None and (
+            self.target != target
+            or self.destination.name != destination.name
+            or self.destination.category != destination.category
+            or self.destination.scope != destination.scope
+            or (
+                self.destination.from_row
+                and destination.from_row
+                and destination.from_row not in {self.destination.from_row, destination.name}
+            )
+        ):
+            raise TargetingError("The requested destination changed during navigation.")
+        self.destination = self.destination or destination
+        self.target = target
+
+    def guard_unbound_picker(self, actions: Sequence[Mapping[str, Any]]) -> None:
+        """A bare shortcut is not evidence that focus moved into a picker."""
+        steps = [a for a in actions if a.get("kind") not in {"wait", "hover", "scroll", "zoom"}]
+        if not steps:
+            return
+        if self.picker_started:
+            if len(steps) == 1 and _literal_edit(
+                self.text, steps[0], set(), typed=set(), verified=False
+            ):
+                return
+            raise TargetingError("The shortcut did not establish a verified query field.")
+        if any(_picker_shortcut(a) for a in steps):
+            if len(steps) != 1:
+                raise TargetingError("Cannot replay input after an unverified shortcut.")
+            self.picker_started = True
+
+    def direct_selection(
+        self, actions: Sequence[Mapping[str, Any]], destination: Destination
+    ) -> bool:
+        """Only a single activation or a picker request can be reconstructed.
+
+        Validate the *whole* proposal before changing focus. A literal edit
+        governed by the user, unlike an inferred query, stays an ordinary edit.
+        """
+        steps = [a for a in actions if a.get("kind") != "wait"]
+        if not steps or all(a.get("kind") in {"hover", "scroll"} for a in steps):
+            return False
+        first = steps[0]
+        if len(steps) == 1:
+            if _literal_edit(
+                self.text,
+                first,
+                {destination.name},
+                typed={destination.name},
+                verified=self.verified,
+            ):
+                return False
+            if (
+                first.get("kind") == "click"
+                and first.get("button", "left") == "left"
+                and not first.get("modifiers")
+            ) or (first.get("kind") == "ax_action" and first.get("ax_op") == "press"):
+                return True
+        if not _picker_shortcut(first):
+            raise TargetingError(
+                "Navigation cannot edit or submit text. Reveal the exact row instead."
+            )
+        _check_picker(steps, destination)
+        return True
+
+
+def command_destination(
+    command: str,
+    title: str | None,
+    plan: CommandStepDecision,
+    tree: Tree | None,
+    geometry: FrameGeometry,
+    *,
+    previously_verified: bool,
+    previously_completed: bool,
+    previously_entered: bool,
+    input_label: str,
+) -> Destination | DirectControl | None:
+    """Bind a named selection to the command before interpreting its actions.
+
+    Current planners distinguish a control or text operation (explicit null)
+    from selecting a named view. For old responses we can recover a literal
+    paired with a type shown by the current window. Never treat an incidental
+    word in the instruction as permission to activate a different AX element.
+    """
+    actions = plan.actions
+    text = " ".join(command.casefold().split())
+    active, category, scope = _title_parts(title)
+    marked, typed, kind = _requested_names(text, category)
 
     if plan.destination:
         name = _label(plan.destination)
@@ -492,33 +607,48 @@ def picker_ocr_row(
 ) -> dict[str, float] | None:
     """Find the exact marked row in an independently identified visible list.
 
-    A keyboard proposal has no spatial prior. Require the current title's
-    marked row, the requested row and a third distinct, aligned list label.
+    The active row anchors a column, not a radius around a predicted point.
+    If scrolled out, require a regular run of distinct, marked rows instead.
     A lone mention in content or an ambiguous label is never a click target.
     """
     active, category, _ = _title_parts(title)
-    if not active or category != "channel" or category != destination.category:
+    if not active or not category or category != destination.category:
         return None
     row = _unique_ocr_label(blocks, destination.name)
     if row is None:
         return None
-    if not row.text.lstrip().startswith("#"):
-        raise TargetingError("No unique marked destination is visible.")
+    marked = row.text.lstrip().startswith("#")
     rect = row.bounds
     aligned = [
         b
         for b in blocks
         if b.confidence >= 0.8
-        and b.text.lstrip().startswith("#")
+        and b.text.lstrip().startswith("#") == marked
         and b.bounds.width > 0
         and rect.height / 2 <= b.bounds.height <= 1.5 * rect.height
         and abs(b.bounds.x - rect.x) <= rect.height
         and abs(b.bounds.y - rect.y) >= rect.height
     ]
     names = {_label(b.text) for b in aligned} - {""}
+    if active not in names:
+        # Confirm a full four-row stack containing the exact target. Neither
+        # the proposed point nor unrelated labels elsewhere qualify the row.
+        stack = sorted([row, *aligned], key=lambda b: b.bounds.y)
+        index = stack.index(row)
+        for start in range(max(0, index - 3), min(index + 1, len(stack) - 3)):
+            run = stack[start : start + 4]
+            gaps = [b.bounds.y - a.bounds.y for a, b in zip(run, run[1:])]
+            if (
+                marked
+                and len({_label(b.text) for b in run}) == 4
+                and min(gaps) >= rect.height
+                and max(gaps) <= min(4 * rect.height, min(gaps) + rect.height / 2)
+            ):
+                break
+        else:
+            raise TargetingError("No consistent visible list contains the requested row.")
     if (
         row.confidence < 0.8
-        or active not in names
         or len(names) < 2
         or not any(abs(b.bounds.y - rect.y) <= 4 * rect.height for b in aligned)
     ):
@@ -805,6 +935,13 @@ def destination_click(
     # actually leave the toolbar, including an OCR-only landing.
     if tree and _in_toolbar(tree, landing):
         raise TargetingError("The destination lies in the toolbar.")
+    # An independently recognized row can coincide with an accessible
+    # control for the same label. Keep the OCR hotspot (not the wider AX
+    # bounds); any unrelated or duplicate control remains a veto.
+    if ax is None and tree and ax_target_at_point(tree, landing, tolerance_px=0):
+        matching = destination_ax_target(tree, destination.name)
+        if matching and matching.ref == picker_row(tree, destination, title or ""):
+            ax = matching
     _check_landing(tree, landing, ax)
     return result
 
