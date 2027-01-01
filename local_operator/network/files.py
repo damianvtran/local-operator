@@ -1132,9 +1132,10 @@ def pull_file(
     copy from the authoritative store. ``"store"`` keeps S1's CLI receipt.
 
     Returns the receipt ``{ok, peer, device_id, session_id, name, path, bytes,
-    sha256, attachment, mime, verified, resumed_bytes}``; raises :class:`MeshRefusal`
+    sha256, attachment, mime, verified, resumed_bytes, hit}``; raises :class:`MeshRefusal`
     for every refusal, its code naming the rule. ``path`` in the receipt is the
-    store file the CLI copies to ``--out``.
+    store file the CLI copies to ``--out``. ``hit`` (``land="cache"``) is True when
+    the content was already in the cache and no byte was transferred.
     """
     from local_operator.session.attachments import (
         ATTACHMENTS_DIRNAME,
@@ -1221,6 +1222,7 @@ def pull_file(
                 "mime": meta["mime"],
                 "verified": True,
                 "resumed_bytes": 0,
+                "hit": True,
             }
     try:
         scope = sync.write_scope(root, staging_root(root))
@@ -1327,6 +1329,7 @@ def pull_file(
         "mime": meta["mime"],
         "verified": True,
         "resumed_bytes": resumed,
+        "hit": False,
     }
 
 

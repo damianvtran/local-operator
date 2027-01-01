@@ -39,6 +39,11 @@ CACHE_PARTS: tuple[str, ...] = ("cache", "remote-files")
 
 _SIDECARS = (".json", ".peaks.json")
 _GUARD = threading.Lock()
+#: Parsed budgets by config path: ``(stamp, budget)`` where the stamp is
+#: ``config.config_file_key`` (``(ino, dev, size, mtime_ns, ctime_ns)``). Bounded;
+#: a fresh process starts empty and every entry dies with its file.
+_BUDGET_CACHE: dict[str, tuple[tuple[int, ...], int]] = {}
+_BUDGET_CACHE_MAX = 256
 
 #: The AttachmentStore's content address (``sha256[:32]``, lower-case hex).
 DIGEST = re.compile(r"[0-9a-f]{32}")
@@ -66,12 +71,68 @@ def configured_budget(root: Path) -> int:
     aside, and an eviction pass must never be what renames a user's config (the
     rule ``desktop_feed._read_config_values`` documents). Anything unreadable or
     out of range reads as the default.
+
+    A config state is parsed ONCE, not once per caller: the value is kept against
+    ``config.config_file_key`` — the file's ``(inode, device, size, mtime_ns,
+    ctime_ns)`` identity — so every other pass pays a ``stat`` (microseconds) and
+    an edit to the key is still taken by the very next pass. The read + YAML
+    parse measured 1.4-15 ms on a loaded host and the desktop catalogue poll and
+    every Files-panel request land here: paying it per call was milliseconds of
+    work per route, on the event loop.
     """
+    keyed = _config_key(root)
+    if keyed is None:
+        return REMOTE_FILES_CACHE_BYTES
+    key, stamp = keyed
+    cached = _BUDGET_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    value = _read_budget_file(Path(key))
+    if len(_BUDGET_CACHE) >= _BUDGET_CACHE_MAX:
+        _BUDGET_CACHE.clear()
+    _BUDGET_CACHE[key] = (stamp, value)
+    return value
+
+
+def fresh_budget(root: Path) -> int | None:
+    """The budget already parsed for THIS config state, or ``None`` if it moved.
+
+    A ``stat`` only (measured 10 us), so the event-loop callers — the desktop
+    catalogue poll and every Files-panel request — use this first and pay
+    :func:`configured_budget` on a worker thread only when it answers ``None``
+    (the config appeared, was edited, or was never read in this process). A
+    missing config is the default, exactly as ``configured_budget`` answers it.
+    """
+    keyed = _config_key(root)
+    if keyed is None:
+        return REMOTE_FILES_CACHE_BYTES
+    key, stamp = keyed
+    cached = _BUDGET_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    return None
+
+
+def _config_key(root: Path) -> tuple[str, tuple[int, ...]] | None:
+    """``(config path, config.config_file_key)``, or ``None`` for no readable config."""
     try:
-        from local_operator.config import CONFIG_FILE_NAME
+        from local_operator.config import CONFIG_FILE_NAME, config_file_key
+
+        path = Path(root) / CONFIG_FILE_NAME
+        stamp = config_file_key(path)
+    except Exception:  # noqa: BLE001 — a missing or broken config is the default
+        return None
+    if stamp is None:
+        return None
+    return str(path), stamp
+
+
+def _read_budget_file(path: Path) -> int:
+    """One read and parse of ``path``; any failure reads as the default budget."""
+    try:
         from local_operator.yaml_io import yaml_safe_load
 
-        data = yaml_safe_load((Path(root) / CONFIG_FILE_NAME).read_text(encoding="utf-8"))
+        data = yaml_safe_load(path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 — a missing or broken config is the default
         return REMOTE_FILES_CACHE_BYTES
     value: Any = data
@@ -97,6 +158,10 @@ class CachedBlob:
     tier: str = "raw"
     #: Full 64-hex ``stored_sha256`` when present in the sidecar.
     stored_sha256: str = ""
+    #: True when a pull moved these bytes into the cache now. False for a lookup
+    #: hit, and for a fetch of bytes the cache already held (a pull HIT): such a
+    #: fetch must not be charged again against a budget the bytes already occupy.
+    landed: bool = False
 
 
 def _store_root_for_blob_path(path: Path, digest: str) -> Path:

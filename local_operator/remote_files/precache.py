@@ -94,9 +94,15 @@ class Precacher:
 
     # -- triggers -----------------------------------------------------------
 
-    def observe(self, rows: list[dict[str, Any]], *, now: float | None = None) -> None:
-        """The catalogue poll's remote rows: queue each active session that moved."""
-        if remote_cache.configured_budget(self.root) <= 0:
+    async def observe(self, rows: list[dict[str, Any]], *, now: float | None = None) -> None:
+        """The catalogue poll's remote rows: queue each active session that moved.
+
+        The budget is read ONCE per pass (the key stays live) and that read never
+        parses YAML on the event loop: this is called from the desktop ``list``
+        route on every catalogue poll, where a synchronous ``config.yml`` read +
+        YAML parse blocked every other request.
+        """
+        if await self._budget() <= 0:
             return
         clock = time.monotonic()
         for row in rows:
@@ -110,13 +116,14 @@ class Precacher:
                 continue
             self._enqueue(row)
 
-    def opened_session(self, session_id: str, row: dict[str, Any] | None = None) -> None:
+    async def opened_session(self, session_id: str, row: dict[str, Any] | None = None) -> None:
         """A remote session was opened here: remember it and prepare it now.
 
         Called on EVERY Files-panel request (each page, ``building`` poll, open and
         download), so the pass goes through the catalogue poll's gate: at most once
         per :data:`RESCAN_S`, and after that only when the session moved or was not
-        in the opened LRU before (#3872 R1-2).
+        in the opened LRU before (#3872 R1-2). A request the gate turns away does
+        no I/O at all; one that enqueues reads the budget once, off the event loop.
         """
         newly_opened = session_id not in self.opened
         self.opened[session_id] = None
@@ -124,7 +131,7 @@ class Precacher:
         while len(self.opened) > OPENED_LRU:
             self.opened.popitem(last=False)
         row = row or self.rows.get(session_id)
-        if row is None or remote_cache.configured_budget(self.root) <= 0:
+        if row is None:
             return
         last = self.passes.get(session_id)
         if last is not None:
@@ -132,7 +139,18 @@ class Precacher:
             unchanged = last[1] == float(row.get("mtime") or 0.0)
             if recent or (unchanged and not newly_opened):
                 return
+        if await self._budget() <= 0:
+            return
         self._enqueue(row)
+
+    async def _budget(self) -> int:
+        """One pass's budget: a ``stat`` when the config is already parsed (the
+        common case), the read + YAML parse on a worker thread otherwise. The key
+        stays LIVE: an edit to ``config.yml`` is taken by the next pass."""
+        budget = remote_cache.fresh_budget(self.root)
+        if budget is None:
+            budget = await asyncio.to_thread(remote_cache.configured_budget, self.root)
+        return budget
 
     def _enqueue(self, row: dict[str, Any]) -> None:
         self.queue[str(row["id"])] = row
@@ -220,14 +238,22 @@ class Precacher:
         session_id = str(row["id"])
         owner = str(row.get("owner_device") or "")
         self.passes[session_id] = (time.monotonic(), float(row.get("mtime") or 0.0))
-        budget = remote_cache.configured_budget(self.root)
+        # One budget read and ONE cache-size scan per pass, both off the event loop
+        # and the scan AFTER the listing (so it is as late as the pass allows). The
+        # budget stays live (a config edit is seen by the next pass); the total is
+        # then advanced only by bytes this pass actually LANDED — a fetch that hit
+        # the cache transferred nothing and is already in the scan — instead of
+        # being re-scanned per candidate (that was O(candidates x cache entries)
+        # directory walks: 60 candidates over 2000 entries = 60 scans).
+        budget = await self._budget()
+        candidates = await self.candidates(row)
+        total = await asyncio.to_thread(remote_cache.total_bytes, self.root)
         landed = 0
-        for member, source, key, size in await self.candidates(row):
+        for member, source, key, size in candidates:
             if "file_id" not in source and await asyncio.to_thread(
                 remote_cache.lookup, self.root, (member, session_id), key
             ):
                 continue
-            total = await asyncio.to_thread(remote_cache.total_bytes, self.root)
             if total + size > budget:
                 break
             try:
@@ -263,6 +289,8 @@ class Precacher:
                 continue
             self.landed.append(Path(blob.path).stem)
             landed += size
+            if blob.landed:
+                total += size
         return landed
 
 

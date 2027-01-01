@@ -82,7 +82,8 @@ def test_the_active_set_is_recent_reachable_unarchived_plus_opened_capped_at_16(
     assert "f" * 12 not in [row["id"] for row in within], "the window is 2 h"
 
 
-def test_a_session_is_re_listed_only_when_it_moved_and_at_most_once_a_minute(
+@pytest.mark.asyncio
+async def test_a_session_is_re_listed_only_when_it_moved_and_at_most_once_a_minute(
     tmp_path: Path,
 ) -> None:
     worker = precache.Precacher(tmp_path)
@@ -90,15 +91,15 @@ def test_a_session_is_re_listed_only_when_it_moved_and_at_most_once_a_minute(
     worker._enqueue = lambda row: queued.append(row["id"])  # type: ignore[method-assign]
     row = _row("1" * 12, age_s=0)
     row["mtime"] = time.time()
-    worker.observe([row])
+    await worker.observe([row])
     worker.passes[row["id"]] = (time.monotonic(), row["mtime"])
-    worker.observe([row])  # unchanged mtime
-    worker.observe([{**row, "mtime": row["mtime"] + 1}])  # moved, but within 60 s
+    await worker.observe([row])  # unchanged mtime
+    await worker.observe([{**row, "mtime": row["mtime"] + 1}])  # moved, but within 60 s
     worker.passes[row["id"]] = (time.monotonic() - 61, row["mtime"])
-    worker.observe([{**row, "mtime": row["mtime"] + 1}])  # moved, past 60 s
+    await worker.observe([{**row, "mtime": row["mtime"] + 1}])  # moved, past 60 s
     assert queued == ["1" * 12, "1" * 12]
     (tmp_path / "config.yml").write_text("desktop:\n  remote_files_cache_bytes: 0\n")
-    worker.observe([{**row, "mtime": row["mtime"] + 5}])
+    await worker.observe([{**row, "mtime": row["mtime"] + 5}])
     assert len(queued) == 2, "a 0 budget turns precache off"
 
 

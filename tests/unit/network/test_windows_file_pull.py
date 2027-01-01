@@ -147,11 +147,12 @@ def test_bad_prefix_restarts_stale_part_swept_and_cache_hit(tmp_path: Path) -> N
     os.utime(stale, (1, 1))
     source = "scratchpad://shots/sample.bin"
     result = link.pull(path=source, land="cache")
-    assert result["verified"] and result["resumed_bytes"] == 0
+    assert result["verified"] and result["resumed_bytes"] == 0 and result["hit"] is False
     assert Path(result["path"]).read_bytes() == DATA
     assert not list(link.part.parent.iterdir())
     link.admissions.clear()
-    assert link.pull(path=source, land="cache") == result
+    hit = link.pull(path=source, land="cache")
+    assert hit == {**result, "hit": True}, "the second pull is answered from the cache"
     assert link.admissions == [(source, 0, len(DATA))]
 
 

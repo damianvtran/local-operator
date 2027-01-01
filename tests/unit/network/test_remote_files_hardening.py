@@ -278,15 +278,15 @@ async def test_r1_2_twelve_opens_of_an_unchanged_session_make_one_pass(tmp_path:
 
     worker.prepare = prepare  # type: ignore[method-assign]
     for _ in range(12):
-        worker.opened_session(SID, _catalogue_row())
+        await worker.opened_session(SID, _catalogue_row())
         await asyncio.sleep(0.01)
     assert passes == [SID]
     # Past the rescan window a MOVED session passes again; an unchanged one does not.
     worker.passes[SID] = (time.monotonic() - precache.RESCAN_S - 1, 1_800_000_000.0)
-    worker.opened_session(SID, _catalogue_row())
+    await worker.opened_session(SID, _catalogue_row())
     await asyncio.sleep(0.01)
     assert passes == [SID]
-    worker.opened_session(SID, _catalogue_row(mtime=1_800_000_005.0))
+    await worker.opened_session(SID, _catalogue_row(mtime=1_800_000_005.0))
     await asyncio.sleep(0.01)
     assert passes == [SID, SID]
 

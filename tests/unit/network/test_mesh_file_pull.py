@@ -29,6 +29,7 @@ overwrites without ``--force``, and the store's own adopt gate refuses a mismatc
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -40,6 +41,8 @@ import pytest
 
 from local_operator.network import cli as net_cli
 from local_operator.network import files, store, wire
+from local_operator.remote_files import cache as remote_cache
+from local_operator.remote_files import fetch as remote_fetch
 from local_operator.session.attachments import AttachmentStore
 from tests.unit.network.test_mobility import (  # noqa: F401 — fixtures by import
     SESSION,
@@ -949,3 +952,43 @@ def test_mesh_pull_tier1_zstd_html_and_lossy_webp_roundtrip(
     body = asyncio.run(_drain())
     assert body == html_raw
     assert not body.startswith(b"\x28\xb5\x2f\xfd")
+
+
+def test_a_cache_mode_pull_of_bytes_already_here_reports_a_hit_and_lands_nothing(
+    mesh: Devices,
+) -> None:
+    """``land="cache"`` on a PATH source: the owner's stat sha256 is taken in the
+    stat phase, so the pull itself answers the hit when the bytes are already in
+    the cache. The receipt names it (``hit``) and ``remote_files.fetch`` carries it
+    as ``CachedBlob.landed=False``, so a precache pass never charges bytes the
+    cache already holds against its budget a second time."""
+    server_a, server_b, _host, _port = mesh
+    payload = b"cached-path-bytes" * 8
+    (_pad(server_a) / "cached.bin").write_bytes(payload)
+    first = files.pull_file(
+        server_b, peer=PEER, session_id=SESSION, path="scratchpad://cached.bin", land="cache"
+    )
+    assert first["hit"] is False
+    cached = remote_cache.cache_root(Path(server_b.root)) / f"{first['attachment']}.bin"
+    assert cached.read_bytes() == payload
+
+    second = files.pull_file(
+        server_b, peer=PEER, session_id=SESSION, path="scratchpad://cached.bin", land="cache"
+    )
+    assert second["hit"] is True, "the second pull of the same bytes is a cache hit"
+    assert second["attachment"] == first["attachment"]
+    assert second["path"] == str(cached)
+    assert cached.read_bytes() == payload
+
+    blob = asyncio.run(
+        remote_fetch.fetch(
+            Path(server_b.root),
+            owner=server_a.identity.device_id,
+            member_id=SESSION,
+            source={"path": "scratchpad://cached.bin"},
+            key=f"path:scratchpad://cached.bin:{len(payload)}",
+            session_ids=(SESSION,),
+            wait_s=10.0,
+        )
+    )
+    assert blob.landed is False, "a hit must not be charged to a pass's running total"
