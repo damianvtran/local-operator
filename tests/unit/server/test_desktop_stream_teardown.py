@@ -550,3 +550,289 @@ async def test_the_reason_is_emitted_at_warning_and_needs_no_switch(tmp_path, ca
         "and this module owns no env switch for it, which is what keeps the "
         "desktop environment single-reader and the ambient set unchanged"
     )
+
+
+async def test_disconnect_releases_paint_hold_immediately_while_watch_rpc_is_parked(
+    tmp_path, monkeypatch
+):
+    """SSE disconnect must not stall teardown or interactive paint hold on watch RPCs.
+
+    Structural proof (no timing bets): ``update_desktop_watch`` is parked on an
+    event. Disconnecting the real ``PaintHeldResponse`` after the ``open`` frame
+    (before ``snapshot`` releases the hold) must return immediately and drop
+    ``pool._interactive_opens`` to 0 *while* ``update_desktop_watch`` is still
+    parked, while still running the coalesced background refresh and cancelling
+    it cleanly on ``close()``.
+    """
+    app, pool = _app(tmp_path)
+    sid = await pool.create(str(tmp_path))
+
+    response = await routes.events(
+        sid,
+        cast(Any, SimpleNamespace(app=app)),
+        epoch=None,
+        after_seq=0,
+        open_frame=1,
+        frontend_replace=0,
+    )
+    bridge = pool.bridges[sid]
+    assert bridge.remote is not None
+    assert (
+        pool._interactive_opens == 1
+    ), "open_frame=1 must hold interactive admission before snapshot"
+
+    first_entered = asyncio.Event()
+    first_release = asyncio.Event()
+    second_entered = asyncio.Event()
+    second_release = asyncio.Event()
+    snapshot_entered = asyncio.Event()
+    snapshot_release = asyncio.Event()
+    watch_calls: list[tuple[bool, bool]] = []
+
+    async def parked_watch(*, visible: bool, can_notify: bool) -> None:
+        watch_calls.append((visible, can_notify))
+        if len(watch_calls) == 1:
+            first_entered.set()
+            await first_release.wait()
+        elif len(watch_calls) == 2:
+            second_entered.set()
+            await second_release.wait()
+
+    original_snapshot = bridge.snapshot
+
+    async def parked_snapshot(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # Park mid-snapshot after ``open`` has been sent, matching the exact
+        # production ``switch(499)`` disconnect window where ``events()`` unwinds
+        # under Starlette cancellation before ``snapshot`` releases paint.
+        snapshot_entered.set()
+        await snapshot_release.wait()
+        return await original_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(bridge.remote, "update_desktop_watch", parked_watch)
+    monkeypatch.setattr(bridge, "snapshot", parked_snapshot)
+
+    async def receive() -> dict[str, Any]:
+        # Disconnect while ``bridge.events()`` is inside ``cut_snapshot``,
+        # before any frame releases the interactive paint hold.
+        await snapshot_entered.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Any) -> None:
+        del message
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": f"/v1/desktop/sessions/{sid}/events",
+        "headers": [],
+    }
+    try:
+        # Disconnect returns while update_desktop_watch is STILL parked.
+        await asyncio.wait_for(response(scope, receive, send), timeout=5.0)
+        assert snapshot_entered.is_set()
+        assert not first_release.is_set(), "disconnect waited for parked update_desktop_watch"
+        assert pool._interactive_opens == 0, (
+            "PaintHeldResponse must release the interactive paint hold immediately "
+            "on disconnect rather than holding it across a stalled refresh_watch()"
+        )
+
+        # Background coalesced refresh still reached the runtime.
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+        assert len(watch_calls) == 1
+
+        # Burst triggers coalesce into at most one trailing pass.
+        for _ in range(3):
+            bridge.schedule_refresh_watch()
+        first_release.set()
+        await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+        assert len(watch_calls) == 2
+
+        # Bridge close/dispose cancels the parked background refresh cleanly.
+        await asyncio.wait_for(bridge.close(), timeout=2.0)
+        assert bridge._refresh_watch_task is None or bridge._refresh_watch_task.done()
+    finally:
+        snapshot_release.set()
+        first_release.set()
+        second_release.set()
+        await pool.close()
+
+
+async def test_watch_stays_synchronous_and_child_message_coalesces_watch_refresh(
+    tmp_path, monkeypatch
+):
+    """``POST /watch`` preserves synchronous lease visibility; child ``POST /messages`` coalesces.
+
+    ``POST /watch`` has a synchronous contract (``tests/e2e/test_desktop_sessions.py``
+    asserts ``"desktop" in runtime.watching_surfaces()`` immediately on 200) and is
+    fast via ``RuntimeServer``'s dedicated ``presence_chain`` + refresh/push skip.
+    Child ``POST /messages``, like parent ``POST /messages`` and ``POST /commands``,
+    coalesces its post-admission ``refresh_watch()`` off HTTP 200.
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", "watch-fast-token")
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    app.include_router(routes.router)
+    sid = await pool.create(str(tmp_path))
+
+    sync_calls: list[tuple[bool, bool]] = []
+    park_watch = False
+    watch_entered = asyncio.Event()
+    watch_release = asyncio.Event()
+
+    async def recording_watch(*, visible: bool, can_notify: bool) -> None:
+        sync_calls.append((visible, can_notify))
+        if park_watch:
+            watch_entered.set()
+            await watch_release.wait()
+
+    try:
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://localhost",
+                headers={"Authorization": "Bearer watch-fast-token"},
+            ) as client,
+            pool.session(sid) as bridge,
+        ):
+            assert bridge.remote is not None
+
+            async def noop_engage(*_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            monkeypatch.setattr(bridge.remote, "_ensure_bound", noop_engage)
+            monkeypatch.setattr(bridge.remote, "update_desktop_watch", recording_watch)
+            sub = bridge.subscribe()
+
+            # 1. POST /watch updates the runtime lease synchronously before 200 returns.
+            resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/desktop/sessions/{sid}/watch",
+                    json={"subscription_id": sub.id, "visible": True, "can_notify": True},
+                ),
+                timeout=2.0,
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["result"] == {"lease_seconds": 45}
+            assert sub.visible is True and sub.can_notify is True
+            assert sync_calls == [
+                (True, True)
+            ], "POST /watch must complete update_desktop_watch synchronously before HTTP 200"
+
+            # 2. Child POST /messages schedules refresh_watch in the background instead of stalling.
+            park_watch = True
+            bridge.schedule_refresh_watch()
+            await asyncio.wait_for(watch_entered.wait(), timeout=2.0)
+
+            async def fake_admit_child(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                return {"job_id": "child-1", "outcome": "injected", "detail": "ok"}
+
+            monkeypatch.setattr(bridge.remote, "admit_child_input", fake_admit_child)
+            child_resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/desktop/sessions/{sid}/children/child-1/messages",
+                    json={
+                        "request_id": "11111111-1111-1111-1111-111111111111",
+                        "text": "ping child",
+                    },
+                ),
+                timeout=2.0,
+            )
+            assert child_resp.status_code == 200, child_resp.text
+            assert not watch_release.is_set(), "child POST /messages blocked on watch_lock"
+            assert bridge._refresh_watch_pending is True
+    finally:
+        watch_release.set()
+        await pool.close()
+
+
+async def test_post_watch_completes_synchronously_while_prompt_is_parked_on_op_chain(
+    tmp_path, monkeypatch
+):
+    """Real HTTP ``POST /watch`` updates runtime presence synchronously behind a parked prompt."""
+    import os
+
+    from httpx import ASGITransport, AsyncClient
+
+    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from tests.e2e.harness import ScriptedStream, build_session, text_turn
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", "watch-sync-token")
+
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    app.include_router(routes.router)
+    sid = await pool.create(str(tmp_path))
+
+    prompt_entered = asyncio.Event()
+    prompt_release = asyncio.Event()
+    session = build_session(tmp_path / "sessions" / sid, ScriptedStream([text_turn("ok")]))
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    original_prompt = handle.prompt
+
+    async def parked_prompt(*args: Any, **kwargs: Any) -> str:
+        prompt_entered.set()
+        await prompt_release.wait()
+        return await original_prompt(*args, **kwargs)
+
+    handle.prompt = parked_prompt  # type: ignore[method-assign]
+    runtime = RuntimeServer(handle, kind="daemon")
+    await runtime.start_in_process()
+    (tmp_path / "sessions" / sid / ".session.pid").write_text(str(os.getpid()))
+
+    prompt_task: asyncio.Task[Any] | None = None
+    try:
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://localhost",
+                headers={"Authorization": "Bearer watch-sync-token"},
+            ) as client,
+            pool.session(sid) as bridge,
+        ):
+            assert bridge.remote is not None
+            await bridge.remote.bind_runtime()
+            sub = bridge.subscribe()
+
+            # Park a prompt on the bridge's shared desktop attach connection (conn.op_chain).
+            prompt_task = asyncio.create_task(
+                bridge.remote.admit_prompt(
+                    "hold op_chain",
+                    images=[],
+                    command_id="22222222-2222-4222-8222-222222222222",
+                )
+            )
+            await asyncio.wait_for(prompt_entered.wait(), timeout=5.0)
+
+            # POST /watch must still return 200 immediately and synchronously update runtime state.
+            resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/desktop/sessions/{sid}/watch",
+                    json={"subscription_id": sub.id, "visible": True, "can_notify": True},
+                ),
+                timeout=5.0,
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["result"] == {"lease_seconds": 45}
+            assert not prompt_release.is_set(), "POST /watch waited for parked prompt on op_chain"
+            assert "desktop" in runtime.watching_surfaces()
+            assert "desktop" in runtime.notification_surfaces()
+
+            prompt_release.set()
+            await asyncio.wait_for(prompt_task, timeout=5.0)
+    finally:
+        prompt_release.set()
+        if prompt_task is not None and not prompt_task.done():
+            prompt_task.cancel()
+            await asyncio.gather(prompt_task, return_exceptions=True)
+        await pool.close()
+        runtime.close()
+        await handle.dispose()
+        session._transcript.close()
