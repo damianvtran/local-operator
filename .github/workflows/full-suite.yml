@@ -479,10 +479,10 @@ jobs:
       record_test_cache: ${{ (needs.precondition.outputs.release_bump_batch != 'true' || (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
-      # Keep nightly 2-Python x 8-shard runs safely inside the 20-job account
-      # pool while PR, 6-hourly, and release-bump runs execute all 8 shards
-      # concurrently.
-      max-parallel: 14
+      # Run all 8x2=16 nightly unit shards in one wave alongside 4 e2e jobs
+      # (20/20 account pool capacity); PR, 6-hourly, and release-bump runs
+      # execute all 8 shards concurrently.
+      max-parallel: 16
       matrix:
         # PR merge gates, 6-hourly rolling batches, and verified 1-line
         # release-bump pushes run Python 3.13 only; nightly (`17 7 * * *`),
@@ -494,7 +494,9 @@ jobs:
         # runs boot all 8 shards [0..7].
         shard: ${{ fromJSON(needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]') }}
     env:
-      PYTEST_XDIST_AUTO_NUM_WORKERS: "6"
+      # 4 workers (1/vCPU, ~4 GB/worker) avoids OOM kills on 16 GB ubuntu-latest
+      # (6 workers OOM-killed gw0 in PR #6203 run 53058469806).
+      PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
       LOCAL_OPERATOR_SHARD_STALL_SECONDS: "240"
       SERIAL_CONTROLS: |
         tests/unit/test_session_factory.py::test_a_leaving_runtime_stops_the_store_walk_at_a_directory
@@ -1312,9 +1314,10 @@ jobs:
     needs: [changes, precondition]
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
-      # Keep nightly Linux+macOS e2e runs bounded within the 20-job total and
-      # 5-slot macOS concurrency caps while running all 4 Linux shards in parallel.
-      max-parallel: 6
+      # Keep nightly Linux+macOS e2e runs bounded within the 20-job total
+      # (16 unit + 4 e2e) and 5-slot macOS concurrency caps while running all
+      # 4 Linux shards in parallel.
+      max-parallel: 4
       matrix:
         # PR merge gates, 6-hourly batches, and verified 1-line release-bump
         # pushes run ubuntu-latest only (eliminates 10x macOS billing multiplier

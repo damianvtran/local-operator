@@ -773,14 +773,13 @@ def test_ci_partitions_each_tree_by_measured_duration(job: str) -> None:
 #: range inside 60 s. Re-measure before you add another setup step here.
 SHARD_JOB_OVERHEAD_SECONDS = 60
 
-#: Workers the unit shard job actually gets (`PYTEST_XDIST_AUTO_NUM_WORKERS=6`
-#: on `full-suite.yml`'s `test` job, which `conftest.py` honors explicitly to
-#: overlap I/O-heavy subprocess/SQLite waits on the 4-vCPU `ubuntu-latest`
-#: runner). The e2e tree divides by 1 by design: it runs `-n0` because a hang
-#: cannot be interrupted in-process and `faulthandler`'s timer is
-#: process-global, which is exactly why its sharding axis had to be runners
-#: rather than workers.
-CI_UNIT_WORKERS = 6
+#: Workers the unit shard job actually gets (`PYTEST_XDIST_AUTO_NUM_WORKERS=4`
+#: on `full-suite.yml`'s `test` job, matching the 4-vCPU / 16 GB `ubuntu-latest`
+#: runner without OOM-killing xdist workers). The e2e tree divides by 1 by
+#: design: it runs `-n0` because a hang cannot be interrupted in-process and
+#: `faulthandler`'s timer is process-global, which is exactly why its sharding
+#: axis had to be runners rather than workers.
+CI_UNIT_WORKERS = 4
 
 
 @pytest.mark.parametrize("job", SHARD_JOB_IDS)

@@ -213,8 +213,8 @@ TREES: dict[str, Tree] = {
         default_shards=8,
         # The full-suite workflow runs a serial step only on shard 0. Reserve
         # its entire 60 s wall-time ceiling in the scheduler's test-seconds
-        # (six xdist workers). The CI hygiene guard checks both workflow inputs.
-        shard_zero_fixed_load_seconds=60 * 6,
+        # (four xdist workers). The CI hygiene guard checks both workflow inputs.
+        shard_zero_fixed_load_seconds=60 * 4,
     ),
     # `tests/e2e` is globbed with `**` like the unit tree even though it is
     # flat today, so a future subdirectory is collected rather than silently
