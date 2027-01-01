@@ -156,6 +156,12 @@ _TRANSCRIPT_LOOKUP_MAX_BYTES = 256 * 1024 * 1024
 #: also the rare ones — a typical session folds to well under a megabyte.
 MAX_DURABLE_FOLD_CACHE = 8
 
+#: Idle eviction TTL for cached durable folds, in seconds.
+#: Multi-MB folded transcripts stay hot during an active phone session, then
+#: drop out of Gen-2 when the phone app goes idle instead of sitting in the
+#: mobile daemon's heap all day.
+DURABLE_FOLD_IDLE_TTL_S = 1800.0
+
 
 @dataclass
 class _FileFingerprint:
@@ -316,6 +322,8 @@ class DurableFoldState:
     capped_opener_absent: bool = False
     roster_fingerprint: _FileFingerprint | None = None
     roster_rows: list[Any] | None = None
+    #: Monotonic timestamp of the most recent cache access, for idle TTL eviction.
+    last_accessed: float = field(default_factory=time.monotonic)
     #: Serializes rebuilds of THIS session; concurrent opens of one session pay
     #: one fold, not one per caller.
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -324,20 +332,51 @@ class DurableFoldState:
 class DurableFoldCache:
     """Bounded LRU of :class:`DurableFoldState`, keyed by session directory."""
 
-    def __init__(self, max_entries: int = MAX_DURABLE_FOLD_CACHE) -> None:
+    def __init__(
+        self,
+        max_entries: int = MAX_DURABLE_FOLD_CACHE,
+        *,
+        idle_ttl_s: float = DURABLE_FOLD_IDLE_TTL_S,
+    ) -> None:
         self._max_entries = max_entries
+        self._idle_ttl_s = max(0.0, float(idle_ttl_s))
         self._states: OrderedDict[str, DurableFoldState] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _evict_idle_locked(self, now: float) -> int:
+        ttl = self._idle_ttl_s
+        if ttl <= 0.0 or not self._states:
+            return 0
+        # Never evict an entry whose rebuild lock is held by another thread, or
+        # a concurrent ``load()`` would allocate a duplicate state and bypass
+        # single-flight folding.
+        expired = [
+            key
+            for key, state in self._states.items()
+            if (now - state.last_accessed) >= ttl and not state.lock.locked()
+        ]
+        for key in expired:
+            self._states.pop(key, None)
+        return len(expired)
+
+    def sweep_idle(self, *, now: float | None = None) -> int:
+        """Evict cached folds idle for at least ``idle_ttl_s`` seconds."""
+        stamp = time.monotonic() if now is None else now
+        with self._lock:
+            return self._evict_idle_locked(stamp)
 
     def get(self, directory: Path) -> DurableFoldState:
         """The fold state for ``directory``, LRU-touched and created if new."""
         key = str(directory)
+        now = time.monotonic()
         with self._lock:
+            self._evict_idle_locked(now)
             state = self._states.get(key)
             if state is not None:
+                state.last_accessed = now
                 self._states.move_to_end(key)
                 return state
-            state = DurableFoldState(directory=directory)
+            state = DurableFoldState(directory=directory, last_accessed=now)
             self._states[key] = state
             while len(self._states) > self._max_entries:
                 self._states.popitem(last=False)
@@ -372,43 +411,47 @@ class DurableFoldCache:
         :attr:`DurableFoldState.scan_from_bof`."""
         state = self.get(directory)
         with state.lock:
-            # A compressed transcript folds from its materialised copy: the
-            # bytes are the same journal, so the offsets and the inode-keyed
-            # incremental path keep their meaning, and a cache copy that is
-            # re-made simply reads as a new inode (a rebuild, never a wrong
-            # fold).
-            from local_operator.session import compression
-
-            path = compression.transcript_for_read(directory)
-            if path is None:
-                self.invalidate(directory)
-                raise FileNotFoundError(compression.plain_path(directory))
             try:
-                stat = os.stat(path)
-            except OSError:
-                # The file vanished (retention sweep, manual cleanup): the
-                # session has no history to serve. Reset so a re-created file
-                # is not read against a stale cursor.
-                self.invalidate(directory)
-                raise FileNotFoundError(path)
-            fingerprint = _FileFingerprint(
-                inode=stat.st_ino, size=stat.st_size, mtime=stat.st_mtime
-            )
-            previous = state.fingerprint
-            if previous is not None and fingerprint.inode == previous.inode:
-                if fingerprint.size == previous.size:
-                    return state  # nothing appended; the cache IS the file
-                if fingerprint.size > previous.size:
-                    try:
-                        if self._apply_tail(state, path, fingerprint):
-                            return state
-                    except Exception:  # noqa: BLE001 — a bad tail must not 500 the route
-                        logger.exception(
-                            "durable fold: incremental read failed for %s; rebuilding", directory
-                        )
-            # New file, shrunk file, or failed increment: full rebuild.
-            self._rebuild(state, path, fingerprint)
-            return state
+                # A compressed transcript folds from its materialised copy: the
+                # bytes are the same journal, so the offsets and the inode-keyed
+                # incremental path keep their meaning, and a cache copy that is
+                # re-made simply reads as a new inode (a rebuild, never a wrong
+                # fold).
+                from local_operator.session import compression
+
+                path = compression.transcript_for_read(directory)
+                if path is None:
+                    self.invalidate(directory)
+                    raise FileNotFoundError(compression.plain_path(directory))
+                try:
+                    stat = os.stat(path)
+                except OSError:
+                    # The file vanished (retention sweep, manual cleanup): the
+                    # session has no history to serve. Reset so a re-created file
+                    # is not read against a stale cursor.
+                    self.invalidate(directory)
+                    raise FileNotFoundError(path)
+                fingerprint = _FileFingerprint(
+                    inode=stat.st_ino, size=stat.st_size, mtime=stat.st_mtime
+                )
+                previous = state.fingerprint
+                if previous is not None and fingerprint.inode == previous.inode:
+                    if fingerprint.size == previous.size:
+                        return state  # nothing appended; the cache IS the file
+                    if fingerprint.size > previous.size:
+                        try:
+                            if self._apply_tail(state, path, fingerprint):
+                                return state
+                        except Exception:  # noqa: BLE001 — a bad tail must not 500 the route
+                            logger.exception(
+                                "durable fold: incremental read failed for %s; rebuilding",
+                                directory,
+                            )
+                # New file, shrunk file, or failed increment: full rebuild.
+                self._rebuild(state, path, fingerprint)
+                return state
+            finally:
+                state.last_accessed = time.monotonic()
 
     # -- internals -----------------------------------------------------------
 

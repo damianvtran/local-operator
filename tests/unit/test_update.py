@@ -1729,7 +1729,10 @@ def test_services_stage_on_a_generation_install_moves_the_supervised_units(
 
     report = update._services_stage()
 
-    assert order == ["daemons", "serve"], "the supervised units must move on this path"
+    assert set(order) == {
+        "daemons",
+        "serve",
+    }, "both supervised units and serve must move on this path"
     # The update also hands the serve move its bounded background retry (fix B).
     assert calls == [
         {
@@ -1771,7 +1774,7 @@ def test_services_stage_on_a_mutable_install_keeps_the_non_rolling_reload(
 
     report = update._services_stage()
 
-    assert order == ["daemons", "serve"]
+    assert set(order) == {"daemons", "serve"}
     # The update also hands the serve move its bounded background retry (fix B).
     assert calls == [
         {
@@ -2590,8 +2593,7 @@ def test_refresh_restarts_via_new_distribution(branded_image) -> None:
         procname.branded_argv0(procname.LABEL_MOBILE_RESTART),
         SAFE_PATH_FLAG,
         "-m",
-        "local_operator.cli",
-        "update",
+        "local_operator.update",
         "--refresh-mobile",
     ]
     # The image travels BESIDE the label and is always a real file — never the
@@ -2847,11 +2849,10 @@ class TestServiceDaemonRefresh:
             procname.branded_argv0(procname.LABEL_DAEMONS_REFRESH),
             SAFE_PATH_FLAG,
             "-m",
-            "local_operator.cli",
-            "update",
+            "local_operator.update",
             "--refresh-daemons",
             # The caller owns the mobile half (review round 2, MINOR-2): the upgrade
-            # bounces that daemon itself right after this child.
+            # bounces that daemon itself concurrently.
             "--services-only",
         ]
         # The image travels BESIDE the label and is always a real file — never
@@ -4548,12 +4549,12 @@ def test_the_stage_overrun_sentence_names_the_stragglers() -> None:
     a join that drained just past the deadline).
     """
     assert update_mod._stage_overrun_sentence(["services child", "mobile half"]) == (
-        "warning: the daemon refresh stage did not finish within 30s — the services "
+        "warning: the daemon refresh stage did not finish within 75s — the services "
         "child, mobile half had not returned; run `lop services status` to see what "
         "is still moving"
     )
     assert update_mod._stage_overrun_sentence([]) == (
-        "warning: the daemon refresh stage did not finish within 30s; run `lop services "
+        "warning: the daemon refresh stage did not finish within 75s; run `lop services "
         "status` to see what is still moving"
     )
 
@@ -4611,8 +4612,7 @@ def test_update_command_restarted_prints_phone_line(
         procname.branded_argv0(procname.LABEL_MOBILE_RESTART),
         SAFE_PATH_FLAG,
         "-m",
-        "local_operator.cli",
-        "update",
+        "local_operator.update",
         "--refresh-mobile",
     ]
     # The image travels BESIDE the label and is always a real file — never the
@@ -6877,8 +6877,8 @@ def test_the_snapshot_tail_reclaims_the_promoted_build_before_services(
     )
     assert order == [
         "current",
-        ("reclaim", promoted, previous, update_mod._print_prune_notice),
         "services",
+        ("reclaim", promoted, previous, update_mod._print_prune_notice),
         "roll",
         "report",
     ], order

@@ -34,6 +34,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from enum import Enum, StrEnum
+from json.encoder import encode_basestring_ascii as _encode_basestring_ascii
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
@@ -5763,7 +5764,7 @@ def sync_wire_payload(
         has_goal_record = bool(snapshot.get("goal_history")) or isinstance(
             snapshot.get("goal_judge"), dict
         )
-        if has_goal_record and _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        if has_goal_record and _frame_exceeds_limit(payload):
             # Already measured over the line: hand that verdict in so the
             # helper does not serialise the same frame a second time.
             _bound_goal_record_in_place(payload, snapshot, over_limit=True)
@@ -5812,7 +5813,7 @@ def sync_wire_payload(
         # that fit before that pass can be over the line after it; only the
         # post-pass frame is safe to decide the residual bounds on. Over the
         # line, the full ordered sequence below still runs unchanged.
-        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        if _frame_exceeds_limit(payload):
             # LAST, after every other field has been bounded: this budget is
             # what the socket line has LEFT, so it can only be measured once
             # nothing else will shrink. See MODEL_CATALOGUE_FLOOR_ROWS for why
@@ -5894,7 +5895,7 @@ def sync_wire_payload(
                                 event.pop("inline_ui", None)
                             else:
                                 event["inline_ui"] = cleaned
-                                if _frame_line_bytes(base) > _MODEL_CATALOGUE_LINE_LIMIT:
+                                if _frame_exceeds_limit(base):
                                     event.pop("inline_ui", None)
                             break
                     return base
@@ -5904,7 +5905,7 @@ def sync_wire_payload(
                     provider_login=inline_ui_capable and inline_ui_provider_login,
                     image_grid=inline_ui_capable and inline_ui_image_grid,
                     fit_base=fit_base,
-                    fits=lambda frame: (_frame_line_bytes(frame) <= _MODEL_CATALOGUE_LINE_LIMIT),
+                    fits=lambda frame: not _frame_exceeds_limit(frame),
                 )
     return payload
 
@@ -5936,13 +5937,13 @@ def _restore_desktop_text(
             del live_events[index]
             return
         event["delta"] = ""
-        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        if _frame_exceeds_limit(payload):
             # Never truncate a BODY: it is proof of a complete prefix. Fall
             # back to the honest delta-only shape, without an exact overlay.
             message["content"] = []
             event.pop("inline_ui", None)
             event["delta"] = delta
-            if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            if _frame_exceeds_limit(payload):
                 event["delta"] = delta[-1:]
         return
 
@@ -6190,6 +6191,141 @@ def _bound_model_catalogue_in_place(
     # tell the reader models are missing when none are. Withdraw it.
     if low >= len(rows):
         snapshot.pop("model_catalogue_truncated", None)
+
+
+#: Fixed byte overhead of ``_frame_line_bytes``'s RPC envelope + trailing ``\n``
+#: around ``json.dumps(payload)`` (``{"op": "result", "req": 9999999999, "data": }\n``).
+_FRAME_ENVELOPE_OVERHEAD: Final = (
+    len(json.dumps({"op": "result", "req": 9_999_999_999, "data": 0})) + 1 - 1
+)
+
+
+def _estimate_json_bytes_upper(obj: Any, *, limit: int) -> int:
+    """Provable upper bound on ``len(json.dumps(obj))`` (ASCII), short-circuiting past ``limit``.
+
+    Because default ``json.dumps`` uses ``ensure_ascii=True`` and ``(", ", ": ")``
+    separators (strictly >= compact ``(",", ":")``), an estimate ``<= limit``
+    proves BOTH the default and compact serialized wire lengths are ``<= limit``
+    without allocating a throwaway full-payload JSON string.
+
+    Worst-case character expansions accounted for:
+    - ASCII strings ``<= 1024`` chars: ``6x`` (covers ``\\u00XX`` control escapes)
+      plus 2 quotes, O(1) via ``str.isascii()``.
+    - Non-ASCII strings ``<= 1024`` chars: ``12x`` (covers UTF-16 surrogate pairs
+      ``\\uXXXX\\uYYYY`` for astral code points ``U+10000..U+10FFFF``) plus 2 quotes.
+    - Large strings ``> 1024`` chars: exact zero-alloc length for printable ASCII
+      (``len + count('"') + count('\\\\') + 2``), else C ``encode_basestring_ascii``
+      so a single ellipsis ``…`` in a 50 KiB block never inflates 12x.
+    - ``int``: ``bit_length // 3 + 2`` (provably ``>= len(str(n))`` for all ``n``).
+    - ``float``: ``26`` (provably ``>= len(repr(x))`` for all IEEE-754 doubles).
+    - Unknown / subclass types: immediately return ``limit + 1`` to force exact
+      ``json.dumps`` measurement.
+    """
+    if limit < 0:
+        return 1
+    total = 0
+    stack: list[Any] = [obj]
+    pop = stack.pop
+    append = stack.append
+    extend = stack.extend
+    _str, _dict, _list, _tuple, _int, _float, _bool = str, dict, list, tuple, int, float, bool
+    while stack:
+        val = pop()
+        t = type(val)
+        if t is _str:
+            n = len(val)
+            if n <= 1024:
+                total += n * (6 if val.isascii() else 12) + 2
+            elif val.isascii() and val.isprintable():
+                total += n + val.count('"') + val.count("\\") + 2
+            else:
+                total += len(_encode_basestring_ascii(val))
+        elif t is _dict:
+            k = len(val)
+            total += 4 * k if k else 2
+            if total > limit:
+                return total
+            for key, item in val.items():
+                kt = type(key)
+                if kt is _str:
+                    kn = len(key)
+                    if kn <= 1024:
+                        total += kn * (6 if key.isascii() else 12) + 2
+                    elif key.isascii() and key.isprintable():
+                        total += kn + key.count('"') + key.count("\\") + 2
+                    else:
+                        total += len(_encode_basestring_ascii(key))
+                elif key is None:
+                    total += 6
+                elif kt is _bool:
+                    total += 7
+                elif kt is _int:
+                    total += (key.bit_length() // 3) + 4
+                elif kt is _float:
+                    total += 28
+                else:
+                    return limit + 1
+                vt = type(item)
+                if vt is _str:
+                    n = len(item)
+                    if n <= 1024:
+                        total += n * (6 if item.isascii() else 12) + 2
+                    elif item.isascii() and item.isprintable():
+                        total += n + item.count('"') + item.count("\\") + 2
+                    else:
+                        total += len(_encode_basestring_ascii(item))
+                elif item is None:
+                    total += 4
+                elif vt is _bool:
+                    total += 5
+                elif vt is _int:
+                    total += (item.bit_length() // 3) + 2
+                elif vt is _float:
+                    total += 26
+                elif vt is _dict or vt is _list or vt is _tuple:
+                    append(item)
+                else:
+                    return limit + 1
+            if total > limit:
+                return total
+        elif t is _list or t is _tuple:
+            k = len(val)
+            total += 2 * k if k else 2
+            if total > limit:
+                return total
+            extend(val)
+        elif val is None:
+            total += 4
+        elif t is _bool:
+            total += 5
+        elif t is _int:
+            total += (val.bit_length() // 3) + 2
+        elif t is _float:
+            total += 26
+        else:
+            return limit + 1
+        if total > limit:
+            return total
+    return total
+
+
+def _frame_exceeds_limit(payload: dict[str, Any], limit: int | None = None) -> bool:
+    """Return ``_frame_line_bytes(payload) > limit``, skipping ``json.dumps`` when provably under.
+
+    Reads :data:`_MODEL_CATALOGUE_LINE_LIMIT` dynamically when ``limit`` is
+    omitted so test monkeypatches continue to take effect. Whenever the
+    conservative upper bound crosses ``limit``, falls back to exact
+    :func:`_frame_line_bytes` so trimming behavior stays 100% bit-for-bit
+    identical.
+    """
+    cap = _MODEL_CATALOGUE_LINE_LIMIT if limit is None else limit
+    if (
+        _FRAME_ENVELOPE_OVERHEAD
+        + _estimate_json_bytes_upper(payload, limit=cap - _FRAME_ENVELOPE_OVERHEAD)
+        <= cap
+    ):
+        return False
+    return _frame_line_bytes(payload) > cap
 
 
 def _frame_line_bytes(payload: dict[str, Any]) -> int:
@@ -8719,6 +8855,52 @@ def _resolve_process_cpu_clock(clock: Any = time) -> Callable[[], float]:
 _process_cpu_s: Callable[[], float] = _resolve_process_cpu_clock()
 
 
+class PendingFrontendPublish:
+    """The subscriber fan-out of ONE applied update, held until the loop can run it.
+
+    ``FrontendStateStore._apply_update`` does the payload-proportional work —
+    reduce, row validation, freeze, install — and returns this handle so the
+    caller decides WHERE the delivery runs. The inline paths (``apply_update``,
+    ``apply_update_view``) call :meth:`publish` immediately; a viewer that
+    reduces off its loop (``AttachedSession``'s serial frontend applier) carries
+    the handle to the loop thread, because subscriber callbacks are loop-affine
+    (the desktop bridge subscribes there) — the reduce moves, the delivery order
+    does not.
+
+    ``subscribers`` is the audience ``_install`` captured under
+    ``_publish_lock`` together with the installed state. A joiner admitted
+    after that install is in the NEXT update's list, never this one, so the
+    fan-out keeps the exact-once, in-sequence guarantee ``_join`` documents.
+    ``started``/``cpu_started`` are the readings taken when the reduce began, so
+    the slow-apply diagnostic still reports the whole wall (reduce + fan-out)
+    and process CPU even when the two halves ran on different threads.
+    """
+
+    __slots__ = ("_store", "_subscribers", "_update", "_started", "_cpu_started", "_site")
+
+    def __init__(
+        self,
+        store: "FrontendStateStore",
+        subscribers: list[Callable[[FrontendUpdate], None]],
+        update: FrontendUpdate,
+        started: float,
+        cpu_started: float,
+        site: str,
+    ) -> None:
+        self._store = store
+        self._subscribers = subscribers
+        self._update = update
+        self._started = started
+        self._cpu_started = cpu_started
+        self._site = site
+
+    def publish(self) -> None:
+        """Deliver the installed update to the audience captured with it."""
+        self._store._fan_out(
+            self._subscribers, self._update, self._started, self._cpu_started, self._site
+        )
+
+
 class FrontendStateStore:
     """Atomic snapshot/update store shared by local and remote sessions.
 
@@ -9234,17 +9416,25 @@ class FrontendStateStore:
             state._live_text = None
             state._live_inline_ui = None
             state._live_inline_ui_provider = None
-        self._bump_revisions(self._state, state)
+        # The bumped counters are built OUTSIDE the section too (same reason:
+        # proportional to the roster) and published in the SAME section as the
+        # swap, so a concurrent ``revision()`` read sees the old state with the
+        # old counters or the new state with the new ones, never the new
+        # counters pinned to the old state.
+        revisions = self._bumped_revisions(self._state, state)
         with self._publish_lock:
             self._state = state
+            self.__dict__["_revisions"] = revisions
             return list(self._subscribers)
 
     #: The collections :meth:`revision` counts, i.e. what the TUI's dock band is
     #: painted from (the subagent, todo, wake and monitor rows).
     _REVISED_COLLECTIONS: Final = ("jobs", "todos", "wakes", "monitors")
 
-    def _bump_revisions(self, before: FrontendSessionState, after: FrontendSessionState) -> None:
-        """Advance :meth:`revision` for each collection whose content moved.
+    def _bumped_revisions(
+        self, before: FrontendSessionState, after: FrontendSessionState
+    ) -> dict[str, int]:
+        """The next :meth:`revision` counters: a fresh copy advanced for what moved.
 
         By IDENTITY, which is exact here rather than approximate: canonical
         collections are replaced, never edited in place, and a ``jobs`` delta
@@ -9257,9 +9447,16 @@ class FrontendStateStore:
         ``lifecycle`` is the narrower question a coalescing reader must never
         wait on: did a child appear, leave, start, settle or get admitted from
         the queue. Only asked when the roster moved at all.
+
+        Returns a COPY instead of mutating the live mapping: the caller
+        publishes it in the same ``_publish_lock`` section that swaps
+        ``_state`` (``_install``), so a loop-side :meth:`revision` read can never
+        pair the new counters with the old state's epoch. Call OUTSIDE the lock.
         """
-        revisions = self.__dict__.setdefault(
-            "_revisions", dict.fromkeys((*self._REVISED_COLLECTIONS, "lifecycle"), 0)
+        previous: dict[str, int] | None = self.__dict__.get("_revisions")
+        keys: tuple[str, ...] = (*self._REVISED_COLLECTIONS, "lifecycle")
+        revisions: dict[str, int] = (
+            dict(previous) if previous is not None else dict.fromkeys(keys, 0)
         )
         for name in self._REVISED_COLLECTIONS:
             old, new = getattr(before, name), getattr(after, name)
@@ -9284,6 +9481,7 @@ class FrontendStateStore:
                 elif _job_lifecycle(old) != _job_lifecycle(new):
                     revisions["lifecycle"] += 1
             revisions[name] += 1
+        return revisions
 
     def revision(self) -> "FrontendRevision":
         """A token that moves whenever ``jobs``, ``todos``, ``wakes`` or
@@ -9296,9 +9494,11 @@ class FrontendStateStore:
         other meaning. Carries the epoch, because a re-seated store continues
         its counters across a lineage change.
         """
-        revisions = self.__dict__.get("_revisions") or {}
+        with self._publish_lock:
+            epoch = self._state.epoch
+            revisions = self.__dict__.get("_revisions") or {}
         return FrontendRevision(
-            epoch=self._state.epoch,
+            epoch=epoch,
             jobs=revisions.get("jobs", 0),
             todos=revisions.get("todos", 0),
             wakes=revisions.get("wakes", 0),
@@ -9570,7 +9770,25 @@ class FrontendStateStore:
         self._apply_update(update, publish=publish)
         return PublicStateView(self._state)
 
-    def _apply_update(self, update: FrontendUpdate, *, publish: bool = True) -> None:
+    def apply_update_for_publish(
+        self, update: FrontendUpdate
+    ) -> tuple[PublicStateView, "PendingFrontendPublish"]:
+        """Apply ``update`` WITHOUT fanning out; return the view and the publish handle.
+
+        THE SEPARABLE STEP an off-loop applier needs. Everything proportional to
+        the payload — the reduce, the validation of moved rows and the freeze +
+        install — runs on the calling thread, while the fan-out itself stays
+        loop-affine and ordered: the caller invokes
+        :meth:`PendingFrontendPublish.publish` on the store's loop thread, once
+        per applied update, in install order. ``apply_update_view`` keeps the
+        inline path unchanged (reduce and fan-out in one call).
+        """
+        pending = self._apply_update(update, publish=False)
+        return PublicStateView(self._state), pending
+
+    def _apply_update(
+        self, update: FrontendUpdate, *, publish: bool = True
+    ) -> "PendingFrontendPublish":
         """Apply one already-validated ordered delta from the runtime.
 
         A DEGRADED delta advances the sequence and touches nothing else. The
@@ -9613,9 +9831,12 @@ class FrontendStateStore:
             subscribers = self._install(
                 self._state.model_copy(update={"sequence": update.sequence})
             )
+            pending = PendingFrontendPublish(
+                self, subscribers, update, started, cpu_started, "apply-degraded"
+            )
             if publish:
-                self._fan_out(subscribers, update, started, cpu_started, "apply-degraded")
-            return
+                pending.publish()
+            return pending
         # The roster is copied PER ROW below, and only for rows that changed: a
         # whole-``changes`` deep copy was ~2.5 ms of a 252-row delta on its own,
         # almost all of it rows the delta merely repeated.
@@ -9890,8 +10111,10 @@ class FrontendStateStore:
                     if job.id in bodies or (job.id in recorded and recorded[job.id][1] is job)
                 }
         self._todo_sequences = todo_sequences
+        pending = PendingFrontendPublish(self, subscribers, update, started, cpu_started, "apply")
         if publish:
-            self._fan_out(subscribers, update, started, cpu_started, "apply")
+            pending.publish()
+        return pending
 
     def _reusable_job(
         self, job_id: str, prior: JobState | None, received: Any, update: FrontendUpdate

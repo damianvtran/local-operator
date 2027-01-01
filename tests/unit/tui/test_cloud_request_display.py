@@ -126,6 +126,21 @@ def test_unavailable_receipt_is_history_without_authority(availability):
     assert len(rows) == 4 and sum(r.settled for r in rows) == 1 and view.waiting == 3
 
 
+def test_only_a_cloud_facade_supplies_the_live_request_view():
+    from types import SimpleNamespace
+
+    from local_operator.tui.app import _cloud_request_view
+
+    client: Any = object()
+    facade = CloudSessionFacade(SID, client=client)
+    assert _cloud_request_view(facade) is facade.cloud_requests
+    # A local/attached session, even one with matching attributes and id,
+    # cannot supply bindings or an alternate answer channel by duck typing.
+    lookalike = SimpleNamespace(session_id=facade.session_id, cloud_requests=facade.cloud_requests)
+    assert _cloud_request_view(lookalike) is None
+    assert _cloud_request_view(None) is None
+
+
 @pytest.mark.asyncio
 async def test_second_page_draft_survives_transcript_and_unavailable_opens_read_only(monkeypatch):
     from local_operator.tui import ask_open_policy
@@ -239,6 +254,36 @@ async def test_hover_does_not_move_the_target_out_from_under_a_click():
         await pilot.pause()
         await pilot.click(listing, offset=(8, 5))
         assert picked == [rows[3].ask_id]
+
+
+@pytest.mark.asyncio
+async def test_resize_refits_only_the_apps_toast_when_a_framework_toast_is_mounted(monkeypatch):
+    from textual.notifications import Notification
+    from textual.widgets._toast import Toast as FrameworkToast
+
+    from local_operator.tui.app import OperatorApp
+    from local_operator.tui.widgets.toast import Toast
+    from tests.unit.tui.conftest import await_booted
+    from tests.unit.tui.test_app_pilot import FakeSession, _factory
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_booted(app, pilot)
+        notice = app.query_one(Toast)
+        notice.show("Receipt", duration_ms=30000)
+        foreign = FrameworkToast(Notification(message="Saved screenshot", timeout=100))
+        await app.screen.mount(foreign)
+        await pilot.pause()
+        calls = []
+        refit = notice.refit
+
+        def observed_refit():
+            calls.append(notice)
+            refit()
+
+        monkeypatch.setattr(notice, "refit", observed_refit)
+        app._sync_overlay_layout(force=True)
+        assert calls == [notice] and foreign.is_mounted and foreign.display
 
 
 @pytest.mark.asyncio

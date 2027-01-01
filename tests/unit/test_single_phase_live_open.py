@@ -288,6 +288,9 @@ async def test_warm_bridge_snapshot_owns_prefix_through_its_event_watermark(tmp_
             )
             settled = Message.assistant("Go go go !", id=message.id)
             remote._on_wire_event(MessageEndEvent(message=settled).model_dump(mode="json"))
+            # The live-seed fold runs on the facade's serial applier; drain it
+            # before reading the store synchronously.
+            remote._flush_frontend_applies()
             assert not bridge.state()["snapshot"]["live_events"]
 
             # New generation on a warm connection, without another sync.
@@ -295,6 +298,7 @@ async def test_warm_bridge_snapshot_owns_prefix_through_its_event_watermark(tmp_
             remote._on_wire_event(MessageStartEvent(message=message).model_dump(mode="json"))
             append("new")
             append(" text")
+            remote._flush_frontend_applies()
             live = bridge.state()["snapshot"]["live_events"]
             assert live[-1]["message"]["content"][0]["text"] == "new text"
             bridge.subscribers.pop(sub.id, None)
@@ -429,6 +433,9 @@ async def test_legacy_delta_only_seed_cannot_prove_a_prefix_on_the_next_open(
             for text in ("go ", "go "):
                 update = MessageUpdateEvent(message=message, delta=text)
                 remote._on_wire_event(update.model_dump(mode="json"))
+            # The live-seed fold runs on the facade's serial applier; drain it
+            # before reading the store synchronously.
+            remote._flush_frontend_applies()
             live = bridge.state()["snapshot"]["live_events"]
             assert not live[-1]["message"]["content"]
             assert live[-1]["delta"] == "go "
@@ -500,7 +507,7 @@ async def test_cold_snapshot_to_bind_gap_emits_delta_once_without_duplicates(
             remote._finish_sync()
             assert not remote.is_cold
             assert remote._frontend_store is not None
-            AttachedSession._publish_read_rollover(remote._frontend_store)
+            remote._publish_read_rollover(remote._frontend_store)
 
             # Await off-loop settle task.
             task = bridge._settle_publish_task

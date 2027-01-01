@@ -1213,6 +1213,32 @@ def operator_cap_for(pid: int) -> bytes | None:
     return _OPERATOR_CAPS.get(int(pid))
 
 
+def operator_cap_for_runtime(pid: int, parent_pid: object = 0) -> bytes | None:
+    """The capability THIS process minted for the runtime a record names.
+
+    ``remember_operator_cap`` keys the value by the pid the engaging process's
+    ``Popen`` returned. On POSIX that pid IS the runtime, so the record's own
+    ``pid`` finds it. On Windows a real venv's ``Scripts\\python.exe`` is a
+    two-process redirector: the ``Popen`` pid is the launcher, which spawns the
+    real interpreter as its CHILD, and the runtime publishes its record under
+    the child's (own) pid. ``parent_pid`` is the record's OS-parent hint for
+    exactly that shape, tried only when the record's own pid finds nothing.
+
+    Either lookup only SELECTS A CANDIDATE from this process's in-memory table;
+    it grants nothing by itself. The client offers a nonce only when it holds a
+    value, and an endpoint becomes authority-bearing only by proving possession
+    of the SAME value in its welcome (``handshake_proof_ok``). A record
+    rewritten to name another process's pid or parent therefore makes a client
+    look up a value the endpoint cannot prove, and the connection stays
+    unverified -- fail-closed, never authority from a pid or ancestry match.
+    """
+    cap = operator_cap_for(pid)
+    if cap is None and isinstance(parent_pid, int) and not isinstance(parent_pid, bool):
+        if parent_pid > 0:
+            cap = operator_cap_for(parent_pid)
+    return cap
+
+
 def reset_operator_caps_for_tests() -> None:
     """Clear the process-wide table. Tests only — nothing in production calls it."""
     _OPERATOR_CAPS.clear()
@@ -2034,6 +2060,7 @@ __all__ = [
     "mint_operator_cap",
     "open_operator_cap_handoff",
     "operator_cap_for",
+    "operator_cap_for_runtime",
     "operator_cap_guarantee",
     "operator_nonce",
     "read_operator_cap_from_argv",

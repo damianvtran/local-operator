@@ -92,7 +92,7 @@ from local_operator.harness.approval import (
     handshake_proof,
     handshake_proof_ok,
     is_wire_hex,
-    operator_cap_for,
+    operator_cap_for_runtime,
     operator_nonce,
     request_proof,
 )
@@ -1556,6 +1556,11 @@ class SessionTable:
 
     def __init__(self) -> None:
         self.entries: dict[int, SessionEntry] = {}  # by pid
+        #: Bounded set (dict order = FIFO) of session ids whose death THIS daemon
+        #: observed (U7). Lets dead ``SessionEntry`` objects, projections, and
+        #: writers be reaped immediately without losing the ``ended=True`` receipt
+        #: for list summaries, SSE seeds, and stopped-screen repaints.
+        self.ended_sessions: dict[str, None] = {}
         self.list_subscribers: set[asyncio.Queue[None]] = set()
         #: Bumped by every ``notify_list_changed`` ring. A list frame built
         #: after ring N reflects every change up to N, which is what lets two
@@ -1688,6 +1693,33 @@ class SessionTable:
         self._tags_snapshot = snapshot
         self._tags_token = marker
         return snapshot
+
+    def mark_session_ended(self, session_id: str) -> None:
+        """Record that this daemon observed ``session_id`` end (bounded FIFO)."""
+        if not session_id:
+            return
+        self.ended_sessions.pop(session_id, None)
+        self.ended_sessions[session_id] = None
+        while len(self.ended_sessions) > 1024:
+            self.ended_sessions.pop(next(iter(self.ended_sessions)), None)
+
+    def clear_session_ended(self, session_id: str) -> None:
+        """Clear any prior ended receipt when a fresh live owner registers."""
+        self.ended_sessions.pop(session_id, None)
+
+    def session_ended(self, session_id: str) -> bool:
+        """Whether this daemon observed ``session_id`` end with no live owner."""
+        if any(
+            not candidate.ended and candidate.record.session_id == session_id
+            for candidate in self.entries.values()
+        ):
+            return False
+        if session_id in self.ended_sessions:
+            return True
+        return any(
+            candidate.ended and candidate.record.session_id == session_id
+            for candidate in self.entries.values()
+        )
 
     def invalidate_merged_summaries(self) -> None:
         """Drop ONLY the merged summary cache, keeping the durable directory scan warm.
@@ -2324,10 +2356,7 @@ class SessionTable:
             ended = False
             degraded = False
             if entry is None:
-                ended = any(
-                    candidate.ended and candidate.record.session_id == session_id
-                    for candidate in self.entries.values()
-                )
+                ended = self.session_ended(session_id)
             else:
                 degraded = bool(entry.degraded)
             counts = _advertisable_counts(entry)
@@ -3509,7 +3538,6 @@ def _durable_projection(
     from local_operator.resume import stored_session_title
     from local_operator.session import compression
     from local_operator.session.attention import AttentionStore
-    from local_operator.tools.builtin import todo_snapshot
 
     directory = _durable_user_session_dir(session_id, root=root)
     if directory is None:
@@ -3676,11 +3704,7 @@ def _durable_projection(
             state.roster_rows = built_rows
             cached_roster = built_rows
     for base_row in cached_roster:
-        row = copy.copy(base_row)
-        raw_todos = todo_snapshot(row.session_id) if row.session_id else []
-        if raw_todos:
-            row.todos = fold._todo_phases(raw_todos)
-        projection.subagents.append(row)
+        projection.subagents.append(copy.copy(base_row))
     # A STOPPED CONVERSATION'S ASKS, from the index that outlives its runtime.
     # The phone's asks sheet lists only the conversation it was opened from, so
     # this screen is the one place a stopped conversation's asks can appear —
@@ -4213,7 +4237,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         # makes the surface table's "works iff the relay spawned that runtime"
         # true rather than aspirational: this frame carried no nonce before, so
         # NO phone command could ever loosen a gate its own relay owned.
-        entry.operator_cap = operator_cap_for(record.pid)
+        # The record's parent hint covers the Windows venv-redirector shape
+        # where the relay's Popen pid is the runtime's OS parent, not its own
+        # pid; the welcome handshake still has to prove whatever this selects.
+        entry.operator_cap = operator_cap_for_runtime(record.pid, getattr(record, "parent_pid", 0))
         # STAGE D also resolves the DEVICE tier here: whether this relay has an
         # operator-signed certificate for the phone answering right now, and which
         # challenge the runtime minted for it. The capability above stays as it is
@@ -6594,6 +6621,10 @@ class MobileDaemon:
         self.subagent_details: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_reqs: dict[tuple[int, Any], asyncio.Future[dict[str, Any]]] = {}
         self._dial_tasks: dict[int, asyncio.Task[None]] = {}
+        #: Bounded FIFO of already-processed stale ``(pid, started_at, control_key)``
+        #: tuples so reaped stale entries are never re-classified or re-created if
+        #: a stale record remains visible on a subsequent scan.
+        self._reaped_stale_registrations: dict[tuple[int, float, str], None] = {}
         self._slash_commands: dict[str, list[dict[str, Any]]] = {}
         # A session route outlives every process generation. Retain its latest
         # repaint so an open phone remains a normal conversation while idle.
@@ -6937,11 +6968,8 @@ class MobileDaemon:
             # owner's next frame advances).
             self.session_projections.pop(session_id, None)
             # The SSE route's own rule for the ended receipt (U7): a stopped
-            # screen is ended iff an ended entry for it exists.
-            ended = any(
-                candidate.ended and candidate.record.session_id == session_id
-                for candidate in self.table.entries.values()
-            )
+            # screen is ended iff this daemon observed its owner end.
+            ended = self.table.session_ended(session_id)
             projection = await self._capture_durable_projection(session_id, ended=ended)
         except Exception:  # noqa: BLE001 — a failed repaint leaves the reopen path correct
             logger.debug("ask visibility repaint failed for %s", session_id, exc_info=True)
@@ -7228,7 +7256,7 @@ class MobileDaemon:
         *,
         record: SessionRecord | None = None,
         terminal: bool = False,
-        ended: bool = False,
+        ended: bool | None = None,
         degraded: bool = False,
         live_pid: int = 0,
     ) -> SessionProjection | None:
@@ -7267,7 +7295,15 @@ class MobileDaemon:
             generation = self.display_generation
             projection = await asyncio.to_thread(_durable_projection, session_id)
         if projection is not None:
-            if ended:
+            resolved_ended = (
+                (
+                    _entry_for_session(self, session_id) is None
+                    and self.table.session_ended(session_id)
+                )
+                if ended is None
+                else ended
+            )
+            if resolved_ended:
                 projection.ended = True
             if degraded:
                 projection.degraded = True
@@ -7335,6 +7371,68 @@ class MobileDaemon:
         if push_lane is not None:
             await self._run_push_lane_heartbeat(push_lane)
 
+    def _reap_dead_entry(self, pid: int, entry: SessionEntry) -> None:
+        """Release all per-PID live state once a registrant has died."""
+        if entry.writer is not None:
+            entry.writer.close()
+            entry.writer = None
+        entry.projection = None
+        dial = self._dial_tasks.pop(pid, None)
+        if dial is not None and not dial.done():
+            dial.cancel()
+        self._location_courier_nonces.pop(pid, None)
+        if self.table.entries.get(pid) is entry:
+            self.table.entries.pop(pid, None)
+
+    def _record_reaped_stale(self, reg_key: tuple[int, float, str]) -> None:
+        self._reaped_stale_registrations.pop(reg_key, None)
+        self._reaped_stale_registrations[reg_key] = None
+        while len(self._reaped_stale_registrations) > 512:
+            self._reaped_stale_registrations.pop(next(iter(self._reaped_stale_registrations)), None)
+
+    async def _handle_dead_session_projection(
+        self,
+        session_id: str,
+        *,
+        record: SessionRecord,
+        has_other_live: bool,
+    ) -> None:
+        """Update/evict projection state on session death without idle folds.
+
+        When a phone is actively watching ``session_id``, fold the settled
+        durable transcript and fan out the terminal ``ended=True`` frame (U7).
+        When 0 phones are watching, skip the full durable fold completely and
+        drop any stale live-cached projection/details so multi-MB transcripts
+        never enter ``_DURABLE_FOLD_CACHE`` or Gen-2 on an idle daemon; a later
+        phone open still reconstructs on demand with ``ended=True`` via
+        ``table.ended_sessions``.
+        """
+        if has_other_live:
+            return
+        self.table.mark_session_ended(session_id)
+        subscribers = self.table.session_subscribers.get(session_id)
+        if subscribers:
+            projection = await self._capture_durable_projection(
+                session_id, record=record, terminal=True, ended=True
+            )
+            if projection is not None:
+                # Serialize ONCE per repaint: the QueueFull retry below
+                # re-puts the same frame, and capping is a json.dumps.
+                frame = _projection_frame(projection)
+                for queue in subscribers:
+                    try:
+                        queue.put_nowait(frame)
+                    except asyncio.QueueFull:
+                        try:
+                            queue.get_nowait()
+                            queue.put_nowait(frame)
+                        except asyncio.QueueEmpty:
+                            pass
+        else:
+            self.session_projections.pop(session_id, None)
+            for key in [k for k in self.subagent_details if k[0] == session_id]:
+                self.subagent_details.pop(key, None)
+
     async def _scan_once(self, *, detach_push: bool = False) -> None:
         if not getattr(self, "_attention_bootstrapped", False):
             # DETACHED, not awaited: this sweep visits up to 100 conversations
@@ -7389,9 +7487,14 @@ class MobileDaemon:
                         queue.put_nowait(frame)
         seen: set[int] = set()
         changed = False
-        for record, state in await asyncio.to_thread(registry.scan):
+        scan_rows = await asyncio.to_thread(registry.scan)
+        live_scan_sids = {rec.session_id for rec, st in scan_rows if st != "stale"}
+        for record, state in scan_rows:
             seen.add(record.pid)
+            reg_key = (record.pid, record.started_at, record.control_key)
             entry = self.table.entries.get(record.pid)
+            if state == "stale" and entry is None and reg_key in self._reaped_stale_registrations:
+                continue
             registration_changed = entry is not None and (
                 entry.record.started_at,
                 entry.record.control_key,
@@ -7401,18 +7504,14 @@ class MobileDaemon:
                     # PID reuse must replace every process-scoped flag and request
                     # sequence. Reusing the ended/degraded entry would make the
                     # new registrant permanently ineligible for adoption.
-                    if entry.writer is not None:
-                        entry.writer.close()
-                    old_dial = self._dial_tasks.pop(record.pid, None)
-                    if old_dial is not None and not old_dial.done():
-                        old_dial.cancel()
+                    self._reap_dead_entry(record.pid, entry)
                 entry = SessionEntry(record)
                 self.table.entries[record.pid] = entry
                 changed = True
                 # Durable viewers predate this process generation after a
                 # Previous wake. Rebind only the reaper signal to the new host;
                 # the SSE queues remain owned by session_id in the daemon.
-                if self.phone_viewing(record.session_id):
+                if state != "stale" and self.phone_viewing(record.session_id):
                     self.notify_watch_transition(record.pid, watching=True)
             else:
                 # Re-adopt record updates (model label, name, /resume's new
@@ -7470,27 +7569,18 @@ class MobileDaemon:
                         record.pid,
                     )
                 self.table.provisional_active.discard(record.session_id)
-                # `ended=True`: the scan just PROVED this pid dead, and that
-                # receipt is what the phone's ended state + resume affordance
-                # render on (U7). Terminal fences the route; ended describes it.
-                projection = await self._capture_durable_projection(
-                    record.session_id, record=record, terminal=True, ended=True
+                await self._handle_dead_session_projection(
+                    record.session_id,
+                    record=record,
+                    has_other_live=record.session_id in live_scan_sids,
                 )
-                if projection is not None:
-                    for queue in self.table.session_subscribers.get(record.session_id, set()):
-                        # Serialize ONCE per repaint: the QueueFull retry below
-                        # re-puts the same frame, and capping is a json.dumps.
-                        frame = _projection_frame(projection)
-                        try:
-                            queue.put_nowait(frame)
-                        except asyncio.QueueFull:
-                            try:
-                                queue.get_nowait()
-                                queue.put_nowait(frame)
-                            except asyncio.QueueEmpty:
-                                pass
+                self._record_reaped_stale(reg_key)
+                self._reap_dead_entry(record.pid, entry)
                 self._prune_projection_generation(record.session_id)
-            elif state == "wedged":
+                continue
+            self.table.clear_session_ended(record.session_id)
+            self._reaped_stale_registrations.pop(reg_key, None)
+            if state == "wedged":
                 entry.degraded = True
             # Degraded is precisely "we owe this session a redial" — the only
             # gates are ended, an open socket, and the backoff clock. Excluding
@@ -7510,29 +7600,31 @@ class MobileDaemon:
         for pid in list(self.table.entries):
             if pid not in seen:
                 entry = self.table.entries[pid]
+                session_id = entry.record.session_id
+                has_other_live = session_id in live_scan_sids
                 if not entry.ended:
                     entry.ended = True
                     changed = True
-                    session_id = entry.record.session_id
                     self.table.provisional_active.discard(session_id)
                     # `ended=True` — same receipt as the stale branch above: the
                     # record vanished entirely, so nothing is running for this
                     # conversation any more (U7).
-                    projection = await self._capture_durable_projection(
-                        session_id, record=entry.record, terminal=True, ended=True
+                    await self._handle_dead_session_projection(
+                        session_id,
+                        record=entry.record,
+                        has_other_live=has_other_live,
                     )
-                    if projection is not None:
-                        for queue in self.table.session_subscribers.get(session_id, set()):
-                            frame = _projection_frame(projection)
-                            try:
-                                queue.put_nowait(frame)
-                            except asyncio.QueueFull:
-                                try:
-                                    queue.get_nowait()
-                                    queue.put_nowait(frame)
-                                except asyncio.QueueEmpty:
-                                    pass
-                    self._prune_projection_generation(session_id)
+                elif not has_other_live:
+                    self.table.mark_session_ended(session_id)
+                self._reap_dead_entry(pid, entry)
+                self._prune_projection_generation(session_id)
+        for pid in list(self._dial_tasks):
+            if pid not in self.table.entries:
+                stray_dial = self._dial_tasks.pop(pid)
+                if not stray_dial.done():
+                    stray_dial.cancel()
+        if _DURABLE_FOLD_CACHE is not None:
+            _DURABLE_FOLD_CACHE.sweep_idle()
         if changed:
             # Structural: a session registered, was replaced, or died, so the
             # durable listing itself may have moved.
@@ -7854,12 +7946,8 @@ class MobileDaemon:
         for pid, entry in list(self.table.entries.items()):
             if entry.record.session_id != session_id:
                 continue
-            if entry.writer is not None:
-                entry.writer.close()
-            dial = self._dial_tasks.pop(pid, None)
-            if dial is not None and not dial.done():
-                dial.cancel()
-            self.table.entries.pop(pid, None)
+            self._reap_dead_entry(pid, entry)
+        self.table.clear_session_ended(session_id)
         self.table.provisional_active.discard(session_id)
         self.table.invalidate_summaries_cache()
         self.table.notify_list_changed()
@@ -8386,15 +8474,12 @@ class MobileDaemon:
                 # This callback belongs to the current verified client (fenced
                 # above), so it can replace a cached predecessor at a reused
                 # PID. Old callbacks cannot overwrite the replacement.
-                if entry.writer is not None:
-                    entry.writer.close()
-                old_dial = self._dial_tasks.pop(record.pid, None)
-                if old_dial is not None:
-                    old_dial.cancel()
+                self._reap_dead_entry(record.pid, entry)
                 entry = None
             if entry is None:
                 entry = SessionEntry(record)
                 self.table.entries[record.pid] = entry
+            self.table.clear_session_ended(record.session_id)
             # THE OWNER'S PID, restamped on every viewer frame (agent review
             # round 1, B1). ``AttachClient._pump`` rebuilds each repaint after
             # the welcome against a placeholder ``pid=0`` record — the attach
@@ -11000,10 +11085,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                     # frame. No live entry: the session has ended iff an ended
                     # entry for it exists — the same receipt rule the summaries
                     # state. Live but payload-less: the dial's own flag.
-                    ended = live is None and any(
-                        candidate.ended and candidate.record.session_id == session_id
-                        for candidate in daemon.table.entries.values()
-                    )
+                    ended = live is None and daemon.table.session_ended(session_id)
                     projection = await daemon._capture_durable_projection(
                         session_id,
                         ended=ended,
@@ -11963,7 +12045,9 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         # the durable directory, and the single route's own contract is the bar
         # (a live generation OR a durable user conversation; everything else is
         # `unknown` for its item rather than a refusal for the call).
-        entry_ids = {entry.record.session_id for entry in daemon.table.entries.values()}
+        entry_ids = {entry.record.session_id for entry in daemon.table.entries.values()} | set(
+            daemon.table.ended_sessions
+        )
 
         def acknowledge() -> dict[str, Any]:
             from local_operator.session.attention import AttentionStore

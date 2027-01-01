@@ -768,6 +768,21 @@ def build_cli_parser() -> LocalizedArgumentParser:
         default=None,
         help=_ag.delete_org().envelope(locale=help_locale)["text"],
     )
+    delete_parser.add_argument(
+        "--permanent",
+        action="store_true",
+        # i18n: ignore hub history CLI copy pending translation
+        help=(
+            "Permanently delete the archived hub agent (the default archives it). "
+            "Hub actions require Radient sign-in (lop login radient)"
+        ),
+    )
+    delete_parser.add_argument("--if-match", default=None)
+    delete_parser.add_argument("--json", action="store_true")
+    # Hub version history / rollback / archive / restore verbs.
+    from local_operator import hub_history_cli
+
+    hub_history_cli.add_agent_parsers(agents_subparsers, parent_parser=parent_parser)
     # Push command
     push_parser = agents_subparsers.add_parser(
         "push",
@@ -902,9 +917,35 @@ def build_cli_parser() -> LocalizedArgumentParser:
     teams_delete.add_argument(
         "--name",
         type=str,
-        required=True,
+        default=None,
         help=_th.delete_name().envelope(locale=help_locale)["text"],
     )
+    teams_delete.add_argument(
+        "hub_id",
+        nargs="?",
+        default=None,
+        # i18n: ignore hub history CLI copy pending translation
+        help=(
+            "Hub team id: archives it (or deletes it with --permanent); "
+            "requires Radient sign-in (lop login radient)"
+        ),
+    )
+    teams_delete.add_argument(
+        "--org",
+        type=str,
+        default=None,
+        # i18n: ignore hub history CLI copy pending translation
+        help="Organization tenant id (default: public hub)",
+    )
+    teams_delete.add_argument(
+        "--permanent",
+        action="store_true",
+        # i18n: ignore hub history CLI copy pending translation
+        help="Permanently delete an archived hub team",
+    )
+    teams_delete.add_argument("--if-match", default=None)
+    teams_delete.add_argument("--json", action="store_true")
+    hub_history_cli.add_team_parsers(teams_subparsers, parent_parser=parent_parser)
     teams_push = teams_subparsers.add_parser(
         "push",
         help=_th.push().envelope(locale=help_locale)["text"],
@@ -1005,6 +1046,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
     )
     teams_search.add_argument(
         "--json", action="store_true", help=_th.search_json().envelope(locale=help_locale)["text"]
+    )
+    teams_search.add_argument(
+        "--archived",
+        action="store_true",
+        # i18n: ignore hub history CLI copy pending translation
+        help="List archived public teams instead of active ones",
     )
 
     hub_parser = subparsers.add_parser(
@@ -1313,6 +1360,8 @@ def build_cli_parser() -> LocalizedArgumentParser:
         action="store_true",
         help="Print the machine-readable JSON snapshot",
     )
+    # Hub version history / rollback / archive / restore verbs for skills.
+    hub_history_cli.add_skill_parsers(skills_subparsers, parent_parser=parent_parser)
 
     _add_serve_parser(subparsers, parent_parser, help_locale)
 
@@ -14980,6 +15029,10 @@ def skills_command(args: argparse.Namespace, base_dir: Path) -> int:
         return _skills_sync(args, base_dir)
     if command == "status":
         return _skills_status(args, base_dir)
+    if command in {"revisions", "rollback", "archive", "restore", "delete"}:
+        from local_operator import hub_history_cli
+
+        return hub_history_cli.command("skill", command, args, base_dir)
     print(
         f"error: unknown skills command: {command}",
         # i18n: ignore skills CLI copy tranche pending (cli.skills_help extraction)
@@ -18275,7 +18328,9 @@ def _looks_like_hub_id(value: str) -> bool:
     return bool(_HUB_UUID_RE.match(value) or _HUB_OBJECTID_RE.match(value))
 
 
-def _scan_public_teams(client: Any, matches: Any) -> "Optional[tuple[list[dict[str, Any]], bool]]":
+def _scan_public_teams(
+    client: Any, matches: Any, *, archived: bool = False
+) -> "Optional[tuple[list[dict[str, Any]], bool]]":
     """Walk the public listing page by page; the rows ``matches(row)`` accepts.
 
     The hub has no server-side search on this route, so the walk IS the search;
@@ -18292,7 +18347,8 @@ def _scan_public_teams(client: Any, matches: Any) -> "Optional[tuple[list[dict[s
     reached_end = False
     while page <= _PUBLIC_TEAM_SEARCH_MAX_PAGES:
         try:
-            envelope = client.list_public_teams(page=page, per_page=100)
+            extra = {"archived": True} if archived else {}
+            envelope = client.list_public_teams(page=page, per_page=100, **extra)
         except Exception as exc:  # noqa: BLE001 — the hub's refusal is the report
             print(f"\n\033[1;31mError searching the public hub: {_hub_cause(exc)}\033[0m")
             return None
@@ -18425,6 +18481,7 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
     client = RadientClient(api_key=None, base_url=_radient_hub_base_url(ConfigManager(base_dir)))
     query = str(getattr(args, "query", None) or "").strip()
     as_json = bool(getattr(args, "json", False))
+    archived = bool(getattr(args, "archived", False))
     # ORG ROWS, eligible accounts only. ``org_team_rows`` answers [] with no
     # network for a signed-out or no-team account, and every branch below
     # prints EXACTLY what it printed before when it is empty (operator
@@ -18441,6 +18498,7 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
             client,
             lambda record: needle
             in f"{record.get('name', '')} {record.get('description', '')}".casefold(),
+            archived=archived,
         )
         if scan is None:
             return 1
@@ -18470,9 +18528,11 @@ def teams_search_command(args: argparse.Namespace, base_dir: Path) -> int:
         return 0
 
     try:
+        extra = {"archived": True} if archived else {}
         envelope = client.list_public_teams(
             page=max(1, int(getattr(args, "page", 1) or 1)),
             per_page=max(1, int(getattr(args, "perpage", 20) or 20)),
+            **extra,
         )
     except Exception as exc:  # noqa: BLE001 — the hub's refusal is the report
         print(f"\n\033[1;31mError searching the public hub: {_hub_cause(exc)}\033[0m")
@@ -18549,41 +18609,12 @@ def agents_delete_command(
         print(f"\n\033[1;32mSuccessfully deleted agent: {name}\033[0m")
         return 0
     elif getattr(args, "agent_id", None):
-        # Delete from Radient by ID
-        from local_operator.clients.radient import RadientClient
-        from local_operator.providers.radient_credentials import (
-            resolve_radient_credential_sync,
-        )
+        from local_operator import hub_history_cli
 
-        config_manager = ConfigManager(config_dir)
-        base_url = _radient_hub_base_url(config_manager)
-        api_key = resolve_radient_credential_sync(config_manager.config_dir, base_url)
-        if not api_key:
-            print("\n\033[1;31mError: RADIENT_API_KEY is required to delete from Radient\033[0m")
-            return 1
-        radient_client = RadientClient(api_key=api_key, base_url=base_url)
-        org = getattr(args, "org", None)
-        try:
-            if org:
-                # An org-scoped row answers 404 on the public surface (it does
-                # not know it); the server's org-sharing API documents
-                # DELETE /v1/tenants/:tenantid/agents/:agentid (admin+). The
-                # public route stays the default when no org is named.
-                radient_client.delete_tenant_agent(org, args.agent_id)
-                print(
-                    f"\n\033[1;32mSuccessfully deleted agent with ID: {args.agent_id} "
-                    f"from organization '{org}'\033[0m"
-                )
-            else:
-                radient_client.delete_agent_from_marketplace(args.agent_id)
-                print(
-                    f"\n\033[1;32mSuccessfully deleted agent with ID: {args.agent_id} "
-                    "from Radient\033[0m"
-                )
-            return 0
-        except Exception as e:
-            print(f"\n\033[1;31mError deleting agent from Radient: {e}\033[0m")
-            return 1
+        # Archive-first (hub-history-archive): the default archives the hub row;
+        # `--permanent` deletes an archived row (the hub answers 409
+        # archive_required otherwise, rendered with its own hint).
+        return hub_history_cli.agents_delete(args, config_dir)
     else:
         print("\n\033[1;31mError: Must provide --name or --id for delete\033[0m")
         return 1
@@ -20551,6 +20582,345 @@ def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
     return None
 
 
+def _dispatch_agents_cli(args: argparse.Namespace, base_dir: Path, parser: Any) -> int:
+    """`lop agents ...`: the agents subcommand dispatch, kept out of ``main``."""
+    from local_operator.agents import AgentRegistry  # lazy: heavy module
+
+    agent_registry = AgentRegistry(base_dir)
+    if args.agents_command == "list":
+        return agents_list_command(args, agent_registry)
+    elif args.agents_command == "create":
+        return agents_create_command(args.name, agent_registry)
+    elif args.agents_command == "delete":
+        return agents_delete_command(args, agent_registry, base_dir)
+    elif args.agents_command in {"revisions", "rollback", "archive", "restore"}:
+        from local_operator import hub_history_cli
+
+        return hub_history_cli.command("agent", args.agents_command, args, base_dir)
+    elif args.agents_command == "picture":
+        from local_operator import cli_agent_picture
+
+        return cli_agent_picture.run(args, agent_registry)
+    elif args.agents_command == "push":
+        # Push agent to Radient
+        if getattr(args, "org", None) is not None:
+            # Org scope is a different transport and credential (§8.3):
+            # the instruction-set document, published with the signed-in
+            # account's OAuth token. Redirected before the public branch
+            # so that path's code and output stay exactly as they were
+            # (design §11 R-6). `is not None`, not truthiness: a PASSED
+            # but empty `--org` is the org path's to refuse, and must
+            # never fall through to the public one (round 1, R1-1).
+            with _JsonStdoutGuard(bool(getattr(args, "json", False))):
+                return agents_push_org_command(args, agent_registry, base_dir)
+        if getattr(args, "hub_id", None) is not None:
+            # The explicit-overwrite arm of the PUBLIC transport (§7.2):
+            # the instruction-set republish, so the local copy's bytes
+            # (not an exported archive) land on the named listing. The
+            # ordinary public push below is untouched (§11 R-6).
+            with _JsonStdoutGuard(bool(getattr(args, "json", False))):
+                return agents_push_public_republish_command(args, agent_registry, base_dir)
+        legacy_flags = [
+            label
+            for attr, label in (
+                ("preview_only", "--preview-only"),
+                ("json", "--json"),
+                ("accept_unresolved", "--accept-unresolved"),
+                ("allow_internal_ops", "--allow-internal-ops"),
+            )
+            if getattr(args, attr, False)
+        ]
+        if legacy_flags:
+            # This path still publishes through the legacy archive
+            # transport, which cannot preview; silently ignoring a
+            # preview flag would read as "it checked" (design §7.4
+            # keeps this arm stable until phase 4). The verb agrees
+            # with the flag count so one flag does not read as
+            # "--preview-only need" (copy round 1, C5).
+            verbs = "requires" if len(legacy_flags) == 1 else "require"
+            print(
+                f"\n\033[1;31mError: {', '.join(legacy_flags)} {verbs} a "
+                "preview-capable target; public `agents push` (without --org or "
+                "--hub-id) publishes directly, without a preview. Pass --org or "
+                "--hub-id.\033[0m"
+            )
+            return 1
+        from local_operator.clients.radient import RadientClient  # lazy
+        from local_operator.providers.radient_credentials import (
+            resolve_radient_credential_sync,
+        )
+
+        config_manager = ConfigManager(base_dir)
+        base_url = _radient_hub_base_url(config_manager)
+        api_key = resolve_radient_credential_sync(config_manager.config_dir, base_url)
+        if not api_key:
+            print("\n\033[1;31mError: RADIENT_API_KEY is required to push to Radient\033[0m")
+            return 1
+        radient_client = RadientClient(api_key=api_key, base_url=base_url)
+        # Support push by name or id
+        agent = _select_local_agent(args, agent_registry)
+        if agent is None:
+            return 1
+        # `--id` doubles as the explicit-overwrite selector for the zip
+        # flow; nothing aligns a local uuid with a hub listing id, so the
+        # ordinary outcome for it is a create (see the outcome branch).
+        agent_id_to_overwrite = getattr(args, "id", None) or None
+        # The design's honest interim line (§7.4): this transport cannot
+        # run the reference check, so the publisher is told that the
+        # safety net is missing BEFORE the upload, not left to assume
+        # the preview ran (ux round 1, U7).
+        print(
+            "\033[1;33m  note: this build publishes through a path that cannot "
+            "show you the generalization diff; `--org` and `--hub-id` pushes "
+            "preview and confirm before publishing.\033[0m"
+        )
+        # The zip is uploaded and finished with inside this block, so
+        # the context manager reclaims its temp directory on every
+        # exit path. The bare export_agent() left one behind per push.
+        with agent_registry.exported_agent_archive(agent.id) as (zip_path, _):
+            try:
+                agent_id = agent_registry.upload_agent_to_radient(
+                    radient_client, agent_id_to_overwrite, zip_path
+                )
+                # Report the OUTCOME, never the request. The registry
+                # returns None when it really overwrote and the hub's new
+                # id when it created a listing, and branching on the flag
+                # instead printed "as overwrite" for a listing that had
+                # just been created — without ever naming it, so the user
+                # was left holding a duplicate they could not even find to
+                # delist. `--id` takes a LOCAL id, which nothing aligns
+                # with a hub listing id (import mints a fresh uuid), so
+                # that create branch is the ordinary one here, not a
+                # corner: the hub answers GET /v1/agents/{local id} with a
+                # 404.
+                if agent_id is None:
+                    print(
+                        f"\n\033[1;32mSuccessfully pushed agent '{agent.name}' as "
+                        f"overwrite to Radient (ID: {agent_id_to_overwrite})\033[0m"
+                    )
+                else:
+                    print(
+                        f"\n\033[1;32mSuccessfully pushed agent '{agent.name}' to "
+                        f"Radient. New agent ID: {agent_id}\033[0m"
+                    )
+                return 0
+            except Exception as e:
+                print(f"\n\033[1;31mError pushing agent to Radient: {e}\033[0m")
+                return 1
+    elif args.agents_command == "pull":
+        # Pull agent from Radient
+        if getattr(args, "org", None) is not None:
+            # Org scope: the same download flow, but the client acts as
+            # the signed-in person (§8.3) -- a non-member is answered the
+            # same 404 a missing id gets, so authorization stays the
+            # hub's (§8.2). `is not None` so an empty --org cannot run
+            # the anonymous public download (round 1, R1-1).
+            return agents_pull_org_command(args, agent_registry, base_dir)
+        from local_operator.clients.radient import RadientClient  # lazy
+
+        agent_id = args.id
+        # Get Radient base URL from config or use default
+        config_manager = ConfigManager(base_dir)
+        base_url = _radient_hub_base_url(config_manager)
+        radient_client = RadientClient(api_key=None, base_url=base_url)
+        try:
+            outcome = agent_registry.download_agent_from_radient(radient_client, agent_id)
+            imported_agent = outcome.agent
+            print(
+                f"\n\033[1;32mSuccessfully pulled agent '{imported_agent.name}' "
+                f"(ID: {imported_agent.id}) from Radient\033[0m"
+            )
+            if outcome.renamed_from is not None:
+                # The user asked for a name they already hold locally, so
+                # the row landed under a suffix (contract §3.6). Saying so
+                # is what stops the pull reading as "it did nothing", and
+                # the name is echoed here because the alternative is
+                # grepping the registry for where it went. "with that
+                # name", not "called X": the row the user already holds
+                # may carry a different spelling (``Coder`` arriving over
+                # a local ``coder``), and naming the wrong one sends them
+                # looking for a row that is not there.
+                print(
+                    f"\033[1;33m  Renamed from '{outcome.renamed_from}': you already "
+                    f"have an agent with that name.\033[0m"
+                )
+            _print_model_notice(outcome.model_notice)
+            return 0
+        except Exception as e:
+            print(f"\n\033[1;31mError pulling agent from Radient: {e}\033[0m")
+            return 1
+    elif args.agents_command == "sync":
+        # Update installed starters (and hub-pulled agents). The seed
+        # arm needs no credential and always runs; the hub arm resolves
+        # one in ``agents_sync_command`` and degrades per row (never
+        # fails the run) when it cannot — that policy lives in the
+        # shared sync functions, not in this branch.
+        return agents_sync_command(args, agent_registry, base_dir)
+    else:
+        parser.fail_invalid_command("agents", args.agents_command)
+        return 2
+
+
+def _dispatch_teams_cli(args: argparse.Namespace, base_dir: Path, parser: Any) -> int:
+    """`lop teams ...`: the teams subcommand dispatch, kept out of ``main``."""
+    # U5-1: every teams subcommand can hit the registry lock, and lock
+    # contention is a recoverable state — print one concise line here
+    # instead of letting the generic handler below render a traceback
+    # panel that reads as a crash. The import is function-local for the
+    # same reason the teams module is: ``local_operator.types`` builds
+    # pydantic models at import time and must stay off the startup path
+    # (pinned by test_import_graph).
+    from local_operator.teams import (
+        TeamRegistry,
+        TeamRegistryLockTimeout,
+        TeamRegistryRecoveryError,
+    )
+
+    try:
+        team_registry = TeamRegistry(base_dir)
+        if args.teams_command == "list":
+            return teams_list_command(team_registry)
+        elif args.teams_command == "create":
+            return teams_create_command(args, team_registry)
+        elif args.teams_command == "show":
+            return teams_show_command(args.name, team_registry)
+        elif args.teams_command == "delete":
+            if getattr(args, "hub_id", None) and getattr(args, "name", None):
+                print(
+                    "\n\033[1;31mError: pass --name for a local team, "
+                    "or a hub team id, not both\033[0m"
+                )
+                return 1
+            if getattr(args, "hub_id", None):
+                from local_operator import hub_history_cli
+
+                return hub_history_cli.command("team", "delete", args, base_dir)
+            if not getattr(args, "name", None):
+                print("\n\033[1;31mError: pass --name for a local team, " "or a hub team id\033[0m")
+                return 1
+            return teams_delete_command(args.name, team_registry)
+        elif args.teams_command in {"revisions", "rollback", "archive", "restore"}:
+            from local_operator import hub_history_cli
+
+            return hub_history_cli.command("team", args.teams_command, args, base_dir)
+        elif args.teams_command == "push":
+            with _JsonStdoutGuard(bool(getattr(args, "json", False))):
+                return teams_push_command(args, team_registry, base_dir)
+        elif args.teams_command == "pull":
+            return teams_pull_command(args, team_registry, base_dir)
+        elif args.teams_command == "search":
+            with _JsonStdoutGuard(bool(getattr(args, "json", False))):
+                return teams_search_command(args, base_dir)
+        elif args.teams_command == "sync":
+            return teams_sync_command(args, team_registry, base_dir)
+        elif args.teams_command == "link":
+            return teams_link_command(args, team_registry, base_dir)
+        else:
+            parser.fail_invalid_command("teams", args.teams_command)
+            return 2
+    except (TeamRegistryLockTimeout, TeamRegistryRecoveryError) as e:
+        print(f"\n\033[1;31mError: {str(e)}\033[0m", file=sys.stderr)
+        return 1
+    return 2
+
+
+def _fast_installed_version() -> str:
+    """Resolve the running build's version with stdlib only (no ``update.py`` import).
+
+    Mirrors :func:`local_operator.update.installed_version`: trusts an editable
+    checkout's ``pyproject.toml`` only when PEP 610 ``direct_url.json`` proves
+    this imported tree IS that editable install (scanning every distribution so
+    a leftover ``*.egg-info`` cannot shadow ``direct_url.json``), and otherwise
+    falls back to ``importlib.metadata.version("local-operator")``.
+
+    If ``local_operator.update`` is already imported (for example, an in-process
+    test monkeypatching ``update.installed_version``), delegates directly at
+    zero import cost.
+    """
+    loaded_update = sys.modules.get("local_operator.update")
+    if loaded_update is not None:
+        return str(loaded_update.installed_version())
+
+    import importlib.metadata as importlib_metadata
+    import json
+    from urllib.parse import unquote, urlparse
+
+    editable_root: Path | None = None
+    for dist in importlib_metadata.distributions(name="local-operator"):
+        text = dist.read_text("direct_url.json")
+        if not text:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        dir_info = data.get("dir_info")
+        editable = data.get("editable") is True or (
+            isinstance(dir_info, dict) and dir_info.get("editable") is True
+        )
+        url = data.get("url")
+        if editable and isinstance(url, str) and url.startswith("file:"):
+            try:
+                parsed = urlparse(url)
+                raw_path = unquote(parsed.path)
+                if os.name == "nt":
+                    from urllib.request import url2pathname
+
+                    raw_path = url2pathname(parsed.path)
+                editable_root = Path(raw_path).resolve()
+            except (OSError, ValueError):
+                editable_root = None
+        break
+
+    if editable_root is not None:
+        try:
+            import tomllib
+
+            root = Path(__file__).resolve().parent.parent
+            if root == editable_root:
+                pyproject = root / "pyproject.toml"
+                if pyproject.is_file():
+                    with pyproject.open("rb") as handle:
+                        project = tomllib.load(handle)["project"]
+                    if project.get("name") == "local-operator":
+                        return str(project["version"])
+        except Exception:  # noqa: BLE001 — version readout must never raise
+            pass
+
+    try:
+        return importlib_metadata.version("local-operator")
+    except importlib_metadata.PackageNotFoundError:
+        return ""
+
+
+#: Top-level boolean flags that take no argument and may precede a subcommand.
+_EARLY_NO_ARG_GLOBAL_FLAGS = frozenset(
+    {"--debug", "--train", "--temporary", "--yolo", "--no-tui", "--tui"}
+)
+
+
+def _should_prioritize_serve_early(argv: Sequence[str]) -> bool:
+    """True when ``argv`` launches a dedicated macOS ``lop serve`` daemon.
+
+    Called before parser construction and cold server imports so ``lop serve``
+    does not starve at PRI 31 under heavy host load. Excludes ``--reload``
+    (uvicorn runs the app in a child), ``--install-service`` (Linux unit
+    installer), help invocations, and other subcommands that happen to have a
+    ``serve`` child verb (e.g. ``lop mobile serve``, ``lop wake serve``).
+    """
+    if sys.platform != "darwin" or not argv:
+        return False
+    idx = 0
+    while idx < len(argv) and argv[idx] in _EARLY_NO_ARG_GLOBAL_FLAGS:
+        idx += 1
+    if idx >= len(argv) or argv[idx] != "serve":
+        return False
+    tail = argv[idx + 1 :]
+    return not any(flag in ("--reload", "--install-service", "-h", "--help") for flag in tail)
+
+
 def main() -> int:
     # FIRST: Windows binds stdout/stderr to the ANSI code page (cp1252), which
     # raises UnicodeEncodeError on the first arrow or non-Latin glyph any command
@@ -20566,6 +20936,28 @@ def main() -> int:
         from local_operator.windows_install import release_launcher
 
         release_launcher()
+
+    # Fast-path bare ``lop --version`` before logging setup, saver folding, or
+    # building the 50+ subcommand parser (which eagerly imports ``update.py``
+    # and renders every localized help string). Raises ``SystemExit(0)`` to
+    # match argparse's ``action="version"`` contract (including in-process
+    # callers such as Windows launcher tests).
+    if sys.argv[1:] == ["--version"]:
+        try:
+            print(f"v{_fast_installed_version()}")
+        except BrokenPipeError:
+            return _exit_quietly_on_broken_pipe()
+        raise SystemExit(0)
+
+    # Elevate macOS ``lop serve`` scheduling priority BEFORE parser construction,
+    # login-shell PATH probing, and cold FastAPI/uvicorn imports so startup does
+    # not starve at PRI 31 under heavy host load. ``prioritize_serve_loop``
+    # enforces its own ownership guard (``_relaunchable_argv()``), so in-process
+    # test calls to ``cli.main()`` remain a strict no-op.
+    if _should_prioritize_serve_early(sys.argv[1:]):
+        from local_operator.server.serve_qos import prioritize_serve_loop
+
+        prioritize_serve_loop()
 
     # FIRST, before anything else can log. `helpers.py` used to configure the
     # root logger as an import side effect; now the entry point owns it, which
@@ -20892,219 +21284,9 @@ def main() -> int:
 
             return fetch_command(args)
         elif args.subcommand == "agents":
-            from local_operator.agents import AgentRegistry  # lazy: heavy module
-
-            agent_registry = AgentRegistry(base_dir)
-            if args.agents_command == "list":
-                return agents_list_command(args, agent_registry)
-            elif args.agents_command == "create":
-                return agents_create_command(args.name, agent_registry)
-            elif args.agents_command == "delete":
-                return agents_delete_command(args, agent_registry, base_dir)
-            elif args.agents_command == "picture":
-                from local_operator import cli_agent_picture
-
-                return cli_agent_picture.run(args, agent_registry)
-            elif args.agents_command == "push":
-                # Push agent to Radient
-                if getattr(args, "org", None) is not None:
-                    # Org scope is a different transport and credential (§8.3):
-                    # the instruction-set document, published with the signed-in
-                    # account's OAuth token. Redirected before the public branch
-                    # so that path's code and output stay exactly as they were
-                    # (design §11 R-6). `is not None`, not truthiness: a PASSED
-                    # but empty `--org` is the org path's to refuse, and must
-                    # never fall through to the public one (round 1, R1-1).
-                    with _JsonStdoutGuard(bool(getattr(args, "json", False))):
-                        return agents_push_org_command(args, agent_registry, base_dir)
-                if getattr(args, "hub_id", None) is not None:
-                    # The explicit-overwrite arm of the PUBLIC transport (§7.2):
-                    # the instruction-set republish, so the local copy's bytes
-                    # (not an exported archive) land on the named listing. The
-                    # ordinary public push below is untouched (§11 R-6).
-                    with _JsonStdoutGuard(bool(getattr(args, "json", False))):
-                        return agents_push_public_republish_command(args, agent_registry, base_dir)
-                legacy_flags = [
-                    label
-                    for attr, label in (
-                        ("preview_only", "--preview-only"),
-                        ("json", "--json"),
-                        ("accept_unresolved", "--accept-unresolved"),
-                        ("allow_internal_ops", "--allow-internal-ops"),
-                    )
-                    if getattr(args, attr, False)
-                ]
-                if legacy_flags:
-                    # This path still publishes through the legacy archive
-                    # transport, which cannot preview; silently ignoring a
-                    # preview flag would read as "it checked" (design §7.4
-                    # keeps this arm stable until phase 4). The verb agrees
-                    # with the flag count so one flag does not read as
-                    # "--preview-only need" (copy round 1, C5).
-                    verbs = "requires" if len(legacy_flags) == 1 else "require"
-                    print(
-                        f"\n\033[1;31mError: {', '.join(legacy_flags)} {verbs} a "
-                        "preview-capable target; public `agents push` (without --org or "
-                        "--hub-id) publishes directly, without a preview. Pass --org or "
-                        "--hub-id.\033[0m"
-                    )
-                    return 1
-                from local_operator.clients.radient import RadientClient  # lazy
-                from local_operator.providers.radient_credentials import (
-                    resolve_radient_credential_sync,
-                )
-
-                config_manager = ConfigManager(base_dir)
-                base_url = _radient_hub_base_url(config_manager)
-                api_key = resolve_radient_credential_sync(config_manager.config_dir, base_url)
-                if not api_key:
-                    print(
-                        "\n\033[1;31mError: RADIENT_API_KEY is required to push to Radient\033[0m"
-                    )
-                    return 1
-                radient_client = RadientClient(api_key=api_key, base_url=base_url)
-                # Support push by name or id
-                agent = _select_local_agent(args, agent_registry)
-                if agent is None:
-                    return 1
-                # `--id` doubles as the explicit-overwrite selector for the zip
-                # flow; nothing aligns a local uuid with a hub listing id, so the
-                # ordinary outcome for it is a create (see the outcome branch).
-                agent_id_to_overwrite = getattr(args, "id", None) or None
-                # The design's honest interim line (§7.4): this transport cannot
-                # run the reference check, so the publisher is told that the
-                # safety net is missing BEFORE the upload, not left to assume
-                # the preview ran (ux round 1, U7).
-                print(
-                    "\033[1;33m  note: this build publishes through a path that cannot "
-                    "show you the generalization diff; `--org` and `--hub-id` pushes "
-                    "preview and confirm before publishing.\033[0m"
-                )
-                # The zip is uploaded and finished with inside this block, so
-                # the context manager reclaims its temp directory on every
-                # exit path. The bare export_agent() left one behind per push.
-                with agent_registry.exported_agent_archive(agent.id) as (zip_path, _):
-                    try:
-                        agent_id = agent_registry.upload_agent_to_radient(
-                            radient_client, agent_id_to_overwrite, zip_path
-                        )
-                        # Report the OUTCOME, never the request. The registry
-                        # returns None when it really overwrote and the hub's new
-                        # id when it created a listing, and branching on the flag
-                        # instead printed "as overwrite" for a listing that had
-                        # just been created — without ever naming it, so the user
-                        # was left holding a duplicate they could not even find to
-                        # delist. `--id` takes a LOCAL id, which nothing aligns
-                        # with a hub listing id (import mints a fresh uuid), so
-                        # that create branch is the ordinary one here, not a
-                        # corner: the hub answers GET /v1/agents/{local id} with a
-                        # 404.
-                        if agent_id is None:
-                            print(
-                                f"\n\033[1;32mSuccessfully pushed agent '{agent.name}' as "
-                                f"overwrite to Radient (ID: {agent_id_to_overwrite})\033[0m"
-                            )
-                        else:
-                            print(
-                                f"\n\033[1;32mSuccessfully pushed agent '{agent.name}' to "
-                                f"Radient. New agent ID: {agent_id}\033[0m"
-                            )
-                        return 0
-                    except Exception as e:
-                        print(f"\n\033[1;31mError pushing agent to Radient: {e}\033[0m")
-                        return 1
-            elif args.agents_command == "pull":
-                # Pull agent from Radient
-                if getattr(args, "org", None) is not None:
-                    # Org scope: the same download flow, but the client acts as
-                    # the signed-in person (§8.3) -- a non-member is answered the
-                    # same 404 a missing id gets, so authorization stays the
-                    # hub's (§8.2). `is not None` so an empty --org cannot run
-                    # the anonymous public download (round 1, R1-1).
-                    return agents_pull_org_command(args, agent_registry, base_dir)
-                from local_operator.clients.radient import RadientClient  # lazy
-
-                agent_id = args.id
-                # Get Radient base URL from config or use default
-                config_manager = ConfigManager(base_dir)
-                base_url = _radient_hub_base_url(config_manager)
-                radient_client = RadientClient(api_key=None, base_url=base_url)
-                try:
-                    outcome = agent_registry.download_agent_from_radient(radient_client, agent_id)
-                    imported_agent = outcome.agent
-                    print(
-                        f"\n\033[1;32mSuccessfully pulled agent '{imported_agent.name}' "
-                        f"(ID: {imported_agent.id}) from Radient\033[0m"
-                    )
-                    if outcome.renamed_from is not None:
-                        # The user asked for a name they already hold locally, so
-                        # the row landed under a suffix (contract §3.6). Saying so
-                        # is what stops the pull reading as "it did nothing", and
-                        # the name is echoed here because the alternative is
-                        # grepping the registry for where it went. "with that
-                        # name", not "called X": the row the user already holds
-                        # may carry a different spelling (``Coder`` arriving over
-                        # a local ``coder``), and naming the wrong one sends them
-                        # looking for a row that is not there.
-                        print(
-                            f"\033[1;33m  Renamed from '{outcome.renamed_from}': you already "
-                            f"have an agent with that name.\033[0m"
-                        )
-                    _print_model_notice(outcome.model_notice)
-                    return 0
-                except Exception as e:
-                    print(f"\n\033[1;31mError pulling agent from Radient: {e}\033[0m")
-                    return 1
-            elif args.agents_command == "sync":
-                # Update installed starters (and hub-pulled agents). The seed
-                # arm needs no credential and always runs; the hub arm resolves
-                # one in ``agents_sync_command`` and degrades per row (never
-                # fails the run) when it cannot — that policy lives in the
-                # shared sync functions, not in this branch.
-                return agents_sync_command(args, agent_registry, base_dir)
-            else:
-                parser.fail_invalid_command("agents", args.agents_command)
+            return _dispatch_agents_cli(args, base_dir, parser)
         elif args.subcommand == "teams":
-            # U5-1: every teams subcommand can hit the registry lock, and lock
-            # contention is a recoverable state — print one concise line here
-            # instead of letting the generic handler below render a traceback
-            # panel that reads as a crash. The import is function-local for the
-            # same reason the teams module is: ``local_operator.types`` builds
-            # pydantic models at import time and must stay off the startup path
-            # (pinned by test_import_graph).
-            from local_operator.teams import (
-                TeamRegistry,
-                TeamRegistryLockTimeout,
-                TeamRegistryRecoveryError,
-            )
-
-            try:
-                team_registry = TeamRegistry(base_dir)
-                if args.teams_command == "list":
-                    return teams_list_command(team_registry)
-                elif args.teams_command == "create":
-                    return teams_create_command(args, team_registry)
-                elif args.teams_command == "show":
-                    return teams_show_command(args.name, team_registry)
-                elif args.teams_command == "delete":
-                    return teams_delete_command(args.name, team_registry)
-                elif args.teams_command == "push":
-                    with _JsonStdoutGuard(bool(getattr(args, "json", False))):
-                        return teams_push_command(args, team_registry, base_dir)
-                elif args.teams_command == "pull":
-                    return teams_pull_command(args, team_registry, base_dir)
-                elif args.teams_command == "search":
-                    with _JsonStdoutGuard(bool(getattr(args, "json", False))):
-                        return teams_search_command(args, base_dir)
-                elif args.teams_command == "sync":
-                    return teams_sync_command(args, team_registry, base_dir)
-                elif args.teams_command == "link":
-                    return teams_link_command(args, team_registry, base_dir)
-                else:
-                    parser.fail_invalid_command("teams", args.teams_command)
-            except (TeamRegistryLockTimeout, TeamRegistryRecoveryError) as e:
-                print(f"\n\033[1;31mError: {str(e)}\033[0m", file=sys.stderr)
-                return 1
+            return _dispatch_teams_cli(args, base_dir, parser)
         elif args.subcommand == "serve":
             return _dispatch_serve(args, idle_update_control)
         elif args.subcommand == "hub":

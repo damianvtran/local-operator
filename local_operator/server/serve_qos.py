@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import threading
 from typing import Any
+
+#: The ``-c`` program the desktop app launches its managed backend with
+#: (``SERVE_ENTRYPOINT`` in the app's ``src/main/backend/owned-serve-launch.ts``).
+_DESKTOP_SERVE_PROGRAM = "from local_operator.cli import main"
 
 # <sys/qos.h> and <mach/task_policy.h>. TASK_CATEGORY_POLICY carries one integer.
 _USER_INITIATED = 0x19
@@ -22,6 +27,52 @@ _SERVE_QOS_ACTIVE: bool = False
 _WORKER_QOS_LOCK = threading.Lock()
 _WORKER_SET_QOS: Any = None
 _WORKER_SET_QOS_CHECKED: bool = False
+_THREAD_BOOTSTRAP_LOCK = threading.Lock()
+_THREAD_BOOTSTRAP_ORIG: Any = None
+_THREAD_BOOTSTRAP_WRAPPER: Any = None
+
+
+def _install_thread_bootstrap_hook() -> bool:
+    """Install a one-time, idempotent wrapper on ``threading.Thread._bootstrap_inner``.
+
+    Ensures EVERY Python thread spawned inside a ``lop serve`` process —
+    including third-party pools (``anyio.WorkerThread``), child reapers, and
+    ad-hoc daemon threads — promotes to ``QOS_CLASS_USER_INITIATED`` on startup,
+    eliminating macOS XNU GIL priority inversion structurally rather than only
+    at manually wired pool initializers.
+    """
+    global _THREAD_BOOTSTRAP_ORIG, _THREAD_BOOTSTRAP_WRAPPER
+    with _THREAD_BOOTSTRAP_LOCK:
+        if _THREAD_BOOTSTRAP_WRAPPER is not None:
+            return True
+        if not hasattr(threading.Thread, "_bootstrap_inner"):
+            return False
+        orig = getattr(threading.Thread, "_bootstrap_inner")
+
+        def _qos_bootstrap_inner(self: threading.Thread) -> Any:
+            try:
+                prioritize_worker_thread()
+            except Exception:  # noqa: BLE001 — never crash thread startup
+                pass
+            return orig(self)
+
+        _THREAD_BOOTSTRAP_ORIG = orig
+        _THREAD_BOOTSTRAP_WRAPPER = _qos_bootstrap_inner
+        setattr(threading.Thread, "_bootstrap_inner", _qos_bootstrap_inner)
+        return True
+
+
+def _uninstall_thread_bootstrap_hook() -> bool:
+    """Restore ``threading.Thread._bootstrap_inner`` (for tests and clean teardown)."""
+    global _THREAD_BOOTSTRAP_ORIG, _THREAD_BOOTSTRAP_WRAPPER
+    with _THREAD_BOOTSTRAP_LOCK:
+        if _THREAD_BOOTSTRAP_WRAPPER is None:
+            return False
+        if getattr(threading.Thread, "_bootstrap_inner", None) is _THREAD_BOOTSTRAP_WRAPPER:
+            setattr(threading.Thread, "_bootstrap_inner", _THREAD_BOOTSTRAP_ORIG)
+        _THREAD_BOOTSTRAP_ORIG = None
+        _THREAD_BOOTSTRAP_WRAPPER = None
+        return True
 
 
 def _get_worker_set_qos() -> Any:
@@ -44,17 +95,47 @@ def _get_worker_set_qos() -> Any:
         return _WORKER_SET_QOS
 
 
+def _relaunchable_argv() -> list[str] | None:
+    """Stdlib-only ownership predicate shared with ``server.desktop``.
+
+    Matches a dedicated CLI/module launch (``procname.is_own_launch()``) or
+    the desktop app's ``-c`` serve entry point without importing FastAPI,
+    Starlette, or Pydantic before macOS QoS elevation runs.
+    """
+    if os.name != "posix":
+        return None
+    argv = list(getattr(sys, "orig_argv", []) or [])
+    if len(argv) < 2 or not sys.executable:
+        return None
+    from local_operator import procname
+
+    if procname.is_own_launch():
+        return argv
+    for index, item in enumerate(argv[1:-1], start=1):
+        if item == "-c":
+            return argv if _DESKTOP_SERVE_PROGRAM in argv[index + 1] else None
+    return None
+
+
 def prioritize_serve_loop() -> bool:
     """Request user-initiated QoS only in a dedicated CLI or desktop serve process."""
     global _SERVE_QOS_ACTIVE
     if sys.platform != "darwin" or threading.current_thread() is not threading.main_thread():
         return False
 
-    from local_operator.server import desktop
-
+    # Avoid importing ``local_operator.server.desktop`` (which pulls in FastAPI,
+    # Starlette, and Pydantic) before elevating QoS. If ``desktop`` is already
+    # loaded — e.g. in tests monkeypatching ``desktop._relaunchable_argv`` —
+    # consult it so existing seams keep working unchanged.
+    desktop_mod = sys.modules.get("local_operator.server.desktop")
+    relaunchable = (
+        desktop_mod._relaunchable_argv
+        if desktop_mod is not None and callable(getattr(desktop_mod, "_relaunchable_argv", None))
+        else _relaunchable_argv
+    )
     # The same ownership boundary as re-exec: includes the desktop's ``-c``
     # entry point, excludes callers that merely invoke cli.main() in-process.
-    if desktop._relaunchable_argv() is None:
+    if relaunchable() is None:
         return False
     try:
         lib = ctypes.CDLL(None)
@@ -63,6 +144,7 @@ def prioritize_serve_loop() -> bool:
         applied = _apply_policy(lib, task)
         if applied:
             _SERVE_QOS_ACTIVE = True
+            _install_thread_bootstrap_hook()
         return applied
     except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
         logging.getLogger(__name__).debug("serve scheduling unavailable", exc_info=True)

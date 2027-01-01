@@ -3842,11 +3842,11 @@ async def test_a_degrade_folded_into_an_in_flight_refresh_is_still_retried(
         # rather than assumed.
         for _ in range(400):
             buffered = remote._pending_frontend_updates
-            if buffered and any(update.degraded for update in buffered):
+            if buffered and any(frame.get("degraded") for frame in buffered):
                 break
             await asyncio.sleep(0.02)
         buffered = remote._pending_frontend_updates
-        assert buffered and any(update.degraded for update in buffered), (
+        assert buffered and any(frame.get("degraded") for frame in buffered), (
             "the degraded frame never reached the in-flight pass's buffer, so this run "
             "does not exercise the delegating branch this test exists for"
         )
@@ -7852,18 +7852,20 @@ def _sync_measurements(
 
 
 def test_a_fitting_full_sync_frame_is_measured_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every residual bound on a fitting frame is decided by ONE measurement.
+    """A comfortably fitting frame skips full ``json.dumps`` via the upper-bound estimator.
 
-    Before this, all seven conditional residual bounds serialised the whole
-    payload to discover it was already under the line. A representative
-    multi-field snapshot must now trigger exactly one ``_frame_line_bytes``
-    call, and that call's size is the one the socket gets.
+    The conservative upper bound proves this multi-field snapshot is well under
+    ``_MODEL_CATALOGUE_LINE_LIMIT``, so ``_frame_line_bytes`` is skipped
+    completely (zero full-payload serialisations) while keeping every field.
     """
     import local_operator.session.frontend_state as frontend_state_module
 
     payload, sizes = _sync_measurements(monkeypatch, _full_fitting_sync_state())
-    assert len(sizes) == 1, f"fit path measured the frame {len(sizes)} times: {sizes}"
-    assert sizes[0] <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    assert len(sizes) == 0, f"fit path should skip _frame_line_bytes via upper bound: {sizes}"
+    assert (
+        frontend_state_module._frame_line_bytes(payload)
+        <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    )
     assert _line_bytes({"op": "frontend_sync", "data": payload}) <= _MAX_LINE_BYTES
 
     snapshot = payload["snapshot"]
@@ -7881,13 +7883,7 @@ def test_a_fitting_full_sync_frame_is_measured_once(monkeypatch: pytest.MonkeyPa
 def test_a_fitting_goal_record_costs_one_pre_job_measurement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A goal record is the one pre-job conditional bound, so it costs a check.
-
-    The goal record can only be decided before the per-job pass (the ordering
-    the existing yield tests pin), so a frame that carries one is measured
-    once there and once after the pass. A goal-less session pays only the
-    post-pass measurement (the test above).
-    """
+    """A comfortably fitting goal-carrying frame skips full ``json.dumps`` too."""
     import local_operator.session.frontend_state as frontend_state_module
 
     state = _full_fitting_sync_state().model_copy(
@@ -7902,9 +7898,11 @@ def test_a_fitting_goal_record_costs_one_pre_job_measurement(
         }
     )
     payload, sizes = _sync_measurements(monkeypatch, state)
-    assert len(sizes) == 2, f"goal-carrying fit path measured {len(sizes)} times: {sizes}"
-    assert sizes[0] <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
-    assert sizes[1] <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    assert len(sizes) == 0, f"goal-carrying fit path should skip _frame_line_bytes: {sizes}"
+    assert (
+        frontend_state_module._frame_line_bytes(payload)
+        <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    )
     snapshot = payload["snapshot"]
     assert len(snapshot["goal_history"]) == 1
     assert snapshot["goal_judge"] is not None
@@ -7976,7 +7974,11 @@ def test_a_frame_that_fits_before_the_job_pass_is_re_measured_after_it(
     """
     import local_operator.session.frontend_state as frontend_state_module
 
-    _, base_sizes = _sync_measurements(monkeypatch, _growing_job_sync_state(grow=False))
+    with monkeypatch.context() as probe_ctx:
+        # Force the pre-jobs exact measurement so we obtain the control frame's
+        # pre-job-pass wire length directly.
+        probe_ctx.setattr(frontend_state_module, "_MODEL_CATALOGUE_LINE_LIMIT", 1)
+        _, base_sizes = _sync_measurements(probe_ctx, _growing_job_sync_state(grow=False))
     limit = base_sizes[0] + 20
     monkeypatch.setattr(frontend_state_module, "_MODEL_CATALOGUE_LINE_LIMIT", limit)
 

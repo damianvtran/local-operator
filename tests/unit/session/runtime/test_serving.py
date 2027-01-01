@@ -1788,6 +1788,93 @@ async def test_provisional_label_is_not_rewritten_or_stored_on_session() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_call", [False, True])
+async def test_topicless_opener_waits_for_new_material(during_call: bool) -> None:
+    handle, session = make_handle()
+    session.title_replies = ["<title/>"]
+    session.title_reply = "<title>Ledger review</title>"
+    opener = "Hey how's it going"
+    request = "Review the quarterly ledger"
+    handle._maybe_name_conversation(opener)
+    if during_call:
+        handle._maybe_name_conversation(request)
+    await _settle(handle)
+    if not during_call:
+        _quiet_turn_settled(handle)
+        handle._retry_naming_after_route_change()
+        await _settle(handle)
+        assert len(session._complete_calls) == 1
+        assert handle._name_retry_timer is None
+        assert session.conversation_name == ""
+        handle._maybe_name_conversation(request)
+    await _settle(handle)
+    assert session.conversation_name == "Ledger review"
+    assert opener in session._complete_calls[0][1]
+    assert all(request in prompt for _, prompt in session._complete_calls[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_call", [True, False], ids=["in-flight", "backoff"])
+async def test_topicless_retry_preserves_next_prompt(during_call: bool) -> None:
+    handle, session = make_handle()
+    session.prompt_release.set()
+    opener = "Hey how's it going"
+    request = "Review the quarterly ledger"
+    release = asyncio.Event()
+    prompts: list[str] = []
+
+    async def complete(system: str, prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            await release.wait()
+            raise RuntimeError("429 rate limited")
+        if len(prompts) == 2:
+            return "<title/>"
+        return "<title>Ledger review</title>"
+
+    session.complete_once = complete  # type: ignore[method-assign]
+    try:
+        await handle.prompt(opener, wait_complete=True)
+        if during_call:
+            await handle.prompt(request, wait_complete=True)
+        first = handle._name_task
+        assert first is not None
+        release.set()
+        await asyncio.wait({first})  # after the worker's timer-arming callback
+        assert handle._name_retry_timer is not None
+        if during_call:
+            handle._retry_naming_after_route_change()
+        else:
+            await handle.prompt(request, wait_complete=True)
+        while task := handle._name_task:
+            await asyncio.wait({task})
+            task.result()
+        assert session.conversation_name == "Ledger review"
+        assert all(opener in prompt for prompt in prompts[:2])
+        assert len(prompts) >= 3 and all(request in prompt for prompt in prompts[2:])
+        assert handle._name_retry_timer is None
+        assert not handle._next_name_candidate
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_topicless_heal_keeps_fallback_without_further_retries() -> None:
+    handle, session = make_handle()
+    opener = "recover the stale PR work"
+    session.title_replies = ["<first wrapped>", "<second wrapped>", "<title/>"]
+    handle._maybe_name_conversation(opener)
+    await _settle(handle)
+    handle._maybe_heal_name()
+    await _settle(handle)
+    _quiet_turn_settled(handle)
+    await _settle(handle)
+    assert session.conversation_name == fallback_from_opener(opener)
+    assert len(session._complete_calls) == 3
+    assert handle._name_retry_timer is None
+
+
+@pytest.mark.asyncio
 async def test_failed_first_name_retries_on_timer_and_stops_at_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5052,8 +5139,7 @@ async def test_no_accepted_title_writes_nothing_and_keeps_the_intent(
 
     assert session.conversation_name == ""
     assert session_tags.read_entity_tags(tmp_path, "session", session.session_id)["tags"] == []
-    # The latch allows one retry while unnamed; the intent rides it rather than
-    # being spent on an answer that never accepted a title.
+    # The next substantive prompt can still name and tag the session.
     assert auto_tag.read(tmp_path, session.session_id) is not None
 
 

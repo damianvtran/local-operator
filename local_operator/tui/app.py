@@ -762,6 +762,7 @@ if TYPE_CHECKING:  # keeps the provider graph off the TUI's runtime import path
     from local_operator.providers.oauth.callback_server import LoginCallbacks
     from local_operator.remote_compute.cloud_speed import CloudSpeedPreview
     from local_operator.resume import SessionRow
+    from local_operator.server.utils.cloud_request_view import CloudRequestView
     from local_operator.session.peer_rows import RemotePark, UnansweredPeer
     from local_operator.session.store_failures import StoreFailure
     from local_operator.skills.discovery import Skill
@@ -1353,6 +1354,18 @@ def _frontend_apply_delay(last_cost_s: float) -> float:
         _FRONTEND_APPLY_CEILING_S,
         max(_FRONTEND_APPLY_FLOOR_S, last_cost_s / _FRONTEND_APPLY_MAX_SHARE - last_cost_s),
     )
+
+
+def _cloud_request_view(viewer: object) -> CloudRequestView | None:
+    # Only the Cloud facade owns these live bindings. Neither local sessions
+    # nor ordinary attached viewers implement this capability. Keep the server
+    # import off their repaint path; the row prefix alone never grants access.
+    ident = getattr(viewer, "session_id", None)
+    if not isinstance(ident, str) or not ident.startswith("cloud:"):
+        return None
+    from local_operator.server.utils.cloud_facade import CloudSessionFacade
+
+    return viewer.cloud_requests if isinstance(viewer, CloudSessionFacade) else None
 
 
 def _frontend_revision(session: Any) -> Any:
@@ -14329,7 +14342,7 @@ class OperatorApp(App[None]):
         # settle or expire an ask. The read is `getattr`-guarded because a
         # reduced facade in the tests carries no `asks` field at all, which is
         # also the flag-off shape.
-        cloud = getattr(session, "cloud_requests", None)
+        cloud = _cloud_request_view(session)
         if cloud is not None:
             from local_operator.tui.cloud_requests import terminal_rows
 
@@ -30948,7 +30961,7 @@ class OperatorApp(App[None]):
         # by the chip's "N asks timed out" clause; they owe nothing, so they are
         # neither the head question nor counted as waiting.
         lapsed = [row for row in self._ask_rows if row.lapsed]
-        cloud = getattr(self._queued_ask_session(), "cloud_requests", None)
+        cloud = _cloud_request_view(self._queued_ask_session())
         summary = ""
         count = len(waiting)
         if cloud is not None:
@@ -41814,7 +41827,9 @@ class OperatorApp(App[None]):
         # (including a final negation in a Cloud authorization receipt).
         if force:
             for toast in self.query(Toast):
-                if toast.display:
+                # Textual also matches its own notification widget by the
+                # shared type name. Only our overlay owns a dock-relative fit.
+                if isinstance(toast, Toast) and toast.display:
                     toast.refit()
         # THE GOAL CARD IS IN THIS LIST FOR THE SAME REASON as the three below it:
         # it is hosted in a ``width: auto`` container, so a terminal resize reaches

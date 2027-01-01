@@ -41,6 +41,7 @@ from local_operator.harness.approval import (
     mint_operator_cap,
     open_operator_cap_handoff,
     operator_cap_for,
+    operator_cap_for_runtime,
     operator_cap_guarantee,
     operator_nonce,
     read_operator_cap_from_argv,
@@ -297,6 +298,34 @@ def test_the_registry_answers_only_for_pids_this_process_remembers() -> None:
     assert operator_cap_for(4243) is None
     reset_operator_caps_for_tests()
     assert operator_cap_for(4242) is None
+
+
+def test_the_runtime_lookup_tries_the_record_parent_only_when_its_own_pid_misses() -> None:
+    """Issue #6215: the Windows venv redirector registers under the parent pid.
+
+    ``operator_cap_for_runtime`` only SELECTS a candidate from this process's
+    table. Direct spawn (POSIX) keys the record's own pid; the Windows
+    two-process redirector keys the launcher, which is the runtime's OS parent,
+    so the record's parent hint is tried when the own pid finds nothing.
+    """
+    reset_operator_caps_for_tests()
+    own = mint_operator_cap()
+    parent = mint_operator_cap()
+    remember_operator_cap(4242, own)
+    remember_operator_cap(8024, parent)
+    try:
+        # Direct spawn: the record pid is the key; it wins over any parent hint.
+        assert operator_cap_for_runtime(4242, 8024) == own
+        # Two-stage Windows spawn: record pid is the child, parent hint the launcher.
+        assert operator_cap_for_runtime(9001, 8024) == parent
+        # An unknown pair finds nothing -- a lookup alone grants nothing.
+        assert operator_cap_for_runtime(9001, 9002) is None
+        assert operator_cap_for_runtime(9001, 0) is None
+        # Malformed hints from a rewritten or older record are ignored, never raised.
+        for bad_hint in (None, True, False, "8024", [8024], -8024, 8024.0):
+            assert operator_cap_for_runtime(9001, bad_hint) is None, bad_hint
+    finally:
+        reset_operator_caps_for_tests()
 
 
 @pytest.mark.parametrize(

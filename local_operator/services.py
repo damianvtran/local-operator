@@ -46,6 +46,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,6 +86,19 @@ RELOAD_WAIT_S = 45.0
 
 #: The poll period while waiting for a daemon's replacement to publish.
 RELOAD_POLL_S = 0.2
+
+#: Elapsed time after the initial ``SIGUSR1`` before sending ONE bounded retry
+#: signal if a daemon is still answering ``/health`` as the same old
+#: ``instance_id``.
+#:
+#: Sized just past ``reload.DRAIN_BUDGET_S`` (10 s) plus a 2 s settle margin:
+#: when a transient ~1.2 s spawn/warm blocker causes the first reload attempt
+#: to refuse at 10 s, polling the remaining 35 s of :data:`RELOAD_WAIT_S` (plus
+#: the 30 s background retry delay) stalls rollover for ~65 s. Re-probing
+#: identity and issuing at most ONE idempotent ``SIGUSR1`` at 12 s catches that
+#: refusal right after the blocker clears while never signalling an unproven or
+#: already-replaced process.
+RELOAD_RESIGNAL_AFTER_S = serve_reload.DRAIN_BUDGET_S + 2.0
 
 #: How long the identity probe before a signal is given.
 #:
@@ -1519,6 +1533,24 @@ def reload_serve_daemons(
         )
 
     if pending:
+
+        def _resignal(record: Any) -> bool:
+            # Re-verify identity before sending a second SIGUSR1 (R1-4): a pid
+            # that has already exec'd or been recycled will fail the probe and
+            # will never be signalled.
+            mismatch = (
+                probe_address(record, require_rolling=True).detail or None
+                if rolling and probe is _answers_as_record
+                else probe(record)
+            )
+            if mismatch is not None:
+                return False
+            try:
+                kill(record.pid, serve_reload.RELOAD_SIGNAL)  # type: ignore[arg-type]
+            except OSError:
+                return False
+            return True
+
         refreshes.extend(
             _await_relocations(
                 pending,
@@ -1528,6 +1560,7 @@ def reload_serve_daemons(
                 monotonic=monotonic,
                 retry=schedule_retry,
                 rolling=rolling,
+                resignal=_resignal,
             )
         )
     return refreshes
@@ -1542,6 +1575,8 @@ def _await_relocations(
     monotonic: Callable[[], float],
     retry: Callable[..., bool] | None = None,
     rolling: bool = False,
+    resignal: Callable[[Any], bool] | None = None,
+    resignal_after_s: float = RELOAD_RESIGNAL_AFTER_S,
 ) -> list[ServiceRefresh]:
     """Wait for the asked daemons to republish under a NEW ``instance_id``.
 
@@ -1555,19 +1590,40 @@ def _await_relocations(
     request: a pid that is gone may have exited for its own reasons, and the
     honest report is that it stopped answering — the reader can see the record is
     gone too.
+
+    When ``resignal`` is supplied and ``wait_s > resignal_after_s``, a daemon
+    that is still present under the same ``instance_id`` after
+    ``resignal_after_s`` receives at most ONE identity-checked retry signal,
+    avoiding ~33 s of dead polling when a transient drain blocker caused the
+    first reload attempt to refuse at ``reload.DRAIN_BUDGET_S``.
     """
     before = {record.pid: record.instance_id for record in pending}
-    deadline = monotonic() + wait_s
+    started = monotonic()
+    deadline = started + wait_s
+    resignal_at = started + resignal_after_s
+    resignalled: set[int] = set()
     settled: dict[int, Any] = {}
     while True:
+        now = monotonic()
+        live_pids: set[int] = set()
         for record in scan():
+            live_pids.add(record.pid)
             if record.pid in before and record.pid not in settled:
                 if record.instance_id != before[record.pid]:
                     settled[record.pid] = record
         if len(settled) == len(before):
             break
-        if monotonic() >= deadline:
+        if now >= deadline:
             break
+        if resignal is not None and wait_s > resignal_after_s and now >= resignal_at:
+            for record in pending:
+                if (
+                    record.pid not in settled
+                    and record.pid not in resignalled
+                    and record.pid in live_pids
+                ):
+                    resignalled.add(record.pid)
+                    resignal(record)
         sleep(RELOAD_POLL_S)
 
     # ONE RETRY FOR THE WHOLE FLEET, scheduled at most once per call: the worker
@@ -1632,9 +1688,12 @@ def restart_services(
     THE ONE OWNER of that sentence, so ``lop update`` and ``lop services
     restart`` cannot drift into two different ideas of what "everything" means.
 
-    The supervised daemons go first and are repaired by a child of the NEW build
+    The supervised daemons are repaired by a child of the NEW build
     (``update.refresh_daemons_after_upgrade``, which owns that rule and its
-    reasons); the ``serve`` reloads follow. A run that moved nothing is a
+    reasons) CONCURRENTLY with the ``serve`` reloads so ``lop serve`` begins
+    rolling over immediately after the pointer flip rather than waiting behind
+    launchd plist rewrites; the returned list still preserves deterministic
+    ``[supervised..., serve...]`` ordering. A run that moved nothing is a
     success with nothing to say — the list comes back with skips in it rather
     than with an error.
 
@@ -1656,7 +1715,6 @@ def restart_services(
     """
     from local_operator import update
 
-    refreshes: list[ServiceRefresh] = []
     # Passed on only when set, so a caller (or a test double) of the reload that
     # predates the retry keeps its exact call shape.
     retry_options: dict[str, Any] = (
@@ -1664,29 +1722,47 @@ def restart_services(
     )
     if not supervised:
         return reload_serve_daemons(wait_s=wait_s, rolling=rolling, **retry_options)
-    try:
-        for refresh in update.refresh_daemons_after_upgrade():
-            refreshes.append(
+
+    # Run supervised daemon refresh CONCURRENTLY with ``lop serve`` rollover:
+    # the two touch disjoint processes (launchd/systemd plists vs ``SIGUSR1``
+    # to live ``serve`` daemons), so ``lop serve`` starts rolling over
+    # immediately after the pointer flip instead of blocking for 30-75 s behind
+    # launchctl plist rewrites. Returned entries keep deterministic
+    # ``[supervised..., serve...]`` ordering regardless of finish order.
+    daemon_refreshes: list[ServiceRefresh] = []
+
+    def _refresh_supervised() -> None:
+        try:
+            for refresh in update.refresh_daemons_after_upgrade():
+                daemon_refreshes.append(
+                    ServiceRefresh(
+                        refresh.name,
+                        lines=tuple(refresh.lines),
+                        warnings=tuple(refresh.warnings),
+                        statuses=tuple(refresh.statuses),
+                    )
+                )
+        except Exception:  # noqa: BLE001 — a failed repair must not fail the command
+            logger.warning("supervised daemon refresh failed", exc_info=True)
+            daemon_refreshes.append(
                 ServiceRefresh(
-                    refresh.name,
-                    lines=tuple(refresh.lines),
-                    warnings=tuple(refresh.warnings),
-                    statuses=tuple(refresh.statuses),
+                    "service daemons",
+                    warnings=(
+                        "warning: the installed daemons could not be refreshed; run "
+                        "`lop browser restart`, `lop mobile restart` and `lop tunnel restart`",
+                    ),
                 )
             )
-    except Exception:  # noqa: BLE001 — a failed repair must not fail the command
-        logger.warning("supervised daemon refresh failed", exc_info=True)
-        refreshes.append(
-            ServiceRefresh(
-                "service daemons",
-                warnings=(
-                    "warning: the installed daemons could not be refreshed; run "
-                    "`lop browser restart`, `lop mobile restart` and `lop tunnel restart`",
-                ),
-            )
-        )
-    refreshes.extend(reload_serve_daemons(wait_s=wait_s, rolling=rolling, **retry_options))
-    return refreshes
+
+    daemon_thread = threading.Thread(
+        target=_refresh_supervised, name="lop-restart-supervised-daemons"
+    )
+    daemon_thread.start()
+    try:
+        serve_refreshes = reload_serve_daemons(wait_s=wait_s, rolling=rolling, **retry_options)
+    finally:
+        daemon_thread.join()
+    return [*daemon_refreshes, *serve_refreshes]
 
 
 def install_linux_serve_service(port: int = 1111) -> dict[str, Any]:

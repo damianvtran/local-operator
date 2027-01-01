@@ -74,6 +74,26 @@ def _round_trip(
     return payload["pending"], received.pending, _ask_question_from_pending(received.pending)
 
 
+def test_live_request_page_is_sparse_and_survives_the_projection_wire() -> None:
+    from dataclasses import asdict
+
+    original = SessionProjection(session_id="s1", pid=42)
+    legacy = original.to_json()
+    assert "requests_v1" not in legacy
+    for payload in (legacy, dict(legacy, requests_v1=None), dict(legacy, requests_v1=[])):
+        rebuilt = _projection_from_json(payload, _record())
+        assert rebuilt.requests_v1 is None and rebuilt.to_json() == legacy
+
+    # Even an empty authoritative set is different from an old owner that
+    # never advertised request support. The legacy dataclass stays unchanged.
+    page = {"schema": "requests_v1", "complete": True, "items": [], "pending_count": 0}
+    original.requests_v1 = page
+    wire = original.to_json()
+    assert wire == dict(legacy, requests_v1=page)
+    assert "requests_v1" not in asdict(original)
+    assert _projection_from_json(wire, _record()).to_json() == wire
+
+
 def test_valid_peer_message_frame_passes() -> None:
     validate_control_frame(
         {
