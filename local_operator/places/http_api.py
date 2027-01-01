@@ -603,14 +603,34 @@ def validate_cancel_body(
     )
 
 
-def fix_result_response(out: Any) -> JSONResponse:
+def fix_result_response(out: Any, *, command: bool = False) -> JSONResponse:
     """Map broker/Session submit result dict to exact P6 §15.6 HTTP response."""
     if isinstance(out, dict) and out.get("ok") is True:
+        # A runtime ACK can mean the frame was handled but its fix ignored.
+        # The phone treats any successful command POST as delivery; keep the
+        # runtime disposition and use its typed closed-request error path.
+        if command and out.get("status") != "accepted":
+            if out.get("status") == "ignored_stale":
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "unknown_or_closed_request",
+                        "code": "unknown_or_closed_request",
+                        "status": "ignored_stale",
+                        "detail": "ignored_stale",
+                        "request_id": str(out.get("request_id") or ""),
+                    },
+                    status_code=409,
+                )
+            return _err(502, "location_unavailable")
         body: dict[str, Any] = {
             "ok": True,
             "status": "accepted",
             "request_id": str(out.get("request_id") or ""),
         }
+        if command:
+            # The command client validates an ACK, not the direct HTTP receipt.
+            body["detail"] = "accepted"
         if "consumed" in out:
             body["consumed"] = out["consumed"]
         return JSONResponse(body, status_code=200)
