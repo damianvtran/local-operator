@@ -1379,7 +1379,7 @@ def _widget(
     return {"payload": payload, "terminal": terminal}
 
 
-def _parts(source: str, *, streaming: bool) -> Iterator[str | _Widget]:
+def _parts(source: str, *, streaming: bool, passive_only: bool = False) -> Iterator[str | _Widget]:
     """Yield prose and complete validated widgets in source order."""
     if "`" not in source and "~" not in source:
         yield source
@@ -1409,7 +1409,8 @@ def _parts(source: str, *, streaming: bool) -> Iterator[str | _Widget]:
         info = token.info.strip()
         if info.split(maxsplit=1)[:1] != [_TAG]:
             if (
-                start == len(starts) - 1
+                not passive_only
+                and start == len(starts) - 1
                 and partial
                 and (streaming or partial[1])
                 and _TAG.startswith(partial[1])
@@ -1435,6 +1436,15 @@ def _parts(source: str, *, streaming: bool) -> Iterator[str | _Widget]:
         # can append a non-whitespace character and make it ordinary content.
         confirmed = not streaming or end < len(starts)
         widget = _decode(token.content) if closed and confirmed and info == _TAG else None
+        # Recovery has no advertised source marker. Only promote a complete,
+        # valid data visualization. Leave malformed examples and every action
+        # (including future interactive types) byte-for-byte in the prose.
+        if passive_only and (
+            widget is None
+            or widget["payload"]["type"]
+            not in (*_CATEGORY_TYPES, *_GRID_TYPES, "series", "scatter", "timeline", "image_grid")
+        ):
+            continue
         prefix = source[cursor:low]
         yield prefix
         # Separate retained prose without turning a lone CR immediately before
@@ -1495,13 +1505,19 @@ def project_inline_ui(
     """
     if source_version != 1:
         return {"text": source}
+    return _project_parts(_parts(source, streaming=streaming), capabilities)
+
+
+def _project_parts(
+    parts: Iterable[str | _Widget], capabilities: frozenset[str]
+) -> InlineUiProjection:
     rich = INLINE_UI_V1 in capabilities
     provider_login = rich and INLINE_UI_PROVIDER_LOGIN_V1 in capabilities
     image_grid = rich and INLINE_UI_IMAGE_GRID_V1 in capabilities
     text: list[str] = []
     widgets: list[InlineWidgetPlacement] = []
     offset = 0
-    for part in _parts(source, streaming=streaming):
+    for part in parts:
         if isinstance(part, str):
             text.append(part)
             offset += _utf16_length(part)

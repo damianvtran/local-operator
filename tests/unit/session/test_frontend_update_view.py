@@ -86,6 +86,7 @@ def test_attached_scalar_delta_clones_no_job_and_not_the_whole_state(tmp_path: P
         ) as model_copy,
     ):
         viewer._on_frontend_update(_delta(store, activity_phase="responding").model_dump())
+        viewer._flush_frontend_applies()
     assert detach.call_count == 0, "a scalar delta must not detach any job"
     deep = [call for call in model_copy.call_args_list if call.kwargs.get("deep")]
     assert deep == [], "a scalar delta must not deep-copy the whole state"
@@ -115,10 +116,12 @@ def test_attached_roster_delta_detaches_only_the_moved_row(tmp_path: Path) -> No
     roster = [job.model_dump(mode="json") for job in store._state.jobs]
     # The first delta seeds the follower's wire-body memo and the facades'.
     viewer._on_frontend_update(_delta(store, jobs=roster).model_dump())
+    viewer._flush_frontend_applies()
     unchanged_node = viewer._subagent_comms._nodes["child-0"]
     roster[1]["status"] = "completed"
     with patch.object(module, "_public_job", wraps=module._public_job) as detach:
         viewer._on_frontend_update(_delta(store, jobs=roster).model_dump())
+        viewer._flush_frontend_applies()
     assert detach.call_count == 0, "a roster delta must not eagerly detach any job"
     assert viewer._subagent_comms._nodes["child-0"] is unchanged_node
     assert viewer._subagent_comms._nodes["child-1"].status == "completed"

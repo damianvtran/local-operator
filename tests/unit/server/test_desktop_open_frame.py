@@ -971,11 +971,14 @@ async def test_desktop_open_tail_cut(
                 remote._ready_for_events = True
                 remote._note_wire_answer()
                 owner = FrontendStateStore(state)
-                cleanup.callback(
-                    owner.subscribe_updates(
-                        lambda update: remote._on_frontend_update(update.model_dump(mode="json"))
-                    )
-                )
+
+                def _apply_to_remote(update: Any) -> None:
+                    # The viewer applies off-loop now; drain synchronously so the
+                    # test observes each owner publication before the next step.
+                    remote._on_frontend_update(update.model_dump(mode="json"))
+                    remote._flush_frontend_applies()
+
+                cleanup.callback(owner.subscribe_updates(_apply_to_remote))
                 callbacks: list[Callable[[MessageEndEvent], None]] = []
 
                 def subscribe(callback: Callable[[MessageEndEvent], None]) -> Callable[[], None]:

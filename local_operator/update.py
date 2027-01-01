@@ -49,7 +49,9 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
+from dataclasses import field as dataclass_field
+from dataclasses import replace
 from enum import Enum
 from functools import wraps
 from importlib.metadata import (
@@ -475,10 +477,10 @@ def _fail(
 
 #: Bound the child so a hung ``launchctl kickstart`` cannot stall the
 #: successful-upgrade path. The daemon itself is not waited on.
-_MOBILE_RESTART_TIMEOUT_S = 30.0
+_MOBILE_RESTART_TIMEOUT_S = 60.0
 
 #: Bound on the child that repairs the supervised daemons' plists. Larger than
-#: the mobile bounds because it is one child doing the other daemons' plists,
+#: a quick bounce because it is one child doing the other daemons' plists,
 #: each with a bootout/bootstrap pair; still bounded so a hung ``launchctl``
 #: cannot stall a successful upgrade.
 _DAEMON_REFRESH_TIMEOUT_S = 60.0
@@ -488,24 +490,19 @@ _DAEMON_REFRESH_TIMEOUT_S = 60.0
 #:
 #: ONE stage, ONE deadline — and it SHORTENS the per-child bounds rather than
 #: replacing them. Each unit's own bound (60 s for the child that rewrites
-#: plists, 30 s for the mobile half) stays the bound a standalone caller gets;
+#: plists, 60 s for the mobile half) stays the bound a standalone caller gets;
 #: the stage only ever gives a unit what is left of the shared budget, so a
 #: wedged child still lands on the SAME kill-and-report path its own bound
 #: uses (:func:`_bound_fired_sentence`), just sooner.
 #:
-#: Sized at several times the honest worst sum of the units on a healthy
-#: machine (a few seconds each; today's measured stage was ~14 s WITH the
-#: serialisation this change removes), so the deadline firing is a signal that
-#: something is wedged, not that the machine was slow.
-#:
-#: THAT SIZING WAS WRONG FOR A BUSY MAC (2026-11-14): a relay restart measured
-#: 35 s and a mobile bounce 54 s, both healthy. The budget is kept as how long
-#: the update WAITS for a verdict; a child slower than it now hands its restart to
-#: a watched background worker before this bound can kill it (see
-#: ``_hand_off_when_slow``), so firing here no longer strands a daemon on the old
-#: build. The real hang protection is the per-unit background bound
+#: Raised from 30 s to 75 s so under heavy host load (100+) healthy refresh
+#: workers rewriting launchd plists and bouncing daemons are not prematurely
+#: SIGKILLed at 30 s before their hand-off/completion settles. A child slower
+#: than its hand-off margin still hands its restart to a watched background
+#: worker before this bound can kill it (see ``_hand_off_when_slow``); the real
+#: hang protection is the per-unit background bound
 #: (:data:`_SERVICES_BACKGROUND_BOUND_S`, :data:`_MOBILE_BACKGROUND_BOUND_S`).
-_STAGE_DEADLINE_S = 30.0
+_STAGE_DEADLINE_S = 75.0
 
 #: The floor a stage-driven unit's subprocess bound may be shortened to. A
 #: stage already past its deadline still gets one real second for its child's
@@ -903,6 +900,13 @@ class VersionCheck:
     #: the advertisement rule above keeps treating both as "do not offer".
     pending_version: str | None = None
     provenance: DiscoveryProvenance = DiscoveryProvenance()
+    #: Live artifact evidence extracted from the same PyPI fetch that answered
+    #: ``latest``, when available. Carried to :func:`perform_upgrade` /
+    #: :func:`install_into_generation` so a single ``lop update`` reuses it
+    #: within its ``fresh_until`` window instead of immediately re-fetching PyPI.
+    publication_evidence: PublicationEvidence | None = dataclass_field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -1289,6 +1293,10 @@ class _PypiRead:
     answered: bool = False
     named_version: str | None = None
     provenance: DiscoveryProvenance = DiscoveryProvenance()
+    #: Live PyPI JSON payload that backed ``version``, kept so callers
+    #: (:func:`check_latest`, :func:`_fresh_publication`) can extract verified
+    #: artifact URL/SHA256 evidence without issuing a redundant release-JSON GET.
+    document: dict[str, Any] | None = dataclass_field(default=None, repr=False, compare=False)
 
 
 def _final_release(value: Any) -> Any | None:
@@ -1596,6 +1604,7 @@ def _fetch_pypi_read(*, client: Any | None = None) -> _PypiRead:
                 provenance=_discovery_provenance(
                     observer, payload=document, ready=selected, named=simple, answered=True
                 ),
+                document=document if selected is not None else None,
             )
         fallback = "release-unavailable"
         if observer.views[-1].outcome == "ok":
@@ -1607,6 +1616,7 @@ def _fetch_pypi_read(*, client: Any | None = None) -> _PypiRead:
         provenance=_discovery_provenance(
             observer, payload=payload, ready=ready, named=named, answered=True, fallback=fallback
         ),
+        document=payload if ready is not None and isinstance(payload, dict) else None,
     )
 
 
@@ -1650,6 +1660,7 @@ def check_latest(
 
     latest: str | None
     pending: str | None = None
+    publication_evidence: PublicationEvidence | None = None
     # Cache age is context, never a freshness guarantee. Infinite ages include
     # missing/corrupt/future-dated stores and are represented as unknown.
     import math
@@ -1671,6 +1682,10 @@ def check_latest(
         if read.version is not None:
             latest = read.version
             _write_cache(path, {"version": read.version, "ready": True})
+            if read.document is not None:
+                publication_evidence = _publication_evidence_from_document(
+                    read.version, "latest", read.document
+                )
         elif read.answered:
             # Authoritative refusal (B3): PyPI was read and this release is
             # not downloadable — still uploading, or yanked since it was
@@ -1699,6 +1714,7 @@ def check_latest(
         behind=is_behind(installed, latest),
         pending_version=pending,
         provenance=provenance,
+        publication_evidence=publication_evidence,
     )
 
 
@@ -3296,80 +3312,44 @@ class PublicationEvidence:
 _PUBLICATION_FRESH_S = 15.0
 
 
-def _fresh_publication(target: str, mode: str) -> PublicationEvidence | None:
-    """Positive bounded evidence, obtained outside the mutation transaction.
+def _valid_publication_evidence(evidence: PublicationEvidence) -> bool:
+    """Fail-closed validation for caller-supplied :class:`PublicationEvidence`."""
+    if not evidence.artifact or Path(evidence.artifact).name != evidence.artifact:
+        return False
+    parsed = urlparse(evidence.url)
+    if parsed.scheme != "https" or parsed.hostname != "files.pythonhosted.org":
+        return False
+    return bool(re.fullmatch(r"[0-9a-f]{64}", evidence.digest))
 
-    The installer is pinned to the returned artifact URL AND SHA256, not just a
-    version/name. Refreshing before promotion must still describe those bytes.
-    Background cache fallback intentionally remains unchanged and is not proof.
 
-    A ``latest`` disagreement is re-read before it is refused. PyPI's
-    project-JSON endpoint is CDN-cached while the release FILES are not, so a
-    run pressed inside the propagation window sees a stale ``info.version``
-    for a release it has already downloaded and built — measured 2026-10-24:
-    the 0.89.0 wheels were on the index at 20:38:40-45Z, a correct 0.89.0 build
-    was refused at 20:42:08Z and again at 20:42:26Z, and a manual retry at
-    20:43:22Z succeeded. Three reads ~5 s apart ride that window out; a
-    healthy run pays nothing (the first read agrees and never sleeps), and an
-    exhausted bound still refuses in the same sentence, so the guard's
-    semantics do not move.
+def _publication_evidence_from_document(
+    target: str, mode: str, document: dict[str, Any]
+) -> PublicationEvidence | None:
+    """Extract verified, host-compatible :class:`PublicationEvidence` from a live PyPI JSON dict.
+
+    Supports both per-version release documents (``info.version == target``,
+    files in ``urls``) and project documents (``urls`` or ``releases[target]``).
+    Enforces every fail-closed check: non-yanked, HTTPS ``files.pythonhosted.org``,
+    64-hex SHA256 digest, and platform-tag / macOS universal2 match.
     """
-    _reach("publish")
-    if mode == "source":
+    raw_info = document.get("info")
+    info: dict[str, Any] | None = raw_info if isinstance(raw_info, dict) else None
+    info_matches = info is not None and info.get("version") == target
+    if info is not None and info_matches and info.get("yanked"):
         return None
-    if not target:
-        raise UpdateError("cannot promote an unversioned PyPI candidate; retry lop update")
-    if mode == "latest":
-        latest: str | None = None
-        for attempt in range(1, _PUBLICATION_CONFIRM_ATTEMPTS + 1):
-            # READ, not ``_fetch_pypi_version``: the read object separates "the
-            # index did not answer" (a network fault, refuse now) from "the
-            # index answered with another version" (the cache window, retry).
-            # Collapsing both to ``None`` is what made a dead route look like a
-            # publication race in the first report.
-            read = _fetch_pypi_read()
-            if read.version is None and not read.answered:
-                raise PublicationFetchError(
-                    f"could not reach PyPI to confirm {target} is published; retry lop update"
-                )
-            latest = read.version
-            if latest == target:
-                break
-            if attempt < _PUBLICATION_CONFIRM_ATTEMPTS:
-                # INFO, not WARNING: this is a wait, not a failure, and the
-                # observed version is the one fact the next occurrence needs.
-                logger.info(
-                    "PyPI still reports %s as latest, not %s; re-reading in %.0fs "
-                    "(attempt %d/%d)",
-                    latest or "unconfirmed",
-                    target,
-                    _PUBLICATION_CONFIRM_DELAY_S,
-                    attempt,
-                    _PUBLICATION_CONFIRM_ATTEMPTS,
-                )
-                _sleep(_PUBLICATION_CONFIRM_DELAY_S)
-        if latest != target:
-            raise PublicationError(
-                f"fresh PyPI latest is {latest or 'unconfirmed'}, not {target}; retry lop update"
-            )
-    document, complaint = _pypi_release_document(target)
-    if (
-        document is None
-        or not isinstance(document.get("info"), dict)
-        or document["info"].get("version") != target
-    ):
-        raise UpdateError(
-            f"cannot freshly confirm published {target}: {complaint or 'version disagrees'}; "
-            "retry lop update"
-        )
-    files = document.get("urls")
+    files: Any = document.get("urls") if info_matches else None
+    if not isinstance(files, list) or not files:
+        releases = document.get("releases")
+        if isinstance(releases, dict):
+            files = releases.get(target)
     if not isinstance(files, list):
-        raise UpdateError(f"PyPI serves no artifacts for {target}; nothing was promoted")
+        return None
     from packaging.tags import sys_tags
     from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
     compatible = set(sys_tags())
-    artifact = _macos_universal2_wheel(document, target) if _HOST_IS_MACOS else ""
+    normalized_doc = {"info": info if info_matches else {}, "urls": files}
+    artifact = _macos_universal2_wheel(normalized_doc, target) if _HOST_IS_MACOS else ""
     for item in files:
         if not isinstance(item, dict) or item.get("yanked"):
             continue
@@ -3407,6 +3387,87 @@ def _fresh_publication(target: str, mode: str) -> PublicationEvidence | None:
         return PublicationEvidence(
             target, mode, filename, url, digest, time.monotonic() + _PUBLICATION_FRESH_S
         )
+    return None
+
+
+def _fresh_publication(target: str, mode: str) -> PublicationEvidence | None:
+    """Positive bounded evidence, obtained outside the mutation transaction.
+
+    The installer is pinned to the returned artifact URL AND SHA256, not just a
+    version/name. Refreshing before promotion must still describe those bytes.
+    Background cache fallback intentionally remains unchanged and is not proof.
+
+    A ``latest`` disagreement is re-read before it is refused. PyPI's
+    project-JSON endpoint is CDN-cached while the release FILES are not, so a
+    run pressed inside the propagation window sees a stale ``info.version``
+    for a release it has already downloaded and built — measured 2026-10-24:
+    the 0.89.0 wheels were on the index at 20:38:40-45Z, a correct 0.89.0 build
+    was refused at 20:42:08Z and again at 20:42:26Z, and a manual retry at
+    20:43:22Z succeeded. Three reads ~5 s apart ride that window out; a
+    healthy run pays nothing (the first read agrees and never sleeps), and an
+    exhausted bound still refuses in the same sentence, so the guard's
+    semantics do not move.
+    """
+    _reach("publish")
+    if mode == "source":
+        return None
+    if not target:
+        raise UpdateError("cannot promote an unversioned PyPI candidate; retry lop update")
+    confirmed_doc: dict[str, Any] | None = None
+    if mode == "latest":
+        latest: str | None = None
+        for attempt in range(1, _PUBLICATION_CONFIRM_ATTEMPTS + 1):
+            # READ, not ``_fetch_pypi_version``: the read object separates "the
+            # index did not answer" (a network fault, refuse now) from "the
+            # index answered with another version" (the cache window, retry).
+            # Collapsing both to ``None`` is what made a dead route look like a
+            # publication race in the first report.
+            read = _fetch_pypi_read()
+            if read.version is None and not read.answered:
+                raise PublicationFetchError(
+                    f"could not reach PyPI to confirm {target} is published; retry lop update"
+                )
+            latest = read.version
+            if latest == target:
+                confirmed_doc = read.document
+                break
+            if attempt < _PUBLICATION_CONFIRM_ATTEMPTS:
+                # INFO, not WARNING: this is a wait, not a failure, and the
+                # observed version is the one fact the next occurrence needs.
+                logger.info(
+                    "PyPI still reports %s as latest, not %s; re-reading in %.0fs "
+                    "(attempt %d/%d)",
+                    latest or "unconfirmed",
+                    target,
+                    _PUBLICATION_CONFIRM_DELAY_S,
+                    attempt,
+                    _PUBLICATION_CONFIRM_ATTEMPTS,
+                )
+                _sleep(_PUBLICATION_CONFIRM_DELAY_S)
+        if latest != target:
+            raise PublicationError(
+                f"fresh PyPI latest is {latest or 'unconfirmed'}, not {target}; retry lop update"
+            )
+        if confirmed_doc is not None:
+            from_read = _publication_evidence_from_document(target, mode, confirmed_doc)
+            if from_read is not None:
+                return from_read
+    document, complaint = _pypi_release_document(target)
+    if (
+        document is None
+        or not isinstance(document.get("info"), dict)
+        or document["info"].get("version") != target
+    ):
+        raise UpdateError(
+            f"cannot freshly confirm published {target}: {complaint or 'version disagrees'}; "
+            "retry lop update"
+        )
+    files = document.get("urls")
+    if not isinstance(files, list):
+        raise UpdateError(f"PyPI serves no artifacts for {target}; nothing was promoted")
+    evidence = _publication_evidence_from_document(target, mode, document)
+    if evidence is not None:
+        return evidence
     raise UpdateError(
         f"PyPI serves no compatible non-yanked, hash-identified wheel for {target}; "
         "nothing was promoted"
@@ -3969,7 +4030,11 @@ def _generation_env(generation: Path) -> dict[str, str]:
     runtime that itself runs under the prefix still reads that cache instead of
     these files, and keeps the warm-up in :mod:`local_operator.bytecode`.
     """
-    inherited = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+    inherited = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")
+    }
     return {
         "UV_COMPILE_BYTECODE": "1",
         **inherited,
@@ -5046,6 +5111,7 @@ def install_into_generation(
     target_mode: Literal["latest", "exact", "source"] = "exact",
     team_signing_prompt: bool = False,
     fresh: bool = False,
+    publication: PublicationEvidence | None = None,
 ) -> Path:
     """Install ONE build into its own generation and point ``current`` at it.
 
@@ -5111,7 +5177,17 @@ def install_into_generation(
     # the helper: the boundary belongs to the pipeline, so a failure raised BY
     # the gate (or by anything that replaces it) is still reported as publish.
     _reach("publish")
-    built = _fresh_publication(version, mode)
+    if (
+        publication is not None
+        and mode != "source"
+        and publication.target == version
+        and publication.mode == mode
+        and time.monotonic() < publication.fresh_until
+        and _valid_publication_evidence(publication)
+    ):
+        built: PublicationEvidence | None = publication
+    else:
+        built = _fresh_publication(version, mode)
     if not fresh:
         reused = _reuse_exact_current(built)
         if reused is not None:
@@ -8963,6 +9039,8 @@ def perform_upgrade(
     on_promoted: Callable[[Path], None] | None = None,
     team_signing_prompt: bool = False,
     quiet: bool = False,
+    reclaim: bool = True,
+    publication: PublicationEvidence | None = None,
 ) -> str:
     """Run the detected installer. Returns ``target`` (this process cannot re-read it).
 
@@ -9024,14 +9102,16 @@ def perform_upgrade(
         # makes the marker say ``pypi <version>``.
         # Read BEFORE the flip: the build being replaced survives the prune (R2).
         previous = previous_generation_for_reclaim()
-        promoted = install_into_generation(
-            source,
-            version=target,
-            commit=commit,
-            ref=ref,
-            target_mode="latest",
-            team_signing_prompt=team_signing_prompt,
-        )
+        install_kwargs: dict[str, Any] = {
+            "version": target,
+            "commit": commit,
+            "ref": ref,
+            "target_mode": "latest",
+            "team_signing_prompt": team_signing_prompt,
+        }
+        if publication is not None:
+            install_kwargs["publication"] = publication
+        promoted = install_into_generation(source, **install_kwargs)
         if on_promoted is not None:
             on_promoted(promoted)
         # AUTOMATIC COLLECTION, THROUGH THE COMMAND'S OWN POLICY (2026-11-16).
@@ -9046,7 +9126,14 @@ def perform_upgrade(
         # note still runs, after the prune, for pressure the prune could not
         # relieve. Best-effort: the build is already current, so nothing here
         # may fail the upgrade (see ``reclaim_after_promotion``).
-        reclaim_after_promotion(promoted, previous=previous, on_prune=on_prune)
+        #
+        # Callers that immediately roll over services (``_update_command_body``)
+        # pass ``reclaim=False`` and run ``reclaim_after_promotion`` AFTER the
+        # services stage so deleting a ~370 MB old generation never delays
+        # ``lop serve`` handoff. Direct callers (such as TUI ``/update``) keep
+        # ``reclaim=True``.
+        if reclaim:
+            reclaim_after_promotion(promoted, previous=previous, on_prune=on_prune)
         return target
     argv, image = installer_invocation(
         detected,
@@ -9226,13 +9313,75 @@ def _bounded_timeout(own_bound: float, deadline: float | None) -> float:
     return max(min(own_bound, remaining), _MIN_STAGE_BOUND_S)
 
 
-def _refresh_child_env(timeout: float) -> dict[str, str]:
+def _is_inside_app_bundle(executable: str | Path | None) -> bool:
+    """True when ``executable`` lives inside a read-only macOS ``.app`` bundle.
+
+    Bundled ``.app`` trees are code-signed / read-only, so children running
+    from one must keep ``PYTHONPYCACHEPREFIX`` and ``PYTHONDONTWRITEBYTECODE``.
+    Generation interpreters under ``~/.local/share/lop/generations/<id>`` are
+    NOT inside a ``.app`` bundle and ship ~2,050 pre-compiled ``.pyc`` files
+    that CPython ignores whenever ``PYTHONPYCACHEPREFIX`` is inherited from the
+    desktop app.
+    """
+    if not executable:
+        return False
+    try:
+        parts = Path(executable).resolve().parts
+    except OSError:
+        parts = Path(executable).parts
+    return any(part.endswith(".app") for part in parts)
+
+
+def _child_target_path(
+    executable: str | Path | None = None, argv: Sequence[str] | None = None
+) -> str | Path | None:
+    """Resolve the child executable path: explicit ``executable``, else ``argv[0]``."""
+    if executable:
+        return executable
+    if argv:
+        return argv[0]
+    return None
+
+
+def _strip_bytecode_overrides(
+    env: dict[str, str],
+    *,
+    executable: str | Path | None = None,
+    argv: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Drop bytecode-redirect env vars for non-``.app`` generation children.
+
+    Uses ``executable`` first (rung-1 branded spawns), then ``argv[0]`` (rung-2
+    unbranded spawns where ``executable`` is ``None`` and ``argv[0]`` is the
+    generation interpreter path), falling back to ``sys.executable`` only when
+    neither is supplied. That way a ``.app`` parent launching a rung-2
+    generation child still strips ``PYTHONPYCACHEPREFIX`` and
+    ``PYTHONDONTWRITEBYTECODE``.
+    """
+    target = _child_target_path(executable, argv) or sys.executable
+    if not _is_inside_app_bundle(target):
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+    return env
+
+
+def _refresh_child_env(
+    timeout: float,
+    *,
+    executable: str | Path | None = None,
+    argv: Sequence[str] | None = None,
+) -> dict[str, str]:
     """The refresh child's environment: this process's, plus its hand-off time.
 
     The child hands off :data:`_REFRESH_HANDOFF_MARGIN_S` before ``timeout`` (the
     bound this parent will kill it at), so a slow restart is reported "still
     restarting" by the child rather than killed mid-flight by this parent. Never
     earlier than now: a stage already out of budget asks for an immediate hand-off.
+
+    Strips ``PYTHONPYCACHEPREFIX`` and ``PYTHONDONTWRITEBYTECODE`` whenever the
+    child executable is not inside a read-only ``.app`` bundle so generation
+    children immediately load their pre-compiled ``.pyc`` files instead of
+    re-parsing Python from source under load.
     """
     handoff_at = time.time() + max(timeout - _REFRESH_HANDOFF_MARGIN_S, 0.0)
     env = {**os.environ, _REFRESH_HANDOFF_ENV: f"{handoff_at:.3f}"}
@@ -9242,7 +9391,7 @@ def _refresh_child_env(timeout: float) -> dict[str, str]:
     # very bug the hand-off fixes (PR #4004 review R1-5 / QA Q2). The nested child
     # is a refresh child in its own right and hands off under its own watchdog.
     env.pop(_REFRESH_ROLE_ENV, None)
-    return env
+    return _strip_bytecode_overrides(env, executable=executable, argv=argv)
 
 
 def _refresh_runs_root() -> Path:
@@ -9476,6 +9625,7 @@ def _start_watched_worker(
         # told apart from a daemon the worker never reached.
         "env": {**(worker_env or {}), _REFRESH_ROLE_ENV: "worker", "PYTHONUNBUFFERED": "1"},
     }
+    watchdog_env = _strip_bytecode_overrides(dict(os.environ), executable=executable, argv=argv)
     watchdog = subprocess.Popen(
         [sys.executable, "-I", "-c", _REFRESH_WATCHDOG_SOURCE, json.dumps(spec)],
         stdin=subprocess.DEVNULL,
@@ -9484,6 +9634,7 @@ def _start_watched_worker(
         # child exits \u2014 the very wait the hand-off exists to end.
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=watchdog_env,
         # Its own session: a Ctrl-C or a group kill aimed at the update must not
         # take down a restart that is half done (a booted-out, never-bootstrapped
         # LaunchAgent is a STOPPED daemon).
@@ -9808,6 +9959,42 @@ def schedule_serve_move_retry(
         return False
 
 
+def _target_supports_slim_update_entry() -> bool:
+    """True only when the post-upgrade interpreter's ``update.py`` defines ``__main__``.
+
+    Pre-Phase-13A generations have no ``if __name__ == "__main__":`` entry point
+    in ``local_operator/update.py``: invoking them with
+    ``-P -m local_operator.update --refresh-mobile`` silently exits 0 without
+    doing anything, causing the parent to report ``MobileRefresh(kind="restarted")``
+    or skip daemon refresh. Fail closed to ``local_operator.cli update ...``
+    whenever the target build cannot be proven to expose the slim entry point.
+    """
+    interpreter = current_interpreter()
+    if interpreter is None or str(interpreter) == sys.executable:
+        return True
+    roots: list[Path] = [interpreter.parent.parent]
+    install_root = current_install_root()
+    if install_root is not None and install_root not in roots:
+        roots.append(install_root)
+    for root in roots:
+        site = _site_packages(root)
+        if site is None:
+            continue
+        update_py = site / "local_operator" / "update.py"
+        if not update_py.is_file():
+            continue
+        try:
+            size = update_py.stat().st_size
+            with update_py.open("rb") as handle:
+                if size > 4096:
+                    handle.seek(size - 4096)
+                tail = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return False
+        return 'if __name__ == "__main__":' in tail and "_main(" in tail
+    return False
+
+
 def _mobile_restart_invocation() -> tuple[list[str], str | None] | None:
     """``(argv, executable)`` for the mobile unit's child, ``update --refresh-mobile``.
 
@@ -9851,11 +10038,21 @@ def _mobile_restart_invocation() -> tuple[list[str], str | None] | None:
     """
     from local_operator import procname
 
-    # The child's tail is an ``update`` command rather than ``mobile restart``
-    # so the plist refresh happens under the same roof as the bounce; the role
-    # label does not move, because the process is still perceived as a mobile
-    # restart by everything that watches.
-    return _post_upgrade_invocation(procname.LABEL_MOBILE_RESTART, ["update", "--refresh-mobile"])
+    # Dispatch via the slim ``local_operator.update`` module entrypoint only
+    # when the target generation exposes ``__main__``; older builds fall back
+    # to ``local_operator.cli update --refresh-mobile`` so downgrades/rollbacks
+    # never silently exit 0 without bouncing mobile.
+    if _target_supports_slim_update_entry():
+        return _post_upgrade_invocation(
+            procname.LABEL_MOBILE_RESTART,
+            ["--refresh-mobile"],
+            module="local_operator.update",
+        )
+    return _post_upgrade_invocation(
+        procname.LABEL_MOBILE_RESTART,
+        ["update", "--refresh-mobile"],
+        module="local_operator.cli",
+    )
 
 
 def refresh_mobile_after_upgrade(*, deadline: float | None = None) -> MobileRefresh:
@@ -9918,7 +10115,7 @@ def refresh_mobile_after_upgrade(*, deadline: float | None = None) -> MobileRefr
             timeout=timeout,
             # The hand-off time rides in the env so a slow bounce is handed to the
             # child's background worker BEFORE this bound can kill it.
-            env=_refresh_child_env(timeout),
+            env=_refresh_child_env(timeout, executable=executable, argv=argv),
         )
         if completed.returncode != 0:
             tail = (completed.stderr or completed.stdout or "").strip()
@@ -9966,14 +10163,21 @@ def _daemon_refresh_invocation() -> tuple[list[str], str | None] | None:
     """
     from local_operator import procname
 
+    if _target_supports_slim_update_entry():
+        return _post_upgrade_invocation(
+            procname.LABEL_DAEMONS_REFRESH,
+            # ``--services-only``: this child's caller owns the mobile half. An upgrade
+            # bounces that daemon itself concurrently (:func:`refresh_daemons_after_upgrade`),
+            # so a child that bounced it too would restart the phone relay twice for one
+            # upgrade. Dispatched via slim ``local_operator.update`` rather than full
+            # ``local_operator.cli`` to skip building 50+ argparse subparsers.
+            ["--refresh-daemons", "--services-only"],
+            module="local_operator.update",
+        )
     return _post_upgrade_invocation(
         procname.LABEL_DAEMONS_REFRESH,
-        # ``--services-only``: this child's caller owns the mobile half. An upgrade
-        # bounces that daemon itself right after this process
-        # (:func:`refresh_daemons_after_upgrade`), so a child that bounced it too
-        # would restart the phone relay twice for one upgrade. See
-        # :func:`_run_daemon_repair`.
         ["update", "--refresh-daemons", "--services-only"],
+        module="local_operator.cli",
     )
 
 
@@ -10269,7 +10473,7 @@ def refresh_service_daemons_after_upgrade(*, deadline: float | None = None) -> D
             timeout=timeout,
             # See ``_refresh_child_env``: the child hands a slow restart off before
             # this bound fires, so the kill below is reserved for a wedged child.
-            env=_refresh_child_env(timeout),
+            env=_refresh_child_env(timeout, executable=executable, argv=argv),
         )
     except subprocess.TimeoutExpired as exc:
         # The kill is the bound working as designed; what must not happen is that it
@@ -12634,14 +12838,14 @@ def _generation_upgrade(
     between the services tail and the report line.
     """
     _print_current_generation()
-    # perform_upgrade's tail, for the snapshot route (``lop-update`` lands here,
-    # which is how most fleet generations are made). Printed right under the
-    # ``current`` line, in the same words and position the PyPI path uses (D4).
+    _reach("services")
+    stage = _run_services_tail(services=services)
+    # Deferred until AFTER services + ``lop serve`` have rolled over so deleting
+    # a ~370 MB old generation tree never delays ``lop serve`` handoff. Still
+    # runs before the mesh roll and the frozen JSON report line.
     reclaim_after_promotion(
         promoted_generation, previous=previous_generation, on_prune=_print_prune_notice
     )
-    _reach("services")
-    stage = _run_services_tail(services=services)
     _roll_after_update(before=before_version, after=install_version, via=via, roll=roll)
     _reach("report")
     _emit_update_report(
@@ -13151,19 +13355,29 @@ def _update_command_body(
 
     print(f"local-operator {result.installed} (latest is {result.latest})")
     print(f"upgrading via {installer_label(kind)}…")
+    previous_generation = (
+        previous_generation_for_reclaim() if upgrade_runs_in_generation(kind) else None
+    )
     pruned: list[str] = []
     promoted: list[Path] = []
     _reach("install")
+    upgrade_kwargs: dict[str, Any] = {
+        "target": result.latest,
+        "kind": kind,
+        "on_prune": lambda plan: pruned.extend(prune_notice_lines(plan)),
+        "on_promoted": promoted.append,
+        # The CLI entry is the one caller whose operator is at the
+        # terminal that started it; see ``_publish_team_runtime``.
+        "team_signing_prompt": True,
+        # Defer old-generation deletion until AFTER services + ``lop serve``
+        # have rolled over so deleting a ~370 MB old tree never delays serve
+        # handoff.
+        "reclaim": False,
+    }
+    if result.publication_evidence is not None:
+        upgrade_kwargs["publication"] = result.publication_evidence
     try:
-        installed = perform_upgrade(
-            target=result.latest,
-            kind=kind,
-            on_prune=lambda plan: pruned.extend(prune_notice_lines(plan)),
-            on_promoted=promoted.append,
-            # The CLI entry is the one caller whose operator is at the
-            # terminal that started it; see ``_publish_team_runtime``.
-            team_signing_prompt=True,
-        )
+        installed = perform_upgrade(**upgrade_kwargs)
     except UpdateError as exc:
         step = _progress().step
         return _fail(
@@ -13176,16 +13390,21 @@ def _update_command_body(
     print(f"installed {installed}")
     # Names the layout, not the build: on a machine with generations the build
     # now lives in its own tree and `current` names it, which is the one fact a
-    # person watching an upgrade wants to see and cannot otherwise know. Pruning
-    # happens inside ``perform_upgrade`` (one place, both front ends); it hands
-    # the decision back through ``on_prune`` so the removal is printed HERE,
-    # after the lines that explain it, in the same words the snapshot path uses
-    # (design review D4).
+    # person watching an upgrade wants to see and cannot otherwise know.
     _print_current_generation()
-    for line in pruned:
-        print(line)
     _reach("services")
     stage = _run_services_tail(services=services, installed=True)
+    # Reclaim old generations AFTER services + ``lop serve`` have rolled over
+    # (and before the frozen JSON report line) so disk cleanup never blocks
+    # serve handoff.
+    if promoted:
+        reclaim_after_promotion(
+            promoted[0],
+            previous=previous_generation,
+            on_prune=lambda plan: pruned.extend(prune_notice_lines(plan)),
+        )
+    for line in pruned:
+        print(line)
     if not services:
         # With the services stage on, a pipx/pip refusal has already given this advice
         # in place of its own sentence; saying it again would print it twice.
@@ -13251,3 +13470,29 @@ def update_command(
             failure_code=_failure_code(exc),
         )
         raise
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    """``python -P -m local_operator.update --refresh-daemons | --refresh-mobile``.
+
+    Slim module entry for post-upgrade refresh children (mirroring
+    ``local_operator.services --retry-serve-move``): skips ``cli.py`` and the
+    50+ subparser tree so generation children enter the refresh command directly.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="local_operator.update")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--refresh-daemons", action="store_true")
+    group.add_argument("--refresh-mobile", action="store_true")
+    parser.add_argument("--services-only", action="store_true")
+    args = parser.parse_args(argv)
+    return update_command(
+        refresh_daemons=args.refresh_daemons,
+        services_only=args.services_only,
+        refresh_mobile=args.refresh_mobile,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

@@ -1174,6 +1174,140 @@ async def test_the_client_signs_instead_of_prompting_when_it_has_no_capability(
     assert calls == []
 
 
+@pytest.mark.asyncio
+async def test_the_parent_hint_carries_the_proof_across_a_redirector_spawn(
+    config: Path,
+) -> None:
+    """Issue #6215: a Windows venv redirector publishes the launcher as parent.
+
+    On Windows a real venv's ``Scripts\\python.exe`` is a launcher: the console's
+    ``Popen`` pid is the launcher, which starts the real interpreter as its
+    CHILD, and the runtime record is keyed by the child's own pid. The console
+    registered the capability under the launcher pid, so a lookup that tried
+    only ``record.pid`` found nothing and every desktop answer was stamped
+    unverified. This drives the REAL runtime handshake with the capability held
+    ONLY under the record's parent hint:
+
+    * the client resolves the candidate, the runtime proves it holds the same
+      value in the welcome, and the connection becomes authority-bearing --
+      observable with ``operator_ask_proof_held()`` and with proofs presented
+      for an ask answer and for the operator's own chat (still per-call opt-in);
+    * a candidate the endpoint cannot prove grants nothing: a successor owned by
+      another console, a wrong capability, or a capability-free endpoint leaves
+      the connection unverified and presents no proof (fail-closed).
+    """
+    from local_operator.harness.approval import (
+        mint_operator_cap,
+        remember_operator_cap,
+        reset_operator_caps_for_tests,
+    )
+
+    cap = mint_operator_cap()
+    wrong_cap = mint_operator_cap()
+    reset_operator_caps_for_tests()
+
+    runtime = RuntimeServer(FakeHandle("sess-a"), kind="tui", operator_cap=cap)
+    runtime.start()
+    try:
+        record = await _wait_record()
+        assert record.parent_pid == os.getppid(), (
+            "the runtime record must publish its OS parent as the lookup hint, got "
+            f"parent_pid={record.parent_pid} (os.getppid()={os.getppid()})"
+        )
+        assert record.parent_pid != os.getpid(), "this test needs the two-stage shape"
+        # ONLY the parent hint is keyed -- the record's own pid misses here,
+        # exactly as it does on a real Windows redirector spawn.
+        remember_operator_cap(record.parent_pid, cap)
+
+        client = AttachClient(lambda p: None, lambda reason: None)
+        await client.connect(record, "sess-a")
+        try:
+            assert client.operator_ask_proof_held() is True, (
+                "the capability keyed under the record's parent hint did not make the "
+                "handshake authority-bearing"
+            )
+            ask_proof = client.authority_proof(
+                "ask_respond", {"ask_id": "a-1", "answers": {}}, operator_ask=True
+            )
+            assert (
+                isinstance(ask_proof, str) and ask_proof
+            ), "a proved local connection must present an ask-answer proof"
+            chat_proof = client.authority_proof("prompt", {"text": "hi"}, operator_ask=True)
+            assert (
+                isinstance(chat_proof, str) and chat_proof
+            ), "a proved local connection must present a chat proof when the surface opts in"
+            # The per-call opt-in still decides: a relayed phone prompt carries none.
+            assert client.authority_proof("prompt", {"text": "hi"}, operator_ask=False) is None
+        finally:
+            await client.detach()
+    finally:
+        runtime.close()
+    assert not [r for r, _state in registry.scan()], "the closed runtime left a record"
+
+    # A SUCCESSOR runtime the same console engaged: its own fresh capability
+    # under the same parent hint is re-resolved on the new dial.
+    successor_cap = mint_operator_cap()
+    successor = RuntimeServer(FakeHandle("sess-a"), kind="tui", operator_cap=successor_cap)
+    successor.start()
+    try:
+        successor_record = await _wait_record()
+        remember_operator_cap(successor_record.parent_pid, successor_cap)
+        successor_client = AttachClient(lambda p: None, lambda reason: None)
+        await successor_client.connect(successor_record, "sess-a")
+        try:
+            assert successor_client.operator_ask_proof_held() is True
+        finally:
+            await successor_client.detach()
+    finally:
+        successor.close()
+    assert not [r for r, _state in registry.scan()], "the closed successor left a record"
+
+    # A record naming our parent hint whose endpoint holds a DIFFERENT capability:
+    # the table still holds the successor's value under that hint, the welcome
+    # proves another one, so the handshake fails and NOTHING is presented.
+    other = RuntimeServer(FakeHandle("sess-a"), kind="tui", operator_cap=wrong_cap)
+    other.start()
+    try:
+        other_record = await _wait_record()
+        stale_client = AttachClient(lambda p: None, lambda reason: None)
+        await stale_client.connect(other_record, "sess-a")
+        try:
+            assert stale_client.operator_ask_proof_held() is False
+            assert (
+                stale_client.authority_proof(
+                    "ask_respond", {"ask_id": "a-1", "answers": {}}, operator_ask=True
+                )
+                is None
+            ), "no proof may be presented to an endpoint that failed the handshake"
+            assert stale_client.authority_proof("prompt", {"text": "hi"}, operator_ask=True) is None
+        finally:
+            await stale_client.detach()
+    finally:
+        other.close()
+    assert not [r for r, _state in registry.scan()], "the closed runtime left a record"
+
+    # And a capability-free runtime behind the same hint proves nothing either.
+    bare = RuntimeServer(FakeHandle("sess-a"), kind="tui", operator_cap=None)
+    bare.start()
+    try:
+        bare_record = await _wait_record()
+        bare_client = AttachClient(lambda p: None, lambda reason: None)
+        await bare_client.connect(bare_record, "sess-a")
+        try:
+            assert bare_client.operator_ask_proof_held() is False
+            assert (
+                bare_client.authority_proof(
+                    "ask_respond", {"ask_id": "a-1", "answers": {}}, operator_ask=True
+                )
+                is None
+            )
+        finally:
+            await bare_client.detach()
+    finally:
+        bare.close()
+    reset_operator_caps_for_tests()
+
+
 # =============================================================================
 # Streamed asides: the delta channel on the request's own connection
 # =============================================================================
@@ -1587,7 +1721,9 @@ async def test_provider_login_auth_requires_viewer_owner_and_base(
         # matrix below then re-adds it only for the owner-capable rows.
         assert {INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1} <= original_capabilities
         original_capabilities.discard(INLINE_UI_PROVIDER_LOGIN_V1)
-        monkeypatch.setattr(attach_client, "operator_cap_for", lambda _pid: None)
+        monkeypatch.setattr(
+            attach_client, "operator_cap_for_runtime", lambda *_args, **_kwargs: None
+        )
         monkeypatch.setattr(json, "loads", capture_loads)
         cases = (
             (True, True, True, True, True),

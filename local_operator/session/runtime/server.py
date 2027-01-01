@@ -3830,6 +3830,19 @@ def _site_old_signer_refusal() -> str:
     return render_resolved(_keys.refused_old_signer())
 
 
+def _parent_pid_for_record() -> int:
+    """The OS parent pid for this runtime's record, or 0 when unreadable.
+
+    0 is the record's "no hint" value: a client then looks only under the
+    record's own pid, which is the POSIX shape and the fail-closed answer.
+    """
+    try:
+        parent = os.getppid()
+    except (AttributeError, OSError):
+        return 0
+    return parent if isinstance(parent, int) and parent > 0 else 0
+
+
 class RuntimeServer:
     """One per interactive process. Construct, ``start()``, ``close()``."""
 
@@ -4270,6 +4283,13 @@ class RuntimeServer:
             # process launched through the pointer records the generation it
             # really got rather than the mutable path it came in through.
             install_root=process_install_root(),
+            # The OS parent at publish. A lookup hint ONLY (see the field):
+            # on Windows a venv ``Scripts\\python.exe`` is a redirector, so the
+            # spawning process's Popen pid is this process's parent while the
+            # record is keyed by this process's own pid. It can select the
+            # minted capability as a candidate, never grant authority -- the
+            # welcome handshake over that value still has to be proved.
+            parent_pid=_parent_pid_for_record(),
         )
         # A resumed conversation has ALREADY run its turns under an earlier
         # process, and the record must say so from its FIRST publish. Until

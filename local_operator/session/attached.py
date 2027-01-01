@@ -26,8 +26,10 @@ import math
 import os
 import re
 import shlex
+import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -1886,6 +1888,291 @@ def _restore_goal_and_prepare_cold_install(
     return frozen
 
 
+class _FrontendApplyWork:
+    """One item for the serial frontend applier: a canonical delta or a live fold."""
+
+    __slots__ = (
+        "kind",
+        "store",
+        "payload",
+        "attachment_store",
+        "publish",
+        "client",
+        "loop",
+        "generation",
+        "enqueued_at",
+    )
+
+    def __init__(
+        self,
+        kind: str,
+        store: FrontendStateStore,
+        payload: Any,
+        *,
+        attachment_store: AttachmentStore | None = None,
+        publish: bool = True,
+        client: Any = None,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        self.kind = kind
+        self.store = store
+        self.payload = payload
+        self.attachment_store = attachment_store
+        self.publish = publish
+        self.client = client
+        self.loop = loop
+        self.generation = 0
+        self.enqueued_at = time.monotonic()
+
+
+class _AppliedFrontendUpdate:
+    """A delta the applier installed; its loop-affine delivery is still owed."""
+
+    __slots__ = ("update", "view", "pending", "publish", "client")
+
+    def __init__(
+        self,
+        update: FrontendUpdate,
+        view: PublicStateView,
+        pending: Any,
+        publish: bool,
+        client: Any,
+    ) -> None:
+        self.update = update
+        self.view = view
+        self.pending = pending
+        self.publish = publish
+        self.client = client
+
+
+class _FailedFrontendApply:
+    """A frame the applier refused; the loop must tear the connection down."""
+
+    __slots__ = ("error", "client")
+
+    def __init__(self, error: BaseException, client: Any) -> None:
+        self.error = error
+        self.client = client
+
+
+def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
+    """The running loop, or ``None`` outside one (sync tests, embedders)."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+class _FrontendApplyPump:
+    """One serial, off-loop writer for a viewer's canonical frontend store.
+
+    WHY. ``AttachedSession._on_frontend_update`` runs on the attach client's
+    reader task — the serve/TUI event loop — once per canonical delta of every
+    attached conversation. It used to do the whole payload-proportional apply
+    there: attachment resolution, ``FrontendUpdate`` validation, the store
+    reduce with its row validation/freeze/install, and only then the fan-out.
+    Serve event-loop stall samples (pid 48478, 0.136.22) caught the loop thread
+    inside exactly that chain (``_on_frontend_update`` -> ``apply_update_view``
+    -> ``_apply_update`` -> ``_install``, and ``_apply_frontend_facades`` ->
+    view ``__getattr__`` -> deepcopy) for 12-17 s episodes, while a desktop
+    switch queued behind them. This pump moves the reduce half to ONE dedicated
+    worker thread per watcher and keeps only the loop-affine half on the loop.
+
+    ORDERING CONTRACT. Every store mutation that arrives through the attach
+    stream enters this FIFO in arrival order — canonical deltas
+    (``submit`` of an ``update`` item) and desktop live-event folds (``fold``
+    items) — and is applied by the single worker in that same order, so the
+    store's strict ``sequence + 1`` check sees frames exactly as the pump
+    delivered them. Loop-affine post-apply work (fan-out, facades, degraded
+    resync, history invalidation) is queued as completions and executed on the
+    loop thread in completion order: the worker never runs a subscriber
+    callback itself. A joiner admitted between an install and its fan-out is in
+    the NEXT update's audience, never this one (``_install``/``_join``), so
+    delivery stays exactly-once and in sequence.
+
+    FLUSH POINTS. Operations that still mutate the store on the loop (snapshot
+    installs, trajectory seeds, scalar patches, rollover notify) call
+    ``wait_idle`` first (via ``AttachedSession._flush_frontend_applies``): it
+    blocks until every queued item has been applied and then runs the pending
+    completions inline — so a loop-side write cannot interleave with a
+    half-applied reduce, and older frames are delivered before the newer
+    install.
+
+    FAILURE CONTRACT. A worker exception (validation error, sequence gap,
+    reducer refusal) does not raise here: it stops the queue, drops the items
+    behind it and reports one failure completion on the loop, which tears the
+    attach client down through the same disconnect path the synchronous raise
+    used to reach (``_on_disconnected`` with "owner frame could not be
+    applied: …"), so recovery redials for a fresh snapshot. A bounded backlog —
+    more than ``max_frames`` queued or a queued frame waiting longer than
+    ``max_age_s`` — is refused at submit with a reason the caller turns into
+    the same disconnect, so a stalled applier can never accumulate an unbounded
+    queue.
+
+    LIFECYCLE. The worker is a daemon burst thread: ``submit`` starts one when
+    none is live and the worker exits as soon as the queue drains, so an idle
+    viewer parks no thread. ``discard`` bumps a generation so anything in
+    flight for a replaced connection is dropped instead of delivered, and
+    ``close`` stops the thread on disposal.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        on_ready: Callable[[], None],
+        max_frames: int = 256,
+        max_age_s: float = 2.0,
+    ) -> None:
+        self._name = name
+        self._on_ready = on_ready
+        self._max_frames = max_frames
+        self._max_age_s = max_age_s
+        self._cond = threading.Condition()
+        self._queue: deque[_FrontendApplyWork] = deque()
+        self._completions: deque[Any] = deque()
+        self._generation = 0
+        self._busy = False
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+        self._failed: BaseException | None = None
+
+    def submit(self, work: _FrontendApplyWork) -> str | None:
+        """Enqueue ``work``; return a backlog refusal reason, or ``None``.
+
+        A refused frame is NOT applied: the caller turns the reason into the
+        connection teardown (fresh snapshot) rather than growing the queue.
+        Items submitted while a worker failure is still being reported are
+        dropped silently — that teardown is already scheduled.
+        """
+        with self._cond:
+            if self._stopped or self._failed is not None:
+                return None
+            refusal = self._backlog_refusal(work.enqueued_at)
+            if refusal is not None:
+                return refusal
+            work.generation = self._generation
+            self._queue.append(work)
+            if self._thread is None:
+                thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+                self._thread = thread
+                thread.start()
+            self._cond.notify_all()
+        return None
+
+    def _backlog_refusal(self, now: float) -> str | None:
+        """The refusal for a submit at ``now``; caller holds ``_cond``.
+
+        Counts QUEUED items only, never the one in flight: a single frame whose
+        own wall apply runs long must not refuse the next frame arriving behind
+        it on an otherwise empty queue — the bound is for a growing backlog,
+        not a cap on one apply's latency.
+        """
+        if len(self._queue) >= self._max_frames:
+            return f"{self._max_frames} frames queued"
+        if self._queue and now - self._queue[0].enqueued_at > self._max_age_s:
+            waited = now - self._queue[0].enqueued_at
+            return f"oldest queued frame waited {waited:.1f}s (> {self._max_age_s:.1f}s)"
+        return None
+
+    def wait_idle(self) -> None:
+        """Block until every queued item has been applied by the worker."""
+        with self._cond:
+            while self._busy or self._queue:
+                self._cond.wait()
+
+    def take_completion(self) -> Any | None:
+        """Pop the next loop-affine completion, in apply order, or ``None``."""
+        with self._cond:
+            return self._completions.popleft() if self._completions else None
+
+    def discard(self) -> None:
+        """Drop queued work and pending completions; stale in-flight work is ignored."""
+        with self._cond:
+            self._generation += 1
+            self._queue.clear()
+            self._completions.clear()
+            self._failed = None
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        """Stop the worker and drop everything not yet delivered (disposal)."""
+        with self._cond:
+            self._generation += 1
+            self._queue.clear()
+            self._completions.clear()
+            self._failed = None
+            self._stopped = True
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is not None and thread is not threading.current_thread():
+            # The worker is a daemon: never hold the caller (the loop, in
+            # ``dispose``) past a short join if it is mid-apply on a big frame.
+            thread.join(timeout=0.25)
+
+    def _run(self) -> None:
+        # The worker is a burst thread: it runs while the queue has work and
+        # exits when it drains (``submit`` starts a fresh one), so an idle
+        # viewer parks no thread — the suite's thread-leak reporter and
+        # process thread budget both rely on that.
+        while True:
+            with self._cond:
+                if self._stopped or not self._queue:
+                    if self._thread is threading.current_thread():
+                        self._thread = None
+                    return
+                work = self._queue.popleft()
+                self._busy = True
+            completion: Any = None
+            error: BaseException | None = None
+            try:
+                completion = self._process(work)
+            except BaseException as exc:  # noqa: BLE001 — reported to the loop, never raised here
+                # BaseException as well as Exception so no escape can leave
+                # ``_busy`` stuck (a waiter would block forever): the refusal is
+                # reported to the loop as a failure completion either way.
+                error = exc
+            wake = False
+            with self._cond:
+                self._busy = False
+                if work.generation == self._generation:
+                    if error is not None:
+                        # Stop at the refusal: frames behind a refused one
+                        # cannot be applied in sequence anyway.
+                        self._failed = error
+                        self._queue.clear()
+                        completion = _FailedFrontendApply(error, work.client)
+                    if completion is not None:
+                        self._completions.append(completion)
+                        wake = work.loop is not None
+                self._cond.notify_all()
+            if wake and work.loop is not None:
+                try:
+                    work.loop.call_soon_threadsafe(self._on_ready)
+                except RuntimeError:
+                    # The loop closed before the completion could be delivered;
+                    # it stays queued for an explicit drain.
+                    pass
+
+    def _process(self, work: _FrontendApplyWork) -> Any:
+        if work.kind == "fold":
+            try:
+                work.store._fold_live_event(work.payload)
+            except Exception:  # noqa: BLE001 — a live-seed fold is not fatal (pump parity)
+                logger.debug("frontend live-seed fold failed", exc_info=True)
+            return None
+        # Update items always carry the store (``_on_frontend_update`` resolves
+        # ``self._attachment_store()`` on the loop before submitting); fold
+        # items returned above.
+        attachment_store = work.attachment_store
+        if attachment_store is None:
+            raise RuntimeError("frontend update work item has no attachment store")
+        resolved = resolve_frame_attachments(work.payload, attachment_store)
+        update = FrontendUpdate.model_validate(resolved)
+        view, pending = work.store.apply_update_for_publish(update)
+        return _AppliedFrontendUpdate(update, view, pending, work.publish, work.client)
+
+
 class _DeferredHistory:
     """A cold facade that holds its first frame but has read NO message list.
 
@@ -2119,6 +2406,13 @@ class AttachedSession:
     #: an ``AttributeError`` raised from inside a reader. The state has to be
     #: readable on EVERY construction path or it is a trap for the next reader.
     _deferred_history: "_DeferredHistory | None" = None
+
+    #: The per-session serial frontend applier (created on first use) and the
+    #: disconnect reason a refused frame chose. Class-level defaults for the
+    #: same reason as ``_deferred_history``: a facade allocated directly (tests,
+    #: diagnostics) must still answer instead of raising ``AttributeError``.
+    _frontend_apply_pump: "_FrontendApplyPump | None" = None
+    _frontend_apply_disconnect_reason: str | None = None
 
     #: When True on a local placement, ``_load_frontend_history`` skips both
     #: ``hydrate_deferred_history()`` and ``_load_history(frontend.live_cursor)``
@@ -2589,7 +2883,7 @@ class AttachedSession:
         # Socket delivery can outrun the coroutine installing its initial sync.
         # Buffer that suffix until its epoch, rather than the cold disk epoch,
         # is authoritative. None means the canonical boundary is installed.
-        self._pending_frontend_updates: list[FrontendUpdate] | None = None
+        self._pending_frontend_updates: list[dict[str, Any]] | None = None
         # The dial whose first subscriber frame is still owed. Unlike the
         # pre-install buffer, this spans replay AND the history await.
         self._deferred_rollover: asyncio.Future[FrontendSync] | None = None
@@ -6011,6 +6305,9 @@ class AttachedSession:
         store = self._frontend_store
         if store is None:
             return
+        # Order the scalar patch after every delta already accepted from the
+        # connection: the applier must be idle before the loop writes the store.
+        self._flush_frontend_applies()
         callback = self._local_cwd_callback
         # SILENT locally when a desktop cwd callback is installed, then one
         # explicit publication through the caller's own frame. See
@@ -7077,8 +7374,7 @@ class AttachedSession:
             if not self._disposed and self._frontend_future is pending_sync:
                 self._discard_rejected_client()
 
-    @staticmethod
-    def _publish_read_rollover(store: FrontendStateStore) -> None:
+    def _publish_read_rollover(self, store: FrontendStateStore) -> None:
         """Publish a deferred rollover from the store's CURRENT state.
 
         WHY NOT THE SYNC'S SNAPSHOT (the Aida incident, 2026-11-09): both read
@@ -7100,6 +7396,7 @@ class AttachedSession:
         out of order can be applied: the install itself, the buffer replay and
         ``apply_update``'s exact ``+1`` check are unchanged.
         """
+        self._flush_frontend_applies()
         store.notify_current_snapshot()
 
     async def _settle_landed_sync(
@@ -7217,6 +7514,7 @@ class AttachedSession:
         self._runtime_pid = None
         # The rejected dial's buffered suffix belongs to its refused epoch.
         # connect, initial binding and recovery all share this discard boundary.
+        self._discard_frontend_applies()
         self._pending_frontend_updates = None
         if self._surface == "desktop" and self._pending_observer_ids:
             # A retry seeds the whole message from a different socket. Its
@@ -7306,6 +7604,9 @@ class AttachedSession:
         # raw event frames that follow it on the same socket.
         self._ready_for_events = False
         self._runtime_ready.clear()
+        # A new dial supersedes the previous connection's stream: drop any
+        # frames it left queued instead of applying them to the new epoch.
+        self._discard_frontend_applies()
         self._pending_frontend_updates = []
         self._runtime_pid = record.pid
         loop = asyncio.get_running_loop()
@@ -8435,6 +8736,9 @@ class AttachedSession:
                     raise ConnectionError("history owner is unavailable")
                 self._ready_for_events = False
                 self._runtime_ready.clear()
+                # Frames accepted before this capture started finish their
+                # apply and delivery first; everything after is buffered raw.
+                self._flush_frontend_applies()
                 self._pending_frontend_updates = []
                 # Cleared BEFORE the capture, so a degraded delta that lands
                 # while this pass is in flight (buffered here, replayed by
@@ -8503,9 +8807,15 @@ class AttachedSession:
                     # Preserve its ordered updates and surface the history error
                     # to navigation, without cancelling source work or its gates.
                     pending, self._pending_frontend_updates = self._pending_frontend_updates, None
-                    for update in pending or ():
-                        self._on_frontend_update(update.model_dump(mode="json"))
+                    for frame in pending or ():
+                        self._on_frontend_update(frame)
+                    # Synchronous, as the inline apply was: a degraded frame in
+                    # this suffix must register its debt while this (failing)
+                    # pass still occupies the refresh slot so the retry belongs
+                    # to the slot, and folds follow in the same order.
+                    self._flush_frontend_applies()
                     self._fold_pending_desktop_messages()
+                    self._flush_frontend_applies()
                     self._ready_for_events = True
                     self._drain_buffered_events()
                     raise
@@ -9140,6 +9450,9 @@ class AttachedSession:
         # this bind advances its live text; replaying the synthetic start or
         # feeding the owner's update back in would reset or double the seed.
         self._fold_pending_desktop_messages()
+        # Settled before the bind returns, as the inline fold was: the seed the
+        # next reader (or joiner) sees must already include the suffix.
+        self._flush_frontend_applies()
         self._buffered_events[insert_at:insert_at] = seeded
         self._pending_observer_ids.update(map(id, seeded))
         self._ready_for_events = True
@@ -9557,33 +9870,99 @@ class AttachedSession:
         )
 
     def _on_frontend_update(self, data: dict[str, Any]) -> None:
-        # The same resolution, for the same reason, on the other frame grade: a
-        # canonical delta carries payload-bearing shapes too (``live_events`` and
-        # a job's trajectory appends both hold tool results), and the runtime's
-        # fit pass is op-agnostic, so a reference can ride here. Without this the
-        # raw ``attachment`` key would flow on into the frontend store AND into
-        # the desktop bridge's published payload, which is the one consumer that
+        # The frame is handed to the session's single serial applier, which
+        # resolves attachments, validates the update and reduces it into the
+        # store OFF the loop; the loop-affine half (fan-out, facades, degraded
+        # resync, history invalidation) runs here as each apply completes, in
+        # sequence order. See ``_FrontendApplyPump`` for the ordering, flush and
+        # failure contracts. Attachment references still have to be resolved on
+        # this frame grade (the same reason as ``_on_wire_event``): a canonical
+        # delta carries payload-bearing shapes too (``live_events`` and a job's
+        # trajectory appends both hold tool results), and the runtime's fit pass
+        # is op-agnostic, so a reference can ride here. Without it the raw
+        # ``attachment`` key would flow on into the frontend store AND into the
+        # desktop bridge's published payload, which is the one consumer that
         # cannot be fixed later.
-        update = FrontendUpdate.model_validate(
-            resolve_frame_attachments(data, self._attachment_store())
-        )
         cut = self._frontend_refresh_cut
-        if cut is not None and update.epoch == cut[0] and update.sequence <= cut[1]:
+        if cut is not None:
             # The old subscription can deliver this captured prefix after the
             # read response. Its fields are already in the installed snapshot;
             # the AttachClient still validates the original stream's sequence.
-            return
+            epoch, sequence = data.get("epoch"), data.get("sequence")
+            if epoch == cut[0] and isinstance(sequence, int) and sequence <= cut[1]:
+                return
         if self._pending_frontend_updates is not None:
-            self._pending_frontend_updates.append(update)
+            # A dial or refresh is in flight: raw frames wait for
+            # ``_install_frontend`` to replay them over its snapshot. Buffered
+            # raw rather than validated so no per-frame attachment walk or
+            # parse runs on the loop while a switch waits on its sync.
+            self._pending_frontend_updates.append(data)
             return
-        if self._frontend_store is None:
+        store = self._frontend_store
+        if store is None:
             raise ConnectionError("frontend update arrived before synchronization")
-        # The VIEW, not ``apply_update``'s whole-state clone: this runs on the
-        # serve loop once per delta of every attached conversation, and reads a
-        # dozen fields (``jobs`` only when the roster moved). Cloning all of it
-        # measured 13.6 ms p50 / 42.4 ms p95 CPU per delta on a live 346-job
-        # orchestrator, against a 0.7 ms reducer; see ``PublicStateView``.
-        state = self._frontend_store.apply_update_view(update, publish=not self._rollover_pending())
+        applier = self._frontend_applier()
+        refusal = applier.submit(
+            _FrontendApplyWork(
+                "update",
+                store,
+                data,
+                attachment_store=self._attachment_store(),
+                publish=not self._rollover_pending(),
+                client=self._client,
+                loop=_running_loop_or_none(),
+            )
+        )
+        if refusal is not None:
+            self._fail_frontend_apply(
+                f"frontend update backlog exceeded: {refusal}", client=self._client
+            )
+
+    def _frontend_applier(self) -> _FrontendApplyPump:
+        """The per-session serial frontend applier, created on first use."""
+        pump = self._frontend_apply_pump
+        if pump is None:
+            pump = _FrontendApplyPump(
+                f"frontend-apply-{self._session_id[:12]}",
+                on_ready=self._run_frontend_completions,
+            )
+            self._frontend_apply_pump = pump
+        return pump
+
+    def _run_frontend_completions(self) -> None:
+        """Run the loop-affine halves of applied frames, in completion order.
+
+        Runs on the store's loop thread — from the applier's wake-up, or inline
+        from ``_flush_frontend_applies`` — one completion at a time so a nested
+        drain keeps FIFO order.
+        """
+        while True:
+            pump = self._frontend_apply_pump
+            completion = pump.take_completion() if pump is not None else None
+            if completion is None:
+                return
+            if isinstance(completion, _AppliedFrontendUpdate):
+                try:
+                    self._complete_frontend_update(completion)
+                except Exception as error:  # noqa: BLE001 — teardown as the sync raise did
+                    self._complete_frontend_failure(_FailedFrontendApply(error, completion.client))
+                    return
+            else:
+                self._complete_frontend_failure(completion)
+
+    def _complete_frontend_update(self, applied: _AppliedFrontendUpdate) -> None:
+        """Deliver one applied delta to the loop-affine surfaces, in order.
+
+        The store half already ran on the applier; this is the loop's half —
+        subscriber fan-out, the facade refresh, degraded resync and history
+        invalidation — in exactly the order the inline path used. ``view`` is
+        the lazy ``PublicStateView``, not ``apply_update``'s whole-state clone:
+        cloning all of it measured 13.6 ms p50 / 42.4 ms p95 CPU per delta on a
+        live 346-job orchestrator, against a 0.7 ms reducer.
+        """
+        update, state = applied.update, applied.view
+        if applied.publish:
+            applied.pending.publish()
         # A per-ROW roster delta moves the roster just as surely as a full
         # replacement does, and the facades are keyed by FIELD name: without
         # this, ``apply_update`` merged the rows into canonical state and the
@@ -9613,6 +9992,66 @@ class AttachedSession:
         if state.history_generation != self._loaded_history_generation:
             self._invalidate_display_history()
 
+    def _complete_frontend_failure(self, failed: _FailedFrontendApply) -> None:
+        self._fail_frontend_apply(
+            f"owner frame could not be applied: {failed.error}", client=failed.client
+        )
+
+    def _fail_frontend_apply(self, reason: str, *, client: Any) -> None:
+        """Tear down ``client`` with ``reason`` when its frame could not be applied.
+
+        The applier cannot raise out of ``_on_frontend_update`` synchronously
+        any more (the apply ran on its worker thread), so the same outcome takes
+        the same disconnect path the synchronous raise used to: close this
+        client — the pump observes the closure and reports it to
+        ``_on_disconnected`` — and let ``_frontend_apply_disconnect_reason``
+        substitute the exact reason ("owner frame could not be applied: …", or
+        the backlog refusal) for the pump's generic closure. Recovery then
+        redials for a fresh snapshot, exactly as it did for the inline failure.
+        """
+        current = self._client
+        if client is not None and current is not client:
+            # The failure belongs to a connection this facade has already
+            # replaced; the new connection's stream is independent.
+            logger.warning("frontend apply failure for a replaced connection ignored: %s", reason)
+            return
+        self._discard_frontend_applies()
+        if current is None:
+            return
+        logger.warning("attach client: %s; the connection cannot continue", reason)
+        self._frontend_apply_disconnect_reason = reason
+        try:
+            current.close()
+        except Exception:  # noqa: BLE001 — teardown of a dead socket
+            logger.debug("closing a failed frontend connection failed", exc_info=True)
+
+    def _flush_frontend_applies(self) -> None:
+        """Apply and deliver every queued frame synchronously, in order.
+
+        For the loop-side writers that still mutate the store directly
+        (snapshot install, trajectory seed, scalar patch, rollover notify): the
+        store's one-writer contract survives only if those run after the queued
+        deltas are installed, and subscribers must see the older frames before
+        the new snapshot. Blocks the calling (loop) thread until the applier is
+        idle, then runs the pending completions inline in completion order.
+        """
+        pump = self._frontend_apply_pump
+        if pump is None:
+            return
+        pump.wait_idle()
+        self._run_frontend_completions()
+
+    def _discard_frontend_applies(self, *, stop: bool = False) -> None:
+        """Drop queued frames and completions from a connection being replaced."""
+        pump = self._frontend_apply_pump
+        self._frontend_apply_disconnect_reason = None
+        if pump is None:
+            return
+        pump.discard()
+        if stop:
+            pump.close()
+            self._frontend_apply_pump = None
+
     def _install_frontend(
         self,
         state: FrontendSessionState,
@@ -9629,6 +10068,11 @@ class AttachedSession:
         """
         if state.session_id != self._session_id:
             raise ConnectionError("frontend state belongs to another session")
+        # Every delta already accepted from the connection must be applied and
+        # delivered BEFORE the snapshot replaces the store: the applier's
+        # in-flight reduce would otherwise write an older state over this one,
+        # and subscribers would see an older sequence after the snapshot.
+        self._flush_frontend_applies()
         if (
             self._frontend_store is None
             or self._frontend_store.state_reference().epoch != state.epoch
@@ -9655,13 +10099,19 @@ class AttachedSession:
             PublicStateView(self._frontend_store._state), restored=restored
         )
         pending, self._pending_frontend_updates = self._pending_frontend_updates, None
-        for update in pending or ():
+        for frame in pending or ():
             # A same-connection refresh can overtake queued deltas already
             # represented by its snapshot. Only this captured prefix is skipped;
             # future gaps still fail the ordinary exact-sequence check.
-            if update.epoch == state.epoch and update.sequence <= state.sequence:
+            epoch, sequence = frame.get("epoch"), frame.get("sequence")
+            if epoch == state.epoch and isinstance(sequence, int) and sequence <= state.sequence:
                 continue
-            self._on_frontend_update(update.model_dump(mode="json"))
+            self._on_frontend_update(frame)
+        # The bind/refresh replay is the one update path that settles the store
+        # before returning, as the inline apply did: callers read the store
+        # straight after this (and subscribers get the suffix before anything
+        # installed later).
+        self._flush_frontend_applies()
 
     def _apply_frontend_facades(
         self,
@@ -9842,8 +10292,26 @@ class AttachedSession:
         # Existing viewers still consume the original raw event. Keep the
         # facade's silent seed current for a second viewer joining *this*
         # connection; no new canonical sequence or subscriber notification.
-        if self._frontend_store is not None and isinstance(event, _DESKTOP_LIVE_EVENTS):
-            self._frontend_store._fold_live_event(event)
+        # Routed through the same serial applier as the canonical deltas so the
+        # seed's read-modify-install stays in stream order with ``_apply_update``
+        # and never races the worker's state read.
+        store = self._frontend_store
+        if store is None or not isinstance(event, _DESKTOP_LIVE_EVENTS):
+            return
+        applier = self._frontend_applier()
+        refusal = applier.submit(
+            _FrontendApplyWork(
+                "fold",
+                store,
+                event,
+                client=self._client,
+                loop=_running_loop_or_none(),
+            )
+        )
+        if refusal is not None:
+            self._fail_frontend_apply(
+                f"frontend update backlog exceeded: {refusal}", client=self._client
+            )
 
     def _on_wire_event(self, data: dict[str, Any]) -> None:
         # Resolution runs FIRST, on the raw dict and ahead of validation: an
@@ -10432,6 +10900,14 @@ class AttachedSession:
     # -- owner loss ---------------------------------------------------------
 
     def _on_disconnected(self, reason: str) -> None:
+        overridden = self._frontend_apply_disconnect_reason
+        if overridden is not None:
+            # A frame the applier refused tears this socket down from the loop
+            # instead of raising out of the pump; the pump's own closure reports
+            # a generic reason, so substitute the one the failure named — the
+            # same string the synchronous raise used to produce.
+            self._frontend_apply_disconnect_reason = None
+            reason = overridden
         if self._surface == "desktop":
             # C5 instrumentation, and the timestamp the NEXT dial's log reads
             # its gap against. Placed before the early returns below on
@@ -10652,6 +11128,7 @@ class AttachedSession:
             return
         self._streaming = False
         if store is not None and store_streaming:
+            self._flush_frontend_applies()
             store.patch_scalars(streaming=False, notify=False)
         logger.warning(
             "runtime retired for a refresh while a turn looked live; dropped the "
@@ -10922,6 +11399,9 @@ class AttachedSession:
         """
         client, self._client = self._client, None
         self._dispose_source_domain()
+        # A cold facade has no connection: frames the dead socket left queued
+        # are dropped rather than delivered against state no owner vouches for.
+        self._discard_frontend_applies()
         if client is not None:
             try:
                 client.close()
@@ -11876,6 +12356,7 @@ class AttachedSession:
             return False  # detached/reconnected/resumed while the request was in flight
         # Into the canonical state, where the live append stream will extend it
         # from here; see ``FrontendStateStore.seed_job_trajectory``.
+        self._flush_frontend_applies()
         if not store.seed_job_trajectory(job_id, rows):
             return False
         detail_sequence = details.get("detail_sequence")
@@ -12543,6 +13024,7 @@ class AttachedSession:
             store = self.__dict__.get("_frontend_store")
             if store is None:
                 return
+            self._flush_frontend_applies()
             notify = getattr(store, "notify_current_snapshot", None)
             if callable(notify):
                 notify()
@@ -14200,6 +14682,7 @@ class AttachedSession:
 
     async def dispose(self) -> None:
         self._disposed = True
+        self._discard_frontend_applies(stop=True)
         # A pending hydration belongs to the facade and must not outlive it: the
         # read is a worker-thread journal parse, and the token drop is what stops
         # a late answer installing a message list into a disposed viewer.

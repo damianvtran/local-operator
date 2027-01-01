@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import threading
 from typing import Any
+
+#: The ``-c`` program the desktop app launches its managed backend with
+#: (``SERVE_ENTRYPOINT`` in the app's ``src/main/backend/owned-serve-launch.ts``).
+_DESKTOP_SERVE_PROGRAM = "from local_operator.cli import main"
 
 # <sys/qos.h> and <mach/task_policy.h>. TASK_CATEGORY_POLICY carries one integer.
 _USER_INITIATED = 0x19
@@ -90,17 +95,47 @@ def _get_worker_set_qos() -> Any:
         return _WORKER_SET_QOS
 
 
+def _relaunchable_argv() -> list[str] | None:
+    """Stdlib-only ownership predicate shared with ``server.desktop``.
+
+    Matches a dedicated CLI/module launch (``procname.is_own_launch()``) or
+    the desktop app's ``-c`` serve entry point without importing FastAPI,
+    Starlette, or Pydantic before macOS QoS elevation runs.
+    """
+    if os.name != "posix":
+        return None
+    argv = list(getattr(sys, "orig_argv", []) or [])
+    if len(argv) < 2 or not sys.executable:
+        return None
+    from local_operator import procname
+
+    if procname.is_own_launch():
+        return argv
+    for index, item in enumerate(argv[1:-1], start=1):
+        if item == "-c":
+            return argv if _DESKTOP_SERVE_PROGRAM in argv[index + 1] else None
+    return None
+
+
 def prioritize_serve_loop() -> bool:
     """Request user-initiated QoS only in a dedicated CLI or desktop serve process."""
     global _SERVE_QOS_ACTIVE
     if sys.platform != "darwin" or threading.current_thread() is not threading.main_thread():
         return False
 
-    from local_operator.server import desktop
-
+    # Avoid importing ``local_operator.server.desktop`` (which pulls in FastAPI,
+    # Starlette, and Pydantic) before elevating QoS. If ``desktop`` is already
+    # loaded — e.g. in tests monkeypatching ``desktop._relaunchable_argv`` —
+    # consult it so existing seams keep working unchanged.
+    desktop_mod = sys.modules.get("local_operator.server.desktop")
+    relaunchable = (
+        desktop_mod._relaunchable_argv
+        if desktop_mod is not None and callable(getattr(desktop_mod, "_relaunchable_argv", None))
+        else _relaunchable_argv
+    )
     # The same ownership boundary as re-exec: includes the desktop's ``-c``
     # entry point, excludes callers that merely invoke cli.main() in-process.
-    if desktop._relaunchable_argv() is None:
+    if relaunchable() is None:
         return False
     try:
         lib = ctypes.CDLL(None)
