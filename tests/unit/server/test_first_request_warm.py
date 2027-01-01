@@ -716,12 +716,25 @@ def _stub_dispatch_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: None)
     monkeypatch.setattr(first_request_warm, "warm_threadpool_backend", lambda: None)
+    # The dispatch chunk also compiles the legacy managed-mode gate matchers
+    # (app.py ``_legacy_gate_matchers``), which resolves every lazily-included
+    # route module in a fresh process: measured 1.55 s median, 3.42 s max
+    # sequential and up to 6.5 s under 4-way concurrency. None of these tests
+    # exercise the matchers, and that cold import used to sit under their
+    # warm-start wait budget (round-1 F1: 12/60 TimeoutError at 4-way).
+    monkeypatch.setattr(app_module, "_legacy_gate_matchers", lambda: ())
     # The catalogue chunk reads the configured pair's price row through the
     # catalogue cache; the coordinator tests below exercise its placement and
     # paint gating, never a real catalogue read.
     monkeypatch.setattr(
         first_request_warm, "warm_cold_open_model_catalogue", lambda root, **kwargs: 0
     )
+
+
+#: Deadlock-guard backstop for the paint-hold tests' loop-side waits. Never the
+#: discriminator (the success path waits on an ``asyncio.Event`` the code under
+#: test sets); it only fails a run where the awaited thing will never happen.
+_WARM_START_BACKSTOP_S = 60.0
 
 
 @pytest.mark.asyncio
@@ -809,14 +822,34 @@ async def test_a_paint_hold_pauses_the_model_catalogue_chunk(
     parse of the models.dev cache document (~50 ms of the 223 ms cold build).
     A click landing after the roots holds the warm at the catalogue chunk
     boundary instead of queueing behind it; the chunk runs after release.
+
+    THE PRECONDITION IS PINNED, NOT RACED — see the sibling chunk-boundary
+    test below for the v0.136.28 gw3 flake this fixture shape caused: the
+    chunk stays in flight until the hold is registered on the loop, the hold
+    cannot age out (``_YIELD_HOLD_STALE_S`` pinned, as in
+    ``test_desktop_open_frame.py``), and the assertion waits on the warm's own
+    boundary instead of on a 0.1 s sleep.
     """
     from local_operator.session import transcript_index
 
     _stub_dispatch_side_effects(monkeypatch)
+    monkeypatch.setattr(transcript_index, "_YIELD_HOLD_STALE_S", 600.0)
     loop = asyncio.get_running_loop()
     calls: list[str] = []
     release_box: list[Any] = []
     hold_taken = asyncio.Event()
+    alpha_may_finish = threading.Event()
+    boundary_held = asyncio.Event()
+    real_wait = app_module._wait_for_paint_clear
+
+    async def boundary_spy(max_wait_s: float) -> None:
+        # ``calls`` non-empty puts this at the boundary behind a finished chunk;
+        # a live hold there is where the warm pauses instead of starting the
+        # next chunk. Signal before delegating so the test resumes with the
+        # warm parked inside the real wait.
+        if calls and transcript_index._young_hold_besides(None):
+            boundary_held.set()
+        await real_wait(max_wait_s)
 
     def taking_import(name: str, *, cancelled: threading.Event | None = None) -> int:
         calls.append(name)
@@ -826,6 +859,10 @@ async def test_a_paint_hold_pauses_the_model_catalogue_chunk(
             hold_taken.set()
 
         loop.call_soon_threadsafe(take_hold)
+        # Stay in flight until the hold is ON the loop: the chunk's completion
+        # is then ordered behind the take_hold callback, so the warm's next
+        # boundary check can never race it.
+        assert alpha_may_finish.wait(5.0), "test never released the alpha chunk"
         return 1
 
     def recording_catalogue(root: Path, *, cancelled: threading.Event | None = None) -> int:
@@ -836,23 +873,26 @@ async def test_a_paint_hold_pauses_the_model_catalogue_chunk(
     monkeypatch.setattr(first_request_warm, "cold_open_import_roots", lambda: ("alpha",))
     monkeypatch.setattr(first_request_warm, "warm_cold_open_import", taking_import)
     monkeypatch.setattr(first_request_warm, "warm_cold_open_model_catalogue", recording_catalogue)
+    monkeypatch.setattr(app_module, "_wait_for_paint_clear", boundary_spy)
     cancelled = threading.Event()
     executors = ServerExecutors()
     task: asyncio.Task[None] | None = None
     try:
         task = asyncio.create_task(
             app_module._first_request_dispatch_warm(
-                FastAPI(), tmp_path, executors, cancelled, paint_cap=2.0
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=60.0
             )
         )
-        await asyncio.wait_for(hold_taken.wait(), 5.0)
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(hold_taken.wait(), _WARM_START_BACKSTOP_S)
+        alpha_may_finish.set()
+        await asyncio.wait_for(boundary_held.wait(), _WARM_START_BACKSTOP_S)
         assert calls == ["alpha"], f"catalogue chunk ran behind a live paint hold: {calls}"
         assert not task.done()
         release_box[0]()
-        await asyncio.wait_for(task, 5.0)
+        await asyncio.wait_for(task, _WARM_START_BACKSTOP_S)
         assert calls == ["alpha", "catalogue"]
     finally:
+        alpha_may_finish.set()
         for release in release_box:
             release()
         if task is not None and not task.done():
@@ -873,26 +913,57 @@ async def test_a_paint_hold_pauses_cold_open_chunks_between_module_roots(
     landing mid-warm queued behind every remaining module import. Chunked per
     module root behind the existing paint-hold wait, the warm pauses at the
     next chunk boundary while the open holds paint and resumes after release.
+
+    THE PRECONDITION IS PINNED, NOT RACED (v0.136.28 release-push CI flake,
+    gw3 shard 9: ``calls == ['alpha', 'beta']``). That fixture registered the
+    hold from the chunk's worker thread via ``loop.call_soon_threadsafe`` and
+    sampled ``calls`` after a fixed 0.1 s sleep, while the warm's boundary wait
+    is bounded by wall-clock constants (``paint_cap`` 2 s; a hold older than
+    ``_YIELD_HOLD_STALE_S`` 5 s is not a first frame). On a starved worker
+    (CI stop-the-world GC pauses measured at 1 049 ms in that same gw3
+    process, xdist GIL contention) the cap can elapse before the sample, the
+    warm legitimately starts exactly ONE more chunk (beta), and the next
+    boundary then sees the still-live hold and parks - the observed
+    signature. Now the chunk does not finish until the hold is registered on
+    the loop (happens-before, not queue order), the hold cannot age out, and
+    the assertion waits on the warm's own boundary signal rather than a clock.
     """
     from local_operator.session import transcript_index
 
     _stub_dispatch_side_effects(monkeypatch)
+    # Pin the staleness rule so the hold cannot age out under a starved host
+    # (the same pin test_desktop_open_frame.py uses for its paint hold).
+    monkeypatch.setattr(transcript_index, "_YIELD_HOLD_STALE_S", 600.0)
     loop = asyncio.get_running_loop()
     calls: list[str] = []
-    hold_state = {"taken": False}
     release_box: list[Any] = []
     hold_taken = asyncio.Event()
+    alpha_may_finish = threading.Event()
+    boundary_held = asyncio.Event()
+    real_wait = app_module._wait_for_paint_clear
+
+    async def boundary_spy(max_wait_s: float) -> None:
+        # ``calls`` non-empty puts this at the boundary behind a finished chunk;
+        # a live hold there is where the warm pauses instead of starting the
+        # next chunk. Signal before delegating so the test resumes with the
+        # warm parked inside the real wait.
+        if calls and transcript_index._young_hold_besides(None):
+            boundary_held.set()
+        await real_wait(max_wait_s)
 
     def taking_import(name: str, *, cancelled: threading.Event | None = None) -> int:
         calls.append(name)
-        if not hold_state["taken"]:
-            hold_state["taken"] = True
+        if name == "alpha":
 
             def take_hold() -> None:
                 release_box.append(transcript_index.hold_paint(tmp_path, "sess-cold-warm-hold"))
                 hold_taken.set()
 
             loop.call_soon_threadsafe(take_hold)
+            # Stay in flight until the hold is ON the loop: the chunk's
+            # completion is then ordered behind the take_hold callback, so the
+            # warm's next boundary check can never race it.
+            assert alpha_may_finish.wait(5.0), "test never released the alpha chunk"
         return 1
 
     monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
@@ -900,23 +971,26 @@ async def test_a_paint_hold_pauses_cold_open_chunks_between_module_roots(
         first_request_warm, "cold_open_import_roots", lambda: ("alpha", "beta", "gamma")
     )
     monkeypatch.setattr(first_request_warm, "warm_cold_open_import", taking_import)
+    monkeypatch.setattr(app_module, "_wait_for_paint_clear", boundary_spy)
     cancelled = threading.Event()
     executors = ServerExecutors()
     task: asyncio.Task[None] | None = None
     try:
         task = asyncio.create_task(
             app_module._first_request_dispatch_warm(
-                FastAPI(), tmp_path, executors, cancelled, paint_cap=2.0
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=60.0
             )
         )
-        await asyncio.wait_for(hold_taken.wait(), 5.0)
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(hold_taken.wait(), _WARM_START_BACKSTOP_S)
+        alpha_may_finish.set()
+        await asyncio.wait_for(boundary_held.wait(), _WARM_START_BACKSTOP_S)
         assert calls == ["alpha"], f"cold-open warm ran behind a live paint hold: {calls}"
         assert not task.done()
         release_box[0]()
-        await asyncio.wait_for(task, 5.0)
+        await asyncio.wait_for(task, _WARM_START_BACKSTOP_S)
         assert calls == ["alpha", "beta", "gamma"]
     finally:
+        alpha_may_finish.set()
         for release in release_box:
             release()
         if task is not None and not task.done():
@@ -941,6 +1015,11 @@ async def test_a_click_during_cold_open_warm_is_not_delayed_by_remaining_chunks(
     from local_operator.session import transcript_index
 
     _stub_dispatch_side_effects(monkeypatch)
+    # The hold is taken synchronously on the loop before the chunk is released,
+    # so only the wall-clock bounds are pinned here (v0.136.28 gw3 flake): a
+    # starved worker must not age the hold out or run out ``paint_cap`` while
+    # the open still holds paint.
+    monkeypatch.setattr(transcript_index, "_YIELD_HOLD_STALE_S", 600.0)
     calls: list[str] = []
     chunk_one_entered = threading.Event()
     release_chunk_one = threading.Event()
@@ -967,10 +1046,10 @@ async def test_a_click_during_cold_open_warm_is_not_delayed_by_remaining_chunks(
     try:
         task = asyncio.create_task(
             app_module._first_request_dispatch_warm(
-                FastAPI(), tmp_path, executors, cancelled, paint_cap=2.0
+                FastAPI(), tmp_path, executors, cancelled, paint_cap=60.0
             )
         )
-        assert await asyncio.to_thread(chunk_one_entered.wait, 5.0)
+        assert await asyncio.to_thread(chunk_one_entered.wait, _WARM_START_BACKSTOP_S)
         # The click arrives mid-chunk: its /events ingress takes the paint hold.
         release_hold = transcript_index.hold_paint(tmp_path, "sess-cold-warm-click")
 
@@ -989,7 +1068,7 @@ async def test_a_click_during_cold_open_warm_is_not_delayed_by_remaining_chunks(
         assert not task.done()
         release_hold()
         release_hold = None
-        await asyncio.wait_for(task, 5.0)
+        await asyncio.wait_for(task, _WARM_START_BACKSTOP_S)
         assert calls == ["one", "two", "three"]
     finally:
         if release_hold is not None:
