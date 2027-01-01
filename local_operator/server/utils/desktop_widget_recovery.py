@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from local_operator.providers.replay import visible_fingerprint
 from local_operator.session import compression, open_io
@@ -27,6 +28,7 @@ from local_operator.session.input_classifiers import INPUT_SURFACE_KEY
 from local_operator.session.row_clip import wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     _MAX_SIDECAR_BYTES,
+    RecoveredGridRow,
     _attach,
     is_text_block,
     replace_text_content,
@@ -36,10 +38,6 @@ from local_operator.session.transcript import (
     _resolved_transcript_path,
 )
 from local_operator.stat_cache import StatFileCache
-
-# Reopens and snapshot repaints often ask about exactly the same rows. Cache
-# only ids and digests (never message text), invalidated on any journal change.
-_proofs = StatFileCache[set[str]](maxsize=32)
 
 
 def _source(message: dict[str, Any]) -> str:
@@ -74,25 +72,75 @@ def _witnessed(message: dict[str, Any], source: str) -> bool:
     return replay.get("visible") == visible_fingerprint(source, calls)
 
 
+def _steer_opted_in(directory: Path, payload: dict[str, Any]) -> bool:
+    """After a new human input the old marker alone is no longer evidence.
+
+    A spooled steer retains its command id, not its presentation flag. Match
+    the original desktop receipt, never the current viewer or a retry. Only
+    reconstruct a plain steer; missing fields or a changed body fail closed.
+    """
+    from local_operator.server.routes.desktop_sessions import Prompt
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+
+    command = payload.get("producer_command_id")
+    content = payload.get("content", [])
+    if not (
+        payload.get("kind") == "message"
+        and isinstance(command, str)
+        and command
+        and len(content) == 1
+        and is_text_block(content[0])
+    ):
+        return False
+    receipts = DesktopReceipts(directory.parent.parent)
+    stored = receipts.recorded_fingerprint(f"{directory.name}:{command}")
+    if not stored:
+        return False
+    prompt = Prompt(
+        request_id=command,
+        text=content[0]["text"],
+        mode="steer",
+        inline_ui=True,
+        input_mode=payload.get("input_mode"),
+        input_path=payload.get("input_path"),
+    )
+    return receipts.fingerprint(prompt.model_dump()) == stored
+
+
+class _Proofs(NamedTuple):
+    # Every durable id shadows an unpersisted live end, even when its newest
+    # row is now plain text. Only eligible ids carry a source digest.
+    rows: dict[str, bytes | None]
+    pending: bool
+
+
+_proofs = StatFileCache[_Proofs](maxsize=32)
+
+
 def _eligible(
     directory: Path, wanted: dict[str, str], pending_end: dict[str, Any] | None
 ) -> set[str]:
-    """Bound the exceptional lookup, including a cold, one-row anchored page.
-
-    The open-frame reader strips usage and native replay. Consult the unstripped
-    local source by id *and exact visible text*, not the clipped wire copy. A
-    folded-away receipt, an intervening run or missing evidence fails closed.
-    """
+    """Reuse one bounded generation across snapshot, replay subsets and live ends."""
     try:
         path = _resolved_transcript_path(directory, read_only=True)
         if path is None:
             return set()
-        if pending_end is not None:
-            return _scan(path, wanted, pending_end)
-        key = tuple((mid, hashlib.sha256(s.encode()).digest()) for mid, s in wanted.items())
-        return _proofs.get_or_load(path, lambda p: _scan(p, wanted, None), extra_key=key) or set()
+        proof = _proofs.get_or_load(path, lambda p: _scan(p, directory), extra_key=directory)
+        if not proof:
+            return set()
+        found = {
+            mid
+            for mid, source in wanted.items()
+            if proof.rows.get(mid) == hashlib.sha256(source.encode()).digest()
+        }
+        # The owner emits message_end before persisting the tool-loop batch.
+        if proof.pending and pending_end and (mid := pending_end["id"]) not in proof.rows:
+            if mid in wanted and _witnessed(pending_end, wanted[mid]):
+                found.add(mid)
+        return found
     except (
         compression.ArchiveError,
+        sqlite3.Error,
         OSError,
         ValueError,
         KeyError,
@@ -103,10 +151,16 @@ def _eligible(
         return set()
 
 
-def _scan(path: Path, wanted: dict[str, str], pending_end: dict[str, Any] | None) -> set[str]:
-    found: set[str] = set()
-    desktop = marked = answered = False
-    with path.open("rb") as handle:
+def _scan(path: Path, directory: Path) -> _Proofs | None:
+    """Read the unstripped journal: open-frame rows omit usage and native replay."""
+    rows: dict[str, bytes | None] = {}
+    folded: dict[str, tuple[int, bytes]] = {}
+    positions: dict[str, int] = {}
+    desktop = marked = answered = receipt = False
+    cut = 0
+    # Thousands of tool rows share the read lane with the indexer. Read in
+    # chunks instead of repeatedly releasing the GIL for each short line.
+    with path.open("rb", buffering=256 * 1024) as handle:
         size = handle.seek(0, 2)
         start = max(0, size - CONDENSED_HISTORY_BUDGET_BYTES)
         handle.seek(start)
@@ -117,28 +171,45 @@ def _scan(path: Path, wanted: dict[str, str], pending_end: dict[str, Any] | None
             line = handle.readline(remaining)
             remaining -= len(line)
             if not line.endswith(b"\n"):
-                return set()
-            # Large tool results dominate the byte budget. Only skip the
-            # writer's exact tool header; never infer authority from bytes.
-            if b'"payload":{"kind":"message","role":"tool"' in line[:256]:
-                continue
-            if not any(key in line for key in _RELEVANT):
-                continue
-            row = json.loads(line)
+                return None
+            # TranscriptEntry.to_json writes a compact id first. Account for
+            # replacements before skipping heavy tool results and plain rows.
+            row = None
+            if (
+                line.startswith(b'{"id":"')
+                and (end := line.find(b'"', 7)) > 7
+                and b"\\" not in line[7:end]
+            ):
+                mid = line[7:end].decode()
+            else:
+                row = json.loads(line)
+                mid = row["id"]
+            rows[mid] = None
+            folded.pop(mid, None)
+            position = size - remaining
+            positions.setdefault(mid, position)
+            if row is None:
+                if b'"payload":{"kind":"message","role":"tool"' in line[:256]:
+                    continue
+                if not any(key in line for key in _RELEVANT):
+                    continue
+                row = json.loads(line)
             payload = row["payload"]
-            if pending_end and row["id"] == pending_end["id"]:
-                pending_end = None  # the journal already owns this id
             kind = payload.get("custom_type")
             if kind in ("attention_started", "completion_attention"):
-                desktop = marked = answered = False
+                desktop = marked = answered = receipt = False
+            if row["type"] == "compaction":
+                # Match context_cut_index: only strictly pre-cut messages lose
+                # native_replay to the archive fold, never post-cut rows.
+                anchor = payload.get("first_kept_entry_id")
+                cut = positions.get(anchor, 0) if anchor is not None else position
             if row["type"] != "message":
                 continue
             if payload.get("role") == "user":
                 desktop = (payload.get("provider_payload") or {}).get(
                     INPUT_SURFACE_KEY
                 ) == "desktop"
-                if not desktop:
-                    marked = False
+                marked = receipt = desktop and marked and _steer_opted_in(directory, payload)
                 answered = False
             elif kind == "ask_response":
                 answered = (
@@ -157,19 +228,44 @@ def _scan(path: Path, wanted: dict[str, str], pending_end: dict[str, Any] | None
                         and bool(_read_inline_ui_blocks(row.get("inline_ui_source_blocks")))
                     )
                     answered = False
-                elif (mid := row["id"]) in wanted:
-                    found.discard(mid)
-                    if answered and _witnessed(payload, wanted[mid]):
-                        found.add(mid)
-        # The owner emits message_end before persisting the tool-loop batch.
-        # Only a *live* end may stand in for that still-unwritten row.
-        if answered and pending_end and (mid := pending_end["id"]) in wanted:
-            if _witnessed(pending_end, wanted[mid]):
-                found.add(mid)
-    return found
+                elif (
+                    answered
+                    and "lop-ui" in (source := _source(payload))
+                    and len(source) <= _MAX_SIDECAR_BYTES
+                ):
+                    digest = hashlib.sha256(source.encode()).digest()
+                    if _witnessed(payload, source):
+                        rows[mid] = digest
+                    elif receipt and _folded_response(payload):
+                        folded[mid] = (position, digest)
+    for mid, (position, digest) in folded.items():
+        if position < cut:
+            rows[mid] = digest
+    return _Proofs(rows, answered)
+
+
+def _folded_response(payload: dict[str, Any]) -> bool:
+    """Only with a verified steer receipt AND a proven archive cut.
+
+    Folding removes the native envelope, not the provider response id or the
+    per-call accounting. Never substitute these for a mismatching witness.
+    """
+    provider = payload.get("provider_payload") or {}
+    usage = payload.get("usage") or {}
+    return bool(
+        "native_replay" not in provider
+        and isinstance(provider.get("id"), str)
+        and provider["id"]
+        and payload.get("stop_reason") in ("stop", "toolUse")
+        and usage.get("provider")
+        and usage.get("model_id")
+        and usage.get("output_tokens", 0) > 0
+        and usage.get("at_ms", 0) > 0
+    )
 
 
 _RELEVANT = (
+    b'"compaction"',
     b"lop-ui",
     b'"user"',
     b'"attention_started"',
@@ -264,9 +360,12 @@ def _recover(
         candidate = dict(result)
         if not _attach(candidate, mid, projection, include_text=True, image_grid=image_grid):
             continue
-        widgets = candidate["inline_ui"]["messages"][mid]["widgets"]
+        messages = candidate["inline_ui"]["messages"]
+        widgets = messages[mid]["widgets"]
         if widgets != projection["inline_ui"]["widgets"]:
             continue
+        if any(w["payload"]["type"] == "image_grid" for w in widgets):
+            messages[mid] = RecoveredGridRow(messages[mid], row)
         body: dict[str, Any] = dict(row["payload"] if key == "entries" else row)
         replace_text_content(body, projection["text"])
         patched[index] = {**row, "payload": body} if key == "entries" else body

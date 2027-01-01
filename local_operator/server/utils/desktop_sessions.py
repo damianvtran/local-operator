@@ -248,6 +248,7 @@ from local_operator.session.retention import (
 )
 from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 from local_operator.session.row_clip import (
+    HISTORY_MAX_BYTES,
     bound_history_entries,
     canonical_row_bytes,
     clip_row,
@@ -1663,7 +1664,9 @@ def _open_io_lane(method: _F) -> _F:
             # Repair only the exact bytes this local viewer was admitted to see.
             if self.remote_row is not None or not kwargs.get("inline_ui"):
                 return page
-            budget = kwargs.get("max_bytes", OPEN_FRAME_MAX_BYTES)
+            budget = kwargs.get(
+                "max_bytes", OPEN_FRAME_MAX_BYTES if kwargs.get("open_frame") else HISTORY_MAX_BYTES
+            )
             if kwargs.get("condensed"):
                 budget = (
                     CONDENSED_SNAPSHOT_MAX_WIRE_BYTES

@@ -12551,7 +12551,7 @@ def _legacy_widget_answer(source: str, *, progress: bool = False) -> Message:
 
 
 @pytest.mark.asyncio
-async def test_desktop_recovers_provider_witnessed_passive_widgets(move_api) -> None:
+async def test_desktop_recovers_provider_witnessed_passive_widgets(move_api, monkeypatch) -> None:
     from local_operator.harness.types import CustomMessage
 
     client, app, root = move_api
@@ -12614,6 +12614,23 @@ async def test_desktop_recovers_provider_witnessed_passive_widgets(move_api) -> 
     assert isinstance(original, Message)
     assert original.text == progress.text
     assert original._inline_ui_source_version is None
+
+    # Ordinary history can carry 4 MiB, not the open-frame 1.5 MiB. Keep
+    # each padding row below the separate per-row clip threshold.
+    await journal.append_messages([Message.user("x" * 920_000) for _ in range(2)])
+    rich = {"inline_ui": 1, "inline_ui_image_grid": 1}
+    response = await client.get(url, params=rich)
+    assert response.status_code == 200 and len(response.content) > module.OPEN_FRAME_MAX_BYTES
+    assert progress.id in response.json()["result"]["inline_ui"]["messages"]
+    # The connected owner may change the answer between selection and
+    # serialization. No legacy grid may turn into Markdown image loads.
+    caps = iter([True, False])
+    monkeypatch.setattr(desktop_sessions, "_image_grid_read_capable", lambda *a: next(caps))
+    downgraded = (await client.get(url, params=rich)).json()["result"]
+    assert progress.id not in downgraded["inline_ui"]["messages"]
+    assert final.id in downgraded["inline_ui"]["messages"]
+    row = next(e for e in downgraded["entries"] if e["id"] == progress.id)
+    assert row["payload"]["content"][0]["text"] == progress.text
 
 
 @pytest.mark.asyncio
@@ -12693,6 +12710,107 @@ async def test_legacy_widget_recovery_requires_both_admission_and_unchanged_outp
 
 
 @pytest.mark.asyncio
+async def test_desktop_legacy_recovery_rechecks_steer_admission_and_fold(tmp_path):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.transcript import _fold_pre_cut_message_entry
+
+    sid = "abcde9012345"
+    root = tmp_path / "sessions" / sid
+    journal = Transcript(root)
+    receipts = DesktopReceipts(tmp_path)
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+
+    async def admit(enabled):
+        return {"accepted": True}
+
+    rows = []
+    for enabled in (False, True):
+        user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+        control = Message.assistant(bar)
+        control._inline_ui_source_version = 1
+        rid = str(uuid.uuid4())
+        request = Prompt(
+            request_id=rid, text="Continue.", mode="steer", input_mode="typed", inline_ui=enabled
+        )
+        await receipts.run_prompt(sid + ":" + rid, request.model_dump(), admit)
+        steer = Message.user(
+            request.text, input_mode="typed", provider_payload={"lop_input_surface": "desktop"}
+        )
+        answer = CustomMessage(
+            custom_type="ask_response", attribution="user", details={"status": "answered"}
+        )
+        result = _legacy_widget_answer(bar)
+        assert result.provider_payload is not None and result.usage is not None
+        result.provider_payload["id"] = "response-" + rid
+        result.usage.at_ms = 1000
+        await journal.append_messages([user, control])
+        await journal.append_message(steer, producer_command_id=rid)
+        await journal.append_messages([answer, result])
+        rows.append(result.id)
+    receipts.close()
+    page = {"entries": [json.loads(e.to_json()) for e in journal.entries() if e.id in rows]}
+
+    async def check():
+        recovered = await recover_widgets(root, page, image_grid=True, budget=65_536)
+        assert list(recovered["inline_ui"]["messages"]) == [rows[1]]
+        assert recovered["entries"][0] == page["entries"][0]
+
+    await check()
+    # Only the actual archive cut may account for a dropped native receipt.
+    cut = TranscriptEntry("cut", time.time(), "compaction", {"first_kept_entry_id": None})
+    folded = [_fold_pre_cut_message_entry(e)[0] for e in journal.entries()] + [cut]
+    (root / TRANSCRIPT_FILENAME).write_text("".join(e.to_json() + "\n" for e in folded))
+    await check()
+
+
+@pytest.mark.asyncio
+async def test_desktop_legacy_recovery_indexes_one_generation_and_honors_replacements(
+    tmp_path, monkeypatch
+):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils import desktop_widget_recovery as repair
+
+    journal = Transcript(tmp_path / "journal")
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    control = Message.assistant(bar)
+    control._inline_ui_source_version = 1
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    replies = [_legacy_widget_answer(bar) for _ in range(4)]
+    await journal.append_messages([user, control, ask, *replies])
+    scan = repair._scan
+    scans = 0
+
+    def count(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(repair, "_scan", count)
+    for msg in replies:
+        data = {"type": "message_end", "message": msg.model_dump()}
+        recovered = await repair.recover_widgets(
+            journal.directory, data, image_grid=True, budget=65_536
+        )
+        assert list(recovered["inline_ui"]["messages"]) == [msg.id]
+    initial_scans = scans
+    replacement = Message.assistant("Edited.", id=replies[-1].id)
+    await journal.append_message(replacement)
+    event = {"type": "message_end", "message": replies[-1].model_dump()}
+    for live in (True, False):
+        assert (
+            await repair.recover_widgets(
+                journal.directory, event, image_grid=True, budget=65_536, live=live
+            )
+            is event
+        )
+    assert initial_scans == 1 and scans == 2
+
+
+@pytest.mark.asyncio
 async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None:
     from local_operator.harness.types import (
         AgentEndEvent,
@@ -12738,6 +12856,11 @@ async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None
                 body = data["message"] if "message" in data else data["messages"][0]
                 assert overlay["text"] == body["content"][0]["text"]
                 assert "lop-ui" not in overlay["text"]
+                # A final owner downgrade can still happen after dequeue.
+                plain = frame.for_inline_ui(provider_login=False, image_grid=False)["payload"]
+                original = plain["message"] if "message" in plain else plain["messages"][0]
+                assert original["content"][0]["text"] == progress.text
+                assert "literal" not in json.dumps(overlay)
 
             async with contextlib.aclosing(events(bridge.sequence)) as stream:
                 assert (await anext(stream))["type"] == "open"
