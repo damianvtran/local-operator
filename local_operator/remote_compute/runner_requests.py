@@ -145,9 +145,11 @@ async def serve_owner(sock: socket.socket, live: Any) -> None:
             await channel.send({"constructed": sid, "pid": os.getpid()})
             if await channel.read() != {"activate": sid, "pid": os.getpid()} or not live._live():
                 return
-            session.activate_deferred_schedules()
-            await session.async_init()
-            await channel.send({"active": sid, "pid": os.getpid()})
+            with session.activate_deferred_schedules():
+                await session.async_init()
+                if not live._live():
+                    raise Refused("session_not_running")
+                await channel.send({"active": sid, "pid": os.getpid()})
         while True:
             operation = await channel.read()
             try:

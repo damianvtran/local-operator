@@ -52,11 +52,15 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 import httpx
 
 from local_operator.tunnels.errors import RequestFailed
+
+if TYPE_CHECKING:
+    from local_operator.harness.types import AgentMessage
+    from local_operator.session.attachments import AttachmentStore
 
 logger = logging.getLogger("local_operator.remote_compute.runner")
 
@@ -1046,6 +1050,7 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     """
     from local_operator.harness.rows import is_harness_injection
     from local_operator.session import compression
+    from local_operator.session.attachments import AttachmentStore
     from local_operator.session.transcript import (
         CUSTOM_KIND_MESSAGE,
         ENTRY_COMPACTION,
@@ -1065,7 +1070,8 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     forward: set[str] = set()
     user_ids: set[str] = set()
     has_history = False
-    has_cut = False
+    needs_replay = False
+    attachments = AttachmentStore(source / "attachments")
     with (
         compression.plain_path(source).open(encoding="utf-8") as journal,
         output.open("x", encoding="utf-8") as history,
@@ -1081,10 +1087,11 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                     cuts[entry.id] = None
                     pending.append(entry.id)
                     continue
-                # Use the journal's decoder without hydrating media or logging
-                # an archive-provided ID. A valid envelope alone isn't history.
+                # Decode without logging an archive-provided ID. Only resolve
+                # staged media while still looking for the first usable row.
                 check = TranscriptEntry("seed", entry.ts, entry.type, entry.payload)
-                if _entry_to_message(check) is None:
+                message = _entry_to_message(check, None if has_history else attachments)
+                if message is None:
                     return False
                 entry.payload.pop("producer_command_id", None)
                 if entry.payload.get("role") == "user":
@@ -1092,9 +1099,9 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                 for skipped in pending:
                     cuts[skipped] = entry.id
                 pending.clear()
-                has_history = True
+                has_history = has_history or _has_message_content(message)
             elif entry.type == ENTRY_COMPACTION:
-                has_cut = True
+                needs_replay = True
                 anchor = entry.payload.get("first_kept_entry_id")
                 if anchor is not None:
                     if not isinstance(anchor, str):
@@ -1126,27 +1133,51 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                     if len(kept) != len(turns):
                         entry.payload["preserved_user_turns"] = kept
                         entry.payload["preserved_turns_shed"] = shed + len(turns) - len(kept)
-            elif entry.type != ENTRY_PRUNE:
+            elif entry.type == ENTRY_PRUNE:
+                # A replacement can also erase the only usable message.
+                needs_replay = True
+            else:
                 continue
             cuts[entry.id] = entry.id
             history.write(entry.to_json() + "\n")
     # An unresolved cut would make normal replay resurrect the entire prefix.
     return all(cuts.get(anchor) == anchor for anchor in forward) and (
-        _has_replay_context(output.parent) if has_cut else has_history
+        _has_replay_context(output.parent, attachments) if needs_replay else has_history
     )
 
 
-def _has_replay_context(directory: Path) -> bool:
-    """Test the governing cut, not the existence of pre-cut audit rows."""
-    from local_operator.harness.types import Message, TextContent
+def _has_message_content(row: AgentMessage) -> bool:
+    """The streaming and post-cut paths must agree on a role-only row."""
+    from local_operator.harness.types import AttachmentContent, Message, TextContent
+
+    if not isinstance(row, Message):
+        return False
+    if any(call.id.strip() and call.name.strip() for call in row.tool_calls):
+        return True
+    for block in row.content:
+        if isinstance(block, TextContent):
+            if block.text.strip():
+                return True
+        elif isinstance(block, AttachmentContent):
+            if (block.attachment or block.source_url or "").strip():
+                return True
+        elif block.data.strip():  # Missing image/audio bytes replay as an empty block.
+            return True
+    return False
+
+
+def _has_replay_context(directory: Path, attachments: AttachmentStore | None = None) -> bool:
+    """Test the effective replay, not the existence of pre-cut audit rows."""
+    from local_operator.harness.types import Message
     from local_operator.session.transcript import Transcript
 
-    replay = Transcript(directory, read_only=True).build_llm_history()
-    for row in replay:
+    transcript = Transcript(directory, read_only=True)
+    if attachments is not None:
+        # The staged archive hasn't been hoisted into the daemon store yet.
+        transcript._attachments = attachments
+    for row in transcript.build_llm_history():
         if isinstance(row, Message):
-            if row.tool_calls or any(
-                not isinstance(block, TextContent) or block.text.strip() for block in row.content
-            ):
+            if _has_message_content(row):
                 return True
         elif row.custom_type == "compaction_summary":
             summary = row.details.get("summary")
@@ -1178,10 +1209,12 @@ def _checkpoint_has_history(session_dir: Path) -> bool:
     stale conversation. Validate without rewriting current Cloud schedules.
     """
     from local_operator.session import compression
+    from local_operator.session.attachments import AttachmentStore
     from local_operator.session.transcript import (
         CUSTOM_KIND_MESSAGE,
         ENTRY_COMPACTION,
         ENTRY_MESSAGE,
+        ENTRY_PRUNE,
         TranscriptEntry,
         _entry_to_message,
     )
@@ -1195,7 +1228,8 @@ def _checkpoint_has_history(session_dir: Path) -> bool:
     seen: set[str] = set()
     anchors: set[str] = set()
     has_history = False
-    has_cut = False
+    needs_replay = False
+    attachments = AttachmentStore(session_dir / "attachments")
     with journal:
         while line := journal.readline():
             entry = TranscriptEntry.from_json(line.decode("utf-8"), warn_malformed=False)
@@ -1204,18 +1238,23 @@ def _checkpoint_has_history(session_dir: Path) -> bool:
             seen.add(entry.id)
             if entry.type == ENTRY_MESSAGE:
                 check = TranscriptEntry("checkpoint", entry.ts, entry.type, entry.payload)
-                if _entry_to_message(check) is None:
+                message = _entry_to_message(check, None if has_history else attachments)
+                if message is None:
                     return False
                 if entry.payload.get("kind", CUSTOM_KIND_MESSAGE) == CUSTOM_KIND_MESSAGE:
-                    has_history = True
+                    has_history = has_history or _has_message_content(message)
             elif entry.type == ENTRY_COMPACTION:
-                has_cut = True
+                needs_replay = True
                 anchor = entry.payload.get("first_kept_entry_id")
                 if anchor is not None:
                     if not isinstance(anchor, str):
                         return False
                     anchors.add(anchor)
-    return anchors <= seen and (_has_replay_context(session_dir) if has_cut else has_history)
+            elif entry.type == ENTRY_PRUNE:
+                needs_replay = True
+    return anchors <= seen and (
+        _has_replay_context(session_dir, attachments) if needs_replay else has_history
+    )
 
 
 def restore_session_transcript_archive(
@@ -1239,6 +1278,7 @@ def restore_session_transcript_archive(
     import shutil as _shutil
     import tempfile as _tf
 
+    from local_operator.session import compression
     from local_operator.session.retention import session_activity
 
     if not is_hex_session_id(prior_daemon_session_id):
@@ -1271,7 +1311,7 @@ def restore_session_transcript_archive(
         dest = Path(config_dir) / "sessions" / prior_daemon_session_id
         if dest.exists() and (dest.is_symlink() or any(dest.iterdir())):
             return False  # never merge a checkpoint into a live incarnation
-        projected = Path(staging) / "transcript.jsonl"
+        projected = compression.plain_path(Path(staging))
         if session_only_seed:
             if not _project_seed_history(staged_sess, projected):
                 return False
@@ -1285,7 +1325,7 @@ def restore_session_transcript_archive(
                 if src_f.is_symlink() or not src_f.is_file():
                     continue
                 relative = src_f.relative_to(staged_sess).as_posix()
-                if session_only_seed and relative == "transcript.jsonl":
+                if session_only_seed and src_f == compression.plain_path(staged_sess):
                     src_f = projected
                 target = dest / _history_path(relative, checkpoint)
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

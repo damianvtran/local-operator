@@ -59,6 +59,10 @@ from tests.unit.remote_compute.test_cloud_seed_resume import (
         ("broken_cut", 200),
         ("paired_empty_cut", 200),
         ("original_empty_cut", 200),
+        ("original_role_only", 200),
+        ("paired_role_only", 200),
+        ("original_whitespace", 200),
+        ("paired_whitespace", 200),
         ("wrong_pid_ack", 200),
         ("failed_ack", 200),
         ("idle_failed_ack", 200),
@@ -77,8 +81,8 @@ async def test_restore_boot_fences_execution(
     # Use a real paired checkpoint with live rows: resume failure must gate
     # BOTH the runner's indexes and the owner's independent journal replay.
     boot = _bootstrap_fixture()
-    original = case in {"user_requested", "laptop_offline"}
-    valid = original or case == "paired"
+    valid = case in {"user_requested", "laptop_offline", "paired"}
+    original = case in {"user_requested", "laptop_offline"} or case.startswith("original_")
     conflict = case in {"bootstrap_conflict", "conflict_no_binding"}
     archives: dict[str, runner.BuiltArchive] = {}
     latest: dict[str, Any] = {}
@@ -86,8 +90,8 @@ async def test_restore_boot_fences_execution(
         boot.update(_bootstrap())
         config = boot["session_config"]
         latest = boot["latest_snapshot"]
-        if original or case == "original_empty_cut":
-            config["seed"]["copy_trigger"] = case if original else "user_requested"
+        if original:
+            config["seed"]["copy_trigger"] = case if valid else "user_requested"
         else:
             boot["active_generation"] = 2
             del config["seed"]["session_only_snapshot_id"]
@@ -103,12 +107,17 @@ async def test_restore_boot_fences_execution(
         source = tmp_path / "source"
         folder = source / PRIOR
         history = Transcript(folder)
-        await history.append_message(Message.user("retained"), producer_command_id="old")
-        reply = Message.assistant("prior reply")
-        await history.append_message(reply)
-        await history.append_compaction(
-            "summary", "unknown" if case == "broken_cut" else reply.id, 100
-        )
+        if case.endswith(("role_only", "whitespace")):
+            await history.append_message(
+                Message.user("" if case.endswith("role_only") else "  \t ")
+            )
+        else:
+            await history.append_message(Message.user("retained"), producer_command_id="old")
+            reply = Message.assistant("prior reply")
+            await history.append_message(reply)
+            await history.append_compaction(
+                "summary", "unknown" if case == "broken_cut" else reply.id, 100
+            )
         await history.append_custom(
             "wake_schedules",
             {"schedules": [{"id": "future", "message": "next", "next_due_at": 4102444800000}]},
@@ -133,7 +142,7 @@ async def test_restore_boot_fences_execution(
             "session": runner.build_session_archive(source, PRIOR, tmp_path / "ss"),
         }
         latest["session_sha256"] = archives["session"].sha256
-        if not original and case not in {"unmarked", "original_empty_cut"}:
+        if not original and case != "unmarked":
             latest.update(
                 workspace_snapshot_id=REPLACEMENT,
                 workspace_sha256=(
@@ -316,7 +325,7 @@ async def test_restore_boot_fences_execution(
     assert not (cfg / "sessions" / PRIOR / "asks.jsonl").exists()
     assert not (cfg / "sessions" / PRIOR / "approvals.json").exists()
     actions = [s for s in requests if s.startswith("/") or s == "relay"]
-    if case in {"fresh", "paired"} or original:
+    if case == "fresh" or valid:
         assert code == 0
         sid = NEW if case == "fresh" else PRIOR
         expected = (
@@ -394,6 +403,176 @@ async def test_only_effective_compaction_context_survives(
         assert [m.text for m in rows if isinstance(m, Message)] == (
             ["retained"] if kind == "retained" else []
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [False, True])
+@pytest.mark.parametrize("kind", ["media", "stored", "tool", "text"])
+async def test_uncut_content_streams_without_materializing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: bool, kind: str
+) -> None:
+    from local_operator.harness.types import ImageContent, ToolCall
+    from local_operator.session.attachments import AttachmentStore
+    from tests.unit.session.test_attachments import PNG_B64
+
+    source = tmp_path / "source"
+    journal = Transcript(source / PRIOR)
+    journal._attachments = AttachmentStore(source / PRIOR / "attachments")
+    await journal.append_message(Message.user(" "))
+    message = {
+        "media": Message.user(
+            "",
+            images=[
+                ImageContent(
+                    data="R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", mime_type="image/gif"
+                )
+            ],
+        ),
+        "stored": Message.user("", images=[ImageContent(data=PNG_B64)]),
+        "tool": Message.assistant(tool_calls=[ToolCall(name="read", arguments={"path": "a"})]),
+        "text": Message.user("kept"),
+    }[kind]
+    await journal.append_message(message)
+    journal.flush()
+    archive = runner.build_session_archive(source, PRIOR, tmp_path / "archive")
+    monkeypatch.setattr(runner, "_has_replay_context", lambda *_: pytest.fail("uncut full replay"))
+    cfg = tmp_path / "cfg"
+    assert runner.restore_session_transcript_archive(
+        archive.path, cfg, PRIOR, run_token="", session_only_seed=seed, require_replayable=True
+    )
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    replay = Transcript(cfg / "sessions" / PRIOR, read_only=True).build_llm_history()
+    if kind == "stored":
+        assert list((cfg / "attachments").glob("*.bin"))
+    assert replay[-1].model_dump() == message.model_dump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [False, True])
+async def test_prune_cannot_leave_only_empty_blocks(tmp_path: Path, seed: bool) -> None:
+    from local_operator.harness.types import ImageContent, ToolCall
+
+    source = tmp_path / "source"
+    journal = Transcript(source / PRIOR)
+    row = Message.user("prior")
+    await journal.append_message(row)
+    await journal.append_prune(row.id, " ")
+    await journal.append_message(Message.user("", images=[ImageContent(mime_type="image/gif")]))
+    await journal.append_message(Message.assistant(tool_calls=[ToolCall(name=" ")]))
+    journal.flush()
+    archive = runner.build_session_archive(source, PRIOR, tmp_path / "archive")
+    assert not runner.restore_session_transcript_archive(
+        archive.path,
+        tmp_path / "cfg",
+        PRIOR,
+        run_token="",
+        session_only_seed=seed,
+        require_replayable=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    ["bad_wakes", "bad_monitors", "invalid_row", "load", "init", "cancel", "reply", "success"],
+)
+async def test_cloud_schedule_activation_is_all_or_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from local_operator.monitors import store as monitor_store
+    from local_operator.remote_compute.runner_requests import serve_owner
+    from local_operator.session.session import Session, _defer_schedules_for
+    from local_operator.wakes import store as wake_store
+    from tests.unit.monitors.test_session_index import _spec
+    from tests.unit.session.test_session import MODEL
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    journal = Transcript(tmp_path / "sessions" / PRIOR)
+    rows = [{"id": "w1", "message": "next", "next_due_at": 4102444800000}]
+    monitors = [_spec().model_dump()]
+    if failure == "invalid_row":
+        monitors.append({"id": "m2"})
+    await journal.append_custom(
+        "wake_schedules", {"schedules": 123 if failure == "bad_wakes" else rows}
+    )
+    await journal.append_custom(
+        "monitor_schedules", {"monitors": 123 if failure == "bad_monitors" else monitors}
+    )
+    journal.flush()
+    wake = wake_store.entry_path(tmp_path, PRIOR)
+    monitor = monitor_store.entry_path(tmp_path, PRIOR)
+    # Failed activation must neither create a wake index nor erase or replace
+    # an existing monitor entry it never owned. Check before Session.dispose.
+    monitor.parent.mkdir(parents=True, exist_ok=True)
+    prior = b'{"stopped_at": 123, "monitors": []}'
+    monitor.write_bytes(prior)
+    token = _defer_schedules_for.set(PRIOR)
+    try:
+        session = Session(
+            model=MODEL,
+            transcript=journal,
+            session_id=PRIOR,
+            tools=[],
+            stream_fn=lambda *_: pytest.fail("unexpected turn"),
+            system_blocks_provider=lambda: ["offline"],
+        )
+    finally:
+        _defer_schedules_for.reset(token)
+    parent, child = socket.socketpair()
+    channel = _Channel(parent)
+    live = SimpleNamespace(
+        handle=SimpleNamespace(_session=session), _live=lambda: True, disconnect=lambda: None
+    )
+    if failure == "load":
+
+        def fail_load() -> None:
+            assert session._wake._timer is not None
+            raise RuntimeError("second load")
+
+        monkeypatch.setattr(session, "_load_monitor_schedules", fail_load)
+    initialized = session.async_init
+
+    async def init() -> None:
+        await initialized()
+        assert session._wake._timer is not None and session._monitors._timer is not None
+        assert not wake.exists() and monitor.read_bytes() == prior
+        # Force both due without sleeping or launching a tool or turn.
+        assert await session._wake.pump(4102444800001) == 0
+        assert await session._monitors.pump(4102444800001) == 0
+        if failure == "init":
+            raise RuntimeError("late activation failure")
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        if failure == "reply":
+            parent.close()
+
+    monkeypatch.setattr(session, "async_init", init)
+    task = asyncio.create_task(serve_owner(child, live))
+    try:
+        async with asyncio.timeout(15):
+            assert await channel.read() == {"constructed": PRIOR, "pid": os.getpid()}
+            await channel.send({"activate": PRIOR, "pid": os.getpid()})
+            if failure == "success":
+                assert await channel.read() == {"active": PRIOR, "pid": os.getpid()}
+                assert not session._schedules_deferred
+                assert json.loads(wake.read_bytes())["schedules"][0]["id"] == "w1"
+                assert json.loads(monitor.read_bytes())["monitors"][0]["id"] == "m1"
+            else:
+                if failure == "reply":
+                    await task  # a closed peer is normal EOF to the serving loop
+                elif failure == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    with pytest.raises(RuntimeError if failure in {"load", "init"} else ValueError):
+                        await task
+                assert session._schedules_deferred
+                assert session._wake._timer is None and session._monitors._timer is None
+                assert not wake.exists() and monitor.read_bytes() == prior
+    finally:
+        parent.close()
+        await asyncio.gather(task, return_exceptions=True)
+        await session.dispose()
 
 
 @pytest.mark.asyncio
