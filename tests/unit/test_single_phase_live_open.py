@@ -985,7 +985,7 @@ async def test_cold_approval_mode_restored_from_checkpoint_and_tuning_constants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    assert READ_FIRST_FRAME_GRACE_S == pytest.approx(0.15)
+    assert READ_FIRST_FRAME_GRACE_S == pytest.approx(0.05)
     assert utils_mod.SNAPSHOT_BUILD_WORKERS == 4
 
     sid = "coldappr0001"

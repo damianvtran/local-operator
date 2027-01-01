@@ -242,6 +242,10 @@ def main() -> int:
         from local_operator.session.runtime import server as server_module
 
         server_module._ONLOOP_BIND_GRACE_S = a.grace_ms / 1000.0
+        # The local window-less path reads its own constant; override both so a
+        # --grace-ms row measures the same thing for local and window-requesting
+        # viewers.
+        server_module._LOCAL_BIND_GRACE_S = a.grace_ms / 1000.0
     import logging
 
     logging.disable(logging.WARNING)

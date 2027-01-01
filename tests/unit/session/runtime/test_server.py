@@ -6662,6 +6662,27 @@ class _CountingBindHandle(FakeHandle):
         return self._frontend.subscribe_threadsafe(on_update)
 
 
+class _SlowLoopBindHandle(_CountingBindHandle):
+    """A window-less local viewer against a stalled session loop.
+
+    ``subscribe_frontend`` parks for ``delay`` before binding — the shape a
+    synchronous step on the owner's workload loop gives the on-loop bind. The
+    off-loop entry point still answers at once, which is what the short local
+    grace exists to reach.
+    """
+
+    def __init__(self, delay: float = 1.0) -> None:
+        super().__init__()
+        self.delay = delay
+        self.bind_finished = threading.Event()
+
+    async def subscribe_frontend(self, on_update, *, display_window=False):  # noqa: ANN001
+        await asyncio.sleep(self.delay)
+        subscription = self._frontend.subscribe(on_update)
+        self.bind_finished.set()
+        return subscription
+
+
 async def _frontend_delta_sequences(reader: asyncio.StreamReader, count: int) -> list[int]:
     """Read exactly ``count`` canonical deltas and return their sequences.
 
@@ -6720,8 +6741,9 @@ async def test_a_parked_owner_binds_off_loop_and_its_late_bind_never_double_rela
         record = await _wait_record()
         # THE CAPTURE WINDOW OPENS BEFORE THE DIAL, because the dial is what
         # starts the bind this cell measures. The record asserted below is
-        # emitted when the 100 ms grace expires, and that grace is measured
-        # from the bind task's own start — before ``bind_entered`` is even
+        # emitted when the local window-less grace expires (25 ms), and that
+        # grace is measured from the bind task's own start — before
+        # ``bind_entered`` is even
         # observable — so a window opened after that observation races the
         # record it measures: under load the entry can precede the window and
         # ``caplog.text`` comes back empty while every behavioural assertion
@@ -6740,7 +6762,12 @@ async def test_a_parked_owner_binds_off_loop_and_its_late_bind_never_double_rela
         # pinned HERE because this is the only attach in the file that takes the
         # fallback, and a counter nothing asserts is a number nobody can trust.
         assert runtime.frontend_off_loop_binds == 1
-        assert "missed the 100 ms on-loop grace" in caplog.text
+        from local_operator.session.runtime import server as server_module
+
+        assert (
+            f"missed the {server_module._LOCAL_BIND_GRACE_S * 1000:.0f} ms on-loop grace"
+            in caplog.text
+        )
         assert sync["data"].get("display_history") is None, (
             "the off-loop path has no display window: it reads the loop-owned "
             "transcript, which is the loop this path exists to avoid"
@@ -6877,8 +6904,47 @@ async def test_a_healthy_owner_never_reaches_the_off_loop_fallback() -> None:
         runtime.close()
 
 
+@pytest.mark.asyncio
+async def test_a_slow_session_loop_window_less_viewer_binds_off_loop_with_a_valid_sync() -> None:
+    """The short local grace: a window-less viewer does not wait out a slow loop.
+
+    The desktop's read path never requests a display window, so the off-loop
+    bind is semantically equivalent. With the owner's session loop parked, the
+    viewer must still receive a canonical ``frontend_sync`` promptly (inside
+    the 50 ms first-frame budget rather than the parked bind's full delay), and
+    the abandoned on-loop bind must be released when it eventually lands.
+    """
+    handle = _SlowLoopBindHandle(delay=1.0)
+    runtime = RuntimeServer(handle, kind="tui")
+    runtime.start()
+    writer = None
+    try:
+        record = await _wait_record()
+        started = time.monotonic()
+        reader, writer = await _dial_frontend(record)
+        sync = await _until(reader, "frontend_sync")
+        elapsed = time.monotonic() - started
+        assert handle.off_loop_calls == 1, "the parked on-loop bind was waited out"
+        assert runtime.frontend_off_loop_binds == 1
+        assert sync["data"].get("sequence") is not None
+        assert sync["data"].get("epoch")
+        assert sync["data"].get("display_history") is None
+        assert elapsed < 0.6, (
+            f"the viewer waited {elapsed:.2f}s for a sync the off-loop bind "
+            "could serve inside the 50 ms first-frame budget"
+        )
+        # The abandoned on-loop bind still lands and is released, leaving only
+        # the off-loop subscription.
+        assert await asyncio.to_thread(handle.bind_finished.wait, 5), "the slow bind never landed"
+        await _subscribers_become(handle, 1)
+    finally:
+        if writer is not None:
+            writer.close()
+        runtime.close()
+
+
 def test_the_on_loop_grace_keeps_its_headroom_over_a_healthy_owners_bind() -> None:
-    """The constant is pinned to the distribution that sized it, as a RATIO.
+    """The constants are pinned to the distribution that sized them, as RATIOS.
 
     ``_ONLOOP_BIND_GRACE_S`` is justified by measured healthy binds (p50
     4.7-5.0 ms, p95 <= 15 ms for a whole sync) and nothing else in the tree ties
@@ -6887,7 +6953,13 @@ def test_the_on_loop_grace_keeps_its_headroom_over_a_healthy_owners_bind() -> No
     trace is the log line this change adds. A ratio rather than a duration, so
     the assertion states the HEADROOM that was chosen and does not pin a
     host-speed number into the suite.
+
+    ``_LOCAL_BIND_GRACE_S`` serves the local window-less viewer, where the
+    off-loop bind is semantically equivalent (no display window to lose): it is
+    sized above a healthy p50 bind and inside the desktop's first-frame read
+    grace, not an order of magnitude over p95.
     """
+    from local_operator.session.attached import READ_FIRST_FRAME_GRACE_S
     from local_operator.session.runtime import server as server_module
 
     healthy_bind_p95_s = 0.015
@@ -6896,6 +6968,16 @@ def test_the_on_loop_grace_keeps_its_headroom_over_a_healthy_owners_bind() -> No
         "which is no longer an order of magnitude over a healthy owner's p95 bind "
         "(15 ms) — healthy owners would take the off-loop fallback and lose their "
         "display window"
+    )
+    healthy_bind_p50_s = 0.005
+    assert server_module._LOCAL_BIND_GRACE_S >= 3 * healthy_bind_p50_s, (
+        f"the local bind grace is {server_module._LOCAL_BIND_GRACE_S * 1000:.0f} ms, "
+        "below a healthy owner's p50 bind (5 ms) — healthy window-less viewers "
+        "would be handed to the off-loop path"
+    )
+    assert server_module._LOCAL_BIND_GRACE_S < READ_FIRST_FRAME_GRACE_S, (
+        "the local bind grace must hand off before the desktop read grace ends, "
+        "or the first frame paints cold while the owner's bind is still queued"
     )
 
 
@@ -7337,7 +7419,7 @@ async def test_frontend_cutover_retires_old_delivery_but_keeps_active_suffix(
             elif title == "active-after-snapshot":
                 active_pending.set()
 
-    async def choose_handoff(task: asyncio.Task[Any]) -> None:
+    async def choose_handoff(task: asyncio.Task[Any], **_: Any) -> None:
         await registered.wait()
         handle._frontend.mutate(conversation_title="retired-edge")
         await retired_seen.wait()

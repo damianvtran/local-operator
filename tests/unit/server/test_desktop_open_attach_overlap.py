@@ -186,6 +186,91 @@ async def test_attach_landing_inside_the_grace_is_still_in_the_first_frame(
     await bridge.release()
 
 
+def _go_live(remote: Any) -> None:
+    remote._client = SimpleNamespace(connected=True)
+    remote._ready_for_events = True
+    remote._verified_at = time.time()
+    remote._socketed_unsynced = False
+    remote._read_cold_reason = None
+
+
+async def test_an_owner_answering_in_30_ms_is_live_at_the_50_ms_local_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 30 ms owner answer still lands in Frame 1 under the 50 ms grace."""
+    bridge, remote = _bridge(tmp_path, monkeypatch)
+    bridge.attention_task = asyncio.current_task()
+    grace = module.READ_FIRST_FRAME_GRACE_S
+    assert grace == pytest.approx(0.05)
+
+    async def attach(**_: Any) -> bool:
+        await asyncio.sleep(0.03)
+        _go_live(remote)
+        return True
+
+    monkeypatch.setattr(remote, "attach_existing", attach)
+    monkeypatch.setattr(bridge, "history", lambda **_: asyncio.sleep(0, result=_page()))
+    timing = module.OpenFrameTiming(time.monotonic())
+    await bridge.acquire(read=True, open_timing=timing)
+    frame = await asyncio.wait_for(
+        bridge.snapshot(open_frame=True, open_timing=timing), timeout=2.0
+    )
+    assert frame["payload"]["cold"] is False
+    assert frame["payload"]["cold_reason"] is None
+    assert timing.attach_landed is True
+    assert timing.attach_s is not None and timing.attach_s < grace
+    task = bridge.read_attach_task
+    assert task is not None and task not in bridge.read_attach_outran
+    await bridge.release()
+
+
+async def test_an_owner_answering_after_the_50_ms_grace_paints_cold_and_replaces_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An owner slower than 50 ms yields a cold first frame, then one replace.
+
+    The old 150 ms grace held the first paint for an answer that nearly never
+    landed inside it; at 50 ms the cold frame is served at the grace and the
+    late landing still publishes exactly one ``frontend.replace`` on settle.
+    """
+    bridge, remote = _bridge(tmp_path, monkeypatch)
+    bridge.attention_task = asyncio.current_task()
+    grace = module.READ_FIRST_FRAME_GRACE_S
+    gate = asyncio.Event()
+    published: list[int] = []
+    monkeypatch.setattr(bridge, "publish_frontend_replace", lambda: published.append(1))
+
+    async def attach(**_: Any) -> bool:
+        await gate.wait()
+        _go_live(remote)
+        return True
+
+    monkeypatch.setattr(remote, "attach_existing", attach)
+    monkeypatch.setattr(bridge, "history", lambda **_: asyncio.sleep(0, result=_page()))
+    timing = module.OpenFrameTiming(time.monotonic())
+    await bridge.acquire(read=True, open_timing=timing)
+    frame = await asyncio.wait_for(
+        bridge.snapshot(open_frame=True, open_timing=timing), timeout=2.0
+    )
+    assert frame["payload"]["cold"] is True
+    assert timing.attach_landed is False
+    assert timing.gate_wait_s is not None and timing.gate_wait_s >= grace * 0.8
+    assert timing.gate_wait_s < grace * 5
+    assert timing.attach_s is not None and timing.attach_s < grace * 5
+    task = bridge.read_attach_task
+    assert task is not None and task in bridge.read_attach_outran
+    assert published == [], "a replace was published before the attach settled"
+
+    gate.set()
+    assert await asyncio.wait_for(task, timeout=2.0) is True
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert published == [1], "the late landing did not publish exactly one replace"
+    await asyncio.sleep(0.02)
+    assert published == [1], "the settle published more than one replace"
+    await bridge.release()
+
+
 @pytest.mark.parametrize("peer", [False, True])
 async def test_grace_values_are_unchanged_for_owner_and_peer_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peer: bool
@@ -230,7 +315,7 @@ async def test_gate_delay_and_wait_split_under_loop_starvation(
     """``gate_delay_s`` is the wait's late start, not grace spent."""
     bridge, remote = _bridge(tmp_path, monkeypatch)
     bridge.attention_task = asyncio.current_task()
-    monkeypatch.setattr(module, "READ_FIRST_FRAME_GRACE_S", 0.15)
+    grace = module.READ_FIRST_FRAME_GRACE_S
     release_attach = asyncio.Event()
 
     async def attach(**_: Any) -> bool:
@@ -245,17 +330,18 @@ async def test_gate_delay_and_wait_split_under_loop_starvation(
     assert not gate.done()
     # Block the loop the way starvation does: the gate task has been created
     # but cannot begin its wait until this synchronous sleep returns.
-    time.sleep(0.08)
+    starve_s = max(0.08, grace + 0.03)
+    time.sleep(starve_s)
     snap_task = asyncio.create_task(bridge.snapshot(open_frame=True, open_timing=timing))
     frame = await asyncio.wait_for(snap_task, timeout=2.0)
     assert frame["payload"]["cold"] is True
     assert timing.gate_delay_s is not None and timing.gate_delay_s >= 0.06
-    assert timing.gate_wait_s is not None and timing.gate_wait_s >= 0.14
-    assert timing.gate_wait_s < 0.4
+    assert timing.gate_wait_s is not None and timing.gate_wait_s >= grace * 0.8
+    assert timing.gate_wait_s < grace * 5
     assert timing.attach_landed is False
     assert timing.attach_s is not None
     assert timing.attach_s == pytest.approx(timing.gate_delay_s + timing.gate_wait_s, abs=0.01)
-    assert timing.gate_join_s is not None and timing.gate_join_s >= 0.14
+    assert timing.gate_join_s is not None and timing.gate_join_s >= grace * 0.8
     release_attach.set()
     await bridge.release()
 
