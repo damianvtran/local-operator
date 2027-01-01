@@ -1,0 +1,284 @@
+"""A paid runner must distinguish actual owner quiet from waiting on a person."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import re
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import replace
+
+import pytest
+
+from local_operator.mobile.daemon import SessionEntry
+from local_operator.session.errors import RuntimeRetiring
+from local_operator.session.runtime.types import SessionRecord
+from tests.unit.remote_compute.test_cloud_runner import _HistoryLoopback
+from tests.unit.remote_compute.test_live_cloud_requests import DAEMON, SID, enqueue, supervised
+
+OFFER = "c" * 32
+NORMAL = {"should_hibernate": False, "should_drain_for_roll": False}
+COMMITTED = {**NORMAL, "idle_offer": OFFER, "idle_result": "committed", "should_hibernate": True}
+ABORTED = {**NORMAL, "idle_offer": OFFER, "idle_result": "aborted"}
+
+
+@asynccontextmanager
+async def owner(tmp_path, monkeypatch, *, protocol="quiet-v1", matched=True):
+    async with supervised(
+        tmp_path, monkeypatch, changes={"idle_protocol": protocol}, pid=os.getpid()
+    ) as (_, h, _, _, sup):
+        relay = sup._daemon.cloud_requests
+        record = SessionRecord(os.getpid(), "daemon", DAEMON, "fixture", str(tmp_path), "", 0, "")
+        entry = SessionEntry(record)
+        sup._daemon.table.entries[record.pid] = entry
+        entry.ready.set()
+        if matched:
+            start = asyncio.create_task(asyncio.sleep(0, result=os.getpid()))
+            relay.bind_start(DAEMON, os.getpid(), relay._channels[DAEMON].exited, start)
+            await start
+            assert relay.owns(DAEMON, os.getpid())
+        sup.gateway.authorize()
+        yield sup, h
+
+
+async def beat(sup):
+    await sup._heartbeat_once()
+    name, body = sup.control.posts[-1]
+    assert name == "heartbeat"
+    return body
+
+
+@pytest.mark.asyncio
+async def test_old_server_cannot_tell_quiet_from_waiting(tmp_path, monkeypatch):
+    async with owner(tmp_path, monkeypatch, protocol=None) as (sup, h):
+        now = 1_800_000_000
+        monkeypatch.setattr("local_operator.remote_compute.runner.time.time", lambda: now)
+        last = now
+        for _ in range(460):
+            now += 15
+            passive = await beat(sup)
+            assert not any(k.startswith("idle_") for k in passive)
+            # agent-server RunnerHeartbeat clamps a positive stamp, then writes
+            # last_activity_at even with zero turn/tool/queue counts.
+            last = max(now - 120, min(now, passive["last_activity_unix"]))
+            assert now - last < 600
+        gate = asyncio.create_task(h._approval_gate("bash", "review"))
+        try:
+            await asyncio.sleep(0)
+            assert h._pending_futures and not gate.done()
+            assert await beat(sup) == passive
+        finally:
+            gate.cancel()
+            await asyncio.gather(gate, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_negotiated_owner_veto(tmp_path, monkeypatch):
+    async with owner(tmp_path, monkeypatch) as (sup, h):
+        quiet = await beat(sup)
+        assert quiet.get("idle_quiet") is True
+        assert re.fullmatch("[0-9a-f]{32}", quiet["idle_epoch"])
+        assert quiet["last_activity_unix"] == 0
+        assert (await beat(sup))["idle_epoch"] == quiet["idle_epoch"]
+        gate = asyncio.create_task(h._approval_gate("bash", "review"))
+        try:
+            await asyncio.sleep(0)
+            waiting = await beat(sup)
+            assert waiting["idle_quiet"] is False and "idle_epoch" not in waiting
+            assert h._pending_futures and not gate.done()
+        finally:
+            gate.cancel()
+            await asyncio.gather(gate, return_exceptions=True)
+        assert (await beat(sup))["idle_epoch"] != quiet["idle_epoch"]
+        enqueue(h)
+        assert (await beat(sup))["idle_quiet"] is False
+
+
+@pytest.mark.asyncio
+async def test_new_boot_requires_matched_live_owner(tmp_path, monkeypatch):
+    async with owner(tmp_path, monkeypatch, matched=False) as (sup, _):
+        assert (await beat(sup))["idle_quiet"] is False
+    async with owner(tmp_path, monkeypatch) as (sup, h):
+        relay = sup._daemon.cloud_requests
+        assert not await relay.idle(DAEMON, os.getpid() + 1, "probe")
+        entry = sup._daemon.table.entries[os.getpid()]
+        for obj, attr, value in (
+            (entry, "degraded", True), (entry, "ended", True),
+            (entry, "record", replace(entry.record, pid=os.getpid() + 1)),
+            (entry, "record", replace(entry.record, heartbeat_at=0)),
+            (sup.state, "active_turn", True), (sup.state, "tool_processes", 1),
+            (sup.state, "queue_depth", 2), (h, "_queued_asks_open", True),
+            (h._session, "_deferred_job_results", {"job": object()}),
+            (h._session, "_resume_catchup_text", "pending"),
+            (h._session, "_compacting", True), (h._session, "_in_turn_active_tools", {"tool"}),
+            (h._session, "_background_tasks", {asyncio.current_task()}),
+            (h._session.wake_scheduler, "_held", {"wake": object()}),
+            (h._session.wake_scheduler, "_schedules", [object()]),
+            (h._session.monitor_scheduler, "_inflight", {"check"}),
+            (h._session.monitor_scheduler, "_check_tasks", {asyncio.current_task()}),
+            (h._session.jobs, "_deliveries_in_flight", 1),
+            (h._session.jobs, "list", lambda: None),
+            (relay, "segment", None), (relay, "gateway_cutoff", lambda: 0),
+        ):
+            with monkeypatch.context() as m:
+                m.setattr(obj, attr, value)
+                assert (await beat(sup))["idle_quiet"] is False, attr
+        assert (await beat(sup))["idle_quiet"] is True
+        h._cloud_requests.idle.enter()
+        assert (await beat(sup))["idle_quiet"] is False
+        h._cloud_requests.idle.leave()
+
+
+@pytest.mark.asyncio
+async def test_quiet_clock_then_manual_stop(tmp_path, monkeypatch):
+    async with owner(tmp_path, monkeypatch) as (sup, h):
+        entry = sup._daemon.table.entries[os.getpid()]
+        start = time.time()
+        monkeypatch.setattr(time, "time", lambda: entry.record.heartbeat_at)
+        initial = await beat(sup)
+        for tick in range(1, 41):
+            entry.record = replace(entry.record, heartbeat_at=start + 15 * tick)
+            sample = await beat(sup)
+            assert sample == initial and sample["idle_quiet"] is True
+        assert entry.record.heartbeat_at - start == 600
+        assert not sup.state.drain_event.is_set()  # samples alone never retire an owner
+
+        async def stop(endpoint, body, *, timeout):
+            assert endpoint == "heartbeat" and not body["idle_quiet"]
+            return 200, {**NORMAL, "should_hibernate": True}, None
+
+        monkeypatch.setattr(sup.control, "post", stop)
+        enqueue(h)
+        await sup._heartbeat_once()
+        assert sup.state.drain_kind == "server_hibernate" and not h._retiring_cause
+
+
+@pytest.mark.asyncio
+async def test_settled_child_delivering_is_not_quiet(tmp_path, monkeypatch):
+    async with owner(tmp_path, monkeypatch) as (sup, h):
+        jobs = h._session.jobs
+        started, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def run(*args):
+            return "done"
+
+        async def sink(*args):
+            started.set()
+            await release.wait()
+            done.set()
+
+        jobs.register_delivery_sink("child", sink)
+        ident = jobs.register("task", "local", run, registrant_id="child")
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert jobs.get(ident).status == "completed" and jobs._deliveries_in_flight == 1
+            assert (await beat(sup))["idle_quiet"] is False
+        finally:
+            release.set()
+            await asyncio.wait_for(done.wait(), 5)
+        assert jobs._deliveries_in_flight == 0
+
+
+@asynccontextmanager
+async def checkpoint(tmp_path, monkeypatch, decisions, *, failure=""):
+    # Only the services are inert. Exercise a real local turn, owner latch,
+    # archive creation, checksums and supervisor drain, never a live account.
+    from local_operator.analytics import recorder
+    from tests.unit.session import test_session
+
+    monkeypatch.setattr(recorder, "_recorder", None)
+    transcript = test_session.Transcript
+    directory = tmp_path / "cfg" / "sessions" / DAEMON
+    monkeypatch.setattr(test_session, "Transcript", lambda _: transcript(directory))
+    async with owner(tmp_path, monkeypatch) as (sup, h):
+        assert await h.run_headless_prompt("fixture")
+        if h._completion_task:
+            await h._completion_task
+        sup.state.turn_counter = 1
+        sup._loopback_client = _HistoryLoopback()
+        ctl = sup.control
+        ctl.posts.clear()
+        saved = {}
+
+        async def put(url, path, size):
+            saved[url.rsplit("/", 1)[1]] = hashlib.sha256(path.read_bytes()).hexdigest()
+            return path.stat().st_size == size
+
+        async def post(path, body, *, timeout):
+            ctl.posts.append((path, dict(body)))
+            if path == "heartbeat":
+                assert body["cloud_session_id"] == SID and body["active_generation"] == 3
+                if "idle_action" in body:
+                    assert h._retiring_cause == "cloud-idle"
+                    return 200, decisions.pop(0), None
+                if failure == "race":
+                    h._cloud_requests.idle.enter()
+                    h._cloud_requests.idle.leave()
+                return 200, {**NORMAL, "idle_offer": OFFER}, None
+            assert h._retiring_cause == "cloud-idle"
+            if path == "snapshot-url":
+                ident = str(uuid.uuid4())
+                return 200, {"snapshot_id": ident, "url": f"https://snapshot.invalid/{ident}"}, None
+            if path == "snapshot-complete":
+                assert saved[body["snapshot_id"]] == body["sha256"]
+                return 200, {"snapshot_id": body["snapshot_id"], "recorded": True}, None
+            if path == "sync" and "latest_snapshot" in body:
+                assert body["idle_offer"] == OFFER and len(saved) == 2
+                if failure == "pair":
+                    return 200, {"accepted": False}, None
+                if failure == "wake":
+                    h._session._resume_catchup_text = "pending"
+            return 200, {"ok": True, "accepted": True, "mirror_committed": True}, None
+
+        monkeypatch.setattr(ctl, "post", post)
+        monkeypatch.setattr(sup, "_put_presigned_bytes", put)
+        try:
+            yield sup, h, ctl.posts
+        finally:
+            recorder.get_recorder().close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["race", "pair", "wake"])
+async def test_changed_owner_or_bad_pair_cannot_commit(tmp_path, monkeypatch, failure):
+    async with checkpoint(tmp_path, monkeypatch, [], failure=failure) as (sup, h, posts):
+        await sup._heartbeat_once()
+        assert posts[0][1]["idle_quiet"] is True
+        assert (len(posts) == 1) is (failure == "race")
+        assert not any("idle_action" in body for _, body in posts)
+        assert not h._retiring_cause and not sup.state.drain_event.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [COMMITTED, ABORTED])
+async def test_known_checkpoint_only_and_lost_commit(tmp_path, monkeypatch, result):
+    wrong = {**ABORTED, "idle_offer": "f" * 32}
+    async with checkpoint(tmp_path, monkeypatch, [None, wrong, result]) as (sup, h, posts):
+        await sup._heartbeat_once()
+        assert [name for name, _ in posts] == [
+            "heartbeat", "sync", "snapshot-url", "snapshot-complete",
+            "snapshot-url", "snapshot-complete", "sync", "heartbeat",
+        ]
+        pair, commit = posts[-2][1]["latest_snapshot"], posts[-1][1]
+        assert commit["idle_snapshot_id"] == pair["session_snapshot_id"]
+        assert commit["idle_action"] == "commit" and commit["idle_offer"] == OFFER
+        assert commit["idle_epoch"] == posts[0][1]["idle_epoch"]
+        await sup._heartbeat_once()
+        assert posts[-1][1]["idle_action"] == "abort"
+        assert not sup.state.drain_event.is_set()
+        with pytest.raises(RuntimeRetiring):
+            h._cloud_requests.idle.enter()
+        with pytest.raises(RuntimeRetiring):
+            await h.prompt("late prompt", command_id=str(uuid.uuid4()), wait_complete=True)
+        await sup._heartbeat_once()
+        if result == COMMITTED:
+            assert sup.state.drain_kind == "idle_hibernate"
+            assert await sup._perform_drain() == 0
+            assert posts[-1][0] == "drain-complete" and posts[-1][1]["roll_ready"] is False
+            assert all(body.get("status") != "draining" for _, body in posts)
+        else:
+            assert not h._retiring_cause and not sup.state.drain_event.is_set()
+            assert await h.run_headless_prompt("still open")

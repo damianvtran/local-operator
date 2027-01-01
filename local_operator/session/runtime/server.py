@@ -9186,6 +9186,7 @@ class RuntimeServer:
             return
         op = str(frame.get("op") or "")
         req = frame.get("req")
+        cloud_admission = None
         try:
             # A CONNECTION THAT IS STILL BINDING IS REACHABLE BUT NOT YET
             # AUTHORITATIVE. ``_on_connection`` starts this connection's reader
@@ -9302,6 +9303,14 @@ class RuntimeServer:
                     if (anchored or op.startswith("location_"))
                     else OperatorAuthorityUnconfigured(trigger=op)
                 )
+            # Only a Cloud owner has this fence. Stop and read-only liveness
+            # remain independent; new mutation ops are fenced by default.
+            live = getattr(self._handle, "_cloud_requests", None)
+            if live is not None and op not in (
+                "ping", "snapshot", "watch", "unwatch", "history_page", "abort", "stop"
+            ):
+                live.idle.enter()
+                cloud_admission = live.idle
             # Attach clients are followers: rebinding the owner's conversation
             # from a follower terminal surprises the user AT THAT TERMINAL's
             # owner. The error frame is the reply — the attach screen surfaces
@@ -10113,6 +10122,9 @@ class RuntimeServer:
             if op == "prompt" and isinstance(exc, AttachmentUnavailable) and exc.team_restore_copy:
                 self._offer_attachment_restore_notice(conn, exc.team_restore_copy)
             await self._push()
+        finally:
+            if cloud_admission is not None:
+                cloud_admission.leave()
 
     def _offer_attachment_restore_notice(self, conn: _ClientConn, copy: Msg) -> None:
         """Paint the refusal in the requester's own ready conversation view."""

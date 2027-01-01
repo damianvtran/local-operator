@@ -206,7 +206,7 @@ async def rig(tmp_path, monkeypatch, *, stream=None, tools=None, supervisor=None
 
 
 @asynccontextmanager
-async def supervised(tmp_path, monkeypatch, *, changes=None, include_segment=True):
+async def supervised(tmp_path, monkeypatch, *, changes=None, include_segment=True, pid=None):
     from tests.unit.remote_compute.test_cloud_runner import (
         _bootstrap_fixture,
         _make_daemon_asgi,
@@ -214,7 +214,7 @@ async def supervised(tmp_path, monkeypatch, *, changes=None, include_segment=Tru
     )
 
     captured = {"start_bodies": [], "resume_bodies": [], "commands": []}
-    loopback = _make_daemon_asgi(captured, sid=DAEMON)
+    loopback = _make_daemon_asgi(captured, sid=DAEMON, pid=pid)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=loopback), base_url="http://127.0.0.1:4098"
     ) as http:

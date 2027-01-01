@@ -1089,6 +1089,9 @@ class AsyncJobManager:
         self._child_accounting_unsubscribes: dict[str, Callable[[], None]] = {}
         self._signals: dict[str, AbortSignal] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # A settled job leaves _tasks before delivery can open its follow-up
+        # turn. Cloud checkpoint admission must also see that interval.
+        self._deliveries_in_flight = 0
         self._sinks: dict[str, DeliverySink] = {}
         self._queued_runners: dict[str, JobRunFn] = {}
         # Teardown for a job whose runner has NOT been entered yet. See
@@ -2083,6 +2086,7 @@ class AsyncJobManager:
         if job.type == "task":
             self._invalidate_accounting()
         self._notify_job_change(persist_roster=job.type == "task")
+        self._deliveries_in_flight += 1
         try:
             await self._deliver(job)
         except Exception:
@@ -2090,6 +2094,7 @@ class AsyncJobManager:
             # skip the retention sweep (the task handle was already popped).
             logger.warning("delivery sink raised for job %s", job.id, exc_info=True)
         finally:
+            self._deliveries_in_flight -= 1
             self._sweep_due()
             # The slot this job just freed belongs to the longest-waiting
             # parked job. Without this, a ``queued`` job sat forever as

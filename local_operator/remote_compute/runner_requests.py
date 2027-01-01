@@ -164,7 +164,11 @@ async def serve_owner(sock: socket.socket, live: Any) -> None:
             operation = await channel.read()
             try:
                 ident = operation.get("id")
-                if "challenge" in operation:
+                if "idle" in operation:
+                    # Only this inherited socket carries the reservation; HTTP
+                    # routes construct their own closed set of operations.
+                    result = live.idle.exchange(live, operation)
+                elif "challenge" in operation:
                     result = live.challenge(ident, operation["challenge"])
                 elif "answer" in operation:
                     result = await live.answer(ident, operation["answer"], commit)
@@ -247,6 +251,28 @@ class RunnerRequests:
             and channel.start.exception() is None
             and channel.start.result() == pid
         )
+
+    async def idle(self, sid: str, pid: int, action: str, **proof: str) -> dict[str, Any]:
+        """Only the exact ready owner, on the same unexpired private channel."""
+        channel = self._channels.get(sid)
+
+        def current() -> bool:
+            if type(pid) is not int or pid <= 0 or not self.owns(sid, pid):
+                return False
+            if self._channels.get(sid) is not channel:
+                return False
+            return action == "release" or (
+                self.segment is not None and not self._exchanges
+                and time.monotonic_ns() < min(self.segment.cutoff(), self.gateway_cutoff())
+            )
+
+        if not current():
+            return {}
+        result = await self.dispatch(sid, {
+            "idle": action, "sid": sid, "pid": pid, "cloud": self.session_id,
+            "generation": self.generation, **proof,
+        })
+        return result if current() else {}
 
     async def confirm_restore(self, sid: str, pid: int) -> None:
         """Early /resume only admits construction. Join that constructor, never respawn."""

@@ -1950,7 +1950,9 @@ class _FakeDaemon:
         self.password = password
 
 
-def _make_daemon_asgi(captured: dict[str, Any], sid: str = "abcdef123456"):
+def _make_daemon_asgi(
+    captured: dict[str, Any], sid: str = "abcdef123456", *, pid: int | None = None
+):
     from starlette.applications import Starlette
     from starlette.responses import JSONResponse
     from starlette.routing import Route
@@ -1961,7 +1963,7 @@ def _make_daemon_asgi(captured: dict[str, Any], sid: str = "abcdef123456"):
     async def start_session(request):
         body = await request.json()
         captured["start_bodies"].append(body)
-        return JSONResponse({"ok": True, "session_id": sid})
+        return JSONResponse({"ok": True, "session_id": sid, **({"pid": pid} if pid else {})})
 
     async def resume_session(request):
         body = await request.json()
