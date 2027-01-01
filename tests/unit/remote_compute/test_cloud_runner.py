@@ -1966,7 +1966,9 @@ def _make_daemon_asgi(captured: dict[str, Any], sid: str = "abcdef123456"):
     async def resume_session(request):
         body = await request.json()
         captured["resume_bodies"].append(body)
-        return JSONResponse({"ok": True, "session_id": body["session_id"]})
+        return JSONResponse(
+            {"ok": True, "session_id": body["session_id"], "pid": 1234, "starting": True}
+        )
 
     async def command(request):
         body = await request.json()

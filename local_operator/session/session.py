@@ -2110,6 +2110,12 @@ _APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
 )
 
 
+# A Cloud resume constructs a lease candidate before the daemon has proved
+# its identity. Scope the schedule hold to that one constructor (including
+# its worker-thread preparation), not an inherited configuration setting.
+_defer_schedules_for: ContextVar[str | None] = ContextVar("defer_schedules_for", default=None)
+
+
 def _team_restore_copy(
     refusal: TeamIdentityRefused, observation: TeamRestoreRefusal | None = None
 ) -> Msg | None:
@@ -9973,7 +9979,9 @@ class Session:
         self._resume_catchup_entries: list[MissedWakeOccurrence] = []
         self._resume_catchup_live_skips: dict[str, int] = {}
         self._resume_catchup_prepared_ms: int = 0
-        self._load_wake_schedules()
+        self._schedules_deferred = _defer_schedules_for.get() == self._session_id
+        if not self._schedules_deferred:
+            self._load_wake_schedules()
         # Rebuild this session's wake-index entry from the transcript on EVERY
         # open. The index (``local_operator.wakes.store``) is a derived file
         # that a supervisor and the picker read without opening the session;
@@ -9983,7 +9991,8 @@ class Session:
         # snapshot only because ``load()`` has already re-armed overdue rows,
         # so what lands on disk is the post-load truth.
         if goal_wake_due is None:
-            self._rebuild_wake_index_entry()
+            if not self._schedules_deferred:
+                self._rebuild_wake_index_entry()
         else:
             from local_operator.session.runtime.launch import RuntimeStartupError
             from local_operator.wakes.goals import permits_wake
@@ -10001,8 +10010,9 @@ class Session:
         # deferred to a background worker thread in ``async_init`` so opening a
         # new session does not scan every sibling monitor file synchronously.
         self._monitor_store_pruned = False
-        self._load_monitor_schedules()
-        self._rebuild_monitor_index_entry(prune=False)
+        if not self._schedules_deferred:
+            self._load_monitor_schedules()
+            self._rebuild_monitor_index_entry(prune=False)
         # The conversation's title is restored from the SAME transcript the
         # history came from, and for the same reason: a resumed session is the
         # same conversation, so the band and the terminal tab must name it the
@@ -60276,6 +60286,17 @@ class Session:
         return True
 
     # -- wakes -------------------------------------------------------------------
+
+    def activate_deferred_schedules(self) -> None:
+        """Adopt the checkpoint only after the owning runtime has been verified."""
+        if not self._schedules_deferred or self._disposed:
+            raise RuntimeError("No pending schedule restore")
+        self._schedules_deferred = False
+        self._load_wake_schedules()
+        self._rebuild_wake_index_entry()
+        self._prepare_missed_wake_catchup()
+        self._load_monitor_schedules()
+        self._rebuild_monitor_index_entry(prune=False)
 
     def _load_wake_schedules(self) -> None:
         # AIDA'S DUTY IS RESOLVED FIRST, before every early return below, and

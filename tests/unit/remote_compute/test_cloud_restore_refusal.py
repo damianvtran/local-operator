@@ -15,7 +15,7 @@ import pytest
 
 from local_operator.harness.types import Message
 from local_operator.remote_compute import runner
-from local_operator.remote_compute.runner_requests import receive_cutoff
+from local_operator.remote_compute.runner_requests import _Channel, receive_cutoff
 from local_operator.session.transcript import Transcript
 from tests.unit.remote_compute.test_cloud_runner import (  # noqa: F401 — step 5 env fixture
     _bootstrap_fixture,
@@ -57,6 +57,12 @@ from tests.unit.remote_compute.test_cloud_seed_resume import (
         ("mixed_refused", 200),
         ("corrupt_journal", 200),
         ("broken_cut", 200),
+        ("paired_empty_cut", 200),
+        ("original_empty_cut", 200),
+        ("wrong_pid_ack", 200),
+        ("failed_ack", 200),
+        ("idle_failed_ack", 200),
+        ("mismatched_channel_ack", 200),
         ("bad_marker", 200),
         ("stale_task", 200),
         ("wrong_ack", 200),
@@ -72,6 +78,7 @@ async def test_restore_boot_fences_execution(
     # BOTH the runner's indexes and the owner's independent journal replay.
     boot = _bootstrap_fixture()
     original = case in {"user_requested", "laptop_offline"}
+    valid = original or case == "paired"
     conflict = case in {"bootstrap_conflict", "conflict_no_binding"}
     archives: dict[str, runner.BuiltArchive] = {}
     latest: dict[str, Any] = {}
@@ -79,8 +86,8 @@ async def test_restore_boot_fences_execution(
         boot.update(_bootstrap())
         config = boot["session_config"]
         latest = boot["latest_snapshot"]
-        if original:
-            config["seed"]["copy_trigger"] = case
+        if original or case == "original_empty_cut":
+            config["seed"]["copy_trigger"] = case if original else "user_requested"
         else:
             boot["active_generation"] = 2
             del config["seed"]["session_only_snapshot_id"]
@@ -107,6 +114,11 @@ async def test_restore_boot_fences_execution(
             {"schedules": [{"id": "future", "message": "next", "next_due_at": 4102444800000}]},
         )
         history.flush()
+        if case.endswith("empty_cut"):
+            file = folder / "transcript.jsonl"
+            rows = [json.loads(row) for row in file.read_bytes().splitlines()]
+            rows[2]["payload"] = {}
+            file.write_text("".join(json.dumps(row) + "\n" for row in rows))
         if case == "shadow_journal":
             (folder / "transcript.jsonl.gz").write_bytes(b"different")
         if case == "corrupt_journal":
@@ -121,7 +133,7 @@ async def test_restore_boot_fences_execution(
             "session": runner.build_session_archive(source, PRIOR, tmp_path / "ss"),
         }
         latest["session_sha256"] = archives["session"].sha256
-        if not original and case != "unmarked":
+        if not original and case not in {"unmarked", "original_empty_cut"}:
             latest.update(
                 workspace_snapshot_id=REPLACEMENT,
                 workspace_sha256=(
@@ -130,14 +142,17 @@ async def test_restore_boot_fences_execution(
             )
     elif case == "cursor_only":
         boot["last_mirror_cursor"] = 5
-    command = {"seq": 1, "command_id": "current", "text": "new prompt"}
-    boot["queued_commands"] = [command, command]
+    command_id = "4cdcfed1-df9e-44c6-b187-62380a5b5bbf"
+    command = {"seq": 1, "command_id": command_id, "text": "new prompt"}
+    boot["queued_commands"] = [] if case == "idle_failed_ack" else [command, command]
     generation = boot["active_generation"]
     requests: list[str] = []
     syncs: list[dict[str, Any]] = []
     received: list[dict[str, Any]] = []
     daemon = SimpleNamespace(cloud_requests=None, cloud_team_target=None)
     children: list[socket.socket] = []
+    starts: list[asyncio.Task[int]] = []
+    exchanges: list[asyncio.Task[None]] = []
     cfg = tmp_path / "cfg"
     wake = cfg / "wakes" / f"{PRIOR}.json"
 
@@ -199,29 +214,54 @@ async def test_restore_boot_fences_execution(
             assert json.loads(req.content) == {"session_id": PRIOR}
             assert daemon.cloud_team_target is None and not wake.exists()
             if case == "no_child_ack":
-                return httpx.Response(200, json={"ok": True, "session_id": PRIOR})
+                return httpx.Response(
+                    200, json={"ok": True, "session_id": PRIOR, "pid": 42, "starting": True}
+                )
             # Mirror the real early spawn answer without executing a child.
             loop = asyncio.get_running_loop()
             env = {"LOP_MOBILE_CHILD_RESUME": PRIOR}
-            with daemon.cloud_requests.child(env, loop, loop.create_future()) as (fd,):
+            exited = loop.create_future()
+            with daemon.cloud_requests.child(env, loop, exited) as (fd,):
                 child = socket.socket(fileno=os.dup(fd))
                 children.append(child)
             await asyncio.sleep(0)  # let the spawn callback attach its private socket
             child.setblocking(False)
             with pytest.raises(BlockingIOError):
                 child.recv(1)
+
+            async def activate() -> None:
+                channel = _Channel(child)
+                identity = {"pid": 43 if case == "mismatched_channel_ack" else 42}
+                await channel.send({"constructed": PRIOR, **identity})
+                if case != "mismatched_channel_ack":
+                    assert await channel.read() == {"activate": PRIOR, **identity}
+                    await channel.send({"active": PRIOR, **identity})
+
+            async def ready() -> int:
+                assert await receive_cutoff(child) == 0
+                assert not wake.exists() and "relay" not in requests and not syncs
+                if case.endswith("failed_ack"):
+                    raise RuntimeError("constructor failed")
+                exchanges.append(asyncio.create_task(activate()))
+                return 42
+
+            if valid or case.endswith("failed_ack") or case == "mismatched_channel_ack":
+                starts.append(asyncio.create_task(ready()))
+                daemon.cloud_requests.bind_start(PRIOR, 42, exited, starts[-1])
+            elif case == "wrong_pid_ack":
+                daemon.cloud_requests.bind_start(PRIOR, 43, exited, asyncio.current_task())
             if case == "lost_ack":
                 raise httpx.ReadTimeout("offline")
             if case == "duplicate_ack":
                 raw = f'{{"ok":true,"session_id":"{NEW}","session_id":"{PRIOR}"}}'
                 return httpx.Response(200, content=raw)
-            response: dict[str, Any] = {"ok": True, "starting": True}
+            response: dict[str, Any] = {"ok": True, "starting": True, "pid": 42}
             if case != "missing_ack":
                 response["session_id"] = NEW if case == "wrong_ack" else PRIOR
             return httpx.Response(200, json=response)
         assert json.loads(req.content) == {
             "op": "prompt",
-            "command_id": "current",
+            "command_id": command_id,
             "text": "new prompt",
             "delivery": "queue",
         }
@@ -269,12 +309,10 @@ async def test_restore_boot_fences_execution(
         monkeypatch.setattr(supervisor, "_step7_start_relay", relay)
         monkeypatch.setattr(supervisor, "_perform_drain", done)
         code = await asyncio.wait_for(supervisor.run(token="fixture", install_signals=False), 10)
+    await asyncio.gather(*exchanges)
     for child in children:
         with child:
-            if case == "paired" or original:
-                assert await receive_cutoff(child) == 0
-            else:
-                assert child.recv(1) == b""  # no startup frame even on lost HTTP response
+            assert child.recv(1) == b""  # no unread startup frame even on lost HTTP response
     assert not (cfg / "sessions" / PRIOR / "asks.jsonl").exists()
     assert not (cfg / "sessions" / PRIOR / "approvals.json").exists()
     actions = [s for s in requests if s.startswith("/") or s == "relay"]
@@ -286,7 +324,7 @@ async def test_restore_boot_fences_execution(
         )
         assert actions == [*expected, f"/api/sessions/{sid}/command"]
         assert syncs[-1]["status"] == "ready" and syncs[-1]["daemon_session_id"] == sid
-        assert syncs[-1]["delivered_command_ids"] == ["current"]
+        assert syncs[-1]["delivered_command_ids"] == [command_id]
         assert wake.exists() == (case == "paired")
         if sid == PRIOR:
             history = Transcript(cfg / "sessions" / PRIOR, read_only=True)
@@ -319,6 +357,191 @@ async def test_restore_boot_fences_execution(
         "sync",
         "/api/sessions/resume",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [False, True])
+@pytest.mark.parametrize("kind", ["summary", "archive", "retained", "empty"])
+async def test_only_effective_compaction_context_survives(
+    tmp_path: Path, seed: bool, kind: str
+) -> None:
+    source = tmp_path / "source"
+    history = Transcript(source / PRIOR)
+    await history.append_message(Message.user("excluded"))
+    reply = Message.assistant("retained")
+    await history.append_message(reply)
+    await history.append_compaction("summary", reply.id, 123)
+    history.flush()
+    # A real archive and the actual replay cut, including a *later* marker
+    # which can erase an earlier, valid window. An envelope alone is not text.
+    payload: dict[str, Any] = {
+        "summary": "summary" if kind == "summary" else "  ",
+        "first_kept_entry_id": reply.id if kind == "retained" else None,
+    }
+    if kind == "archive":
+        payload["preserve_data"] = {"snapcompact": {"text_head": "retained edge"}}
+    with (source / PRIOR / "transcript.jsonl").open("a") as out:
+        out.write(json.dumps({"id": "last", "type": "compaction", "payload": payload}) + "\n")
+    archive = runner.build_session_archive(source, PRIOR, tmp_path / "archive")
+    cfg = tmp_path / "cfg"
+    assert runner.restore_session_transcript_archive(
+        archive.path, cfg, PRIOR, run_token="", session_only_seed=seed, require_replayable=True
+    ) == (kind != "empty")
+    if kind == "empty":
+        assert not (cfg / "sessions" / PRIOR).exists()
+    else:
+        rows = Transcript(cfg / "sessions" / PRIOR, read_only=True).build_llm_history()
+        assert [m.text for m in rows if isinstance(m, Message)] == (
+            ["retained"] if kind == "retained" else []
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [True, False])
+async def test_daemon_ready_keeps_the_actual_ask_owner_until_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool
+) -> None:
+    """The daemon's actual ready race must not cancel the private socket reaper."""
+    from local_operator import procname
+    from local_operator.mobile import attach_client
+    from local_operator.mobile import daemon as mobile
+    from local_operator.remote_compute.runner_requests import RunnerRequests
+    from local_operator.session.runtime import launch
+    from local_operator.session.runtime.cloud_requests import attach_owner
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.session.session import Session, _defer_schedules_for
+    from tests.unit.remote_compute.test_live_cloud_requests import (
+        BASE,
+        HOST,
+        SID,
+        enqueue,
+    )
+    from tests.unit.session.test_session import MODEL
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(launch, "_prime_login_path", lambda: None)
+    monkeypatch.setattr(procname, "spawn_identity", lambda *a, **k: ("fixture", "fixture"))
+    pid = os.getpid()
+    daemon, app = runner.build_mobile_daemon("fixture")
+    daemon.cloud_requests = requests = RunnerRequests(
+        session_id=SID,
+        generation=3,
+        tunnel_version=4,
+        segment=None,
+        gateway_cutoff=lambda: 0,
+        hosts=frozenset({HOST}),
+        target=lambda: PRIOR,
+        control=object(),
+        pending_restore=PRIOR if restore else None,
+    )
+    table = daemon.table.entries
+    record = SimpleNamespace(pid=pid, session_id=PRIOR, heartbeat_at=1)
+    loop = asyncio.get_running_loop()
+    exited = loop.create_future()
+    child_fd = loop.create_future()
+    prepared = asyncio.Event()
+    release = asyncio.Event()
+    spawned = asyncio.Event()
+
+    def spawn(_loop, watch, _argv, *, env, **kw):
+        with requests.child(env, loop, watch) as (fd,):
+            loop.call_soon_threadsafe(child_fd.set_result, socket.socket(fileno=os.dup(fd)))
+        loop.call_soon_threadsafe(exited.set_result, watch)
+        return SimpleNamespace(pid=pid, poll=lambda: None)
+
+    async def prepare(rec):
+        prepared.set()
+        await release.wait()
+        table[pid] = SimpleNamespace(record=rec, ended=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A Cloud dispatch must never invoke generic continuation or run a model")
+
+    monkeypatch.setattr(mobile, "_spawn_watched_runtime", spawn)
+    monkeypatch.setattr(
+        attach_client, "find_runtime_record", lambda *_: (record if exited.done() else None, None)
+    )
+    monkeypatch.setattr(daemon, "_prepare_phone_record", prepare)
+    monkeypatch.setattr(attach_client, "continue_command", forbidden)
+    folder = tmp_path / "sessions" / PRIOR
+    journal = Transcript(folder)
+    await journal.append_message(Message.user("earlier"))
+    if restore:
+        await journal.append_custom(
+            "wake_schedules",
+            {"schedules": [{"id": "later", "next_due_at": 4102444800000, "message": "next"}]},
+        )
+    journal.flush()
+    wake = tmp_path / "wakes" / f"{PRIOR}.json"
+    token = _defer_schedules_for.set(PRIOR if restore else None)
+    try:
+        session = Session(
+            model=MODEL,
+            transcript=journal,
+            session_id=PRIOR,
+            stream_fn=forbidden,
+            tools=[],
+            system_blocks_provider=lambda: ["offline"],
+        )
+    finally:
+        _defer_schedules_for.reset(token)
+    handle = ServingSessionHandle(
+        session, loop, cwd=str(tmp_path), config_dir=tmp_path, cloud_owner=True
+    )
+    headers = {"Origin": f"https://{HOST}", "Cookie": runner.loopback_cookie_header("fixture")}
+    try:
+        async with (
+            asyncio.timeout(15),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=f"https://{HOST}", headers=headers
+            ) as client,
+        ):
+            start = asyncio.create_task(
+                daemon.spawn_session(
+                    str(tmp_path), resume=PRIOR, on_spawned=lambda _: spawned.set()
+                )
+            )
+            await spawned.wait()
+            child = await child_fd
+            confirm = asyncio.create_task(requests.confirm_restore(PRIOR, pid)) if restore else None
+            cutoff = await receive_cutoff(child)
+            attach_owner(handle, child, SID, 3, segment_cutoff_ns=cutoff)
+            await prepared.wait()
+            assert not wake.exists() and not requests.owns(PRIOR, pid)
+            assert not confirm or not confirm.done()
+            payload = {
+                "op": "prompt",
+                "command_id": "4cdcfed1-df9e-44c6-b187-62380a5b5bbf",
+                "text": "offline",
+                "delivery": "queue",
+            }
+            path = f"/api/sessions/{PRIOR}/command"
+            assert (await client.post(path, json=payload)).status_code == 409
+            release.set()
+            assert await start == pid
+            if confirm:
+                await confirm
+            assert requests.owns(PRIOR, pid) and wake.exists() == restore
+            ask = enqueue(handle)
+            response = await client.get(BASE)
+            assert (
+                response.status_code == 200 and response.json()["items"][0]["ask"]["ask_id"] == ask
+            )
+            watch = await exited
+            assert not watch.done()
+            watch.set_result(0)
+            await asyncio.sleep(0)  # run the reaper callback, not a readiness delay
+            assert not requests.owns(PRIOR, pid)
+            assert (await client.get(BASE)).status_code == 409
+            assert (await client.post(path, json=payload)).status_code == 409
+    finally:
+        release.set()
+        if exited.done() and not exited.cancelled() and not exited.result().done():
+            exited.result().set_result(0)
+        requests.close()
+        await daemon.close_phone_views()
+        await handle.dispose()
 
 
 @pytest.mark.asyncio

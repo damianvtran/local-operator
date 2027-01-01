@@ -1065,6 +1065,7 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     forward: set[str] = set()
     user_ids: set[str] = set()
     has_history = False
+    has_cut = False
     with (
         compression.plain_path(source).open(encoding="utf-8") as journal,
         output.open("x", encoding="utf-8") as history,
@@ -1093,6 +1094,7 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                 pending.clear()
                 has_history = True
             elif entry.type == ENTRY_COMPACTION:
+                has_cut = True
                 anchor = entry.payload.get("first_kept_entry_id")
                 if anchor is not None:
                     if not isinstance(anchor, str):
@@ -1129,7 +1131,43 @@ def _project_seed_history(source: Path, output: Path) -> bool:
             cuts[entry.id] = entry.id
             history.write(entry.to_json() + "\n")
     # An unresolved cut would make normal replay resurrect the entire prefix.
-    return has_history and all(cuts.get(anchor) == anchor for anchor in forward)
+    return all(cuts.get(anchor) == anchor for anchor in forward) and (
+        _has_replay_context(output.parent) if has_cut else has_history
+    )
+
+
+def _has_replay_context(directory: Path) -> bool:
+    """Test the governing cut, not the existence of pre-cut audit rows."""
+    from local_operator.harness.types import Message, TextContent
+    from local_operator.session.transcript import Transcript
+
+    replay = Transcript(directory, read_only=True).build_llm_history()
+    for row in replay:
+        if isinstance(row, Message):
+            if row.tool_calls or any(
+                not isinstance(block, TextContent) or block.text.strip() for block in row.content
+            ):
+                return True
+        elif row.custom_type == "compaction_summary":
+            summary = row.details.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                return True
+            # Rendering an empty summary still emits wrapper tags. Require
+            # actual replay blocks, not a truthy marker or archive envelope.
+            preserved = row.details.get("preserve_data")
+            if isinstance(preserved, dict) and preserved.get("snapcompact"):
+                from local_operator.compaction.snapcompact import (
+                    Archive,
+                    history_blocks,
+                )
+
+                archive = Archive.model_validate(preserved["snapcompact"])
+                if any(
+                    block.get("text", "").strip() or block.get("frames")
+                    for block in history_blocks(archive)
+                ):
+                    return True
+    return False
 
 
 def _checkpoint_has_history(session_dir: Path) -> bool:
@@ -1157,6 +1195,7 @@ def _checkpoint_has_history(session_dir: Path) -> bool:
     seen: set[str] = set()
     anchors: set[str] = set()
     has_history = False
+    has_cut = False
     with journal:
         while line := journal.readline():
             entry = TranscriptEntry.from_json(line.decode("utf-8"), warn_malformed=False)
@@ -1170,12 +1209,13 @@ def _checkpoint_has_history(session_dir: Path) -> bool:
                 if entry.payload.get("kind", CUSTOM_KIND_MESSAGE) == CUSTOM_KIND_MESSAGE:
                     has_history = True
             elif entry.type == ENTRY_COMPACTION:
+                has_cut = True
                 anchor = entry.payload.get("first_kept_entry_id")
                 if anchor is not None:
                     if not isinstance(anchor, str):
                         return False
                     anchors.add(anchor)
-    return has_history and anchors <= seen
+    return anchors <= seen and (_has_replay_context(session_dir) if has_cut else has_history)
 
 
 def restore_session_transcript_archive(
@@ -1231,7 +1271,7 @@ def restore_session_transcript_archive(
         dest = Path(config_dir) / "sessions" / prior_daemon_session_id
         if dest.exists() and (dest.is_symlink() or any(dest.iterdir())):
             return False  # never merge a checkpoint into a live incarnation
-        projected = Path(staging) / "history.jsonl"
+        projected = Path(staging) / "transcript.jsonl"
         if session_only_seed:
             if not _project_seed_history(staged_sess, projected):
                 return False
@@ -2824,7 +2864,7 @@ class CloudRunnerSupervisor:
             sc_copy = dict(session_config)
             sc_copy["cwd"] = str(self.repo_cwd)
             bs_for_start["session_config"] = sc_copy
-        daemon_session_id, resumed = await create_or_resume_daemon_session(
+        daemon_session_id, resumed, pid = await create_or_resume_daemon_session(
             loopback,
             bootstrap=bs_for_start,
             mobile_password=self._mobile_password,
@@ -2833,10 +2873,13 @@ class CloudRunnerSupervisor:
             loopback_port=self.mobile_port,
         )
         if resumed:
-            # /resume acknowledges spawn before runtime construction. Only now
-            # publish schedules, release the child and connect external ingress.
+            # /resume only acknowledges spawn. Join the exact owner before
+            # publishing schedules, opening ingress or delivering a prompt.
             if self._daemon is not None:
-                await self._daemon.cloud_requests.confirm_restore(daemon_session_id)
+                from local_operator.mobile.daemon import PROMPT_WAKE_DEADLINE_S
+
+                async with asyncio.timeout(PROMPT_WAKE_DEADLINE_S):
+                    await self._daemon.cloud_requests.confirm_restore(daemon_session_id, pid)
             self._apply_seed_indexes(bootstrap)
         self.state.daemon_session_id = daemon_session_id
         self.state.session_status = "starting" if resumed else "running"
@@ -2859,8 +2902,11 @@ class CloudRunnerSupervisor:
                 command_id=cid,
                 text=text,
                 mobile_password=self._mobile_password,
+                retry_window_s=0.0 if resumed else 30.0,
                 loopback_port=self.mobile_port,
             )
+            if resumed and not ok:
+                raise RunnerBootError("Restored owner did not acknowledge the queued command.")
             if ok:
                 self.state.delivered_pending_ack.add(cid)
                 self.state.delivered_all.add(cid)
@@ -2892,6 +2938,9 @@ class CloudRunnerSupervisor:
         if not relay_ok:
             raise RunnerBootError("Relay connector did not reach connected state.")
 
+        if resumed and self._daemon is not None:
+            if not self._daemon.cloud_requests.owns(daemon_session_id, pid):
+                raise RunnerBootError("Restored owner exited before ready.")
         gateway = self.gateway
         if (
             gateway is not None
@@ -4336,7 +4385,7 @@ class CloudRunnerSupervisor:
                     self.state.cloud_session_id = sid
                     self.state.active_generation = int(generation)
                     await self._refuse_restore()
-            elif restoring and not self.state.daemon_session_id:
+            elif restoring and self.state.session_status != "running":
                 await self._refuse_restore()
             # Log exception class and safe own-literal only; never bodies/tokens.
             msg = (
@@ -4715,10 +4764,10 @@ async def create_or_resume_daemon_session(
     default_cwd: str = "/workspace",
     resume_timeout_s: float = 30.0,
     loopback_port: int = MOBILE_LOOPBACK_PORT,
-) -> tuple[str, bool]:
+) -> tuple[str, bool, int | None]:
     """Step 8: only a positively fresh boot may create a daemon session.
 
-    Returns `(daemon_session_id, used_resume)`. `daemon_session_id` is validated
+    Returns `(daemon_session_id, used_resume, pid)`. `daemon_session_id` is validated
     to be 12 lowercase hex characters.
     """
     session_config = bootstrap.get("session_config")
@@ -4749,9 +4798,12 @@ async def create_or_resume_daemon_session(
                 if (
                     data.get("ok") is True
                     and data.get("session_id") == prior_id
+                    and data.get("starting") is True
+                    and type(data.get("pid")) is int
+                    and data["pid"] > 0
                     and "error" not in data
                 ):
-                    return str(prior_id), True
+                    return str(prior_id), True, data["pid"]
         except (httpx.HTTPError, ValueError):
             pass
         # An ambiguous reply can already have spawned a child. Do not retry
@@ -4789,7 +4841,7 @@ async def create_or_resume_daemon_session(
         listed = await wait_for_session_listed(loopback, daemon_session_id, headers, timeout_s=30.0)
         if not listed:
             raise RunnerBootError("Local session did not appear in /api/sessions within 30s.")
-    return daemon_session_id, False
+    return daemon_session_id, False, data.get("pid")
 
 
 async def dispatch_daemon_prompt_command(

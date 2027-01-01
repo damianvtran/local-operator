@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import socket
 import time
@@ -79,6 +80,9 @@ class _Channel:
         self.sock = sock
         self.sock.setblocking(False)
         self.lock = asyncio.Lock()
+        self.exited: asyncio.Future[int] | None = None
+        self.start: asyncio.Task[int] | None = None
+        self.pid: int | None = None
 
     async def send(self, data: dict[str, Any]) -> None:
         raw = wire.encode(data)
@@ -132,6 +136,18 @@ async def serve_owner(sock: socket.socket, live: Any) -> None:
         return cutoff
 
     try:
+        session = live.handle._session
+        if getattr(session, "_schedules_deferred", False):
+            # Private point-to-point startup handshake, before ordinary RPCs.
+            # A late owner that outlives a refused bootstrap sees EOF here;
+            # it can never arm its restored timers just by acquiring the lease.
+            sid = session.session_id
+            await channel.send({"constructed": sid, "pid": os.getpid()})
+            if await channel.read() != {"activate": sid, "pid": os.getpid()} or not live._live():
+                return
+            session.activate_deferred_schedules()
+            await session.async_init()
+            await channel.send({"active": sid, "pid": os.getpid()})
         while True:
             operation = await channel.read()
             try:
@@ -194,12 +210,63 @@ class RunnerRequests:
     def _preamble(self) -> dict[str, int]:
         return {"segment_cutoff_ns": self.segment.cutoff() if self.segment else 0}
 
-    async def confirm_restore(self, sid: str) -> None:
-        """Release only the child spawned for the acknowledged /resume."""
+    def bind_start(
+        self, sid: str, pid: int, exited: asyncio.Future[int], start: asyncio.Task[int]
+    ) -> None:
+        """The spawn thread registers the inherited socket before returning its PID."""
         channel = self._channels.get(sid)
-        if self._stopping or sid != self._pending_restore or channel is None:
+        if channel is None or channel.exited is not exited or exited.done():
+            raise Refused("session_not_running")
+        channel.pid = pid
+        channel.start = start
+
+    def owns(self, sid: str, pid: int) -> bool:
+        channel = self._channels.get(sid)
+        return bool(
+            not self._stopping
+            and sid != self._pending_restore
+            and channel
+            and channel.pid == pid
+            and channel.exited is not None
+            and not channel.exited.done()
+            and channel.start
+            and channel.start.done()
+            and not channel.start.cancelled()
+            and channel.start.exception() is None
+            and channel.start.result() == pid
+        )
+
+    async def confirm_restore(self, sid: str, pid: int) -> None:
+        """Early /resume only admits construction. Join that constructor, never respawn."""
+        channel = self._channels.get(sid)
+        if (
+            self._stopping
+            or sid != self._pending_restore
+            or channel is None
+            or channel.pid != pid
+            or not channel.start
+            or channel.start.done()
+        ):
             raise Refused("session_not_running")
         await channel.send(self._preamble())
+        # The daemon's startup task already bounds registration and the live
+        # welcome. Its reaper races that wait, including a lost lease or crash.
+        if await asyncio.shield(channel.start) != pid or self._channels.get(sid) is not channel:
+            raise Refused("session_not_running")
+        if channel.exited is None or channel.exited.done() or self._stopping:
+            raise Refused("session_not_running")
+        # Prove the exact inherited endpoint survived through publication.
+        # This private frame is never built from a relay request.
+        async with asyncio.timeout(wire.RPC_SECONDS):
+            if await channel.read() != {"constructed": sid, "pid": pid}:
+                raise Refused("session_not_running")
+            if self._channels.get(sid) is not channel or channel.exited.done() or self._stopping:
+                raise Refused("session_not_running")
+            await channel.send({"activate": sid, "pid": pid})
+            if await channel.read() != {"active": sid, "pid": pid}:
+                raise Refused("session_not_running")
+        if self._channels.get(sid) is not channel or channel.exited.done():
+            raise Refused("session_not_running")
         self._pending_restore = None
 
     @contextlib.contextmanager
@@ -222,6 +289,8 @@ class RunnerRequests:
                     parent.sendall(len(startup).to_bytes(4, "big") + startup)
                 elif sid != self._pending_restore:
                     raise Refused("session_not_running")
+                else:
+                    env["LOP_CLOUD_RESTORE"] = sid
                 yield (child.fileno(),)
                 loop.call_soon_threadsafe(self.attach, sid, parent, exited)
             except BaseException:
@@ -229,6 +298,7 @@ class RunnerRequests:
                 raise
             finally:
                 env.pop(wire.REQUEST_FD, None)
+                env.pop("LOP_CLOUD_RESTORE", None)
 
     def attach(self, sid: str, parent: socket.socket, exited: asyncio.Future[int]) -> None:
         if self._stopping or exited.done():
@@ -238,6 +308,7 @@ class RunnerRequests:
         if old:
             old.sock.close()
         channel = self._channels[sid] = _Channel(parent)
+        channel.exited = exited
 
         def close(_: Any) -> None:
             if self._channels.get(sid) is channel:
