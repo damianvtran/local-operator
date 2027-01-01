@@ -479,7 +479,7 @@ async def test_a_delta_resume_open_does_not_log_a_later_resync_snapshot(
     pool = SimpleNamespace(
         root=tmp_path,
         session=session,
-        hold_interactive_open=lambda: (lambda: None),
+        hold_interactive_open=lambda *_args, **_kwargs: (lambda: None),
     )
     app = FastAPI()
     app.state.config_manager = SimpleNamespace(config_dir=tmp_path)

@@ -20,6 +20,7 @@ built to take that work off the click:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -2567,6 +2568,65 @@ async def test_a_click_on_a_parked_handoff_tail_id_promotes_it_and_never_races_t
             ids[1],
             ids[2],
         ], "the clicked parked id is warmed first, then the rest in handoff order"
+    finally:
+        await pool.close()
+
+
+async def test_the_handoff_tail_gate_waits_for_a_carried_ids_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tail stays parked while a carried id's reopen is still framing.
+
+    0.136.34 serve-move receipt: the desktop main reopens its bare computer-use
+    lease stream on a carried id while the renderer paints the on-screen
+    conversation. That bare open holds admission until its snapshot frame is
+    written (``hold_interactive_open(..., paint=False)``). Releasing the tail on
+    the paint open alone would start a speculative cold build on the GIL the
+    carried reopen's frame still needs, so the gate waits that reopen out --
+    and only that frame: the reopen's long-lived watch stream holds nothing
+    after its snapshot.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(3)]
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        assert pool.seed_prewarm_handoff(ids) == len(ids)
+        for _ in range(100):
+            if builds:
+                break
+            await asyncio.sleep(0.01)
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        assert builds == [ids[0]], "only the handoff's first id warms before the first open"
+
+        # The move's reopen burst: a carried tail id's bare lease reopen is in
+        # flight while the on-screen conversation's paint open completes.
+        release_reopen = pool.hold_interactive_open(ids[2], paint=False)
+        pool.hold_interactive_open(ids[0])()  # paint open: snapshot written
+        assert pool._interactive_served == 1
+        gate = asyncio.create_task(pool._await_first_interactive_open())
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            assert not gate.done(), "the gate released while a carried id's reopen was in flight"
+            assert builds == [ids[0]], f"the tail built beside the carried reopen: {builds}"
+
+            release_reopen()  # the reopen's snapshot frame was written
+            await asyncio.wait_for(gate, 2.0)
+        finally:
+            if not gate.done():
+                gate.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gate
+        await _drain_prewarm(pool)
+        assert builds == ids, "the tail warms once the carried reopen's frame landed"
     finally:
         await pool.close()
 

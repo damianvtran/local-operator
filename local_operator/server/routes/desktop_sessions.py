@@ -1956,10 +1956,6 @@ def _bump_list_epoch(pool: Any) -> None:
         bump()
 
 
-def _noop_release() -> None:
-    """Idempotent release for a paint hold a non-paint ``/events`` open never took."""
-
-
 def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
     """Schedule coalesced background watch refresh; returns awaitable only for legacy doubles."""
     schedule = getattr(bridge, "schedule_refresh_watch", None)
@@ -10622,16 +10618,23 @@ async def events(
     # WHETHER THIS OPEN PAINTS THE PAGE (``open_frame=1`` / ``condensed=1``) OR
     # IS A BARE SUBSCRIPTION. A bare ``GET .../events`` with neither is a
     # headless lease/watch stream -- the desktop main process's computer-use
-    # lease opens it with NO query -- and is NOT an interactive paint: it takes
-    # no admission hold (``hold_interactive_open``), its release must not bump
-    # the boot first-paint gate's ``_interactive_served``, and its acquire
-    # passes ``interactive_open=False`` so a non-paint read on a session whose
-    # warm is queued/in flight joins the single-flight build or yields to
-    # in-flight paint opens instead of cold-building inside a click's wait
-    # window (0.136.14 live receipt, 05:16: a bare lease stream cold-built
-    # 1 208.4 ms inside the click's 2 283.7 ms open, opened the first-paint
-    # gate and stretched the handoff warm). One predicate for all four uses,
-    # computed once at route entry.
+    # lease reopens it with NO query after every serve move -- and it is NOT an
+    # interactive paint: it passes ``interactive_open=False`` to its acquire so
+    # it yields to in-flight paint opens instead of cold-building inside a
+    # click's wait window, it takes the transcript-index paint hold with
+    # ``note_activity=False`` (its scan hold is for its own frame; it must not
+    # stamp the process-wide interactive-open activity window for the whole
+    # watch stream), its release does not credit the boot first-paint gate's
+    # ``_interactive_served``, and it does not stamp ``note_view_open`` -- the
+    # warm queue keeps following the on-screen conversation, not the lease.
+    # IT DOES TAKE THE ADMISSION HOLD (``hold_interactive_open``): a bare open
+    # cold-builds its facade too (0.136.34 live receipt, 06:49:08: open 548.9
+    # ms, facade 456.5 ms), and with its hold uncounted the boot handoff tail's
+    # patient prewarm ran on top of that build (handoff warm 227.3 -> 542.7
+    # ms). The hold is released when the snapshot frame is written, never at
+    # stream end, so a long-lived lease stream holds admission only for its
+    # own first frame. One predicate for these uses, computed once at route
+    # entry.
     paint_open = bool(open_frame == 1 or condensed == 1)
     # Per-open stage marks (always on, a few monotonic reads): the first
     # snapshot's slow-open warning is logged from this carrier.
@@ -10668,25 +10671,22 @@ async def events(
     # because the reduction some callers build is a request whose state carries
     # only the pool (`SimpleNamespace`), and the app-state attribute is not part
     # of what this route needs.
-    # A PAINT OPEN ONLY (``paint_open``) for the ADMISSION hold: it exists for
-    # the renderer's first paint of a conversation (``open_frame`` /
-    # ``condensed``), and a bare headless lease/watch stream must not take it
-    # -- nor bump the first-paint gate through its release. The transcript
-    # index paint hold above stays for every ``/events`` open: a lease stream
-    # still writes its snapshot frame, and the hold only defers that
-    # journal's background index scans for the frame's own read. It is taken
-    # with ``note_activity=paint_open`` so only a genuine paint open stamps /
-    # holds the process-wide interactive-open activity window: a live paint
-    # hold keeps that window open for its whole first frame
-    # (``interactive_open_remaining``), so a bare lease's long-lived watch hold
-    # must not defer unrelated background builders for its lifetime.
+    # THE ADMISSION HOLD COVERS EVERY ``/events`` OPEN, PAINT OR BARE: the
+    # renderer's first paint (``open_frame`` / ``condensed``) and a bare
+    # headless lease/watch stream alike, from route entry to the snapshot frame
+    # (released by ``release_paint`` below). It exists for the open's first
+    # frame -- the cold facade build is part of what that frame waits on -- and
+    # the route releases it as soon as the snapshot is written, so a lease
+    # stream that stays open for hours holds admission only for its own first
+    # frame. What stays PAINT-ONLY is the gate credit (``paint=paint_open``:
+    # a bare lease must not release the parked handoff tail through
+    # ``_interactive_served``) and the transcript-index activity window
+    # (``note_activity=paint_open``): a lease's long-lived watch hold must not
+    # defer unrelated background builders for its lifetime.
     release_index_hold = transcript_index.hold_paint(
         pool.root, session_id, note_activity=paint_open
     )
-    if paint_open:
-        release_admission = pool.hold_interactive_open()
-    else:
-        release_admission = _noop_release
+    release_admission = pool.hold_interactive_open(session_id, paint=paint_open)
     # THE SESSION BEING OPENED NOW: if it is parked in the boot-handoff tail (a
     # click on a carried id that was not the first carried id), promote it to the
     # front of the warm queue and focus-protect it ahead of the rest of the tail.
@@ -10716,6 +10716,9 @@ async def events(
         read=True,
         allow_draft=True,
         interactive_open=paint_open,
+        # This open took its own admission hold above; its acquire must yield
+        # to every OTHER in-flight open, never to its own count.
+        own_admission_hold=True,
         timing=open_timing,
         **session_options,
     )
