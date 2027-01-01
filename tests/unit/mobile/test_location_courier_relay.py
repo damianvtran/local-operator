@@ -870,15 +870,16 @@ async def test_paired_phone_signed_location_command(
         body.pop("session_id")
 
         async def signed_fix() -> dict[str, Any]:
+            request_id = body["request_id"]
             challenge = await client.post(
                 f"{url}/operator/challenge",
                 headers=headers,
-                json={"action": "location", "request_id": req.request_id},
+                json={"action": "location", "request_id": request_id},
             )
             assert challenge.status_code == 200
             message = location_signed_message(
                 session_id=sid,
-                request_id=req.request_id,
+                request_id=request_id,
                 challenge=challenge.json()["challenge"],
                 location_digest=_digest_for(body),
             )
@@ -913,6 +914,26 @@ async def test_paired_phone_signed_location_command(
         assert good.status_code == 200, good.text
         assert good.json()["detail"] == "accepted" and good.json()["ok"] is True
         assert req.state == "completed"
+
+        async def assert_closed(payload: dict[str, Any]) -> None:
+            response = await client.post(route, headers=headers, json=payload)
+            assert response.status_code == 409, response.text
+            receipt = response.json()
+            assert receipt["ok"] is False and receipt["code"] == "unknown_or_closed_request"
+            assert receipt["status"] == receipt["detail"] == "ignored_stale"
+
+        # A new signature authenticates the caller, not delivery to a still-open prompt.
+        await assert_closed(await signed_fix())
+        body["request_id"] = "lr_never_opened"
+        await assert_closed(await signed_fix())
+        late = rig.open_prompt()
+        body = rig.provide_body(late)
+        body.pop("session_id")
+        signed_late = await signed_fix()
+        assert (await rig.phone_cancel(late)).status_code == 200
+        await assert_closed(signed_late)
+        await assert_closed({"op": "location_provide", **body})
+        assert late.state == "denied"
 
         devices.record_revocation(tmp_path, key_id_for(point))
         revoked = await client.post(route, headers=headers, json=signed)

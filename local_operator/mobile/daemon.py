@@ -9698,7 +9698,7 @@ async def _forward_location_command(
             return _starlette_json(
                 {"ok": False, "error": "location_unavailable", "code": "location_unavailable"}, 503
             )
-        return fix_result_response(reply)
+        return fix_result_response(reply, command=True)
 
     parsed, cerr = validate_cancel_body({**clean_body, "session_id": raw_sid}, path_session_id=None)
     if cerr is not None:
