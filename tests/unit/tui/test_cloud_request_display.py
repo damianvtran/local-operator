@@ -81,8 +81,8 @@ async def test_whole_disclosure_outbids_shortcuts_and_never_promises_an_answer()
         assert "click to view" in bar.render().plain and "Waiting: 2" in bar.render().plain
 
 
-def _unavailable():
-    item = dict(
+def _unavailable() -> dict[str, object]:
+    item = dict[str, object](
         approval_item(),
         id="r_lost",
         actions=[],
@@ -107,9 +107,13 @@ def test_unavailable_receipt_is_history_without_authority(availability):
     assert view.waiting == 0 and not view.store.state.pending_gates
     assert "unavailable" in settled_chip(row)[0] and "unavailable" in queue_summary(view, rows)
     assert row.card_title == row.receipt_label == settled_chip(row)[0]
-    assert not view.cards[item["id"]].offer.actions
-    blocking = dict(approval_item(), id="r_question", kind="blocking_ask", actions=[])
-    blocking["gate"]["kind"] = "ask"
+    item_id = item["id"]
+    assert isinstance(item_id, str)
+    assert not view.cards[item_id].offer.actions
+    blocking = dict[str, object](approval_item(), id="r_question", kind="blocking_ask", actions=[])
+    gate = blocking["gate"]
+    assert isinstance(gate, dict)
+    gate["kind"] = "ask"
     view.apply(
         dict(
             page(approval_item(), ask_item(), blocking, item),

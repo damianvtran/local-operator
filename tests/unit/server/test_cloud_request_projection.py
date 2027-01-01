@@ -72,13 +72,15 @@ def test_legacy_terminal_gate_stays_history_after_sparse_updates():
 
 def test_returning_read_only_item_is_fresh_not_context_only():
     view = CloudRequestView(SID)
-    gate = dict(approval_item(), actions=[])
+    gate = dict[str, object](approval_item(), actions=[])
+    gate_id = gate["id"]
+    assert isinstance(gate_id, str)
     view.apply(dict(page(gate), asks_open=0))
     view.apply(dict(page(ask_item()), complete=False, set_revision="partial"))
-    old = view.cards[gate["id"]]
+    old = view.cards[gate_id]
     assert old.context_only and not view.store.state.pending_gates
     view.apply(dict(page(gate, ask_item()), set_revision="partial"))
-    restored = view.cards[gate["id"]]
+    restored = view.cards[gate_id]
     assert not restored.context_only and restored.handle != old.handle
     assert len(view.store.state.pending_gates or []) == 1
     assert not view.partial
