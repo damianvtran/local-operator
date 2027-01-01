@@ -13115,6 +13115,177 @@ async def test_legacy_widget_span_counts_envelope_at_exact_cut(move_api):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [False, True])
+async def test_legacy_widget_span_keeps_atomic_pair_identity_through_preview_floor(
+    move_api, marked
+):
+    from local_operator.harness.types import (
+        CustomMessage,
+        TextContent,
+        ToolCall,
+        ToolResult,
+    )
+    from local_operator.providers.replay import visible_fingerprint
+    from local_operator.session import index_read_model, transcript_index
+    from local_operator.session.row_clip import canonical_row_bytes, wire_size
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    grid = (
+        '```lop-ui\n{"type":"image_grid","columns":3,"items":['
+        '{"src":"/tmp/a.png","label":"A"},{"src":"/tmp/b.png","label":"B"},'
+        '{"src":"/tmp/c.png","label":"C"}]}\n```'
+    )
+    seed = Message.assistant(grid)
+    seed._inline_ui_source_version = 1
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    await journal.append_messages([user, seed, ask])
+    pairs = []
+    # Straddle the last few bytes of a legal preview, a ref-only result,
+    # and an assistant whose full basis cannot fit twice even on its own.
+    for length in (31900, 32050, 32065, 32079, 32100, 32150, 40000, 100):
+        source = "x" * length + "\n\n" + grid
+        progress = _legacy_widget_answer(source, progress=True)
+        call = ToolCall(id=f"call_{length:024d}", name="read", arguments={"path": "report"})
+        progress.tool_calls = [call]
+        progress._inline_ui_source_version = 1 if marked else None
+        assert progress.provider_payload
+        progress.provider_payload["native_replay"]["visible"] = visible_fingerprint(
+            source, [{"id": call.id, "name": call.name, "args": call.arguments}]
+        )
+        # The last result exceeds even the row cap before the pair is priced.
+        body = "a" * (1600000 if length == 100 else 12000)
+        tool = Message.tool_result(
+            ToolResult(tool_call_id=call.id, tool_name="read", content=[TextContent(text=body)])
+        )
+        await journal.append_messages([progress, tool])
+        pairs.append((length, progress, tool, call.id))
+    idx = await asyncio.to_thread(transcript_index.refresh_index, root, sid)
+    assert idx and await asyncio.to_thread(index_read_model.publish, root, sid, idx)
+    url = f"/v1/desktop/sessions/{sid}/history"
+    for length, progress, tool, call_id in pairs:
+        cap = 1572864 if length == 100 else 65536
+        params = dict(
+            from_id=progress.id,
+            to_id=tool.id,
+            max_bytes=cap,
+            inline_ui=1,
+            inline_ui_image_grid=1,
+            journal_order=1,
+        )
+        response = await client.get(url + "/span", params=params)
+        assert response.status_code == 200
+        page = response.json()["result"]
+        assert not page["has_more_in_span"] and wire_size(page) <= cap
+        first, second = page["entries"]
+        assert [first["id"], second["id"]] == [progress.id, tool.id]
+        assert (
+            first["payload"]["tool_calls"][0]["id"] == second["payload"]["tool_call_id"] == call_id
+        )
+        assert second["payload"]["role"] == "tool" and second["payload"]["tool_name"] == "read"
+        assert "```lop-ui" not in str(page["entries"])
+        if progress.id in page.get("inline_ui", {}).get("messages", {}):
+            assert (
+                page["inline_ui"]["messages"][progress.id]["text"]
+                == first["payload"]["content"][0]["text"]
+            )
+        else:
+            assert length > 32065 and first["truncated"]["omitted"]
+        if length == 32065:
+            assert second["truncated"]["omitted"]  # the complete grid still fits
+        for row in page["entries"]:
+            assert row["ts_source"] == "entry" and isinstance(row["journal_seq"], int)
+            if marker := row.get("truncated"):
+                basis = {k: v for k, v in row.items() if k != "truncated"}
+                assert marker["shown_bytes"] == len(canonical_row_bytes(basis))
+                original = await client.get(url + "/rows/" + marker["ref"])
+                assert original.status_code == 200
+                data = original.json()["result"]
+                assert data["bytes_total"] == marker["bytes_total"]
+                if data["eof"]:
+                    full = base64.b64decode(data["data"])
+                    assert (
+                        len(full) == marker["bytes_total"] and json.loads(full)["id"] == row["id"]
+                    )
+        # The ref-only fallback is local to this budget, not a retraction.
+        if length == 40000:
+            larger = await client.get(url + "/span", params={**params, "max_bytes": 100000})
+            roomy = larger.json()["result"]
+            assert progress.id in roomy["inline_ui"]["messages"]
+            assert all("truncated" not in row for row in roomy["entries"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [False, True])
+async def test_legacy_widget_never_spends_another_rows_downgrade_bytes(
+    move_api, monkeypatch, snapshot
+):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.routes import desktop_sessions
+    from local_operator.session import index_read_model, transcript_index
+    from local_operator.session.row_clip import wire_size
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    marker = Message.assistant(
+        "w" * 9000 + '\n\n```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    )
+    marker._inline_ui_source_version = 1
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    filler = Message.assistant("x" * (236000 if snapshot else 43800))
+    items = [{"src": "/tmp/a.png", "label": f"Layout {i}"} for i in range(16)]
+    source = (
+        "```lop-ui\n"
+        + (" " * 14000 if snapshot else "")
+        + json.dumps({"type": "image_grid", "items": items}, indent=None if snapshot else 12)
+        + "\n```"
+    )
+    reply = _legacy_widget_answer(source)
+    await journal.append_messages([user, filler, marker, ask, reply])
+    idx = await asyncio.to_thread(transcript_index.refresh_index, root, sid)
+    assert idx and await asyncio.to_thread(index_read_model.publish, root, sid, idx)
+    url = f"/v1/desktop/sessions/{sid}"
+    opts: dict[str, Any] = dict(inline_ui=1, inline_ui_image_grid=1, journal_order=1)
+    cap = 262144 if snapshot else 65536
+    if snapshot:
+        opts.update(open_frame=1, condensed=1)
+    else:
+        url += "/history/span"
+        opts.update(from_id=filler.id, to_id=reply.id, max_bytes=cap)
+    for initial, final in ((True, True), (False, False), (True, False)):
+        caps = iter((initial, final))
+        monkeypatch.setattr(desktop_sessions, "_image_grid_read_capable", lambda *a: next(caps))
+        response = await client.get(url, params=opts)
+        assert response.status_code == 200
+        page = response.json()["result"]
+        if snapshot:
+            page = page["payload"]["history"]
+            assert page["has_more"] and page["next_before_id"]
+            assert (reply.id in page["inline_ui"]["messages"]) == final
+            assert ("```lop-ui" in str(page["entries"])) != final
+        else:
+            assert page["has_more_in_span"] and page["next_after_id"]
+            assert reply.id not in {r["id"] for r in page["entries"]}
+        assert marker.id in page["inline_ui"]["messages"]
+        assert wire_size(page) <= cap
+        if not snapshot:
+            caps = iter((initial, final))
+            continuation = await client.get(url, params={**opts, "after_id": page["next_after_id"]})
+            tail = continuation.json()["result"]
+            assert wire_size(tail) <= cap and not tail["has_more_in_span"]
+            assert (reply.id in tail.get("inline_ui", {}).get("messages", {})) == final
+            assert ("```lop-ui" in str(tail["entries"])) != final
+
+
+@pytest.mark.asyncio
 async def test_dense_legacy_widgets_page_without_losing_newest_or_older_rows(move_api, monkeypatch):
     """The sidecar ceiling can bind long before the full page ceiling."""
     from local_operator.harness.types import CustomMessage

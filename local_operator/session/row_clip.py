@@ -318,11 +318,50 @@ def _clip_message(row: Mapping[str, Any], budget: int, size: int) -> dict[str, A
         limit = int(limit * 0.9)
 
 
-def _withhold(row: Mapping[str, Any]) -> dict[str, Any]:
+def _clip_content(row: Mapping[str, Any], budget: int, size: int) -> dict[str, Any] | None:
+    """Spend a small residual budget on prose only, never identities or type tags."""
+    payload = row.get("payload")
+    if not isinstance(payload, Mapping):
+        return None
+    blocks = payload.get("content")
+    if not budget or not isinstance(blocks, list):
+        return None
+    texts = {
+        str(i): block["text"]
+        for i, block in enumerate(blocks)
+        if isinstance(block, dict)
+        and block.get("type", "text") == "text"
+        and isinstance(block.get("text"), str)
+    }
+    # _clip_message's common ceiling is safe on the editable leaves alone.
+    # Everything outside those string values has a fixed cost in the real row.
+    editable = wire_size(texts)
+    preview = _clip_message(texts, budget - (size - editable), editable)
+    if not preview or not any(preview.values()):
+        return None
+    content = list(blocks)
+    for index, text in preview.items():
+        content[int(index)] = {**blocks[int(index)], "text": text}
+    return {**row, "payload": {**payload, "content": content}}
+
+
+def _withhold(row: Mapping[str, Any], *, preserve_structure: bool = False) -> dict[str, Any]:
     kept = {key: row[key] for key in _ENVELOPE_KEYS if key in row}
     payload = row.get("payload")
     custom_type = payload.get("custom_type") if isinstance(payload, Mapping) else None
-    kept["payload"] = {"custom_type": custom_type} if isinstance(custom_type, str) else {}
+    identity: dict[str, Any] = {"custom_type": custom_type} if isinstance(custom_type, str) else {}
+    kept["payload"] = identity
+    if preserve_structure and isinstance(payload, Mapping):
+        # A ref-only message must still pair the result with its exact call.
+        for key in ("kind", "role", "tool_call_id", "tool_name", "is_error", "stop_reason"):
+            if key in payload:
+                identity[key] = payload[key]
+        if isinstance(calls := payload.get("tool_calls"), list) and calls:
+            identity["tool_calls"] = [
+                {key: call[key] for key in ("id", "name") if key in call}
+                for call in calls
+                if isinstance(call, dict)
+            ]
     return kept
 
 
@@ -333,12 +372,15 @@ def clip_row(
     session_id: str | None,
     reason: ClipReason,
     budget: int = ROW_CLIP_MAX_BYTES,
+    preserve_structure: bool = False,
 ) -> Mapping[str, Any]:
     """``row`` unchanged when it fits ``budget``, else its clipped projection.
 
     ``full`` is the UNCLIPPED desktop wire row the ref serves, when ``row`` is
     already a projection of it (the open frame's strip): ``bytes_total`` always
     measures what the ref reassembles to, never an intermediate form.
+    ``preserve_structure`` is for indivisible span pairs: only text content
+    may be shortened, and an omitted member must retain its call identity.
     """
     size = wire_size(row)
     if size <= budget:
@@ -359,9 +401,10 @@ def clip_row(
     widest = {"bytes_total": total, "shown_bytes": budget, "ref": ref, "reason": reason}
     reserve = wire_size({"truncated": {**widest, "omitted": True}}) - 1
     room = max(budget - reserve, 0)
-    clipped = _clip_message(row, room, size) if row.get("type") == "message" else None
+    clip = _clip_content if preserve_structure else _clip_message
+    clipped = clip(row, room, size) if row.get("type") == "message" else None
     omitted = clipped is None
-    projection = _withhold(row) if clipped is None else clipped
+    projection = _withhold(row, preserve_structure=preserve_structure) if omitted else clipped
     marker: dict[str, Any] = {
         "bytes_total": total,
         # UTF-8, the unit of ``bytes_total`` (R2-1): the wire size of a

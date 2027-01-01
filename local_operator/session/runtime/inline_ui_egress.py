@@ -253,7 +253,10 @@ def passive_widget_cost(
     patched = dict(payload)
     replace_text_content(patched, projection["text"])
     delta = wire_size(patched["content"]) - wire_size(payload["content"])
-    return wire_size(mid) + 2 + wire_size(overlay), delta
+    member = wire_size(mid) + 2 + wire_size(overlay)
+    # A late downgrade restores this literal row and removes its placement.
+    # Its text savings can pay for its own member, never another row's bytes.
+    return member, max(delta, -member)
 
 
 class LiveEventPayload(dict[str, Any]):

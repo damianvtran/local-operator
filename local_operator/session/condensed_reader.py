@@ -6177,6 +6177,24 @@ def _is_tool_row(row: Mapping[str, Any]) -> bool:
     return isinstance(payload, Mapping) and payload.get("role") == "tool"
 
 
+def _span_preview(
+    row: dict[str, Any], entry: TranscriptEntry, session_id: str | None, budget: int = 0
+) -> dict[str, Any]:
+    # Keep structural identity even when no prose fits. The viewer requires
+    # an exact widget basis twice (body and overlay), so an indivisible
+    # oversized widget gets a ref, never a partial schema or stale placement.
+    return dict(
+        clip_row(
+            row,
+            full=_wire_entry_dict(entry),
+            session_id=session_id,
+            reason="history_cap",
+            budget=max(0, budget),
+            preserve_structure=True,
+        )
+    )
+
+
 def read_history_span(
     directory: str | Path,
     *,
@@ -6417,26 +6435,12 @@ def read_history_span(
                     reached_to_id = True
                     break
                 continue
-            stripped: dict[str, Any] | None = None
+            out_row: dict[str, Any] | None = None
             consumes_pending = False
             if visible_transcript_rows([wire]):
                 s_row = strip_memo(wire)
                 if s_row is not None:
-                    # Measure on unmutated ``s_row`` before copying/attaching
-                    # ``journal_seq`` / ``invocation_start``, and clip against
-                    # ``min(OPEN_FRAME_MAX_BYTES, max_bytes)`` (R1-9).
-                    if strip_memo.wire_size(s_row) > row_clip_budget:
-                        out_row = dict(
-                            clip_row(
-                                s_row,
-                                full=wire,
-                                session_id=eff_sid,
-                                reason="history_cap",
-                                budget=row_clip_budget,
-                            )
-                        )
-                    else:
-                        out_row = dict(s_row)
+                    out_row = dict(s_row)
                     if pending_invocation_start:
                         action = invocation_boundary_action(out_row)
                         if action == "stamp":
@@ -6446,14 +6450,38 @@ def read_history_span(
                             consumes_pending = True
                     if journal_order and this_seq is not None:
                         out_row["journal_seq"] = this_seq
-                    stripped = out_row
-
-            if stripped is not None:
+            if out_row is not None:
+                # Stamp first and always clip from the uncut projection. A
+                # second pass must not count the old marker in shown_bytes.
+                stripped = out_row
+                row_size = wire_size(out_row)
+                if row_size > row_clip_budget:
+                    stripped = dict(
+                        clip_row(
+                            out_row,
+                            full=wire,
+                            session_id=eff_sid,
+                            reason="history_cap",
+                            budget=row_clip_budget,
+                            preserve_structure=_is_tool_row(out_row),
+                        )
+                    )
+                    row_size = wire_size(stripped)
                 charge, change = _widget_cost(entry, stripped) if inline_ui else (0, 0)
-                row_size = wire_size(stripped) + bool(emitted_rows)
+                row_size += bool(emitted_rows)
                 # A remaining row occupies at least one byte. This also covers
                 # a streaming reader without indexed sequence numbers.
                 overhead = 0 if is_end_row else wire_size(entry.id) - 4 + len(str(end_byte_cap)) - 1
+                if (
+                    not emitted_rows
+                    and charge
+                    and not _widgets_fit(
+                        total_wire_bytes + row_size + overhead, charge, change, max_bytes_clamped
+                    )
+                ):
+                    stripped = _span_preview(stripped, entry, eff_sid)
+                    row_size = wire_size(stripped)
+                    charge = change = 0
                 would_exceed = bool(emitted_rows) and (
                     len(emitted_rows) >= limit_clamped
                     or not _widgets_fit(
@@ -6490,30 +6518,28 @@ def read_history_span(
                             and len(emitted_rows) < SPAN_MAX_LIMIT
                         ):
                             admit_paired_tool = True
-                            if members:
-                                # The normal atomic-pair exception can exceed
-                                # the requested page size. A late overlay would
-                                # then roll back at egress. Clip only the tool
-                                # to the residual room, preserving its full ref.
-                                room = (
-                                    max_bytes_clamped
-                                    - total_wire_bytes
-                                    - overhead
-                                    - _SIDECAR_FIELD
-                                    - _SIDECAR_HEADER
-                                    - members
-                                    - delta
-                                    - 1  # array separator
-                                )
-                                stripped = dict(
-                                    clip_row(
-                                        stripped,
-                                        full=wire,
-                                        session_id=eff_sid,
-                                        reason="history_cap",
-                                        budget=max(0, room),
+                            if members or emitted_rows[0].get("truncated", {}).get("omitted"):
+                                # Keep the full widget whenever the companion's
+                                # structural envelope and ref can still fit.
+                                room = max_bytes_clamped - total_wire_bytes - overhead - 1
+                                if members:
+                                    room -= _SIDECAR_FIELD + _SIDECAR_HEADER + members + delta
+                                stripped = _span_preview(out_row, entry, eff_sid, room)
+                                if (
+                                    members
+                                    and wire_size(stripped) > room
+                                    and len(emitted_rows) == 1
+                                ):
+                                    first = _span_preview(
+                                        emitted_rows[0], emitted_raw_entries[0], eff_sid
                                     )
-                                )
+                                    total_wire_bytes += wire_size(first) - wire_size(
+                                        emitted_rows[0]
+                                    )
+                                    emitted_rows[0] = first
+                                    members = delta = 0
+                                    room = max_bytes_clamped - total_wire_bytes - overhead - 1
+                                    stripped = _span_preview(out_row, entry, eff_sid, room)
                                 row_size = wire_size(stripped) + 1
                                 admit_paired_tool = row_size - 1 <= room
                     if not admit_paired_tool:
@@ -6555,7 +6581,7 @@ def read_history_span(
             # Hold ``prev_raw_id`` before an unconsumed ``attention_started`` across
             # invisible/dropped rows (e.g. hidden ``wake_prompt``) so page 2 never
             # resumes past the marker; emitted rows always advance ``prev_raw_id``.
-            if stripped is not None or not pending_invocation_start:
+            if out_row is not None or not pending_invocation_start:
                 prev_raw_id = entry.id
                 prev_raw_seq = this_seq
             if is_end_row:
