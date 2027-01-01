@@ -36,6 +36,34 @@ prove installation. A root is not an app-bound answer key.
   owner confirmation. The Mac verifies its Ed25519 proof over the reconstructed
   authority transaction before native review and a fresh main-key gesture.
 
+## Offline release inventory
+
+Inspect an immutable, locally extracted wheel artifact, **not** a running installation
+that may change under inspection. Build the inspector in a private build directory:
+
+```sh
+xcrun swiftc -parse-as-library packaging/macos/lop-keyagent/CloudHostRelease.swift \
+  packaging/macos/inspect_cloud_host.swift -o "$BUILD/inspect-cloud-host"
+"$BUILD/inspect-cloud-host" "$ARTIFACT/local_operator/operator/macos/lop-keyagent.app"
+```
+
+The tool never launches the target. It verifies both universal slices offline
+with Security.framework against the producer's Developer ID requirement, hardened
+runtime and entitlement checks, then reports the two CDHashes. It checks concrete
+`CloudEnrollment.strings` tables for all required keys, including both root scopes,
+in every packaged localization and any root table, without language fallback.
+Presence is not a translation audit or proof of locale coverage. The normal wheel
+and profile checks still apply; offline validation cannot check online revocation.
+
+Exit 1 means unsupported (invalid identity or incomplete disclosure), 2 means
+usage error, and 3 means the static inventory is complete but eligibility is
+**unverified**. No exit grants eligibility. A separate inspector cannot query
+another app's App Attest capability. `CloudHostRelease.diagnosticSupport(reviewedHash:)`
+is for an independently pinned future host **in its own process**. It rechecks
+the running and on-disk identity offline and disclosure resources before reading
+`isSupported` only. `nil` means unverified; even `true` is not admission. There
+is no helper verb, key generation, attestation request or permission change.
+
 ## Output is not authority
 
 After verifying the exact ECDSA possession signature, the producer requests one

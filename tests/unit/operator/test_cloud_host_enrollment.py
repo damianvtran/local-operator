@@ -22,6 +22,8 @@ from local_operator.operator import keychain, trust, verify
 _HERE = Path(__file__).resolve().parent
 _MAC = _HERE.parents[2] / "packaging" / "macos"
 _SOURCE = _MAC / "lop-keyagent" / "CloudEnrollment.swift"
+_RELEASE = _SOURCE.with_name("CloudHostRelease.swift")
+_INSPECT = _MAC / "inspect_cloud_host.swift"
 _VECTOR = _HERE / "fixtures" / "cloud-host-enrollment-v1.json"
 
 
@@ -43,7 +45,10 @@ def test_possession_is_for_exact_enrollment_not_installed_presence() -> None:
 
 def test_native_ceremony_remains_separate_from_signed_helper() -> None:
     assert _SOURCE.is_file(), "missing separate native enrollment producer"
-    assert _SOURCE.name not in (_MAC / "assemble_keyagent_bundle.sh").read_text()
+    assert _RELEASE.is_file() and _INSPECT.is_file(), "missing offline release inspector"
+    assembly = (_MAC / "assemble_keyagent_bundle.sh").read_text()
+    for path in (_SOURCE, _RELEASE, _INSPECT):
+        assert path.name not in assembly
     assert "CloudEnrollment" not in (_SOURCE.parent / "se-keyagent.c").read_text()
 
 
@@ -66,7 +71,7 @@ def test_native_ceremony(tmp_path: Path) -> None:
     app_id = plistlib.loads((_MAC / "keyagent.entitlements").read_bytes())[
         "com.apple.application-identifier"
     ]
-    assert app_id in _SOURCE.read_text()
+    assert app_id in _RELEASE.read_text()
     # Reproduce the fixed-width App Attest commitment independently of Swift.
     expected = (
         b"lop-cloud-macos-enrollment-v1\0"
@@ -93,6 +98,7 @@ def test_native_ceremony(tmp_path: Path) -> None:
                 "-target",
                 f"{arch}-apple-macosx14.0",
                 str(_SOURCE),
+                str(_RELEASE),
                 str(_HERE / "CloudEnrollmentTests.swift"),
                 "-o",
                 str(binary.with_suffix(f".{arch}")),
@@ -116,3 +122,44 @@ def test_native_ceremony(tmp_path: Path) -> None:
     )
     assert checked.stdout == b"offline enrollment checks passed\n"
     assert checked.stderr == b""
+
+    # Build the release tool without enrollment or the C key agent. An
+    # executable-shaped input must never be launched to discover support.
+    inspector = tmp_path / "inspect"
+    subprocess.run(
+        [
+            "/usr/bin/xcrun",
+            "swiftc",
+            "-warnings-as-errors",
+            "-parse-as-library",
+            "-module-cache-path",
+            str(tmp_path / "modules"),
+            str(_RELEASE),
+            str(_INSPECT),
+            "-o",
+            str(inspector),
+        ],
+        env=env,
+        check=True,
+        cwd=tmp_path,
+    )
+    untrusted = tmp_path / "unverified.app"
+    exe = untrusted / "Contents" / "MacOS" / "lop-keyagent"
+    exe.parent.mkdir(parents=True)
+    info = (_SOURCE.parent / "Info.plist").read_bytes()
+    (untrusted / "Contents" / "Info.plist").write_bytes(info)
+    exe.write_text("#!/bin/sh\ntouch unexpected-execution\n")
+    exe.chmod(0o755)
+    for target in (untrusted, tmp_path / "missing.app"):
+        result = subprocess.run(
+            [str(inspector), str(target)], env=env, cwd=tmp_path, capture_output=True
+        )
+        assert result.returncode == 1
+        assert json.loads(result.stdout) == {
+            "cdhash": {},
+            "disclosure": "unverified",
+            "app_attest": "unverified",
+            "eligibility": "unsupported",
+        }
+        assert result.stderr == b""
+    assert not (tmp_path / "unexpected-execution").exists()
