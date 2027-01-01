@@ -78,9 +78,9 @@ import graph: it runs during the off-loop, chunked, paint-gated hydration pass.
 The handlers still spell their ``from ... import ...`` statements inside the
 request (that is what keeps a patched module attribute, e.g.
 ``team_bridge.client.TeamBridgeClient``, visible to the handler), but the
-MODULES they name are pre-imported at the end of this module's import block, on
-that hydration turn: the first request must never execute a module import on
-the event loop (a serve move under host load caught ``list_holds`` importing
+MODULES they name are pre-imported at this module's scope, on that hydration
+turn: the first request must never execute a module import on the event loop
+(a serve move under host load caught ``list_holds`` importing
 ``desktop_team_bridge_holds`` -> ``hold_release`` -> ``model_boundary`` ON the
 loop: 21.6 / 25.1 / 75.9 s stalls, 2027-01-01).
 """
@@ -102,9 +102,27 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from local_operator.clients import _http as _pre_clients_http  # noqa: F401
 from local_operator.config import ConfigManager
 from local_operator.config_watch import process_watcher
+
+# --- Pre-imports for the handler-level imports -------------------------------
+# The modules the handlers below name-import inside the request. Importing the
+# MODULE (never the names it exports) here moves the whole import closure —
+# ``team_bridge.client``/httpx, ``desktop_team_bridge_holds`` ->
+# ``hold_release`` -> ``model_boundary`` — onto the off-loop hydration turn,
+# while each handler keeps its ``from ... import ...`` (a ``sys.modules`` hit,
+# attribute resolved at call time so a monkeypatched module attribute is still
+# seen). Adding a lazy import in a handler? Add its module here too:
+# ``test_desktop_team_bridge_import_discipline`` imports this module in a fresh
+# interpreter and fails on any module the handlers would still have to load.
+from local_operator.hub_org import enrol as _pre_hub_org_enrol  # noqa: F401
+from local_operator.i18n import messages as _pre_i18n_messages  # noqa: F401
 from local_operator.i18n.keys import cli_team_bridge_hold as _hold_copy
+from local_operator.providers import failover as _pre_providers_failover  # noqa: F401
+from local_operator.providers.oauth import (  # noqa: F401
+    callback_server as _pre_oauth_callback_server,
+)
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.features import feature_flags
@@ -116,9 +134,30 @@ from local_operator.server.models.desktop_team_bridge_owner_audit import (
     owner_audit_projection,
 )
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.routes import auth as _pre_auth_routes  # noqa: F401
 from local_operator.server.routes import vault_onboarding
 from local_operator.server.routes.desktop_sessions import reply
+from local_operator.server.utils import (  # noqa: F401
+    desktop_team_bridge_holds as _pre_holds,
+)
 from local_operator.server.utils.executors import run_interactive
+from local_operator.team_bridge import approvals as _pre_approvals  # noqa: F401
+from local_operator.team_bridge import client as _pre_client  # noqa: F401
+from local_operator.team_bridge import cos_name as _pre_cos_name  # noqa: F401
+from local_operator.team_bridge import decide as _pre_decide  # noqa: F401
+from local_operator.team_bridge import engagement as _pre_engagement  # noqa: F401
+from local_operator.team_bridge import (  # noqa: F401
+    model_boundary as _pre_model_boundary,
+)
+from local_operator.team_bridge import (  # noqa: F401
+    notification_avatar as _pre_notification_avatar,
+)
+from local_operator.team_bridge import read_context as _pre_read_context  # noqa: F401
+from local_operator.team_bridge import settings as _pre_settings  # noqa: F401
+from local_operator.team_bridge import store as _pre_store  # noqa: F401
+from local_operator.team_bridge.connector import (  # noqa: F401
+    install as _pre_connector_install,
+)
 from local_operator.team_bridge.emoji_names import (
     ACCEPTED_FORMS_HINT,
     normalize_reaction_emoji,
@@ -146,43 +185,6 @@ from local_operator.team_bridge.types import (
     is_account_id,
     reply_window_params,
     validate_vault_items,
-)
-
-# --- Pre-imports for the handler-level imports -------------------------------
-# The modules the handlers below name-import inside the request. Importing the
-# MODULE (never the names it exports) here moves the whole import closure —
-# ``team_bridge.client``/httpx, ``desktop_team_bridge_holds`` ->
-# ``hold_release`` -> ``model_boundary`` — onto the off-loop hydration turn,
-# while each handler keeps its ``from ... import ...`` (a ``sys.modules`` hit,
-# attribute resolved at call time so a monkeypatched module attribute is still
-# seen). Adding a lazy import in a handler? Add its module here too:
-# ``test_desktop_team_bridge_import_discipline`` imports this module in a fresh
-# interpreter and fails on any module the handlers would still have to load.
-from local_operator.hub_org import enrol as _pre_hub_org_enrol  # noqa: F401
-from local_operator.clients import _http as _pre_clients_http  # noqa: F401
-from local_operator.i18n import messages as _pre_i18n_messages  # noqa: F401
-from local_operator.providers import failover as _pre_providers_failover  # noqa: F401
-from local_operator.providers.oauth import (  # noqa: F401
-    callback_server as _pre_oauth_callback_server,
-)
-from local_operator.server.routes import auth as _pre_auth_routes  # noqa: F401
-from local_operator.server.utils import (  # noqa: F401
-    desktop_team_bridge_holds as _pre_holds,
-)
-from local_operator.team_bridge import (  # noqa: F401
-    approvals as _pre_approvals,
-    client as _pre_client,
-    cos_name as _pre_cos_name,
-    decide as _pre_decide,
-    engagement as _pre_engagement,
-    model_boundary as _pre_model_boundary,
-    notification_avatar as _pre_notification_avatar,
-    read_context as _pre_read_context,
-    settings as _pre_settings,
-    store as _pre_store,
-)
-from local_operator.team_bridge.connector import (  # noqa: F401
-    install as _pre_connector_install,
 )
 from local_operator.vault_agent import resolve as _pre_vault_resolve  # noqa: F401
 from local_operator.vault_agent import (  # noqa: F401

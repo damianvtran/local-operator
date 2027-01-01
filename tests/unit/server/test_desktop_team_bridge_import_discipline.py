@@ -53,9 +53,7 @@ def _nested_import_candidates(path: Path) -> set[str]:
 
     def walk(node: ast.AST, inside_function: bool) -> None:
         for child in ast.iter_child_nodes(node):
-            nested = inside_function or isinstance(
-                child, (ast.FunctionDef, ast.AsyncFunctionDef)
-            )
+            nested = inside_function or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
             if nested and isinstance(child, ast.ImportFrom) and child.module:
                 found.add(child.module)
                 for alias in child.names:
@@ -106,9 +104,7 @@ def test_importing_the_route_module_leaves_no_handler_import_cold() -> None:
     still name-import at call time would then be loaded on the event loop by
     the first request (the stall this test exists for).
     """
-    candidates = _nested_import_candidates(_ROUTE_SOURCE) | _nested_import_candidates(
-        _HOLDS_SOURCE
-    )
+    candidates = _nested_import_candidates(_ROUTE_SOURCE) | _nested_import_candidates(_HOLDS_SOURCE)
     modules = _resolvable_modules(candidates)
     # Guard the guard: the AST walk must have found the known heavy modules.
     for expected in (
@@ -185,9 +181,7 @@ def test_list_holds_route_handler_executes_no_module_import(
     monkeypatch.setattr(read_context, "resolve_read_context", fake_resolve_read_context)
     monkeypatch.setattr(read_context, "recheck_read_owner", fake_recheck_read_owner)
     monkeypatch.setattr(read_context, "wire_for", lambda _config_dir: None)
-    monkeypatch.setattr(
-        holds, "list_holds", lambda _config_dir, _owner: {"items": [], "count": 0}
-    )
+    monkeypatch.setattr(holds, "list_holds", lambda _config_dir, _owner: {"items": [], "count": 0})
 
     request: Any = SimpleNamespace(query_params={"expected_account_id": "acc_recv"})
     response: Any = SimpleNamespace(headers={})
@@ -201,7 +195,4 @@ def test_list_holds_route_handler_executes_no_module_import(
 
     assert result.result == {"items": [], "count": 0}
     assert response.headers["Cache-Control"] == routes.OWNER_AUDIT_CACHE_CONTROL
-    assert loads == [], (
-        "the list_holds handler executed a module import on the loop: "
-        f"{loads}"
-    )
+    assert loads == [], "the list_holds handler executed a module import on the loop: " f"{loads}"
