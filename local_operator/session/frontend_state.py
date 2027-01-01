@@ -2139,6 +2139,15 @@ class _FrozenMapping(tuple[tuple[str, Any], ...]):
 # second, incompatible Collection generic beside tuple's pair iteration.
 Mapping.register(_FrozenMapping)  # type: ignore[attr-defined]
 
+#: Singletons for the EMPTY frozen containers. ``_freeze_value`` runs over
+#: every job row of every restored/warm state, and a fresh empty
+#: ``_FrozenSequence``/``_FrozenMapping`` per absent list/dict field is a
+#: collector-visible object per row: measured 2-3 per frozen job (empty
+#: trajectory, attempt_aliases, cost_components, launch_prompts). Both types
+#: are immutable, so one shared instance per kind is exact.
+_EMPTY_FROZEN_SEQUENCE: Final[_FrozenSequence] = _FrozenSequence(())
+_EMPTY_FROZEN_MAPPING: Final[_FrozenMapping] = _FrozenMapping(())
+
 
 # Fast-path exact-type sets for recursive freezing/thawing/detaching. Checking
 # `type(v) in ...` avoids expensive `abc.__subclasscheck__` walks on every
@@ -2160,12 +2169,16 @@ def _freeze_value(value: Any) -> Any:
     ):
         return value
     if value_type is dict:
+        if not value:
+            return _EMPTY_FROZEN_MAPPING
         if all(type(key) is str for key in value):
             return tuple.__new__(
                 _FrozenMapping, tuple((key, _freeze_value(item)) for key, item in value.items())
             )
         return _FrozenMapping({str(key): _freeze_value(item) for key, item in value.items()})
     if value_type is list:
+        if not value:
+            return _EMPTY_FROZEN_SEQUENCE
         return tuple.__new__(_FrozenSequence, tuple(_freeze_value(item) for item in value))
     if value_type is tuple:
         return tuple(_freeze_value(item) for item in value)
@@ -2241,6 +2254,8 @@ def _freeze_detached_value(value: Any) -> Any:
     if value_type is _FrozenFrontendUsage:
         return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
     if value_type is dict:
+        if not value:
+            return _EMPTY_FROZEN_MAPPING
         if all(type(key) is str for key in value):
             return tuple.__new__(
                 _FrozenMapping,
@@ -2250,6 +2265,8 @@ def _freeze_detached_value(value: Any) -> Any:
             {str(key): _freeze_detached_value(item) for key, item in value.items()}
         )
     if value_type is list:
+        if not value:
+            return _EMPTY_FROZEN_SEQUENCE
         return tuple.__new__(_FrozenSequence, tuple(_freeze_detached_value(item) for item in value))
     if value_type is tuple:
         return tuple(_freeze_detached_value(item) for item in value)
@@ -3605,29 +3622,50 @@ def _capped_overlap_tail(old: Sequence[Any], trajectory: Sequence[Any]) -> list[
 #:
 #: Not a flag on the model: stamping one would need a real field (wire
 #: surface, follower compatibility) or a mutation ``frozen=True`` forbids.
-_FROZEN_JOBS: "dict[int, weakref.ReferenceType[JobState]]" = {}
+#: A ``WeakValueDictionary`` rather than a plain ``{id: weakref}`` map: its
+#: entries share ONE removal callback, where a per-entry ``weakref.ref(job,
+#: _release)`` closure allocated a function object (plus its ``__annotate__``
+#: on 3.14) FOR EVERY FROZEN JOB. Those closures are GC-tracked and were the
+#: third-largest object species in a warm serve heap's canonical state graph
+#: (2,000-job fixture: 6,000 objects for 2,000 rows).
+_FROZEN_JOBS: "weakref.WeakValueDictionary[int, JobState]" = weakref.WeakValueDictionary()
 
 
 def _is_frozen_job(job: "JobState") -> bool:
     """Whether THIS object is one :func:`_freeze_job` produced."""
-    reference = _FROZEN_JOBS.get(id(job))
-    return reference is not None and reference() is job
+    return _FROZEN_JOBS.get(id(job)) is job
 
 
 def _mark_frozen_job(job: "JobState") -> None:
     """Record ``job`` as frozen, and drop the entry when it is collected."""
-    key = id(job)
-
-    def _release(_reference: Any, key: int = key) -> None:
-        _FROZEN_JOBS.pop(key, None)
-
     try:
-        _FROZEN_JOBS[key] = weakref.ref(job, _release)
+        _FROZEN_JOBS[id(job)] = job
     except TypeError:  # pragma: no cover — a model that cannot be weak-referenced
         pass
 
 
 _IMMUTABLE_JOB_SCALARS = (str, int, float, bool, type(None))
+
+
+def _slim_frozen_job(frozen: "JobState", source: "JobState") -> "JobState":
+    """Shrink a frozen row's Pydantic bookkeeping to what it semantically needs.
+
+    ``model_copy(update=values)`` marks EVERY field as set (41 names on
+    ``JobState``) — a collector-visible set the full-heap pass CPython runs
+    every few minutes walks on every frozen job, and a warm serve holds
+    thousands of these rows (8 prewarmed facades). Restoring the SOURCE row's
+    ``__pydantic_fields_set__`` keeps ``exclude_unset`` semantics identical to
+    the row that was frozen while dropping the set from 41 names to the handful
+    the producer set. Separately (a per-row MEMORY saving, not a traversal
+    cost: the empty dict is not a tracked traversal in CPython 3.14), an empty
+    ``__pydantic_extra__`` dict materialised by ``model_copy`` becomes ``None``
+    exactly as on a non-``extra='allow'`` model; a non-empty one is kept
+    untouched.
+    """
+    object.__setattr__(frozen, "__pydantic_fields_set__", set(source.__pydantic_fields_set__))
+    if not source.model_extra:
+        object.__setattr__(frozen, "__pydantic_extra__", None)
+    return frozen
 
 
 def _freeze_job(job: "JobState") -> "JobState":
@@ -3652,12 +3690,14 @@ def _freeze_job(job: "JobState") -> "JobState":
         else:
             values[name] = _freeze_value(value)
     values["usage"] = _freeze_usage(job.usage) if job.usage is not None else None
-    values["descendant_usage"] = _FrozenSequence(
-        _freeze_frontend_usage(component) for component in job.descendant_usage
+    values["descendant_usage"] = (
+        _FrozenSequence(_freeze_frontend_usage(component) for component in job.descendant_usage)
+        if job.descendant_usage
+        else _EMPTY_FROZEN_SEQUENCE
     )
     for name, value in (job.model_extra or {}).items():
         values[name] = value if type(value) in _IMMUTABLE_JOB_SCALARS else _freeze_value(value)
-    frozen = job.model_copy(update=values)
+    frozen = _slim_frozen_job(job.model_copy(update=values), job)
     _mark_frozen_job(frozen)
     return frozen
 
@@ -3698,13 +3738,17 @@ def _freeze_detached_job(job: "JobState") -> "JobState":
         if name not in {"usage", "descendant_usage"}
     }
     values["usage"] = _freeze_detached_usage(job.usage) if job.usage is not None else None
-    values["descendant_usage"] = tuple.__new__(
-        _FrozenSequence,
-        tuple(_freeze_detached_frontend_usage(component) for component in job.descendant_usage),
+    values["descendant_usage"] = (
+        tuple.__new__(
+            _FrozenSequence,
+            tuple(_freeze_detached_frontend_usage(component) for component in job.descendant_usage),
+        )
+        if job.descendant_usage
+        else _EMPTY_FROZEN_SEQUENCE
     )
     for name, value in (job.model_extra or {}).items():
         values[name] = _freeze_detached_value(value)
-    frozen = job.model_copy(update=values)
+    frozen = _slim_frozen_job(job.model_copy(update=values), job)
     _mark_frozen_job(frozen)
     return frozen
 
@@ -4275,7 +4319,6 @@ def _thaw_model(value: BaseModel) -> BaseModel:
     return mutable
 
 
-_EMPTY_FROZEN_SEQUENCE: Final[_FrozenSequence] = _FrozenSequence(())
 _FROZEN_USAGE_ALL_ATOMIC_PRIVATES: Final[bool] = all(
     attr.default_factory is None
     and (attr.default is None or type(attr.default) in _ATOMIC_FREEZE_TYPES)
@@ -4331,7 +4374,7 @@ def _clone_frozen_usage(
     object.__setattr__(
         obj,
         "__pydantic_extra__",
-        {name: freeze_item(item) for name, item in extras.items()} if extras else {},
+        {name: freeze_item(item) for name, item in extras.items()} if extras else None,
     )
     object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
     if preserve_private:
@@ -4379,7 +4422,7 @@ def _clone_frozen_usage_shell(value: _FrozenUsage | _FrozenFrontendUsage) -> Any
     object.__setattr__(
         obj,
         "__pydantic_extra__",
-        {name: _detach_value(item) for name, item in extras.items()} if extras else {},
+        {name: _detach_value(item) for name, item in extras.items()} if extras else None,
     )
     object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
     priv = value.__pydantic_private__
@@ -4400,7 +4443,7 @@ def _freeze_usage(value: Usage) -> _FrozenUsage:
     updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
         updates[name] = _freeze_value(item)
-    return frozen.model_copy(update=updates)
+    return _slim_frozen_usage_extra(frozen.model_copy(update=updates))
 
 
 def _freeze_detached_usage(value: Usage) -> _FrozenUsage:
@@ -4414,7 +4457,14 @@ def _freeze_detached_usage(value: Usage) -> _FrozenUsage:
     updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
         updates[name] = _freeze_detached_value(item)
-    return frozen.model_copy(update=updates)
+    return _slim_frozen_usage_extra(frozen.model_copy(update=updates))
+
+
+def _slim_frozen_usage_extra(value: Any) -> Any:
+    """Drop the empty ``__pydantic_extra__`` dict of an ``extra='allow'`` frozen shell."""
+    if not getattr(value, "__pydantic_extra__", None):
+        object.__setattr__(value, "__pydantic_extra__", None)
+    return value
 
 
 def _freeze_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
@@ -4426,7 +4476,7 @@ def _freeze_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
     updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
         updates[name] = _freeze_value(item)
-    return frozen.model_copy(update=updates)
+    return _slim_frozen_usage_extra(frozen.model_copy(update=updates))
 
 
 def _freeze_detached_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
@@ -4440,7 +4490,7 @@ def _freeze_detached_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsag
     updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
         updates[name] = _freeze_detached_value(item)
-    return frozen.model_copy(update=updates)
+    return _slim_frozen_usage_extra(frozen.model_copy(update=updates))
 
 
 def effective_identity_for(
@@ -5454,10 +5504,15 @@ def _public_job(job: JobState) -> JobState:
         for name, value in job.__dict__.items()
         if name != "descendant_usage"
     }
-    values["descendant_usage"] = tuple.__new__(
-        _FrozenSequence, tuple(_clone_public_model(component) for component in job.descendant_usage)
+    values["descendant_usage"] = (
+        tuple.__new__(
+            _FrozenSequence,
+            tuple(_clone_public_model(component) for component in job.descendant_usage),
+        )
+        if job.descendant_usage
+        else _EMPTY_FROZEN_SEQUENCE
     )
-    detached = job.model_copy(update=values)
+    detached = _slim_frozen_job(job.model_copy(update=values), job)
     if job.model_extra:
         detached.__pydantic_extra__ = {
             name: _clone_public_model(value) for name, value in job.model_extra.items()
@@ -7214,9 +7269,10 @@ def _fold_serialized_usage_rows_in_place(container: dict[str, Any], key: str) ->
 
 
 #: Weakref-safe caches for folded wire usage dicts/lists keyed by frozen usage
-#: object identity. Every entry holds weak references with release callbacks and
-#: verifies referent identity on lookup so GC frees entries automatically and
-#: recycled ``id()`` addresses can never collide.
+#: object identity. Every entry holds weak references (cleaned by ONE shared
+#: callback per cache, never a per-entry closure) and verifies referent identity
+#: on lookup so GC frees entries automatically and recycled ``id()`` addresses
+#: can never collide.
 _FOLDED_USAGE_CACHE_MAX: Final[int] = 2048
 _FOLDED_USAGE_CACHE_LOCK = threading.RLock()
 _FOLDED_USAGE_CACHE: dict[int, tuple[weakref.ReferenceType[_FrozenUsage], dict[str, Any]]] = {}
@@ -7236,10 +7292,59 @@ def _clone_wire_value(value: Any) -> Any:
     return value
 
 
+#: Per-entry cleanup used to register a fresh ``weakref.ref(..., _release)``
+#: closure for every cached usage/descendant — a tracked function object (and
+#: its 3.14 ``__annotate__``) per cache entry, on the hottest frozen-state wire
+#: path. Instead each dead weakref maps back to its cache key through a small
+#: registry and ONE shared module-level callback cleans the entry, keeping the
+#: immediate-eviction contract with zero per-entry Python callables.
+_FOLDED_USAGE_REF_KEYS: dict[int, int] = {}
+_FOLDED_DESCENDANT_REF_KEYS: dict[int, tuple[int, ...]] = {}
+
+
+def _release_folded_usage(dead_ref: Any) -> None:
+    key = _FOLDED_USAGE_REF_KEYS.pop(id(dead_ref), None)
+    if key is None:
+        return
+    with _FOLDED_USAGE_CACHE_LOCK:
+        entry = _FOLDED_USAGE_CACHE.get(key)
+        if entry is not None and entry[0] is dead_ref:
+            _FOLDED_USAGE_CACHE.pop(key, None)
+
+
+def _release_folded_descendant(dead_ref: Any) -> None:
+    key = _FOLDED_DESCENDANT_REF_KEYS.pop(id(dead_ref), None)
+    if key is None:
+        return
+    with _FOLDED_USAGE_CACHE_LOCK:
+        entry = _FOLDED_DESCENDANT_CACHE.get(key)
+        if entry is not None and any(ref is dead_ref for ref in entry[0]):
+            _FOLDED_DESCENDANT_CACHE.pop(key, None)
+            for ref in entry[0]:
+                _FOLDED_DESCENDANT_REF_KEYS.pop(id(ref), None)
+
+
+def _drop_folded_usage_entry(key: int) -> None:
+    """Remove one cache entry and its weakref-key registration. Caller holds the lock."""
+    entry = _FOLDED_USAGE_CACHE.pop(key, None)
+    if entry is not None:
+        _FOLDED_USAGE_REF_KEYS.pop(id(entry[0]), None)
+
+
+def _drop_folded_descendant_entry(key: tuple[int, ...]) -> None:
+    """Remove one descendant cache entry and its weakref-key registrations (lock held)."""
+    entry = _FOLDED_DESCENDANT_CACHE.pop(key, None)
+    if entry is not None:
+        for ref in entry[0]:
+            _FOLDED_DESCENDANT_REF_KEYS.pop(id(ref), None)
+
+
 def _get_cached_folded_usage(usage: "_FrozenUsage") -> dict[str, Any] | None:
     with _FOLDED_USAGE_CACHE_LOCK:
         entry = _FOLDED_USAGE_CACHE.get(id(usage))
         if entry is None or entry[0]() is not usage:
+            if entry is not None:
+                _drop_folded_usage_entry(id(usage))
             return None
         wire = entry[1]
     return cast("dict[str, Any]", _clone_wire_value(wire))
@@ -7247,20 +7352,18 @@ def _get_cached_folded_usage(usage: "_FrozenUsage") -> dict[str, Any] | None:
 
 def _put_cached_folded_usage(usage: "_FrozenUsage", wire: dict[str, Any]) -> None:
     key = id(usage)
-
-    def _release(dead_ref: Any, k: int = key) -> None:
-        with _FOLDED_USAGE_CACHE_LOCK:
-            entry = _FOLDED_USAGE_CACHE.get(k)
-            if entry is not None and entry[0] is dead_ref:
-                _FOLDED_USAGE_CACHE.pop(k, None)
-
     try:
-        ref = weakref.ref(usage, _release)
+        ref = weakref.ref(usage, _release_folded_usage)
     except TypeError:  # pragma: no cover
         return
     with _FOLDED_USAGE_CACHE_LOCK:
-        if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX and key not in _FOLDED_USAGE_CACHE:
-            _FOLDED_USAGE_CACHE.pop(next(iter(_FOLDED_USAGE_CACHE)), None)
+        # get->compute->put is not atomic: two threads folding the same usage
+        # both miss and put. Drop the existing entry's registration FIRST so
+        # the replaced weakref cannot die with its registry row still behind.
+        _drop_folded_usage_entry(key)
+        if len(_FOLDED_USAGE_CACHE) >= _FOLDED_USAGE_CACHE_MAX:
+            _drop_folded_usage_entry(next(iter(_FOLDED_USAGE_CACHE)))
+        _FOLDED_USAGE_REF_KEYS[id(ref)] = key
         _FOLDED_USAGE_CACHE[key] = (ref, wire)
 
 
@@ -7276,6 +7379,7 @@ def _get_cached_folded_descendants(
         if len(refs) != len(descendants) or not all(
             ref() is item for ref, item in zip(refs, descendants)
         ):
+            _drop_folded_descendant_entry(key)
             return key, None
     return key, cast("list[dict[str, Any]]", _clone_wire_value(wire))
 
@@ -7285,22 +7389,18 @@ def _put_cached_folded_descendants(
     descendants: "_FrozenSequence",
     wire: list[dict[str, Any]],
 ) -> None:
-    def _release(dead_ref: Any, k: tuple[int, ...] = key) -> None:
-        with _FOLDED_USAGE_CACHE_LOCK:
-            entry = _FOLDED_DESCENDANT_CACHE.get(k)
-            if entry is not None and any(ref is dead_ref for ref in entry[0]):
-                _FOLDED_DESCENDANT_CACHE.pop(k, None)
-
     try:
-        refs = tuple(weakref.ref(item, _release) for item in descendants)
+        refs = tuple(weakref.ref(item, _release_folded_descendant) for item in descendants)
     except TypeError:  # pragma: no cover
         return
     with _FOLDED_USAGE_CACHE_LOCK:
-        if (
-            len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX
-            and key not in _FOLDED_DESCENDANT_CACHE
-        ):
-            _FOLDED_DESCENDANT_CACHE.pop(next(iter(_FOLDED_DESCENDANT_CACHE)), None)
+        # Same overwrite race as _put_cached_folded_usage: replace-and-unregister
+        # atomically under the lock so the old weakrefs cannot leak registrations.
+        _drop_folded_descendant_entry(key)
+        if len(_FOLDED_DESCENDANT_CACHE) >= _FOLDED_USAGE_CACHE_MAX:
+            _drop_folded_descendant_entry(next(iter(_FOLDED_DESCENDANT_CACHE)))
+        for ref in refs:
+            _FOLDED_DESCENDANT_REF_KEYS[id(ref)] = key
         _FOLDED_DESCENDANT_CACHE[key] = (refs, wire)
 
 

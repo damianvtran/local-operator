@@ -4081,3 +4081,191 @@ def test_store_replace_and_frozen_shell_detach_preserve_isolation_and_fields_set
     assert store_sparse.state.model_fields_set == {"session_id", "epoch", "last_usage", "jobs"}
     assert store_sparse.state.last_usage is not None
     assert store_sparse.state.last_usage.model_fields_set == {"input_tokens"}
+
+
+def test_frozen_canonical_rows_drop_empty_pydantic_extras_and_keep_sparse_fields_set() -> None:
+    """GC footprint: frozen rows carry no empty ``__pydantic_extra__`` dict and keep the
+    source row's sparse ``model_fields_set`` instead of widening it to every field."""
+    from local_operator.session import frontend_state as fs
+
+    usage = Usage(input_tokens=5)
+    job = JobState(
+        id="gc-1",
+        type="task",
+        status="completed",
+        usage=usage,
+        descendant_usage=[FrontendUsage(output_tokens=3)],
+    )
+    state = FrontendSessionState(session_id="sess-gc", epoch="e-gc", jobs=[job])
+    before = state.model_dump(mode="json")
+    assert job.model_fields_set == {"id", "type", "status", "usage", "descendant_usage"}
+
+    frozen = fs.freeze_new_store_state(state)
+    fjob = frozen.jobs[0]
+    assert fjob.__pydantic_extra__ is None
+    assert fjob.model_extra is None
+    assert fjob.usage is not None and fjob.usage.__pydantic_extra__ is None
+    assert fjob.descendant_usage[0].__pydantic_extra__ is None
+    assert fjob.model_fields_set == job.model_fields_set
+    assert fjob.model_dump(exclude_unset=True)["id"] == "gc-1"
+    assert frozen.model_dump(mode="json") == before
+    assert fjob.model_copy(update={"status": "completed"}).status == "completed"
+
+    assert fs._freeze_job(job).model_fields_set == job.model_fields_set
+    detached = fs._freeze_detached_job(fs._freeze_job(job))
+    assert detached.model_fields_set == job.model_fields_set
+    assert detached.__pydantic_extra__ is None
+
+    # Extras that DO exist are preserved (never dropped by the slimming).
+    extra_job = JobState.model_validate({"id": "gc-2", "type": "task", "future_field": {"a": 1}})
+    frozen_extra = fs._freeze_job(extra_job)
+    assert frozen_extra.__pydantic_extra__ is not None
+    assert frozen_extra.model_extra is not None
+    assert frozen_extra.model_dump(mode="json")["future_field"] == {"a": 1}
+
+
+def test_frozen_empty_containers_share_singletons() -> None:
+    """Freezing absent list/dict fields must not allocate a fresh tracked wrapper per row."""
+    from local_operator.session import frontend_state as fs
+
+    a = fs._freeze_job(JobState(id="a", type="task"))
+    b = fs._freeze_job(JobState(id="b", type="task"))
+    assert a.launch_prompts is fs._EMPTY_FROZEN_MAPPING
+    assert b.launch_prompts is fs._EMPTY_FROZEN_MAPPING
+    assert a.trajectory is fs._EMPTY_FROZEN_SEQUENCE
+    assert b.trajectory is fs._EMPTY_FROZEN_SEQUENCE
+    assert a.descendant_usage is fs._EMPTY_FROZEN_SEQUENCE
+    assert a.trajectory == [] and a.launch_prompts == {}
+    # A non-empty container is never replaced by the singleton.
+    populated = fs._freeze_job(JobState(id="c", type="task", trajectory=[{"type": "notice"}]))
+    assert populated.trajectory is not fs._EMPTY_FROZEN_SEQUENCE
+    assert populated.trajectory == [{"type": "notice"}]
+
+
+def test_frozen_job_registry_is_weak_and_releases_entries_on_collection() -> None:
+    """``_FROZEN_JOBS`` must hold jobs weakly with no per-job closure registration."""
+    import gc
+    import weakref
+
+    from local_operator.session import frontend_state as fs
+
+    job = fs._freeze_job(JobState(id="weak-1", type="task"))
+    key = id(job)
+    assert isinstance(fs._FROZEN_JOBS, weakref.WeakValueDictionary)
+    assert fs._is_frozen_job(job) is True
+    assert fs._FROZEN_JOBS.get(key) is job
+    del job
+    gc.collect()
+    assert key not in fs._FROZEN_JOBS
+    assert fs._is_frozen_job(JobState(id="weak-1", type="task")) is False
+
+
+def test_folded_cache_weakref_registries_stay_in_step_with_entries() -> None:
+    """The shared weakref callbacks clean entries and their key registrations identically."""
+    import gc
+
+    from local_operator.session import frontend_state as fs
+
+    components = [Usage(input_tokens=400 + i, output_tokens=80) for i in range(6)]
+    job = fs._freeze_job(
+        JobState(
+            id="fold-1",
+            type="task",
+            usage=Usage(input_tokens=2415, output_tokens=480, cost_components=components),
+            descendant_usage=[
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=150),
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=250),
+            ],
+        )
+    )
+    fs._job_summary(job, fold_usage=True)
+    usage_id = id(job.usage)
+    desc_key = tuple(id(item) for item in job.descendant_usage)
+    assert usage_id in fs._FOLDED_USAGE_CACHE
+    assert desc_key in fs._FOLDED_DESCENDANT_CACHE
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+    del job
+    gc.collect()
+    assert usage_id not in fs._FOLDED_USAGE_CACHE
+    assert desc_key not in fs._FOLDED_DESCENDANT_CACHE
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+
+def test_folded_cache_overwrite_and_concurrent_put_never_leak_registrations() -> None:
+    """Replace-and-unregister: get->compute->put is not atomic, so a second put for the
+    same key must drop the replaced entry's registry rows before installing its own."""
+    import gc
+    import threading
+
+    from local_operator.session import frontend_state as fs
+
+    components = [Usage(input_tokens=400 + i, output_tokens=80) for i in range(6)]
+    job = fs._freeze_job(
+        JobState(
+            id="fold-race",
+            type="task",
+            usage=Usage(input_tokens=2415, output_tokens=480, cost_components=components),
+            descendant_usage=[
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=150),
+                FrontendUsage(provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=250),
+            ],
+        )
+    )
+    usage = job.usage
+    descendants = job.descendant_usage
+    assert usage is not None
+
+    # Deterministic overwrite: every put replaces the previous weakref and must
+    # unregister it, so the registry never outgrows the cache.
+    for _ in range(5):
+        fs._put_cached_folded_usage(cast(Any, usage), {"input_tokens": 1})
+        fs._put_cached_folded_descendants(
+            tuple(id(item) for item in descendants), cast(Any, descendants), [{"input_tokens": 1}]
+        )
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+    # Concurrent folding of one frozen job (the reviewer's 4 x 400 repro shape).
+    # The holder keeps the row reachable for the closure without binding a
+    # local that the later `del` would drop under the closure's name.
+    holder = [job]
+    errors: list[BaseException] = []
+
+    def fold() -> None:
+        try:
+            for _ in range(400):
+                fs._job_summary(holder[0], fold_usage=True)
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fold) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
+
+    usage_id = id(usage)
+    desc_key = tuple(id(item) for item in descendants)
+    holder.clear()
+    del job, usage, descendants
+    gc.collect()
+    assert usage_id not in fs._FOLDED_USAGE_CACHE
+    assert desc_key not in fs._FOLDED_DESCENDANT_CACHE
+    assert len(fs._FOLDED_USAGE_REF_KEYS) == len(fs._FOLDED_USAGE_CACHE)
+    assert len(fs._FOLDED_DESCENDANT_REF_KEYS) == sum(
+        len(entry[0]) for entry in fs._FOLDED_DESCENDANT_CACHE.values()
+    )
