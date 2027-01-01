@@ -1178,6 +1178,71 @@ async def test_n17_a_cap_still_vouches_for_an_ask_minted_here(home: Any) -> None
     assert reply.surface == "desktop"
 
 
+@pytest.mark.asyncio
+async def test_a_proved_answer_racing_the_queued_append_is_still_desktop(
+    home: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Issue #6215 follow-up: minted-here must be true before the row is visible.
+
+    Native Windows CI caught an ``ask_respond`` that observed the queued row in
+    asks.jsonl in the window between ``store.append_event_outcome`` publishing
+    it and ``enqueue`` calling ``note_minted``: the proved local desktop answer
+    was stamped ``unverified`` with ``minted=False`` (fail-closed, but wrong for
+    an ask this very process had just minted). Force that interleaving
+    deterministically: while ``enqueue`` is still inside its append call, right
+    after the real write returned (row visible), run the runtime's REAL stamp
+    arm for a proved local desktop answer and record that answer through the
+    real queue. At that moment minted-here must already hold.
+    """
+    from local_operator.asks import store as ask_store
+    from local_operator.session.runtime.server import _ask_answer_stamp
+
+    rig = _Rig(*home, tag="MINTEDRACE")
+    real_append = ask_store.append_event_outcome
+    stamped: list[tuple[str, str]] = []
+
+    def append_then_answer(session_dir, event):
+        outcome = real_append(session_dir, event)
+        if event.get("kind") == ask_store.EVENT_QUEUED and outcome == ask_store.APPEND_OK:
+            ask_id = str(event["ask_id"])
+            label = _ask_answer_stamp(
+                rig.server,
+                "ask_respond",
+                {"ask_id": ask_id, "answers": {"q1": ["Yes"]}},
+                _PROVED,
+                ask_id=ask_id,
+            )
+            stamped.append((ask_id, label))
+            answered = rig.queue.respond(ask_id, {"q1": ["Yes"]}, by=label)
+            assert answered.get("ok"), answered
+        return outcome
+
+    monkeypatch.setattr(ask_store, "append_event_outcome", append_then_answer)
+    questions = [
+        {
+            "id": "q1",
+            "question": "Delete the raced victim?",
+            "options": [{"label": "Yes"}, {"label": "No, keep it"}],
+        }
+    ]
+    receipt = rig.queue.enqueue(questions, "1h")
+    assert receipt.get("ok"), receipt
+    ask_id = str(receipt["details"]["ask_id"])
+    assert stamped == [(ask_id, "desktop")], (
+        "a proved desktop answer landing as soon as the queued row was visible was "
+        f"stamped {stamped!r}; minted-here must be recorded before the append "
+        "publishes the row"
+    )
+    assert rig.queue.minted_here(ask_id) is True
+    folded = ask_store.fold(
+        ask_store.read_events(ask_store.session_dir(rig.config, rig.session_id)),
+        ask_store.now_ms(),
+    )
+    record = next(r for r in folded if r["ask_id"] == ask_id)
+    assert record["status"] == "answered"
+    assert record["answered_by"] == {"surface": "desktop"}
+
+
 def test_n18_answered_in_chat_is_unchanged(home: Any) -> None:  # noqa: F811
     rig = _Rig(*home, tag="N18")
     _inherit(rig)

@@ -65,6 +65,7 @@ from local_operator.asks.surfaces import (
     UNVERIFIED,
     VERIFIED_CHAT_SURFACES,
     by_record,
+    forget_minted,
     minted_here,
     note_minted,
     weakest_surface,
@@ -671,13 +672,18 @@ class AskQueue:
             if handoff is not None:
                 record["browser_handoff"] = handoff
         event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
-        outcome = store.append_event_outcome(self.session_dir, event)
-        if outcome != store.APPEND_OK:
-            return _append_failure(
-                outcome,
-                "the ask could not be recorded on this session's ask log.",
-                "ask",
-            )
+        # EVERY in-memory fact an answer's trusted handling depends on is
+        # recorded BEFORE the append makes the queued row visible (issue #6215
+        # follow-up). ``append_event_outcome`` publishes the row to asks.jsonl,
+        # where a file watcher/poller (or another thread) can observe it and
+        # answer while this function has not yet resumed; noting minted-here
+        # after the append left that racing answer reading minted=False (stamped
+        # unverified, fail-closed but wrong for an ask this process just
+        # minted), and the same window would lose the settled-pause timestamp
+        # and the host hub-consent ownership proof. The ask id is freshly
+        # minted for this attempt, so these markers can only describe this ask;
+        # a verified zero-write refusal withdraws them below (an UNCONFIRMED
+        # append keeps them: its bytes may be in the log and answerable).
         # F2 Part C: this process minted it, so a capability proof presented
         # by whoever started this runtime may vouch for it; an ask inherited
         # from an earlier runtime is never added here (``asks/surfaces``).
@@ -685,6 +691,17 @@ class AskQueue:
         self._enqueue_mono_ns[ask_id] = time.monotonic_ns()
         if consent is not None and consent.get("local_hub") is True:
             self._hub_questions[ask_id] = copy.deepcopy((record["consent"], shapes))
+        outcome = store.append_event_outcome(self.session_dir, event)
+        if outcome != store.APPEND_OK:
+            if outcome != store.APPEND_UNCONFIRMED:
+                forget_minted(self._session_id, ask_id)
+                self._enqueue_mono_ns.pop(ask_id, None)
+                self._hub_questions.pop(ask_id, None)
+            return _append_failure(
+                outcome,
+                "the ask could not be recorded on this session's ask log.",
+                "ask",
+            )
         self._arm_deadline_wake(record)
         self._refresh(now)
         receipt = render.receipt_text(record, self._reach())
@@ -723,6 +740,11 @@ class AskQueue:
         fingerprint or multiple exact rows REFUSE. The generic heuristic
         duplicate-text refusal does not apply here: the KEY is the identity,
         and a retry legitimately carries the same wording.
+
+        This bridge door deliberately does NOT call ``note_minted``: a bridge
+        request is decided through ``bridge_decide``'s own authority grant,
+        never through the capability ask-answer stamp, so bridge asks stay
+        outside the minted-here rule (fail-closed for that route).
 
         ``timeout`` follows :func:`policy.parse_timeout_param`: ``None`` (the
         default) means the policy default window, and anything out of range —
