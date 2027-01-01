@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import datetime
 import enum
 import json
 import logging
@@ -57,6 +56,7 @@ from local_operator.remote_compute.cloud_tiers import (
     canonical_pool,
     is_valid_compute_mode,
 )
+from local_operator.remote_compute.cloud_timestamps import summary_times, timestamp_text
 from local_operator.remote_compute.config import is_loopback_host, resolve_api_url
 from local_operator.remote_compute.errors import (
     InvalidRequest,
@@ -97,28 +97,6 @@ CLOUD_SESSION_STATUSES: frozenset[str] = frozenset(s.value for s in CloudSession
 
 #: Valid `restore_state` values reported by runner/server (§3.2 step 4, §7.4 3e).
 CLOUD_RESTORE_STATES: frozenset[str] = frozenset({"fresh", "restored", "history_only"})
-
-
-def _timestamp_epoch(value: object) -> float | None:
-    """Convert an ISO-8601 string or numeric epoch (s or ms) to epoch seconds."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value < 0:
-            return None
-        numeric = float(value)
-        # Millisecond epochs from JS clients/servers are ~1.7e12 today.
-        return numeric / 1000.0 if numeric >= 1e11 else numeric
-    if isinstance(value, str) and value.strip():
-        raw = value.strip()
-        try:
-            stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-        return stamp.timestamp()
-    return None
 
 
 def _session_path(session_id: str) -> str:
@@ -281,17 +259,9 @@ class CloudSessionSummary:
                 value.get("observed_pool") if isinstance(value.get("observed_pool"), str) else ""
             ),
             restore_state=restore_state,
-            created_at=(
-                value.get("created_at") if isinstance(value.get("created_at"), str) else None
-            ),
-            updated_at=(
-                value.get("updated_at") if isinstance(value.get("updated_at"), str) else None
-            ),
-            last_activity_at=(
-                value.get("last_activity_at")
-                if isinstance(value.get("last_activity_at"), str)
-                else None
-            ),
+            created_at=timestamp_text(value.get("created_at")),
+            updated_at=timestamp_text(value.get("updated_at")),
+            last_activity_at=timestamp_text(value.get("last_activity_at")),
             pinned=bool(value.get("pinned", False)),
             repo_label=repo_label if isinstance(repo_label, str) and repo_label else None,
             cost=CloudSessionCost.from_dict(value.get("cost")),
@@ -300,12 +270,8 @@ class CloudSessionSummary:
         )
 
     def activity_epoch(self) -> float:
-        """Best epoch seconds for sidebar ordering (never 0 when timestamps exist)."""
-        for candidate in (self.last_activity_at, self.updated_at, self.created_at):
-            epoch = _timestamp_epoch(candidate)
-            if epoch is not None:
-                return epoch
-        return 0.0
+        """Best epoch seconds for sidebar ordering, or 0 if unknown."""
+        return summary_times(self.to_dict()).mtime
 
     def to_dict(self) -> dict[str, Any]:
         out = dict(self.extra)

@@ -195,6 +195,37 @@ def test_bff_capacity_and_list_and_no_store_header(bff_client):
         assert first["owner_device"] == "" and first["pinned"] is True
 
 
+def test_cloud_activity_survives_refresh_and_detail(bff_client):
+    tc, fake = bff_client
+    url = "/v1/desktop/cloud-sessions"
+    activity = "2026-12-31T13:15:00.123456789Z"
+    for updated in ("2027-01-01T10:10:10Z", "2027-01-02T10:10:10Z"):
+        # An idle runner's maintenance writes are newer than the conversation.
+        fake.summaries = [
+            CloudSessionSummary.from_dict(
+                {
+                    "session_id": "idle",
+                    "title": "Idle",
+                    "status": "running",
+                    "busy": False,
+                    "turn_running": False,
+                    "created_at": 1_798_718_400_000,
+                    "last_activity_at": activity,
+                    "updated_at": updated,
+                }
+            )
+        ]
+        page = tc.get(url).json()
+        row = page["sessions"][0]
+        assert row["cloud"] == page["summaries"][0]
+        assert row["cloud"]["last_activity_at"] == activity
+        assert row["cloud"]["created_at"] == "1798718400000"
+        assert row["updated_at"] == updated
+        assert row["mtime"] == 1_798_722_900.123456
+        assert tc.get(f"{url}/idle").json()["canonical_row"] == row
+    assert {method for method, _, _ in fake.calls} == {"list_sessions", "get_session"}
+
+
 def test_bff_list_keeps_opaque_cursor_and_refuses_late_login(bff_client, monkeypatch):
     tc, fake = bff_client
     calls = []
@@ -327,6 +358,35 @@ def test_cloud_session_facade_session_protocol_and_mongo_history_no_vm_boot():
 
 
 # -- Canonical row shapes (TUI & desktop) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"last_activity_at": "2026-12-31T15:00:00.008+02:00"}, 1_798_722_000.008),
+        ({"last_activity_at": "2026-12-31T13:00:00.008"}, 1_798_722_000.008),
+        ({"last_activity_at": 1_798_722_000.008}, 1_798_722_000.008),
+        ({"last_activity_at": "1798722000.008"}, 1_798_722_000.008),
+        ({"last_activity_at": 1_798_722_000_008}, 1_798_722_000.008),
+        ({"last_activity_at": "1798722000008"}, 1_798_722_000.008),
+        ({"created_at": 1_798_718_400, "updated_at": "2027-01-01T01:01:01Z"}, 1_798_718_400.0),
+        (
+            {"last_activity_at": "0001-01-01T00:00:00Z", "created_at": "1798718400000"},
+            1_798_718_400.0,
+        ),
+        ({"last_activity_at": "bad", "updated_at": 1_798_718_400_000}, 1_798_718_400.0),
+        ({"last_activity_at": "NaN", "created_at": "inf", "updated_at": True}, 0.0),
+        ({"last_activity_at": -1, "created_at": 0, "updated_at": 1e50}, 0.0),
+        ({}, 0.0),
+    ],
+)
+def test_cloud_row_activity_uses_the_same_clock_for_mapping_and_typed_summary(metadata, expected):
+    raw = {"session_id": "cs-77", "status": "failed", **metadata}
+    summary = CloudSessionSummary.from_dict(raw)
+    assert summary.activity_epoch() == expected
+    for source in (raw, summary):
+        assert cf.cloud_summary_to_session_row(source).mtime == expected
+        assert cf.cloud_summary_to_desktop_row(source)["mtime"] == expected
 
 
 def test_cloud_row_shapes_canonical_fields():

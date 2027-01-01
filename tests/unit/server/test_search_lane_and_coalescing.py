@@ -277,12 +277,15 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
             "last_activity_at": "2026-12-28T00:00:00Z",
         }
     )
+    undated = CloudSessionSummary.from_dict(
+        {"session_id": "cs-10", "title": "Cloud mfa", "status": "failed"}
+    )
     list_calls: list[dict[str, object]] = []
 
     class FakeCache:
         async def alist(self, *, query: str, limit: int):
             list_calls.append({"query": query, "limit": limit})
-            return [summary], False
+            return [summary, undated], False
 
     login_calls: list[int] = []
 
@@ -305,7 +308,8 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
     assert isinstance(payload, dict)
     # Validate the real FastAPI response_model contract on the merged rows too.
     validated = SessionSearch.model_validate(payload)
-    assert [row.id for row in validated.sessions] == ["local-1", "cloud:cs-9"]
+    assert [row.id for row in validated.sessions] == ["local-1", "cloud:cs-9", "cloud:cs-10"]
+    assert [row.mtime for row in validated.sessions] == [1_700_000_000.0, 1_798_416_000.0, 0.0]
     cloud_row = validated.sessions[1]
     assert cloud_row.name == "Cloud mfa" and cloud_row.locality == "cloud"
     assert cloud_row.pinned is True and cloud_row.archived is False

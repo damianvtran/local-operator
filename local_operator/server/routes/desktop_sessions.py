@@ -4580,7 +4580,7 @@ async def search_sessions(
                                 {
                                     "id": _cid,
                                     "name": _s.title or "Radient Cloud",
-                                    "mtime": float(_cd.get("mtime") or time.time()),
+                                    "mtime": _cd["mtime"],
                                     "rank": -1,
                                     "pinned": bool(_cd.get("pinned", False)),
                                     "archived": False,

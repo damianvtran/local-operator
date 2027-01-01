@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import atexit
 import dataclasses
-import datetime as dt
 import hashlib
 import inspect
 import logging
@@ -54,6 +53,11 @@ from local_operator.remote_compute.cloud_tiers import (
     CLOUD_HOST_KIND,
     CLOUD_ID_PREFIX,
     CLOUD_LOCALITY,
+)
+from local_operator.remote_compute.cloud_timestamps import (
+    summary_times,
+    timestamp_epoch,
+    timestamp_text,
 )
 from local_operator.remote_compute.errors import RemoteComputeError
 from local_operator.tunnels.errors import LoginRequired
@@ -139,28 +143,6 @@ def _status_value(value: Any) -> str:
     return str(v)
 
 
-def _parse_epoch(value: Any) -> float:
-    """Parse ISO-8601 string or numeric epoch to float seconds (0.0 on miss)."""
-    if value is None or isinstance(value, bool):
-        return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str) and value.strip():
-        raw = value.strip()
-        try:
-            return float(raw)
-        except ValueError:
-            pass
-        try:
-            d = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return 0.0
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=dt.timezone.utc)
-        return d.timestamp()
-    return 0.0
-
-
 def cloud_summary_status(summary: CloudSessionSummary | Mapping[str, Any]) -> str:
     d = _summary_dict(summary)
     return _status_value(d.get("status"))
@@ -179,15 +161,13 @@ def cloud_summary_to_session_row(summary: CloudSessionSummary | Mapping[str, Any
     row_id = cloud_row_id(sid)
     title = str(d.get("title") or "").strip() or CLOUD_BRAND
     status = _status_value(d.get("status"))
-    created = _parse_epoch(d.get("created_at"))
-    last_act = _parse_epoch(d.get("last_activity_at"))
-    mtime = last_act or _parse_epoch(d.get("updated_at")) or created or time.time()
+    times = summary_times(d)
     repo_label = str(d.get("repo_label") or "").strip()
     return SessionRow(
         id=row_id,
-        mtime=mtime,
+        mtime=times.mtime,
         name=title,
-        created_at=created or mtime,
+        created_at=times.created or times.mtime,
         live_state=(
             "running"
             if status == "running"
@@ -206,7 +186,7 @@ def cloud_summary_to_session_row(summary: CloudSessionSummary | Mapping[str, Any
         reachable=True,
         unreachable_reason="",
         placement_stale=False,
-        last_user_at=last_act or None,
+        last_user_at=times.last_activity or None,
     )
 
 
@@ -227,9 +207,7 @@ def cloud_summary_to_desktop_row(
     row_id = cloud_row_id(sid)
     title = str(d.get("title") or "").strip() or CLOUD_BRAND
     status = _status_value(d.get("status"))
-    created = _parse_epoch(d.get("created_at"))
-    last_act = _parse_epoch(d.get("last_activity_at"))
-    mtime = last_act or _parse_epoch(d.get("updated_at")) or created or time.time()
+    times = summary_times(d)
     cost = d.get("cost")
     cost_dict: dict[str, Any] | None
     if cost is not None and hasattr(cost, "to_dict"):
@@ -241,7 +219,7 @@ def cloud_summary_to_desktop_row(
     payload: dict[str, Any] = {
         "id": row_id,
         "name": title,
-        "mtime": mtime,
+        "mtime": times.mtime,
         "preview": "",
         "archived": False,
         "pinned": bool(d.get("pinned", False)),
@@ -264,9 +242,9 @@ def cloud_summary_to_desktop_row(
         "observed_pool": str(d.get("observed_pool") or ""),
         "model": d.get("model"),
         "cost": cost_dict,
-        "created_at": d.get("created_at"),
-        "updated_at": d.get("updated_at"),
-        "last_activity_at": d.get("last_activity_at"),
+        "created_at": timestamp_text(d.get("created_at")),
+        "updated_at": timestamp_text(d.get("updated_at")),
+        "last_activity_at": timestamp_text(d.get("last_activity_at")),
     }
     model = DesktopSessionRow(**payload)
     return model.model_dump(mode="json")
@@ -927,7 +905,7 @@ def cloud_entries_to_history_entries(entries: list[dict[str, Any]]) -> list[dict
     """Map `cloud_history_entries` dicts to desktop canonical `HistoryEntry` dicts."""
     out: list[dict[str, Any]] = []
     for e in entries:
-        ts_epoch = _parse_epoch(e.get("created_at")) or None
+        ts_epoch = timestamp_epoch(e.get("created_at")) or None
         content = e.get("content")
         blocks = (
             content
