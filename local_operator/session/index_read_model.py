@@ -43,7 +43,7 @@ from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
 
 from local_operator import procstate
 from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
@@ -374,11 +374,15 @@ class DeferredRawRanges:
 class DeferredOlderRuns:
     """The older runs of one tail-direction selection, not yet decoded or fetched.
 
-    ``rows`` are the ``(position, payload)`` rows the selection's single SQL query
-    already returned (ascending), so holding them costs only the blob references;
-    decoding them and fetching their visible/media byte ranges is the work this
-    defers. ``cursor_seq``/``target_seq``/``display_mode`` are the selection's own,
-    so :func:`materialize_deferred_runs` fetches exactly what the eager path did.
+    Under PK-only deferral (the default for ``defer_older_runs=True``), only
+    ``older_positions`` (ascending ``condensed_runs.position`` primary keys)
+    are held so the initial SQL query never touches multi-hundred-KiB older
+    BLOB overflow pages; :func:`materialize_deferred_runs` and
+    :func:`deferred_run_range_reader` load the required BLOBs on demand from
+    the witnessed publication handle. ``rows`` is kept for legacy/test callers
+    that hold ``(position, payload)`` pairs directly. ``cursor_seq`` /
+    ``target_seq`` / ``display_mode`` are the selection's own, so deferred
+    materialization fetches exactly what the eager path did.
     """
 
     witness: PublicationWitness
@@ -387,6 +391,23 @@ class DeferredOlderRuns:
     target_seq: int | None
     display_mode: str
     covered_end: int
+    older_positions: tuple[int, ...] = ()
+
+    @property
+    def count(self) -> int:
+        """Number of deferred older runs held back."""
+        return len(self.older_positions) if self.older_positions else len(self.rows)
+
+    def trimmed_oldest(self, drop: int) -> DeferredOlderRuns | None:
+        """Return a copy dropping the ``drop`` oldest deferred runs, or ``None`` if empty."""
+        if drop <= 0:
+            return self
+        total = self.count
+        if drop >= total:
+            return None
+        if self.older_positions:
+            return replace(self, older_positions=self.older_positions[drop:])
+        return replace(self, rows=self.rows[drop:])
 
 
 class DeferredWitnessLost(Exception):
@@ -1556,10 +1577,43 @@ def _packed(payload: dict[str, Any]) -> bytes:
     return zlib.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), 1)
 
 
+_RUST_FROM_JSON: Callable[[bytes | str], Any] | Literal[False] | None = None
+
+
+def _get_rust_from_json() -> Callable[[bytes | str], Any] | None:
+    """Lazily import ``pydantic_core.from_json`` without touching the CLI import graph."""
+    global _RUST_FROM_JSON
+    if _RUST_FROM_JSON is None:
+        try:
+            from pydantic_core import from_json as _pc_from_json
+
+            _RUST_FROM_JSON = _pc_from_json
+        except ImportError:
+            _RUST_FROM_JSON = False
+    return _RUST_FROM_JSON if _RUST_FROM_JSON is not False else None
+
+
 def _unpacked(blob: Any) -> dict[str, Any]:
-    raw = zlib.decompress(bytes(blob)).decode("utf-8") if isinstance(blob, bytes) else str(blob)
-    loaded = json.loads(raw)
-    if not isinstance(loaded, dict):
+    from_json = _get_rust_from_json()
+    if isinstance(blob, bytes):
+        raw_bytes = zlib.decompress(blob)
+        if from_json is not None:
+            try:
+                loaded = from_json(raw_bytes)
+            except ValueError:
+                loaded = json.loads(raw_bytes.decode("utf-8"))
+        else:
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+    else:
+        raw_str = str(blob)
+        if from_json is not None:
+            try:
+                loaded = from_json(raw_str)
+            except ValueError:
+                loaded = json.loads(raw_str)
+        else:
+            loaded = json.loads(raw_str)
+    if type(loaded) is not dict and not isinstance(loaded, dict):
         raise ValueError("invalid packed record")
     return loaded
 
@@ -2693,6 +2747,9 @@ def condensed_window(
         target_seq: int | None = None
         cursor_seq: int | None = None
         rows_fetched: list[tuple[int, Any]] = []
+        positions: list[int] = []
+        newest_blob: Any = None
+        pk_only_deferred = False
 
         if around_id is not None:
             hit = db.execute("SELECT seq FROM nodes WHERE id=?", (around_id,)).fetchone()
@@ -2716,32 +2773,79 @@ def condensed_window(
                     (start_pos, end_pos),
                 ).fetchall()
             )
+            positions = [int(pos) for pos, _blob in rows_fetched]
         elif before_id is not None:
             hit = db.execute("SELECT seq FROM nodes WHERE id=?", (before_id,)).fetchone()
             if hit is None:
                 return None
             cursor_seq = int(hit[0])
-            desc = list(
-                db.execute(
-                    "SELECT position, payload FROM condensed_runs "
-                    "WHERE first_seq<? ORDER BY position DESC LIMIT ?",
-                    (cursor_seq, limit_clamped),
-                ).fetchall()
-            )
-            desc.reverse()
-            rows_fetched = desc
+            if defer_older_runs:
+                pos_desc = [
+                    int(row[0])
+                    for row in db.execute(
+                        "SELECT position FROM condensed_runs "
+                        "WHERE first_seq<? ORDER BY position DESC LIMIT ?",
+                        (cursor_seq, limit_clamped),
+                    ).fetchall()
+                ]
+                pos_desc.reverse()
+                positions = pos_desc
+                if positions:
+                    row_newest = db.execute(
+                        "SELECT payload FROM condensed_runs WHERE position = ?",
+                        (positions[-1],),
+                    ).fetchone()
+                    if row_newest is None:
+                        raise ValueError("missing newest condensed_run row")
+                    newest_blob = row_newest[0]
+                    pk_only_deferred = True
+            else:
+                desc = list(
+                    db.execute(
+                        "SELECT position, payload FROM condensed_runs "
+                        "WHERE first_seq<? ORDER BY position DESC LIMIT ?",
+                        (cursor_seq, limit_clamped),
+                    ).fetchall()
+                )
+                desc.reverse()
+                rows_fetched = desc
+                positions = [int(pos) for pos, _blob in rows_fetched]
         else:
-            desc = list(
-                db.execute(
-                    "SELECT position, payload FROM condensed_runs "
-                    "ORDER BY position DESC LIMIT ?",
-                    (limit_clamped,),
-                ).fetchall()
-            )
-            desc.reverse()
-            rows_fetched = desc
+            if defer_older_runs:
+                # PK-only scan avoids reading multi-hundred-KiB older ``payload``
+                # BLOB overflow pages when the newest run alone fills the page
+                # budget (both settled and unsettled tails, including active
+                # ``is_prefix=True`` sessions).
+                pos_desc = [
+                    int(row[0])
+                    for row in db.execute(
+                        "SELECT position FROM condensed_runs ORDER BY position DESC LIMIT ?",
+                        (limit_clamped,),
+                    ).fetchall()
+                ]
+                pos_desc.reverse()
+                positions = pos_desc
+                if positions:
+                    row_newest = db.execute(
+                        "SELECT payload FROM condensed_runs WHERE position = ?",
+                        (positions[-1],),
+                    ).fetchone()
+                    if row_newest is None:
+                        raise ValueError("missing newest condensed_run row")
+                    newest_blob = row_newest[0]
+                    pk_only_deferred = True
+            else:
+                desc = list(
+                    db.execute(
+                        "SELECT position, payload FROM condensed_runs "
+                        "ORDER BY position DESC LIMIT ?",
+                        (limit_clamped,),
+                    ).fetchall()
+                )
+                desc.reverse()
+                rows_fetched = desc
+                positions = [int(pos) for pos, _blob in rows_fetched]
 
-        positions: list[int] = [int(pos) for pos, _blob in rows_fetched]
         has_more = bool(positions and positions[0] > 0)
         has_newer = bool(positions and positions[-1] < total_runs - 1)
 
@@ -2757,29 +2861,40 @@ def condensed_window(
 
         runs: list[CondensedRunSummary] = []
         deferred: DeferredOlderRuns | None = None
-        # The newest run, once decoded to test ``settled``, is reused below so a
-        # settled tail (the ordinary case, and every page past a raw tail) costs
-        # exactly the eager path's decodes, never one more (review round 1).
-        newest: CondensedRunSummary | None = None
-        if defer_older_runs and around_id is None and not is_prefix and len(rows_fetched) > 1:
-            newest = _condensed_run(rows_fetched[-1][1])
-            if not newest.settled:
+        if pk_only_deferred:
+            # Decode the newest run once and reuse it below so eager-shaped
+            # reads (e.g. ``before_id`` on a settled run) never pay N+1 decodes.
+            newest = _condensed_run(newest_blob)
+            if len(positions) > 1 and (before_id is None or not newest.settled):
                 # Capture the witness HERE, while this publication's handle is open:
                 # it is what proves a later materialization reads these same bytes.
                 deferred = DeferredOlderRuns(
                     witness=witness(),
-                    rows=tuple((int(pos), blob) for pos, blob in rows_fetched[:-1]),
+                    rows=(),
                     cursor_seq=cursor_seq,
                     target_seq=target_seq,
                     display_mode=display_mode,
                     covered_end=covered_end,
+                    older_positions=tuple(positions[:-1]),
                 )
                 runs = [newest]
-        if deferred is None:
-            if newest is not None:
-                runs = [_condensed_run(blob) for _pos, blob in rows_fetched[:-1]] + [newest]
+            elif len(positions) > 1:
+                older_pos = tuple(positions[:-1])
+                placeholders = ",".join("?" for _ in older_pos)
+                older_rows = list(
+                    db.execute(
+                        f"SELECT position, payload FROM condensed_runs "
+                        f"WHERE position IN ({placeholders}) ORDER BY position ASC",
+                        older_pos,
+                    ).fetchall()
+                )
+                if len(older_rows) != len(older_pos):
+                    raise ValueError("missing condensed_runs rows")
+                runs = [_condensed_run(blob) for _pos, blob in older_rows] + [newest]
             else:
-                runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
+                runs = [newest]
+        else:
+            runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
 
         raw_ranges = None
         if (
@@ -2927,10 +3042,11 @@ def materialize_deferred_runs(
     """Decode and fetch the older runs a deferred selection held back.
 
     Re-opens the SAME publication file and proves it is unchanged (stat identity,
-    journal signature, generation) before decoding the held blobs and running the
-    shared :func:`_fetch_run_ranges` with the selection's own cursor/target/mode,
-    so the result is exactly what the eager ``condensed_window`` would have
-    returned for those runs. Returns ``(older_runs, their node_ranges)``.
+    journal signature, generation) before loading any PK-deferred blobs, decoding
+    them, and running the shared :func:`_fetch_run_ranges` with the selection's
+    own cursor/target/mode, so the result is exactly what the eager
+    ``condensed_window`` would have returned for those runs. Returns
+    ``(older_runs, their node_ranges)``.
 
     Raises :class:`DeferredWitnessLost` when that proof fails, or when a read error
     happens on a publication that is no longer current (``_read`` would have
@@ -2938,7 +3054,21 @@ def materialize_deferred_runs(
     the route an eager select error takes (``_read`` -> ``Result("corrupt")``).
     """
     with _witnessed_reader(deferred.witness) as db:
-        runs = [_condensed_run(blob) for _pos, blob in deferred.rows]
+        if deferred.older_positions:
+            positions = deferred.older_positions
+            placeholders = ",".join("?" for _ in positions)
+            fetched = list(
+                db.execute(
+                    f"SELECT position, payload FROM condensed_runs "
+                    f"WHERE position IN ({placeholders}) ORDER BY position ASC",
+                    positions,
+                ).fetchall()
+            )
+            if len(fetched) != len(positions):
+                raise ValueError("missing deferred condensed_runs rows")
+            runs = [_condensed_run(blob) for _pos, blob in fetched]
+        else:
+            runs = [_condensed_run(blob) for _pos, blob in deferred.rows]
         node_ranges, _pre_expand = _fetch_run_ranges(
             db,
             runs,
@@ -2950,30 +3080,61 @@ def materialize_deferred_runs(
     return runs, node_ranges
 
 
+class DeferredRunReader:
+    """Witnessed reader for stepping backward through :class:`DeferredOlderRuns`.
+
+    Fetches one PK-deferred ``payload`` BLOB at a time on demand via
+    :meth:`load_run` so stepping back into a single older run never reads the
+    remaining older runs' BLOBs from SQLite, and fetches byte ranges via
+    :meth:`fetch_ranges` (or direct call) on the same witnessed connection.
+    """
+
+    __slots__ = ("_db", "_deferred")
+
+    def __init__(self, db: sqlite3.Connection, deferred: DeferredOlderRuns) -> None:
+        self._db = db
+        self._deferred = deferred
+
+    def load_run(self, index: int) -> CondensedRunSummary:
+        """Load and decode the deferred run at ascending slot ``index``."""
+        if self._deferred.older_positions:
+            pos = self._deferred.older_positions[index]
+            row = self._db.execute(
+                "SELECT payload FROM condensed_runs WHERE position = ?", (pos,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"missing deferred condensed_run at position {pos}")
+            return _condensed_run(row[0])
+        return _condensed_run(self._deferred.rows[index][1])
+
+    def fetch_ranges(self, runs: Sequence[CondensedRunSummary]) -> dict[int, tuple[str, int, int]]:
+        node_ranges, _pre_expand = _fetch_run_ranges(
+            self._db,
+            runs,
+            cursor_seq=self._deferred.cursor_seq,
+            target_seq=self._deferred.target_seq,
+            display_mode=self._deferred.display_mode,
+            covered_end=self._deferred.covered_end,
+        )
+        return node_ranges
+
+    def __call__(self, runs: Sequence[CondensedRunSummary]) -> dict[int, tuple[str, int, int]]:
+        return self.fetch_ranges(runs)
+
+
 @contextmanager
 def deferred_run_range_reader(
     deferred: DeferredOlderRuns,
-) -> Iterator[Callable[[Sequence[CondensedRunSummary]], dict[int, tuple[str, int, int]]]]:
-    """One witnessed handle for fetching the byte ranges of chosen deferred runs.
+) -> Iterator[DeferredRunReader]:
+    """One witnessed handle for loading deferred run BLOBs and byte ranges.
 
     Same proof and per-run range query as :func:`materialize_deferred_runs`, so a
-    budget-aware reader can decode and cost runs newest-first and fetch ranges
-    only for the suffix it keeps instead of every held-back run.
+    budget-aware reader can load, decode, and cost runs newest-first one position
+    at a time and fetch ranges only for the suffix it keeps instead of reading
+    every held-back run.
     """
     with _witnessed_reader(deferred.witness) as db:
-
-        def fetch(runs: Sequence[CondensedRunSummary]) -> dict[int, tuple[str, int, int]]:
-            node_ranges, _pre_expand = _fetch_run_ranges(
-                db,
-                runs,
-                cursor_seq=deferred.cursor_seq,
-                target_seq=deferred.target_seq,
-                display_mode=deferred.display_mode,
-                covered_end=deferred.covered_end,
-            )
-            return node_ranges
-
-        yield fetch
+        yield DeferredRunReader(db, deferred)
 
 
 def decode_deferred_run(payload: Any) -> CondensedRunSummary:

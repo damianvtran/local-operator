@@ -285,6 +285,15 @@ def is_harness_chrome(text: str) -> bool:
     )
 
 
+#: Lazy-initialized string constant caches so hot transcript row predicates
+#: avoid repeating ``from ... import ...`` and ABC checks per row while keeping
+#: this module host-free at import time.
+_RENDERED_INJECTION_KEY_CACHE: str | None = None
+_WAKE_PROMPT_MESSAGE_TYPE_CACHE: str | None = None
+_BINDING_NOTICE_MESSAGE_TYPE_CACHE: str | None = None
+_INTERNAL_NOTICE_TYPES_CACHE: frozenset[str] | None = None
+
+
 def is_harness_injection(row: Any) -> bool:
     """Whether this row was minted BY the harness from a ``CustomMessage``.
 
@@ -314,26 +323,33 @@ def is_harness_injection(row: Any) -> bool:
     ``compaction.cutpoint`` costs 308 ms — a module-scope import would pay
     that on every TUI and mobile start for one string constant.
     """
-    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
-
     payload = _row_provider_payload(row)
     if not payload:
         # A replayed row can carry a malformed payload (an older writer, a
         # hand-edited journal). Absent proof of injection is not proof of it.
         return False
-    return bool(payload.get(RENDERED_INJECTION_KEY))
+    global _RENDERED_INJECTION_KEY_CACHE
+    if _RENDERED_INJECTION_KEY_CACHE is None:
+        from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+        _RENDERED_INJECTION_KEY_CACHE = RENDERED_INJECTION_KEY
+    return bool(payload.get(_RENDERED_INJECTION_KEY_CACHE))
 
 
 def _row_provider_payload(row: Any) -> Mapping[str, Any]:
     """The ``provider_payload`` of a message or of a raw transcript payload."""
     payload = (
         row.get("provider_payload")
-        if isinstance(row, Mapping)
+        if (type(row) is dict or isinstance(row, Mapping))
         else getattr(row, "provider_payload", None)
     )
     # A malformed payload (an older writer, a hand-edited journal) reads as
     # empty: absent proof of provenance is not proof of it.
-    return payload if isinstance(payload, Mapping) else {}
+    return (
+        payload
+        if (payload is not None and (type(payload) is dict or isinstance(payload, Mapping)))
+        else {}
+    )
 
 
 def _row_text(row: Any) -> str:
@@ -344,32 +360,49 @@ def _row_text(row: Any) -> str:
     flattens into ``.text`` on the wire, so reading it here keeps the decision
     in one place rather than asking each raw-payload caller to pre-flatten.
     """
-    if isinstance(row, Mapping):
+    if type(row) is dict or isinstance(row, Mapping):
         blocks = row.get("content") or ()
-        if not isinstance(blocks, Sequence):
+        blocks_type = type(blocks)
+        if (
+            blocks_type is not list
+            and blocks_type is not tuple
+            and not isinstance(blocks, Sequence)
+        ):
             return ""
         return "".join(
-            str(block.get("text") or "") for block in blocks if isinstance(block, Mapping)
+            str(block.get("text") or "")
+            for block in blocks
+            if type(block) is dict or isinstance(block, Mapping)
         )
     text = getattr(row, "text", "")
     return text if isinstance(text, str) else ""
 
 
 def _row_id(row: Any) -> str:
-    value = row.get("id") if isinstance(row, Mapping) else getattr(row, "id", None)
+    value = (
+        row.get("id")
+        if (type(row) is dict or isinstance(row, Mapping))
+        else getattr(row, "id", None)
+    )
     return value if isinstance(value, str) else ""
 
 
 def _row_custom_type(row: Any) -> str:
     value = (
-        row.get("custom_type") if isinstance(row, Mapping) else getattr(row, "custom_type", None)
+        row.get("custom_type")
+        if (type(row) is dict or isinstance(row, Mapping))
+        else getattr(row, "custom_type", None)
     )
     return value if isinstance(value, str) else ""
 
 
 def _row_role(row: Any) -> str:
     """The message role of a message or of a raw transcript payload."""
-    value = row.get("role") if isinstance(row, Mapping) else getattr(row, "role", None)
+    value = (
+        row.get("role")
+        if (type(row) is dict or isinstance(row, Mapping))
+        else getattr(row, "role", None)
+    )
     return value if isinstance(value, str) else ""
 
 
@@ -486,8 +519,14 @@ def verification_segment_ids(rows: Sequence[Any]) -> set[str]:
 
 
 def _row_details(row: Any) -> Mapping[str, Any]:
-    value = row.get("details") if isinstance(row, Mapping) else getattr(row, "details", None)
-    return value if isinstance(value, Mapping) else {}
+    value = (
+        row.get("details")
+        if (type(row) is dict or isinstance(row, Mapping))
+        else getattr(row, "details", None)
+    )
+    return (
+        value if (value is not None and (type(value) is dict or isinstance(value, Mapping))) else {}
+    )
 
 
 def is_hidden_wake_delivery(row: Any) -> bool:
@@ -500,14 +539,18 @@ def is_hidden_wake_delivery(row: Any) -> bool:
     read here so the fold, the tail-snap walk, the replay receipt and the
     desktop window all make ONE decision rather than four.
     """
+    custom_type = _row_custom_type(row)
+    if not custom_type:
+        return False
     # Lazy import, the pattern :func:`is_harness_injection` documents: this
     # module sits on both folds' import path, and the constant's owner
     # (``harness/wake.py``) drags the scheduler's asyncio import with it.
-    from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+    global _WAKE_PROMPT_MESSAGE_TYPE_CACHE
+    if _WAKE_PROMPT_MESSAGE_TYPE_CACHE is None:
+        from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
 
-    return _row_custom_type(row) == WAKE_PROMPT_MESSAGE_TYPE and bool(
-        _row_details(row).get("hidden")
-    )
+        _WAKE_PROMPT_MESSAGE_TYPE_CACHE = WAKE_PROMPT_MESSAGE_TYPE
+    return custom_type == _WAKE_PROMPT_MESSAGE_TYPE_CACHE and bool(_row_details(row).get("hidden"))
 
 
 #: Tool names whose rows must NEVER paint on a human surface.
@@ -542,10 +585,15 @@ def is_hidden_tool_row(row: Any) -> bool:
     per-call rows), and a result row is judged by its own ``tool_name`` rather
     than by remembering a call that may sit on a page this row's does not.
     """
-    payload = row.get("payload") if isinstance(row, Mapping) else getattr(row, "payload", None)
-    if not isinstance(payload, Mapping):
+    payload = (
+        row.get("payload")
+        if (type(row) is dict or isinstance(row, Mapping))
+        else getattr(row, "payload", None)
+    )
+    if payload is None or (type(payload) is not dict and not isinstance(payload, Mapping)):
         return False
-    if str(payload.get("tool_name") or "") in HIDDEN_TOOL_NAMES:
+    tool_name = payload.get("tool_name")
+    if tool_name and str(tool_name) in HIDDEN_TOOL_NAMES:
         return True
     calls = payload.get("tool_calls") or ()
     if not calls:
@@ -553,7 +601,14 @@ def is_hidden_tool_row(row: Any) -> bool:
     if str(payload.get("role") or "") != "assistant" or _row_text(payload).strip():
         return False
     return all(
-        str(call.get("name") if isinstance(call, Mapping) else getattr(call, "name", "") or "")
+        str(
+            (
+                call.get("name")
+                if (type(call) is dict or isinstance(call, Mapping))
+                else getattr(call, "name", "")
+            )
+            or ""
+        )
         in HIDDEN_TOOL_NAMES
         for call in calls
     )
@@ -652,10 +707,10 @@ def is_ask_gate_divert_details(details: Any) -> bool:
     this predicate set rather than re-derived per host, so a surface cannot
     disagree with another about what a divert looks like.
     """
-    if not isinstance(details, Mapping):
+    if details is None or (type(details) is not dict and not isinstance(details, Mapping)):
         return False
     gate = details.get("ask_gate")
-    if not isinstance(gate, Mapping):
+    if gate is None or (type(gate) is not dict and not isinstance(gate, Mapping)):
         return False
     return bool(gate.get("hidden"))
 
@@ -672,11 +727,13 @@ def is_ask_gate_divert_row(row: Any) -> bool:
     row 5): the client reducer has no filter of its own, so a build that
     predates the marker would otherwise paint it.
     """
-    payload = row.get("payload") if isinstance(row, Mapping) else None
-    if not isinstance(payload, Mapping):
+    payload = row.get("payload") if (type(row) is dict or isinstance(row, Mapping)) else None
+    if payload is None or (type(payload) is not dict and not isinstance(payload, Mapping)):
         return False
     provider_payload = payload.get("provider_payload")
-    if not isinstance(provider_payload, Mapping):
+    if provider_payload is None or (
+        type(provider_payload) is not dict and not isinstance(provider_payload, Mapping)
+    ):
         return False
     return is_ask_gate_divert_details(provider_payload.get("details"))
 
@@ -689,13 +746,20 @@ def is_binding_notice_row(row: Any) -> bool:
     journal and the separate binding audit metadata stay intact and accessible.
     Both message/custom envelopes occur in historical journals.
     """
-    from local_operator.harness.message_types import SESSION_BINDING_NOTICE_MESSAGE_TYPE
+    payload = row.get("payload") if (type(row) is dict or isinstance(row, Mapping)) else None
+    if payload is None or (type(payload) is not dict and not isinstance(payload, Mapping)):
+        return False
+    custom_type = payload.get("custom_type")
+    if not isinstance(custom_type, str):
+        return False
+    global _BINDING_NOTICE_MESSAGE_TYPE_CACHE
+    if _BINDING_NOTICE_MESSAGE_TYPE_CACHE is None:
+        from local_operator.harness.message_types import (
+            SESSION_BINDING_NOTICE_MESSAGE_TYPE,
+        )
 
-    payload = row.get("payload") if isinstance(row, Mapping) else None
-    return (
-        isinstance(payload, Mapping)
-        and payload.get("custom_type") == SESSION_BINDING_NOTICE_MESSAGE_TYPE
-    )
+        _BINDING_NOTICE_MESSAGE_TYPE_CACHE = SESSION_BINDING_NOTICE_MESSAGE_TYPE
+    return custom_type == _BINDING_NOTICE_MESSAGE_TYPE_CACHE
 
 
 def is_internal_transcript_notice(custom_type: Any) -> bool:
@@ -706,37 +770,94 @@ def is_internal_transcript_notice(custom_type: Any) -> bool:
     """
     if not isinstance(custom_type, str):
         return False
-    from local_operator.harness.message_types import (
-        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
-        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
-        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
-    )
+    global _INTERNAL_NOTICE_TYPES_CACHE
+    if _INTERNAL_NOTICE_TYPES_CACHE is None:
+        from local_operator.harness.message_types import (
+            SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+            SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+            TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
+        )
 
-    return custom_type in (
-        # A fork's one-shot instruction belongs to the model, not the live transcript.
-        "fork_boundary",
-        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
-        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
-        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
-    )
+        _INTERNAL_NOTICE_TYPES_CACHE = frozenset(
+            (
+                # A fork's one-shot instruction belongs to the model, not the live transcript.
+                "fork_boundary",
+                SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+                SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+                TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
+            )
+        )
+    return custom_type in _INTERNAL_NOTICE_TYPES_CACHE
 
 
 def is_internal_transcript_notice_row(row: Any) -> bool:
     """Recognize both journal envelopes that have carried the typed notice."""
-    if not isinstance(row, Mapping) or row.get("type") not in ("message", "custom"):
+    if (type(row) is not dict and not isinstance(row, Mapping)) or row.get("type") not in (
+        "message",
+        "custom",
+    ):
         return False
     payload = row.get("payload")
-    return isinstance(payload, Mapping) and is_internal_transcript_notice(
-        payload.get("custom_type")
-    )
+    if payload is None or (type(payload) is not dict and not isinstance(payload, Mapping)):
+        return False
+    return is_internal_transcript_notice(payload.get("custom_type"))
 
 
 def is_visible_transcript_row(row: Any) -> bool:
     """Whether a journal row counts toward the human-facing transcript page."""
+    # Single-pass fast path for plain desktop wire dicts (the 99.9% case on
+    # history/condensed reads): extract ``payload`` once instead of repeating
+    # dict/Mapping lookups across five separate predicate functions.
+    if type(row) is dict:
+        payload = row.get("payload")
+        if type(payload) is dict:
+            custom_type = payload.get("custom_type")
+            if isinstance(custom_type, str) and custom_type:
+                global _BINDING_NOTICE_MESSAGE_TYPE_CACHE, _WAKE_PROMPT_MESSAGE_TYPE_CACHE
+                if _BINDING_NOTICE_MESSAGE_TYPE_CACHE is None:
+                    from local_operator.harness.message_types import (
+                        SESSION_BINDING_NOTICE_MESSAGE_TYPE,
+                    )
+
+                    _BINDING_NOTICE_MESSAGE_TYPE_CACHE = SESSION_BINDING_NOTICE_MESSAGE_TYPE
+                if custom_type == _BINDING_NOTICE_MESSAGE_TYPE_CACHE:
+                    return False
+                if row.get("type") in ("message", "custom") and is_internal_transcript_notice(
+                    custom_type
+                ):
+                    return False
+                if _WAKE_PROMPT_MESSAGE_TYPE_CACHE is None:
+                    from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+
+                    _WAKE_PROMPT_MESSAGE_TYPE_CACHE = WAKE_PROMPT_MESSAGE_TYPE
+                if custom_type == _WAKE_PROMPT_MESSAGE_TYPE_CACHE:
+                    details = payload.get("details")
+                    if (
+                        details is not None
+                        and (type(details) is dict or isinstance(details, Mapping))
+                        and bool(details.get("hidden"))
+                    ):
+                        return False
+            tool_name = payload.get("tool_name")
+            if tool_name and str(tool_name) in HIDDEN_TOOL_NAMES:
+                return False
+            if payload.get("tool_calls") and is_hidden_tool_row(row):
+                return False
+            provider_payload = payload.get("provider_payload")
+            if provider_payload is not None and (
+                type(provider_payload) is dict or isinstance(provider_payload, Mapping)
+            ):
+                if is_ask_gate_divert_details(provider_payload.get("details")):
+                    return False
+            return True
     if is_binding_notice_row(row) or is_internal_transcript_notice_row(row):
         return False
-    payload = row.get("payload") if isinstance(row, Mapping) else None
-    if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):
+    payload = row.get("payload") if (type(row) is dict or isinstance(row, Mapping)) else None
+    if (
+        payload is not None
+        and (type(payload) is dict or isinstance(payload, Mapping))
+        and is_hidden_wake_delivery(payload)
+    ):
         return False
     return not (is_hidden_tool_row(row) or is_ask_gate_divert_row(row))
 

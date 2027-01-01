@@ -171,6 +171,11 @@ def wire_size(row: Any) -> int:
         return len(wire_json(row))
     row_type = type(row)
     if row_type is str:
+        # Pure printable ASCII (0x20..0x7e) without '"' or '\' needs zero JSON
+        # escapes, so its compact wire size is exactly ``len(row) + 2`` without
+        # allocating an encoded string copy.
+        if row.isascii() and row.isprintable() and '"' not in row and "\\" not in row:
+            return len(row) + 2
         return len(_ENCODE_STR_ASCII(row))
     if row_type is int:
         return len(str(row))
@@ -251,7 +256,16 @@ def resolve_ref(session_id: str, ref: str) -> str | None:
 
 
 def _string_leaves(node: Any, out: list[int]) -> None:
-    if isinstance(node, str):
+    node_type = type(node)
+    if node_type is str:
+        out.append(len(node))
+    elif node_type is dict:
+        for value in node.values():
+            _string_leaves(value, out)
+    elif node_type is list or node_type is tuple:
+        for value in node:
+            _string_leaves(value, out)
+    elif isinstance(node, str):
         out.append(len(node))
     elif isinstance(node, Mapping):
         for value in node.values():
@@ -262,6 +276,13 @@ def _string_leaves(node: Any, out: list[int]) -> None:
 
 
 def _cut_strings(node: Any, limit: int) -> Any:
+    node_type = type(node)
+    if node_type is str:
+        return node[:limit] if len(node) > limit else node
+    if node_type is dict:
+        return {key: _cut_strings(value, limit) for key, value in node.items()}
+    if node_type is list or node_type is tuple:
+        return [_cut_strings(value, limit) for value in node]
     if isinstance(node, str):
         return node[:limit] if len(node) > limit else node
     if isinstance(node, Mapping):
@@ -321,7 +342,11 @@ def _clip_message(row: Mapping[str, Any], budget: int, size: int) -> dict[str, A
 def _withhold(row: Mapping[str, Any]) -> dict[str, Any]:
     kept = {key: row[key] for key in _ENVELOPE_KEYS if key in row}
     payload = row.get("payload")
-    custom_type = payload.get("custom_type") if isinstance(payload, Mapping) else None
+    custom_type = (
+        payload.get("custom_type")
+        if (type(payload) is dict or isinstance(payload, Mapping))
+        else None
+    )
     kept["payload"] = {"custom_type": custom_type} if isinstance(custom_type, str) else {}
     return kept
 
