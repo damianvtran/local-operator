@@ -74,13 +74,21 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import ipaddress
+import json
 import logging
+import math
 import os
+import secrets
+import shutil
 import signal
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -90,6 +98,8 @@ from local_operator.interpreter import SAFE_PATH_FLAG
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fastapi import FastAPI
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+    from local_operator.service_handoff import ListenerOwner
 
 logger = logging.getLogger("local_operator.server.reload")
 
@@ -123,6 +133,639 @@ FENCE_ATTR = "serve_reload_request_fence"
 UPDATE_STREAMS_ATTR = "serve_idle_update_streams"
 UPDATE_FEED_KEY = "lop.idle_update.feed"
 ROLLING_CONTRACT = "local-work-v1"
+
+#: Bytecode-cache env vars that redirect CPython away from precompiled ``.pyc``
+#: files inside a generation's ``site-packages``. Preserved ONLY when the target
+#: interpreter (or its ``pyvenv.cfg`` base) lives inside a code-sealed ``.app``
+#: bundle; stripped for standalone venv / generation installs so successors load
+#: pre-compiled bytecode immediately.
+BYTECODE_CACHE_ENV_KEYS: tuple[str, ...] = (
+    "PYTHONPYCACHEPREFIX",
+    "PYTHONDONTWRITEBYTECODE",
+)
+
+#: Optional operator/test overrides for ready-successor vs in-place ``execve``
+#: rollover mode. Default (``auto``) uses zero-downtime ready-successor handoff
+#: whenever PID continuity is not required by an owning supervisor (Desktop
+#: ``ChildProcess`` or Linux systemd ``MainPID``).
+HANDOFF_MODE_ENV = "LOCAL_OPERATOR_RELOAD_HANDOFF_MODE"
+ALLOW_PID_CHANGE_ENV = "LOCAL_OPERATOR_RELOAD_ALLOW_PID_CHANGE"
+
+#: Internal ready-successor bootstrap channel passed only to the spawned
+#: successor ``lop serve`` process and consumed-and-cleared on startup so no
+#: grandchild ever inherits it.
+HANDOFF_SOCKET_ENV = "LOCAL_OPERATOR_HANDOFF_SOCKET"
+HANDOFF_TOKEN_ENV = "LOCAL_OPERATOR_HANDOFF_TOKEN"
+HANDOFF_HOST_ENV = "LOCAL_OPERATOR_HANDOFF_TARGET_HOST"
+HANDOFF_PORT_ENV = "LOCAL_OPERATOR_HANDOFF_TARGET_PORT"
+HANDOFF_INO_ENV = "LOCAL_OPERATOR_HANDOFF_LISTENER_INO"
+HANDOFF_PREDECESSOR_PID_ENV = "LOCAL_OPERATOR_HANDOFF_PREDECESSOR_PID"
+_HANDOFF_ENV_KEYS: tuple[str, ...] = (
+    HANDOFF_SOCKET_ENV,
+    HANDOFF_TOKEN_ENV,
+    HANDOFF_HOST_ENV,
+    HANDOFF_PORT_ENV,
+    HANDOFF_INO_ENV,
+    HANDOFF_PREDECESSOR_PID_ENV,
+)
+
+#: Bounded patience for a warm-booting ready successor to finish imports +
+#: ``_lifespan`` and announce ``READY``. While waiting, incumbent admission
+#: stays 100% OPEN (zero 503s).
+HANDOFF_READY_TIMEOUT_S = 45.0
+
+#: Bounded patience for the successor to start accepting on the transferred
+#: listening socket and send ``ACK`` after ``COMMIT`` (typically <5 ms).
+HANDOFF_ACK_TIMEOUT_S = 10.0
+
+#: Brief grace window after ``ACK`` for the retiring incumbent's already-accepted
+#: HTTP responses to finish cleanly before SSE streams are closed and uvicorn exits.
+HANDOFF_RETIRE_GRACE_S = 3.0
+
+#: Poll interval while waiting for a ready successor to connect or exit early.
+HANDOFF_WAIT_POLL_S = 0.05
+
+#: Name and size cap for optional pre-verified health receipts written beside a
+#: generation/venv root by ``install_health`` / the updater.
+_VERIFIED_RECEIPT_NAME = ".verified"
+_VERIFIED_RECEIPT_MAX_BYTES = 65536
+
+
+def _path_has_app_bundle(path: Path) -> bool:
+    """Return True if ``path`` (or its resolved symlink target) enters an ``.app`` bundle."""
+    if any(part.lower().endswith(".app") for part in path.parts):
+        return True
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return any(part.lower().endswith(".app") for part in resolved.parts)
+
+
+def is_inside_app_bundle(interpreter: Path) -> bool:
+    """Whether ``interpreter`` (or its venv's ``pyvenv.cfg`` base) lives inside an ``.app``.
+
+    A macOS ``.app`` bundle is code-sealed: writing ``__pycache__`` into its
+    stdlib invalidates the bundle signature, so Desktop intentionally sets
+    ``PYTHONPYCACHEPREFIX`` and ``PYTHONDONTWRITEBYTECODE=1`` for in-bundle
+    Pythons. Generation venvs (``~/.local/share/lop/generations/...``) and
+    ordinary venvs live outside ``.app`` and ship pre-compiled ``.pyc`` files
+    that CPython ignores whenever ``PYTHONPYCACHEPREFIX`` is inherited.
+    """
+    if _path_has_app_bundle(interpreter):
+        return True
+    pyvenv_cfg = interpreter.parent.parent / "pyvenv.cfg"
+    try:
+        if pyvenv_cfg.is_file():
+            for line in pyvenv_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                if key.strip().lower() == "home":
+                    home = value.strip()
+                    if home and _path_has_app_bundle(Path(home)):
+                        return True
+                    break
+    except OSError:
+        return False
+    return False
+
+
+def successor_env(
+    interpreter: Path,
+    *,
+    base: Mapping[str, str] | None = None,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the clean environment for a successor spawn, ``execve``, or smoke probe.
+
+    Strips ``PYTHONPYCACHEPREFIX`` and ``PYTHONDONTWRITEBYTECODE`` whenever
+    ``interpreter`` is outside a macOS ``.app`` bundle so the new generation
+    loads its pre-compiled ``.pyc`` bytecode immediately, and strips any stale
+    internal handoff variables so they never leak into an unrelated boot.
+    """
+    env = dict(os.environ if base is None else base)
+    for key in _HANDOFF_ENV_KEYS:
+        env.pop(key, None)
+    if not is_inside_app_bundle(interpreter):
+        for key in BYTECODE_CACHE_ENV_KEYS:
+            env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _unix_socket_family() -> int | None:
+    """Return ``socket.AF_UNIX`` when exposed on this platform, else ``None``."""
+    family = getattr(socket, "AF_UNIX", None)
+    return int(family) if isinstance(family, int) else None
+
+
+def _remove_handoff_control_dir(control_dir: Path) -> None:
+    """Remove a private ``lop-ho-*`` handoff control-socket tempdir."""
+    if not control_dir.name.startswith("lop-ho-"):
+        return
+    shutil.rmtree(control_dir, ignore_errors=True)
+
+
+def _is_generation_target_root(target_root: Path) -> bool:
+    """Return True only for immutable ``.../generations/<id>/tools/<dist>`` roots."""
+    candidates = [target_root]
+    try:
+        resolved = target_root.resolve()
+    except (OSError, RuntimeError):
+        resolved = target_root
+    if resolved != target_root:
+        candidates.append(resolved)
+    for path in candidates:
+        if (
+            path.parent.name == "tools"
+            and bool(path.parent.parent.name)
+            and path.parent.parent.parent.name == "generations"
+        ):
+            return True
+    return False
+
+
+def _target_dist_metadata(target_root: Path) -> tuple[str | None, float | None]:
+    """Return ``(version, mtime)`` for ``local_operator`` dist-info in ``target_root``."""
+    patterns = (
+        "lib/python*/site-packages/local_operator-*.dist-info/METADATA",
+        "Lib/site-packages/local_operator-*.dist-info/METADATA",
+    )
+    matches: list[Path] = []
+    for pattern in patterns:
+        matches.extend(target_root.glob(pattern))
+    if len(matches) != 1:
+        return None, None
+    metadata_path = matches[0]
+    try:
+        mtime = metadata_path.stat().st_mtime
+        for line in metadata_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line:
+                break
+            if line.startswith("Version:"):
+                ver = line.split(":", 1)[1].strip()
+                return (ver or None), mtime
+    except OSError:
+        return None, None
+    return None, None
+
+
+def has_verified_health_receipt(target_root: Path, interpreter: Path) -> bool:
+    """Return True only when a generation root carries a fresh, valid ``.verified`` receipt.
+
+    Fail-closed: only immutable generation layouts
+    (``.../generations/<id>/tools/<dist>``) are eligible, and the receipt must
+    bind ``ok: true``, ``check_server: true``, resolved ``install_root``,
+    resolved ``interpreter``, non-empty ``version``, finite positive
+    ``verified_at``, and freshness against the interpreter (plus ``pyvenv.cfg``,
+    dist-info ``METADATA``, and ``.lop-source`` when present). Any missing,
+    unreadable, malformed, stale, or mismatched field returns ``False`` so the
+    in-place ``execve`` path still runs :func:`_smoke`.
+    """
+    if not _is_generation_target_root(target_root):
+        return False
+    try:
+        if not interpreter.is_file():
+            return False
+        if os.name != "nt" and not os.access(interpreter, os.X_OK):
+            return False
+        interp_mtime = interpreter.stat().st_mtime
+    except OSError:
+        return False
+
+    dist_version, dist_mtime = _target_dist_metadata(target_root)
+    pyvenv_mtime: float | None = None
+    pyvenv_cfg = target_root / "pyvenv.cfg"
+    try:
+        if pyvenv_cfg.is_file():
+            pyvenv_mtime = pyvenv_cfg.stat().st_mtime
+    except OSError:
+        pass
+    source_ref_text: str | None = None
+    source_ref_mtime: float | None = None
+    for marker in (target_root / ".lop-source", target_root.parent.parent / ".lop-source"):
+        try:
+            if marker.is_file():
+                source_ref_text = (
+                    marker.read_text(encoding="utf-8", errors="replace").strip() or None
+                )
+                source_ref_mtime = marker.stat().st_mtime
+                break
+        except OSError:
+            continue
+
+    candidates: tuple[Path, ...] = (
+        target_root / _VERIFIED_RECEIPT_NAME,
+        target_root.parent.parent / _VERIFIED_RECEIPT_NAME,
+    )
+    now = time.time()
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            stat = candidate.stat()
+            if stat.st_size <= 0 or stat.st_size > _VERIFIED_RECEIPT_MAX_BYTES:
+                continue
+            raw = candidate.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("ok") is not True:
+            continue
+        if payload.get("check_server") is not True:
+            continue
+        recorded_root = payload.get("install_root")
+        if not isinstance(recorded_root, str) or not recorded_root.strip():
+            continue
+        if not _same_tree(Path(recorded_root), target_root):
+            continue
+        recorded_interp = payload.get("interpreter")
+        if not isinstance(recorded_interp, str) or not recorded_interp.strip():
+            continue
+        if not _same_tree(Path(recorded_interp), interpreter):
+            continue
+        recorded_version = payload.get("version")
+        if not isinstance(recorded_version, str) or not recorded_version.strip():
+            continue
+        if dist_version is not None and recorded_version.strip() != dist_version:
+            continue
+        verified_at = payload.get("verified_at")
+        if (
+            not isinstance(verified_at, (int, float))
+            or isinstance(verified_at, bool)
+            or not math.isfinite(verified_at)
+            or verified_at <= 0
+            or verified_at > now + 60.0
+        ):
+            continue
+        receipt_mtime = stat.st_mtime
+        if receipt_mtime + 1e-6 < interp_mtime:
+            continue
+        if pyvenv_mtime is not None and receipt_mtime + 1e-6 < pyvenv_mtime:
+            continue
+        if dist_mtime is not None and receipt_mtime + 1e-6 < dist_mtime:
+            continue
+        if source_ref_mtime is not None and receipt_mtime + 1e-6 < source_ref_mtime:
+            continue
+        if source_ref_text is not None:
+            recorded_source = payload.get("source_ref")
+            if recorded_source is not None and (
+                not isinstance(recorded_source, str) or recorded_source.strip() != source_ref_text
+            ):
+                continue
+        return True
+    return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    text = host.strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_desktop_owned(app: Any) -> bool:
+    """Whether Electron Desktop directly spawned and monitors this daemon's PID.
+
+    Desktop's ``BackendService`` holds a live ``ChildProcess`` handle to an
+    owned serve process: its ``child.once('exit')`` handler tears down
+    ``ownedServe`` on exit, and ``probeAttachedDaemon`` only re-anchors a
+    reloaded identity when ``probe.identity.pid === attachedPid`` while that
+    handle is still alive. Owned daemons therefore keep PID continuity via
+    in-place ``os.execve`` unless explicitly opted in.
+    """
+    state = getattr(app, "state", None)
+    if hasattr(state, "desktop_idle_update_control"):
+        return True
+    from local_operator.server import desktop
+
+    return desktop.has_adopted_spawn_bearer() or bool(os.environ.get(desktop.TOKEN_ENV))
+
+
+def can_use_ready_successor(app: Any) -> tuple[bool, str]:
+    """Decide whether ``app`` may perform zero-downtime ready-successor handoff.
+
+    Returns ``(eligible, reason)``. Ready-successor handoff changes the serving
+    PID while keeping the bound listening socket open continuously via POSIX
+    ``SCM_RIGHTS``. That is safe for standalone and Desktop-adopted daemons
+    (Desktop re-discovers and re-claims an adopted successor cleanly), and
+    unsafe by default for supervisors that bind lifecycle state to this exact
+    PID (Desktop-owned ``ChildProcess`` and Linux systemd ``MainPID``).
+    """
+    from local_operator import service_handoff
+
+    mode = os.environ.get(HANDOFF_MODE_ENV, "").strip().lower()
+    allow_pid_change = os.environ.get(ALLOW_PID_CHANGE_ENV, "").strip().lower()
+    if mode == "execve" or allow_pid_change in ("0", "false", "no"):
+        return False, "ready-successor handoff disabled by environment"
+    if not service_handoff._fd_socket_path_supported():
+        return False, "platform does not support POSIX descriptor passing"
+    owner = getattr(getattr(app, "state", None), "listener_owner", None)
+    if not isinstance(owner, service_handoff.ListenerOwner) or not owner.can_handoff:
+        return False, "no active ListenerOwner with captured acceptors"
+    if allow_pid_change in ("1", "true", "yes") or mode == "ready-successor":
+        return True, "ready-successor handoff explicitly enabled"
+    if _is_desktop_owned(app):
+        return False, "desktop-owned daemon requires same-PID continuity"
+    if sys.platform.startswith("linux") and os.environ.get("INVOCATION_ID"):
+        return False, "systemd-supervised daemon requires MainPID continuity"
+    return True, "standalone daemon supports zero-downtime ready-successor handoff"
+
+
+class HandoffAborted(RuntimeError):
+    """Raised inside a ready successor's lifespan when the handoff is aborted."""
+
+
+@dataclass(frozen=True)
+class SuccessorHandoffEnv:
+    """Validated handoff parameters consumed once at ready-successor startup."""
+
+    socket_path: Path
+    token: str
+    host: str
+    port: int
+    listener_ino: str
+    predecessor_pid: int
+
+
+class HandoffCommitHandle:
+    """Open control channel held by a committed successor until serving starts."""
+
+    def __init__(
+        self,
+        channel: socket.socket,
+        *,
+        token: str,
+        instance_id: str,
+        listener_ino: str,
+        hot_session_ids: tuple[str, ...] = (),
+    ) -> None:
+        self._channel: socket.socket | None = channel
+        self.token = token
+        self.instance_id = instance_id
+        self.listener_ino = listener_ino
+        self.hot_session_ids = hot_session_ids
+        self._settled = False
+
+    def send_ack(self) -> None:
+        """Confirm to the predecessor that this successor is actively accepting."""
+        from local_operator import service_handoff
+
+        channel, self._channel = self._channel, None
+        if channel is None:
+            raise service_handoff.HandoffError("handoff control channel already closed")
+        payload = json.dumps(
+            {
+                "op": "ack",
+                "token": self.token,
+                "pid": os.getpid(),
+                "instance_id": self.instance_id,
+                "listener_ino": self.listener_ino,
+            }
+        ).encode("utf-8")
+        try:
+            channel.settimeout(2.0)
+            service_handoff.send_control_frame(channel, payload)
+            self._settled = True
+        finally:
+            try:
+                channel.close()
+            except OSError:
+                pass
+
+    def send_nack(self, reason: BaseException | str) -> None:
+        """Best-effort NACK so the predecessor resumes accepting immediately."""
+        from local_operator import service_handoff
+
+        channel, self._channel = self._channel, None
+        if channel is None:
+            return
+        payload = json.dumps(
+            {
+                "op": "nack",
+                "token": self.token,
+                "reason": str(reason)[:200],
+            }
+        ).encode("utf-8")
+        try:
+            channel.settimeout(1.0)
+            service_handoff.send_control_frame(channel, payload)
+        except OSError:
+            pass
+        finally:
+            try:
+                channel.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        channel, self._channel = self._channel, None
+        if channel is not None:
+            try:
+                channel.close()
+            except OSError:
+                pass
+
+
+def consume_successor_handoff_env() -> SuccessorHandoffEnv | None:
+    """Read and unconditionally clear internal ready-successor env vars."""
+    from local_operator import service_handoff
+
+    raw_sock = os.environ.pop(HANDOFF_SOCKET_ENV, "").strip()
+    raw_token = os.environ.pop(HANDOFF_TOKEN_ENV, "").strip()
+    raw_host = os.environ.pop(HANDOFF_HOST_ENV, "").strip()
+    raw_port = os.environ.pop(HANDOFF_PORT_ENV, "").strip()
+    raw_ino = os.environ.pop(HANDOFF_INO_ENV, "").strip()
+    raw_pred = os.environ.pop(HANDOFF_PREDECESSOR_PID_ENV, "").strip()
+    if not raw_sock:
+        return None
+    if _unix_socket_family() is None or not service_handoff._fd_socket_path_supported():
+        logger.warning("serve handoff: platform does not support POSIX descriptor passing")
+        return None
+    if not raw_token or not raw_host or not raw_ino:
+        logger.warning("serve handoff: incomplete handoff environment; ignoring")
+        return None
+    if not _is_loopback_host(raw_host):
+        logger.warning("serve handoff: non-loopback target host %r refused", raw_host)
+        return None
+    try:
+        port = int(raw_port)
+        predecessor_pid = int(raw_pred)
+    except ValueError:
+        logger.warning("serve handoff: invalid port or predecessor pid; ignoring")
+        return None
+    if not (1 <= port <= 65535) or predecessor_pid <= 0:
+        logger.warning("serve handoff: out-of-range port or predecessor pid; ignoring")
+        return None
+    return SuccessorHandoffEnv(
+        socket_path=Path(raw_sock),
+        token=raw_token,
+        host=raw_host,
+        port=port,
+        listener_ino=raw_ino,
+        predecessor_pid=predecessor_pid,
+    )
+
+
+def report_successor_boot_error(handoff: SuccessorHandoffEnv, reason: str) -> None:
+    """Best-effort error notification to predecessor when successor fails before READY."""
+    from local_operator import service_handoff
+
+    af_unix = _unix_socket_family()
+    if af_unix is None:
+        return
+    channel = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        channel.settimeout(1.0)
+        channel.connect(str(handoff.socket_path))
+        peer = service_handoff.peer_pid(channel)
+        if peer is not None and peer != handoff.predecessor_pid:
+            return
+        payload = json.dumps(
+            {
+                "op": "error",
+                "token": handoff.token,
+                "pid": os.getpid(),
+                "reason": reason[:300],
+            }
+        ).encode("utf-8")
+        service_handoff.send_control_frame(channel, payload)
+    except OSError:
+        pass
+    finally:
+        try:
+            channel.close()
+        except OSError:
+            pass
+
+
+def _exchange_successor_ready_and_commit(
+    handoff: SuccessorHandoffEnv, instance_id: str
+) -> tuple[socket.socket, socket.socket, dict[str, Any]]:
+    """Blocking half of the successor handshake, run off-loop via ``to_thread``."""
+    from local_operator import service_handoff
+
+    af_unix = _unix_socket_family()
+    if af_unix is None:
+        raise HandoffAborted("platform does not support AF_UNIX handoff")
+    channel = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        channel.settimeout(HANDOFF_READY_TIMEOUT_S)
+        channel.connect(str(handoff.socket_path))
+        # Authenticate the predecessor peer PID BEFORE sending the handoff token
+        # so a spoofed/stale socket can never harvest the secret or hand us an FD.
+        peer = service_handoff.peer_pid(channel)
+        if peer is not None and peer != handoff.predecessor_pid:
+            raise HandoffAborted(
+                f"handoff control socket peer pid mismatch ({peer} != {handoff.predecessor_pid})"
+            )
+        ready_payload = json.dumps(
+            {
+                "op": "ready",
+                "token": handoff.token,
+                "pid": os.getpid(),
+                "instance_id": instance_id,
+            }
+        ).encode("utf-8")
+        service_handoff.send_control_frame(channel, ready_payload)
+
+        decision_raw = service_handoff.recv_control_frame(channel)
+        decision = json.loads(decision_raw.decode("utf-8"))
+        if not isinstance(decision, dict):
+            raise HandoffAborted("predecessor sent malformed handoff decision")
+        op = decision.get("op")
+        if op == "abort":
+            raise HandoffAborted(str(decision.get("reason") or "predecessor aborted handoff"))
+        if op != "commit_fd":
+            raise HandoffAborted(f"unexpected handoff decision: {op!r}")
+
+        transferred, commit_raw = service_handoff.receive_listener(channel)
+        try:
+            commit = json.loads(commit_raw.decode("utf-8"))
+            if not isinstance(commit, dict) or commit.get("op") != "commit":
+                raise HandoffAborted("predecessor sent malformed commit payload")
+            if not secrets.compare_digest(str(commit.get("token", "")), handoff.token):
+                raise HandoffAborted("commit token mismatch")
+            info = os.fstat(transferred.fileno())
+            actual_ino = f"{info.st_dev}:{info.st_ino}"
+            if actual_ino != handoff.listener_ino or actual_ino != str(
+                commit.get("listener_ino", "")
+            ):
+                raise HandoffAborted(
+                    f"transferred listener inode mismatch ({actual_ino} != {handoff.listener_ino})"
+                )
+            bound_host, bound_port = transferred.getsockname()[:2]
+            if not _is_loopback_host(str(bound_host)):
+                raise HandoffAborted(f"refusing non-loopback transferred listener {bound_host!r}")
+            if int(bound_port) != handoff.port:
+                raise HandoffAborted(
+                    f"transferred listener port mismatch ({bound_port} != {handoff.port})"
+                )
+        except BaseException:
+            try:
+                transferred.close()
+            except OSError:
+                pass
+            raise
+        return channel, transferred, commit
+    except BaseException:
+        try:
+            channel.close()
+        except OSError:
+            pass
+        raise
+
+
+async def await_successor_handoff_commit(
+    app: Any, handoff: SuccessorHandoffEnv
+) -> HandoffCommitHandle:
+    """Signal ``READY`` to predecessor, receive the live listener, and adopt it.
+
+    Called inside the successor's ``_lifespan`` after imports, state setup, and
+    fenced scheduler/hub initialization have completed, and BEFORE publishing
+    the serve record or yielding to uvicorn. On ``ABORT`` or any verification
+    failure, raises :class:`HandoffAborted` so the successor exits cleanly
+    without ever binding the port or publishing a record.
+    """
+    from local_operator import service_handoff
+    from local_operator.server import registry as serve_registry
+
+    owner = getattr(getattr(app, "state", None), "listener_owner", None)
+    if not isinstance(owner, service_handoff.ListenerOwner):
+        report_successor_boot_error(handoff, "successor has no ListenerOwner")
+        raise HandoffAborted("successor has no ListenerOwner")
+
+    instance_id = str(getattr(app.state, "instance_id", ""))
+    channel, transferred, commit = await asyncio.to_thread(
+        _exchange_successor_ready_and_commit, handoff, instance_id
+    )
+    try:
+        owner.adopt_listener(transferred)
+    finally:
+        try:
+            transferred.close()
+        except OSError:
+            pass
+    bind_listener_fd(app, owner.socket.fileno())
+    serve_registry.announce_address(app, handoff.host, handoff.port)
+    raw_hot_ids = commit.get("hot_session_ids")
+    hot_session_ids: tuple[str, ...] = ()
+    if isinstance(raw_hot_ids, list):
+        hot_session_ids = tuple(item for item in raw_hot_ids if isinstance(item, str) and item)[:32]
+    return HandoffCommitHandle(
+        channel,
+        token=handoff.token,
+        instance_id=instance_id,
+        listener_ino=owner.listener_ino,
+        hot_session_ids=hot_session_ids,
+    )
 
 
 @dataclass
@@ -500,18 +1143,18 @@ class ReloadWatch:
     async def run(self) -> None:
         """The lifespan's task: wait for a request, drain, then replace this image.
 
-        Returns only when the daemon is stopping or the reload was REFUSED — a
-        successful reload never returns, because ``execve`` has replaced this
-        process. That asymmetry is why the refusal paths are loud: they are the
-        only ones anything downstream will ever see.
+        Returns only when the daemon is stopping, a ready-successor handoff
+        committed (so this incumbent is now gracefully retiring), or the reload
+        was refused and the loop continues waiting for the next request.
         """
         while True:
             await self.wait()
             if self.stop is not None and self.stop.is_set():
                 return
             self.requested.clear()
+            handed_off = False
             try:
-                await self.perform()
+                handed_off = bool(await self.perform())
             except ReloadRefusal as refusal:
                 logger.warning("serve reload refused: %s", refusal)
             except Exception:  # noqa: BLE001 — a reload must never take the daemon down
@@ -519,26 +1162,31 @@ class ReloadWatch:
                     "serve reload failed before the exec; still serving the loaded build",
                     exc_info=True,
                 )
+            if handed_off:
+                # Ownership transferred to the live successor; keep PENDING_ATTR
+                # raised while this incumbent finishes draining and exits.
+                return
             # Reached only when the reload did NOT replace this process, so the
             # flag is cleared either way and the loop waits for the next request.
             setattr(self.app.state, PENDING_ATTR, False)
 
-    async def perform(self) -> None:
-        """Drain this daemon's own work, then replace the image without a kill.
+    async def perform(self) -> bool:
+        """Move this daemon onto the current build without dropping traffic.
 
-        ADMISSION CLOSES LAST, AND THAT ORDER IS THE LATENCY BUDGET. An operator
-        move whose drain waited 8.3 s for a runtime spawn held the admission fence
-        for that whole time, so every ordinary request in the window — the app
-        re-opening a conversation, a sidebar read — was answered 503, and the
-        first painted frame came 6.7-8.8 s after the click. Waiting for the spawn
-        is right (its handshake is the one thing an exec must not cut); refusing
-        read traffic for the wait was not. So the preparation below runs with
-        admission OPEN: ``drain`` waits out the terms an exec cannot recover,
-        ``_smoke`` proves the target build can start, and this image keeps
-        answering requests throughout. Only once the inventory is clear does
-        ``ADMISSION_ATTR`` close; from then on nothing new is admitted, the
-        requests already counted are waited for, and the final verdict is read
-        with NO await between it and ``_exec``.
+        When ready-successor handoff is eligible (:func:`can_use_ready_successor`),
+        warm-boots the new generation while incumbent admission stays 100% OPEN
+        (zero 503s), transfers the live listening socket atomically over POSIX
+        ``SCM_RIGHTS`` (:mod:`local_operator.service_handoff`), waits for
+        successor ``ACK``, and gracefully drains already-accepted incumbent
+        responses before exiting cleanly (returning ``True``).
+
+        When same-PID continuity is required (Desktop-owned ``ChildProcess``,
+        Linux systemd ``MainPID``, Windows, or an embedder without a live
+        ``ListenerOwner``), falls back to the in-place ``os.execve`` path —
+        still keeping admission open across drain/smoke, stripping leaked
+        ``PYTHONPYCACHEPREFIX``/``PYTHONDONTWRITEBYTECODE`` outside ``.app``
+        bundles, and skipping redundant ``_smoke`` when the target generation
+        carries a verified health receipt.
         """
         plan = self.plan()
         if rolling_contract(self.app) != ROLLING_CONTRACT:
@@ -548,6 +1196,12 @@ class ReloadWatch:
         state = self.app.state
         if getattr(state, ADMISSION_ATTR, False):
             raise ReloadRefusal("another daemon transition owns admission")
+
+        eligible, _handoff_reason = can_use_ready_successor(self.app)
+        if eligible:
+            owner = cast("ListenerOwner", state.listener_owner)
+            return await self._perform_ready_successor(plan, owner)
+
         scheduler = getattr(state, "scheduler_service", None)
         hub = state.hub_sync
         phases = ReloadPhases()
@@ -568,11 +1222,18 @@ class ReloadWatch:
             phases.mark("drain")
             # Smoke may await a worker thread; the daemon keeps serving across it,
             # and the drain after it re-asks the inventory because a runtime spawn
-            # can arrive during it.
-            await asyncio.to_thread(_smoke, plan.interpreter)
-            phases.mark("smoke")
-            await self.drain(count_requests=False)
-            phases.mark("drain")
+            # can arrive during it. Skip the redundant subprocess when the target
+            # generation already carries a valid ``install_health`` receipt.
+            if has_verified_health_receipt(plan.target_root, plan.interpreter):
+                logger.info(
+                    "serve reload: skipping smoke check (verified health receipt for %s)",
+                    plan.target_root,
+                )
+            else:
+                await asyncio.to_thread(_smoke, plan.interpreter)
+                phases.mark("smoke")
+                await self.drain(count_requests=False)
+                phases.mark("drain")
             fresh = self.plan()
             if fresh.target_root != plan.target_root:
                 raise ReloadRefusal(
@@ -646,6 +1307,233 @@ class ReloadWatch:
                         else None
                     ),
                 )
+        return False
+
+    async def _perform_ready_successor(self, plan: ReloadPlan, owner: "ListenerOwner") -> bool:
+        """Warm-boot a ready successor with admission OPEN, then hand off the listener.
+
+        Zero 503s and zero port blackout by construction:
+        1. Spawn successor on ``plan.interpreter`` (stripped bytecode-cache env
+           outside ``.app``) while this incumbent stays 100% open and accepting.
+        2. Wait for the successor to finish imports + ``_lifespan`` and send
+           ``READY`` over the private ``0700`` Unix control socket (skipping the
+           redundant ``_smoke`` subprocess because the live successor proves
+           full boot itself).
+        3. Drain non-request local work (runtime mid-spawn, scheduler, hub) with
+           admission STILL OPEN.
+        4. Pause incumbent acceptors (accepted HTTP requests continue cleanly;
+           new TCP dials sit safely in the kernel listen backlog), send the
+           master listener FD over ``SCM_RIGHTS`` + ``COMMIT``, and wait for
+           successor ``ACK``.
+        5. On any failure before ``ACK``: resume incumbent acceptors, unfence
+           scheduler/hub, reap the successor process group, and keep serving
+           with zero 503s and zero dropped connections.
+        6. On ``ACK``: release incumbent's master socket dup, unpublish
+           incumbent's serve record, let already-accepted HTTP requests finish
+           with ``Connection: close``, close SSE streams cleanly, and exit 0.
+        """
+        from local_operator import service_handoff
+        from local_operator.server import desktop
+
+        state = self.app.state
+        scheduler = getattr(state, "scheduler_service", None)
+        hub = state.hub_sync
+        phases = ReloadPhases()
+        started = time.monotonic()
+        token = secrets.token_urlsafe(32)
+        control_dir, control_sock, sock_path = _create_handoff_control_socket()
+        proc: subprocess.Popen[Any] | None = None
+        conn: socket.socket | None = None
+        scheduler_fenced = False
+        hub_fenced = False
+        accept_paused = False
+        abort_sent = False
+        committed = False
+        cutover_ms = 0.0
+
+        try:
+            bearer_env, bearer_fd = desktop.spawn_bearer_handoff()
+            extra_env = {
+                HANDOFF_SOCKET_ENV: str(sock_path),
+                HANDOFF_TOKEN_ENV: token,
+                HANDOFF_HOST_ENV: plan.host,
+                HANDOFF_PORT_ENV: str(plan.port),
+                HANDOFF_INO_ENV: owner.listener_ino,
+                HANDOFF_PREDECESSOR_PID_ENV: str(os.getpid()),
+                **bearer_env,
+            }
+            argv = [
+                str(plan.interpreter),
+                SAFE_PATH_FLAG,
+                "-m",
+                "local_operator.cli",
+                "serve",
+                "--host",
+                plan.host,
+                "--port",
+                "0",
+            ]
+            env = successor_env(plan.interpreter, extra=extra_env)
+            pass_fds = (bearer_fd,) if bearer_fd is not None else ()
+            try:
+                proc = subprocess.Popen(  # noqa: S603 — fixed argv, no shell
+                    argv,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                )
+            except OSError as exc:
+                raise ReloadRefusal(
+                    f"could not spawn ready successor {plan.interpreter}: {exc}; "
+                    "still serving the loaded build"
+                ) from exc
+            finally:
+                if bearer_fd is not None:
+                    try:
+                        os.close(bearer_fd)
+                    except OSError:
+                        pass
+
+            # Phase 1: Wait for successor READY while incumbent stays 100% open.
+            conn, ready_msg = await _accept_ready_connection(
+                control_sock,
+                proc,
+                token=token,
+                timeout_s=HANDOFF_READY_TIMEOUT_S,
+            )
+            phases.mark("successor boot")
+
+            # Verify target generation did not change while successor booted.
+            fresh = self.plan()
+            if fresh.target_root != plan.target_root:
+                _send_abort_best_effort(conn, "current changed during successor startup")
+                abort_sent = True
+                raise ReloadRefusal(
+                    "current changed during reload preparation; retry its new target"
+                )
+
+            # Phase 2: Drain unrecoverable local work (runtime spawn, scheduler,
+            # legacy jobs, hub) with HTTP admission STILL 100% OPEN (zero 503s).
+            if scheduler is not None:
+                scheduler.begin_reload()
+                scheduler_fenced = True
+            await self.drain(count_requests=False)
+            phases.mark("drain")
+
+            # Phase 3: Synchronous atomic cutover — no await between verdict,
+            # pause_accept, and SCM_RIGHTS pass_control.
+            cutover_started = time.monotonic()
+            hub.begin_reload()
+            hub_fenced = True
+            reason = self.blocker(count_requests=False)
+            if reason is not None:
+                _send_abort_best_effort(conn, reason)
+                abort_sent = True
+                raise ReloadRefusal(reason)
+
+            owner.pause_accept()
+            accept_paused = True
+
+            handoff_ino = owner.listener_ino
+            hot_session_ids = _capture_hot_session_ids(self.app)
+            prepare_frame = json.dumps({"op": "commit_fd", "token": token}).encode("utf-8")
+            commit_frame = json.dumps(
+                {
+                    "op": "commit",
+                    "token": token,
+                    "listener_ino": handoff_ino,
+                    "host": plan.host,
+                    "port": plan.port,
+                    "from_pid": os.getpid(),
+                    "hot_session_ids": list(hot_session_ids),
+                }
+            ).encode("utf-8")
+            try:
+                conn.settimeout(HANDOFF_ACK_TIMEOUT_S)
+                service_handoff.send_control_frame(conn, prepare_frame)
+                owner.pass_control(conn, commit_frame)
+            except (OSError, service_handoff.HandoffError) as exc:
+                raise ReloadRefusal(
+                    f"failed to transfer listener to ready successor: {exc}; "
+                    "resumed incumbent on loaded build"
+                ) from exc
+
+            # Phase 4: Wait for successor ACK proving it is actively accepting.
+            ack = await _await_handoff_ack(
+                conn,
+                token=token,
+                expected_ino=handoff_ino,
+                timeout_s=HANDOFF_ACK_TIMEOUT_S,
+            )
+            cutover_ms = (time.monotonic() - cutover_started) * 1000.0
+            phases.mark("cutover + ack")
+
+            # Successor holds and is serving the listener; mark committed before
+            # releasing incumbent's master socket and retiring cleanly.
+            committed = True
+            owner.close_master()
+            successor_pid = ack.get("pid", ready_msg.get("pid", proc.pid))
+            successor_instance = str(ack.get("instance_id", ready_msg.get("instance_id", "")))
+            logger.info(
+                "serve reload: handed off %s:%d (ino %s) from pid %d (%s) to ready "
+                "successor pid %s (%s, instance %s) in %.2fs (cutover %.1fms)",
+                plan.host,
+                plan.port,
+                handoff_ino,
+                os.getpid(),
+                plan.loaded_root,
+                successor_pid,
+                plan.target_root,
+                successor_instance[:8],
+                time.monotonic() - started,
+                cutover_ms,
+            )
+            phases.report("ready-successor handoff")
+            await _retire_incumbent_after_handoff(self.app, owner, grace_s=HANDOFF_RETIRE_GRACE_S)
+            return True
+        except BaseException:
+            if not committed:
+                if conn is not None and not accept_paused and not abort_sent:
+                    _send_abort_best_effort(conn, "incumbent refused handoff")
+                # Close the control channel and reap the uncommitted successor
+                # BEFORE resuming incumbent acceptors or unfencing scheduler/hub
+                # so no late successor ACK can succeed or create split-brain.
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    conn = None
+                if proc is not None:
+                    await asyncio.to_thread(_reap_successor, proc)
+                    proc = None
+                if accept_paused:
+                    try:
+                        await owner.resume_accept()
+                    except Exception:  # noqa: BLE001 — log loud, never mask refusal
+                        logger.error(
+                            "serve reload: failed to resume incumbent acceptors after "
+                            "aborted ready-successor handoff",
+                            exc_info=True,
+                        )
+                if hub_fenced:
+                    hub.end_reload()
+                if scheduler_fenced and scheduler is not None:
+                    scheduler.end_reload()
+                phases.report("ready-successor refused")
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            try:
+                control_sock.close()
+            except OSError:
+                pass
+            _remove_handoff_control_dir(control_dir)
 
     def plan(self, *, allow_same_build: bool = False) -> ReloadPlan:
         """Resolve what the replacement will be, or refuse with the reason.
@@ -897,6 +1785,36 @@ def _record_handoff_skipped(config_dir: Path, reason: str) -> None:
         logger.warning("[facade-prewarm] handoff skipped record not written", exc_info=True)
 
 
+def _capture_hot_session_ids(app: Any) -> tuple[str, ...]:
+    """Read this pool's hot conversation IDs for ready-successor ``COMMIT`` handoff.
+
+    Mirrors :func:`capture_move_handoff` without writing a PID-scoped disk
+    marker (the ready successor runs under a new PID, so IDs travel over the
+    authenticated ``SCM_RIGHTS`` control channel instead). Best-effort: never
+    blocks or fails a rollover.
+    """
+    try:
+        pool = getattr(getattr(app, "state", None), "desktop_sessions", None)
+        ids_of = getattr(pool, "prewarm_handoff_ids", None)
+        if not callable(ids_of):
+            return ()
+        raw_ids = ids_of()
+        if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+            return ()
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw_ids:
+            if isinstance(item, str) and item and item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+                if len(cleaned) >= 32:
+                    break
+        return tuple(cleaned)
+    except Exception:  # noqa: BLE001 — warm hint never blocks a move
+        logger.debug("[facade-prewarm] ready-successor hot set unavailable", exc_info=True)
+        return ()
+
+
 def capture_move_handoff(app: Any) -> Path | None:
     """Write this pool's hot set for the image about to replace this one.
 
@@ -1117,7 +2035,11 @@ def _exec(plan: ReloadPlan) -> None:
 
     bearer_env, bearer_fd = desktop.spawn_bearer_handoff()
     try:
-        os.execve(str(plan.interpreter), argv, {**os.environ, **bearer_env})
+        os.execve(
+            str(plan.interpreter),
+            argv,
+            successor_env(plan.interpreter, extra=bearer_env),
+        )
     finally:
         if bearer_fd is not None:
             # Reached only on a failed exec: the pipe is this attempt's, and a retry mints its own.
@@ -1155,8 +2077,6 @@ def _smoke(interpreter: Path) -> None:
     reason alone — and the pointer was already trusted enough to resolve. A check
     that RAN and exited non-zero is a refusal.
     """
-    import subprocess
-
     try:
         completed = subprocess.run(  # noqa: S603 — fixed argv, no shell
             [str(interpreter), SAFE_PATH_FLAG, "-c", "import local_operator.cli"],
@@ -1164,6 +2084,7 @@ def _smoke(interpreter: Path) -> None:
             text=True,
             timeout=SMOKE_TIMEOUT_S,
             check=False,
+            env=successor_env(interpreter),
         )
     except (OSError, subprocess.SubprocessError):  # noqa: PERF203 — one probe, once
         logger.warning(
@@ -1239,3 +2160,307 @@ def install(app: "FastAPI", stop: asyncio.Event | None = None) -> ReloadWatch | 
         logger.debug("serve reload not armed: this platform has no asyncio signal handlers")
         return None
     return watch
+
+
+def _create_handoff_control_socket() -> tuple[Path, socket.socket, Path]:
+    """Bind a private ``0700``/``0600`` ``AF_UNIX`` listener inside the path cap."""
+    af_unix = _unix_socket_family()
+    if af_unix is None:
+        raise ReloadRefusal("platform does not support AF_UNIX handoff control sockets")
+    raw_dir = tempfile.mkdtemp(prefix="lop-ho-")
+    sock_path = Path(raw_dir) / "c.sock"
+    # macOS ``AF_UNIX`` ``sun_path`` caps at 104 bytes (Linux at 108); fall back
+    # to ``/tmp`` when ``TMPDIR`` pushes the socket path near the kernel limit.
+    if len(os.fsencode(str(sock_path))) > 96:
+        _remove_handoff_control_dir(Path(raw_dir))
+        raw_dir = tempfile.mkdtemp(prefix="lop-ho-", dir="/tmp")  # noqa: S108 — kernel sun_path cap
+        sock_path = Path(raw_dir) / "c.sock"
+    control_dir = Path(raw_dir)
+    os.chmod(control_dir, 0o700)
+    server = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        server.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        server.listen(4)
+        server.setblocking(False)
+    except BaseException:
+        server.close()
+        _remove_handoff_control_dir(control_dir)
+        raise
+    return control_dir, server, sock_path
+
+
+async def _accept_ready_connection(
+    control_sock: socket.socket,
+    proc: subprocess.Popen[Any],
+    *,
+    token: str,
+    timeout_s: float,
+) -> tuple[socket.socket, dict[str, Any]]:
+    """Wait for the spawned successor to connect and announce ``READY``.
+
+    Polls ``proc.poll()`` beside ONE persistent ``loop.sock_accept`` task
+    (via ``asyncio.wait`` without cancelling on poll ticks) so an early crash
+    is detected in milliseconds without ever dropping a connection that races
+    a poll timeout boundary.
+    """
+    from local_operator import service_handoff
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    accept_task: asyncio.Task[tuple[socket.socket, Any]] | None = None
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                raise ReloadRefusal(
+                    f"ready successor exited before signalling READY (exit {rc}); "
+                    "still serving the loaded build"
+                )
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise ReloadRefusal(
+                    f"ready successor did not signal READY within {timeout_s:g}s; "
+                    "still serving the loaded build"
+                )
+            if accept_task is None:
+                accept_task = asyncio.create_task(loop.sock_accept(control_sock))
+            done, _ = await asyncio.wait(
+                {accept_task},
+                timeout=min(HANDOFF_WAIT_POLL_S, remaining),
+            )
+            if not done:
+                continue
+            completed_task = accept_task
+            accept_task = None
+            try:
+                conn, _ = completed_task.result()
+            except OSError as exc:
+                rc = proc.poll()
+                if rc is not None:
+                    raise ReloadRefusal(
+                        f"ready successor exited before signalling READY (exit {rc}); "
+                        "still serving the loaded build"
+                    ) from exc
+                raise ReloadRefusal(
+                    f"handoff control socket accept failed ({exc}); "
+                    "still serving the loaded build"
+                ) from exc
+
+            # Authenticate the connecting peer before accepting its frame.
+            peer = service_handoff.peer_pid(conn)
+            if peer is not None and peer != proc.pid:
+                logger.warning(
+                    "serve reload: rejected unexpected peer pid %d on handoff control socket "
+                    "(expected successor pid %d)",
+                    peer,
+                    proc.pid,
+                )
+                conn.close()
+                continue
+
+            try:
+                conn.settimeout(min(5.0, max(0.5, deadline - loop.time())))
+                raw = await asyncio.to_thread(service_handoff.recv_control_frame, conn)
+                msg = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError, service_handoff.HandoffError) as exc:
+                conn.close()
+                rc = proc.poll()
+                if rc is not None:
+                    raise ReloadRefusal(
+                        f"ready successor exited during READY handshake (exit {rc}: {exc}); "
+                        "still serving the loaded build"
+                    ) from exc
+                continue
+
+            if not isinstance(msg, dict) or not secrets.compare_digest(
+                str(msg.get("token", "")), token
+            ):
+                conn.close()
+                continue
+
+            op = msg.get("op")
+            if op == "error":
+                detail = str(msg.get("reason") or "unknown startup error")
+                conn.close()
+                raise ReloadRefusal(
+                    f"ready successor failed during startup ({detail}); "
+                    "still serving the loaded build"
+                )
+            if op == "ready":
+                return conn, msg
+            conn.close()
+    finally:
+        if accept_task is not None:
+            if not accept_task.done():
+                accept_task.cancel()
+            results = await asyncio.gather(accept_task, return_exceptions=True)
+            if results and isinstance(results[0], tuple) and len(results[0]) >= 1:
+                leaked = results[0][0]
+                if isinstance(leaked, socket.socket):
+                    try:
+                        leaked.close()
+                    except OSError:
+                        pass
+
+
+def _send_abort_best_effort(conn: socket.socket, reason: str) -> None:
+    """Tell a ready successor to exit cleanly before accepting."""
+    from local_operator import service_handoff
+
+    payload = json.dumps({"op": "abort", "reason": reason[:200]}).encode("utf-8")
+    try:
+        conn.settimeout(1.0)
+        service_handoff.send_control_frame(conn, payload)
+    except (OSError, service_handoff.HandoffError):
+        pass
+
+
+async def _await_handoff_ack(
+    conn: socket.socket,
+    *,
+    token: str,
+    expected_ino: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Wait for the committed successor's ``ACK`` confirming live acceptance."""
+    from local_operator import service_handoff
+
+    def _read() -> dict[str, Any]:
+        conn.settimeout(timeout_s)
+        raw = service_handoff.recv_control_frame(conn)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise service_handoff.HandoffError("malformed ACK frame")
+        return parsed
+
+    try:
+        ack = await asyncio.wait_for(asyncio.to_thread(_read), timeout=timeout_s + 0.5)
+    except (asyncio.TimeoutError, OSError, ValueError, service_handoff.HandoffError) as exc:
+        raise ReloadRefusal(
+            f"ready successor did not ACK listener cutover within {timeout_s:g}s ({exc}); "
+            "resumed incumbent on loaded build"
+        ) from exc
+
+    if not secrets.compare_digest(str(ack.get("token", "")), token):
+        raise ReloadRefusal(
+            "ready successor ACK carried an invalid token; resumed incumbent on loaded build"
+        )
+    if ack.get("op") != "ack":
+        reason = str(ack.get("reason") or ack.get("op") or "rejected")
+        raise ReloadRefusal(
+            f"ready successor rejected listener cutover ({reason}); "
+            "resumed incumbent on loaded build"
+        )
+    if str(ack.get("listener_ino", "")) != expected_ino:
+        raise ReloadRefusal(
+            "ready successor ACK named a different listener inode; "
+            "resumed incumbent on loaded build"
+        )
+    return ack
+
+
+def _reap_successor(proc: subprocess.Popen[Any]) -> None:
+    """Terminate and reap an uncommitted successor's process group cleanly."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001 — best-effort cleanup
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+async def _retire_incumbent_after_handoff(
+    app: Any,
+    owner: "ListenerOwner",
+    *,
+    grace_s: float = HANDOFF_RETIRE_GRACE_S,
+) -> None:
+    """Drain already-accepted incumbent requests cleanly and exit after ACK.
+
+    The successor is ALREADY live and accepting on the bound port. Existing
+    keep-alive connections are asked to close once their in-flight response
+    finishes (``Connection: close``), the incumbent's old serve record is
+    unpublished immediately so discovery sees only the successor, lingering
+    SSE streams are closed cleanly so clients reconnect instantaneously to the
+    live successor, and uvicorn exits cleanly with code 0.
+    """
+    state = getattr(app, "state", None)
+    # Unpublish the incumbent's old serve record immediately so ``services.scan``
+    # sees only the live successor.
+    heartbeat = getattr(state, "serve_heartbeat", None)
+    if heartbeat is not None and not heartbeat.done():
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+    publisher = getattr(state, "serve_publisher", None)
+    if publisher is not None:
+        try:
+            publisher.close()
+        except Exception:  # noqa: BLE001 — best-effort unpublish
+            pass
+        setattr(state, "serve_publisher", None)
+        setattr(state, "serve_heartbeat", None)
+
+    # Close idle keep-alive sockets and mark active HTTP requests Connection: close.
+    owner.retire_connections()
+
+    # Wait briefly for already-accepted HTTP responses to finish cleanly.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, grace_s)
+    while int(getattr(state, REQUESTS_ATTR, 0) or 0) > 0:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(0.025, remaining))
+
+    # Close lingering SSE streams cleanly so clients reconnect to the live successor.
+    streams = getattr(state, UPDATE_STREAMS_ATTR, None)
+    if streams is not None:
+        for scope in tuple(streams):
+            try:
+                scope.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+    desktop_feed = getattr(state, "desktop_feed", None)
+    if desktop_feed is not None:
+        try:
+            await desktop_feed.close()
+            setattr(state, "desktop_feed", None)
+        except Exception:  # noqa: BLE001
+            pass
+    event_broker = getattr(state, "event_broker", None)
+    if event_broker is not None:
+        try:
+            event_broker.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not owner.retire_uvicorn(grace_s=1.0):
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except OSError:
+            pass

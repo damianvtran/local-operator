@@ -1042,6 +1042,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "retired episode LaunchAgent label prefix the lop-update sweep matches in "
         "~/Library/LaunchAgents, never a session entry",
     ),
+    "local_operator/server/reload.py": (
+        1,
+        "``_VERIFIED_RECEIPT_NAME`` (``.verified``): an install-generation health "
+        "verification receipt under ``<INSTALLROOT>/generations/<id>/``, never an "
+        "entry of a session directory.",
+    ),
     "local_operator/windows_install.py": (
         2,
         "``swap``: a directory under this machine's INSTALLROOT where a Windows update "

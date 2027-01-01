@@ -1598,6 +1598,18 @@ def _await_relocations(
     first reload attempt to refuse at ``reload.DRAIN_BUDGET_S``.
     """
     before = {record.pid: record.instance_id for record in pending}
+    before_instances = set(before.values())
+    # Ready-successor handoff replaces the serving PID on the SAME bound
+    # ``(host, port)`` with a fresh ``instance_id``; index pending daemons by
+    # address as well so PID-changing rollovers settle immediately instead of
+    # waiting out ``RELOAD_WAIT_S`` and scheduling spurious retries.
+    before_by_addr: dict[tuple[str, int], int] = {}
+    for record in pending:
+        host = str(getattr(record, "host", "") or "")
+        port = getattr(record, "port", 0)
+        if host and isinstance(port, int) and port > 0:
+            before_by_addr[(host, port)] = record.pid
+    stamp = _current_stamp()
     started = monotonic()
     deadline = started + wait_s
     resignal_at = started + resignal_after_s
@@ -1605,12 +1617,34 @@ def _await_relocations(
     settled: dict[int, Any] = {}
     while True:
         now = monotonic()
-        live_pids: set[int] = set()
-        for record in scan():
-            live_pids.add(record.pid)
+        scanned = scan()
+        live_pids = {record.pid for record in scanned}
+        successor_seen_for: set[int] = set()
+        for record in scanned:
             if record.pid in before and record.pid not in settled:
                 if record.instance_id != before[record.pid]:
                     settled[record.pid] = record
+        for record in scanned:
+            if record.pid in before:
+                continue
+            host = str(getattr(record, "host", "") or "")
+            port = getattr(record, "port", 0)
+            orig_pid = (
+                before_by_addr.get((host, port)) if (host and isinstance(port, int)) else None
+            )
+            if orig_pid is None or orig_pid in settled:
+                continue
+            if record.instance_id == before[orig_pid] or record.instance_id in before_instances:
+                continue
+            if stamp is not None and not _serves_current_build(record, stamp):
+                continue
+            # A new-PID successor is already live on ``(host, port)``: suppress
+            # retry SIGUSR1 for this retiring incumbent and wait until its old
+            # PID record unpublishes so downstream callers see only the successor.
+            successor_seen_for.add(orig_pid)
+            if orig_pid in live_pids:
+                continue
+            settled[orig_pid] = record
         if len(settled) == len(before):
             break
         if now >= deadline:
@@ -1619,6 +1653,7 @@ def _await_relocations(
             for record in pending:
                 if (
                     record.pid not in settled
+                    and record.pid not in successor_seen_for
                     and record.pid not in resignalled
                     and record.pid in live_pids
                 ):
@@ -1642,10 +1677,13 @@ def _await_relocations(
         name = _serve_name(record)
         moved = settled.get(record.pid)
         if moved is not None:
+            pid_note = f" (pid {moved.pid})" if moved.pid != record.pid else ""
             out.append(
                 ServiceRefresh(
                     name,
-                    lines=(f"{name} is now serving {moved.version or 'the current build'}",),
+                    lines=(
+                        f"{name} is now serving {moved.version or 'the current build'}{pid_note}",
+                    ),
                 )
             )
         elif retrying:

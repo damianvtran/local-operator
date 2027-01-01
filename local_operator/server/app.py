@@ -802,9 +802,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # synchronously: the calls it makes pre-yield await
     # ``LazyRouteModule.resolved_off_loop`` (a worker thread, instant once this
     # pass holds the module).
+    # Consume any ready-successor handoff env vars at startup so no child ever
+    # inherits them. Present only when an incumbent ``lop serve`` spawned this
+    # process to take over its live listener over POSIX ``SCM_RIGHTS``.
+    successor_handoff = serve_reload.consume_successor_handoff_env()
+    successor_handoff_commit: serve_reload.HandoffCommitHandle | None = None
+    boot_hydration_future: asyncio.Future[Any] | None = None
     handoff_warm_expected = _prewarm_handoff_pending(config_dir)
     if not handoff_warm_expected:
-        running_loop.run_in_executor(
+        boot_hydration_future = running_loop.run_in_executor(
             executors.background, hydrate_lazy_routers, app.routes, warmup_cancelled
         )
     # One-element list so Wave 2 inside ``_boot_warmup_coordinator`` can record
@@ -877,6 +883,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # pool and writes nothing. The /v1/desktop/events activation stays as the
     # fallback. Best-effort: a prewarm hint must never fail startup.
     boot_handoff_carried: tuple[str, ...] = ()
+    app.state.boot_listed_prewarm_task = None
     try:
         # CONSUME AND SEED THE MOVE HANDOFF HERE, SYNCHRONOUSLY: the arriving
         # image's first open lands ~1 s after a serve move is reachable, so the
@@ -890,14 +897,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # (the hydration thread above may already hold it; the await returns at
         # once then). The arm itself stays synchronous here, as designed.
         desktop_sessions_routes = await desktop_sessions.resolved_off_loop(app)
-        boot_handoff_carried = desktop_sessions_routes.arm_boot_handoff_prewarm(app)
-        boot_listed_prewarm_task = asyncio.create_task(
-            desktop_sessions_routes.arm_boot_listed_facade_prewarm(
-                app, carried=boot_handoff_carried
-            ),
-            name="boot-listed-facade-prewarm",
-        )
-        app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
+        if successor_handoff is None:
+            boot_handoff_carried = desktop_sessions_routes.arm_boot_handoff_prewarm(app)
+            boot_listed_prewarm_task = asyncio.create_task(
+                desktop_sessions_routes.arm_boot_listed_facade_prewarm(
+                    app, carried=boot_handoff_carried
+                ),
+                name="boot-listed-facade-prewarm",
+            )
+            app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
 
@@ -968,10 +976,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # the handoff warm has settled (``BOOT_HANDOFF_WARM_WAIT_S``, bounded) /
     # before its own first executor job, or on its own failure/cancellation.
     boot_side_tasks_gate = asyncio.Event()
-    if not boot_handoff_carried:
-        # No serve-move handoff warm to yield to: a fresh install (and every
-        # test boot) keeps the exact pre-existing schedule, the side tasks run
-        # on the boot's own awaits as they always did.
+    if not boot_handoff_carried and successor_handoff is None:
+        # No serve-move handoff warm or ready-successor fence to yield to: a
+        # fresh install (and every test boot) keeps the exact pre-existing
+        # schedule, the side tasks run on the boot's own awaits as they always did.
         boot_side_tasks_gate.set()
 
     # AIDA'S BOOT ENSURE — SCHEDULED, NEVER AWAITED HERE. A headless install
@@ -1095,7 +1103,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
 
     await _let_handoff_warm_advance()
-    await app.state.scheduler_service.start()
+    if successor_handoff is not None:
+        # Start APScheduler paused WITHOUT loading schedules before READY:
+        # loading schedules pre-COMMIT would double-fire recurring runs the
+        # incumbent finishes during boot/drain, miss schedules edited on the
+        # open incumbent, or write state to disk before ownership transfers.
+        # Schedules are refreshed, loaded, and resumed strictly AFTER ``ACK``.
+        app.state.scheduler_service._reload_admission.clear()
+        app.state.scheduler_service.scheduler.start(paused=True)
+    else:
+        await app.state.scheduler_service.start()
     phases.mark("scheduler start")
     await _let_handoff_warm_advance()
 
@@ -1166,7 +1183,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # in one. Publishing a placeholder (an empty host, port 0) would recreate
     # exactly the artefact this module removes — a reader dials nothing, and
     # cannot tell that record from a live daemon's until the heartbeat ages out.
-    announced = serve_registry.advertised_address(app)
+    # Ready-successor boots replace the throwaway ``--port 0`` announcement with
+    # the transferred listener's real ``(host, port)`` inside
+    # ``await_successor_handoff_commit``; defer reading ``advertised_address``
+    # until ``_publish_announced_daemon`` runs post-ACK while normal and
+    # ``--reload`` child boots consume ``SERVE_ANNOUNCE_ENV`` at most once.
+    announced = None if successor_handoff is not None else serve_registry.advertised_address(app)
     serve_publisher: session_registry.RecordPublisher | None = None
     serve_heartbeat: asyncio.Task[None] | None = None
     # The retirement poll and the Event that ends it: both None on a boot that
@@ -1187,21 +1209,32 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # rolling contract) as well as inside it. Declaring it here keeps the
     # outside-block read bound on a boot that published no record at all.
     reload_watch: serve_reload.ReloadWatch | None = None
-    if announced is not None:
-        # THE NAMESPACE'S OWN REAPER, ON THE ONE MOMENT A NEW WRITER JOINS IT.
-        # ``run/serve`` had no production reaper at all until this call, and
-        # ``update.referenced_install_roots`` reads an unreadable entry in it as an
-        # INCOMPLETE answer — which keeps every generation a prune would otherwise
-        # reclaim, for as long as the entry exists (review round 2, MAJOR 1). This
-        # is the same moment ``journal.prune_boot_records`` takes on the runtime's
-        # boot path, and for the same reason: the process joining the namespace is
-        # the only one that can safely decide which of its records are over. The
-        # failure is swallowed because a boot must not be lost to housekeeping —
-        # the prune reports the condition rather than depending on it being gone.
-        try:
-            serve_registry.prune_serve_records(root=config_dir)
-        except Exception:  # noqa: BLE001 — best-effort, exactly like the shared reaper
-            logger.warning("could not reap stale serve records", exc_info=True)
+    loop_beat: asyncio.Task[None] | None = None
+    loop_guard: serve_loop_watchdog.LoopWatchdog | None = None
+
+    def _publish_announced_daemon(*, skip_prune: bool = False) -> None:
+        nonlocal announced, serve_publisher, serve_heartbeat
+        nonlocal retire_task, retire_stop, reload_task, reload_stop, reload_watch
+        nonlocal loop_beat, loop_guard
+        if announced is None:
+            announced = serve_registry.advertised_address(app)
+        if announced is None:
+            return
+        if not skip_prune:
+            # THE NAMESPACE'S OWN REAPER, ON THE ONE MOMENT A NEW WRITER JOINS IT.
+            # ``run/serve`` had no production reaper at all until this call, and
+            # ``update.referenced_install_roots`` reads an unreadable entry in it as an
+            # INCOMPLETE answer — which keeps every generation a prune would otherwise
+            # reclaim, for as long as the entry exists (review round 2, MAJOR 1). This
+            # is the same moment ``journal.prune_boot_records`` takes on the runtime's
+            # boot path, and for the same reason: the process joining the namespace is
+            # the only one that can safely decide which of its records are over. The
+            # failure is swallowed because a boot must not be lost to housekeeping —
+            # the prune reports the condition rather than depending on it being gone.
+            try:
+                serve_registry.prune_serve_records(root=config_dir)
+            except Exception:  # noqa: BLE001 — best-effort, exactly like the shared reaper
+                logger.warning("could not reap stale serve records", exc_info=True)
         # THE BUILD WATCH'S BASELINE IS SAMPLED HERE, BEFORE THE RECORD EXISTS —
         # and the ordering is load-bearing rather than incidental. The baseline
         # is "the build this process loaded", and the only reader that acts on
@@ -1316,22 +1349,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 reload_task.add_done_callback(serve_reload.observe_reload)
                 app.state.serve_reload = reload_task
 
-    await _let_handoff_warm_advance()
-    phases.mark("serve record + reload watch")
-    # THE EVENT-LOOP WATCHDOG (serve wedges of pids 11196 and 9633, 2026-11-11):
-    # a thread that dumps every thread's traceback when the loop stops beating
-    # and, past a hard bound, re-execs this daemon in place (``loop_watchdog``
-    # carries the thresholds' measurement and the drain invariants). Only on an
-    # ANNOUNCED daemon: an unannounced boot (tests, ad-hoc apps) has no record a
-    # client relies on and no address a re-exec could re-serve.
-    loop_beat: asyncio.Task[None] | None = None
-    loop_guard: serve_loop_watchdog.LoopWatchdog | None = None
-    if announced is not None:
+        # THE EVENT-LOOP WATCHDOG (serve wedges of pids 11196 and 9633, 2026-11-11):
+        # a thread that dumps every thread's traceback when the loop stops beating
+        # and, past a hard bound, re-execs this daemon in place (``loop_watchdog``
+        # carries the thresholds' measurement and the drain invariants). Only on an
+        # ANNOUNCED daemon: an unannounced boot (tests, ad-hoc apps) has no record a
+        # client relies on and no address a re-exec could re-serve.
         try:
             loop_guard, loop_beat = serve_loop_watchdog.install(app, config_dir)
         except Exception:  # noqa: BLE001 — a diagnostic must never fail startup
             logger.warning("serve loop watchdog could not start", exc_info=True)
 
+    if successor_handoff is None:
+        _publish_announced_daemon()
+
+    await _let_handoff_warm_advance()
+    phases.mark("serve record + reload watch")
     await _let_handoff_warm_advance()
     phases.mark("loop watchdog")
     # THE HUB UPDATE RUNNER: one asyncio task per daemon, started AFTER the serve
@@ -1361,89 +1394,37 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             auth_store_provider=_auth_store,
             env_config=app.state.env_config,
         )
-        hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
-        org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
+        if successor_handoff is not None:
+            app.state.hub_sync.begin_reload()
+        else:
+            hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
+            org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
     except Exception:  # noqa: BLE001 - auto-update is optional; the daemon is not
         logger.warning("hub update runner could not start", exc_info=True)
         app.state.hub_sync = None
 
     await _let_handoff_warm_advance()
     phases.mark("hub runner")
-    # THE TEMPORARY-CHAT SWEEPER. Hosted here too (not only by session
-    # processes) so a temporary chat still expires when the desktop is open and
-    # every runtime has gone: the delegated sweep runs only inside a session.
-    # One daemon thread; the first pass waits a full cadence.
+
+    # Declare post-commit service handles upfront so both normal boot and
+    # ready-successor post-ACK activation populate the exact same teardown slots.
     temporary_sweeper_started = False
-    try:
-        from local_operator.session.cleanup import start_temporary_sweeper
-
-        temporary_sweeper_started = start_temporary_sweeper(
-            app.state.config_manager, config_dir, actor="desktop-server"
-        )
-    except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
-        logger.warning("temporary-chat sweeper could not start", exc_info=True)
-
-    await _let_handoff_warm_advance()
-    # THE ORPHAN SWEEP (``asks/orphans.py``): settles inbox rows and ask-index
-    # entries whose conversation left this device by a path that did not
-    # cascade (a manual rm, a crash mid-move), so a "Waiting on you" row can
-    # never outlive its conversation for more than one interval. One pass shortly
-    # after boot, then every ``SWEEP_INTERVAL_S``; index-driven and bounded, so
-    # a pass costs O(sessions with asks or inbox rows), never a store scan.
     orphan_sweep_task: asyncio.Task[None] | None = None
-    try:
-        from local_operator.asks.orphans import run_forever as run_orphan_sweep
-
-        orphan_sweep_task = asyncio.create_task(
-            run_orphan_sweep(config_dir, executors=executors),
-            name="orphan-sweep",
-        )
-    except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
-        logger.warning("orphan sweep could not start", exc_info=True)
-
-    await _let_handoff_warm_advance()
-    # RADIENT GUARD BACKGROUND PRODUCERS (slice L3). The loop's every tick
-    # first stats ``guard/consent.sqlite3`` and returns when it is absent, so a
-    # non-Team install (or a member who never consented) makes zero network
-    # calls and writes no file; see ``guard/producers.py``.
     guard_producers_task: asyncio.Task[None] | None = None
-    try:
-        from local_operator.guard.producers import run_forever as run_guard_producers
+    app.state.org_hub_boot_thread = None
+    settings_intents_resume: asyncio.Task[int] | None = None
+    answer_intents_resume: asyncio.Task[int] | None = None
+    remote_attention_task: asyncio.Task[None] | None = None
+    app.state.boot_ssl_prewarm_task = None
+    app.state.boot_sidebar_ready = None
+    app.state.library_indexer = None
+    app.state.boot_warmup_task = None
+    idle_update_task: asyncio.Task[None] | None = None
+    post_ready: list[asyncio.Task[None]] = []
+    post_handoff_activation_task: asyncio.Task[None] | None = None
 
-        guard_producers_task = asyncio.create_task(
-            run_guard_producers(app.state.config_manager.config_dir),
-            name="guard-producers",
-        )
-    except Exception:  # noqa: BLE001 - Guard telemetry never fails the daemon
-        logger.debug("guard producers could not start", exc_info=True)
-
-    await _let_handoff_warm_advance()
-    # THE ORG AGENT HUB GATE at daemon start: refresh the cached Radient Team
-    # eligibility and enrol new org items, on a daemon thread so readiness
-    # never waits on a memberships read. Never raises; ineligible = no-op.
-    # The thread handle is kept so the teardown can join it: it atomically
-    # rewrites ``hub/org_catalogue.json`` under the config root, and a daemon
-    # still mid-write when the lifespan returns races whoever removes or reuses
-    # that root next (CI: a test's ``rmtree`` hit its ``.tmp`` file vanishing).
-    try:
-        from local_operator.hub_org import enrol as hub_org_enrol
-
-        org_hub_thread = hub_org_enrol.on_boundary(
-            app.state.config_manager.config_dir, "daemon-start"
-        )
-    except Exception:  # noqa: BLE001 - the org hub is optional; the daemon is not
-        logger.debug("org hub gate refresh could not start", exc_info=True)
-    app.state.org_hub_boot_thread = org_hub_thread
-
-    await _let_handoff_warm_advance()
-    phases.mark("daemon hooks")
-    # The record was created before the autonomous hub producer. Publish safety
-    # only AFTER every real hook exists; absent/failed hub startup stays unknown.
-    # REQUEST-INDEPENDENT, so NOT awaited in this pre-yield body: it is
-    # ``_publish_rolling_reload_contract`` below, a task started after readiness
-    # (see "work that waits for readiness" before ``yield``). Until it writes,
-    # the record's ``rolling_reload_contract`` is empty ("unknown") and a
-    # reload is refused — the fail-closed direction.
+    from local_operator.async_http import bundled_ssl_context, remember_missing_sniffio
+    from local_operator.team_bridge.http_pool import bind_hub_pool, unbind_hub_pool
 
     async def _publish_rolling_reload_contract(
         publisher: session_registry.RecordPublisher,
@@ -1454,76 +1435,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — failed publication never authorizes reload
             logger.warning("rolling reload capability could not be published", exc_info=True)
 
-    await _let_handoff_warm_advance()
-    # DURABLE SETTINGS INTENTS RESUME AT BOOT. A model/effort/fast/cwd pick is
-    # written to ``sessions/<id>/settings-intent.json`` and applied in the
-    # background; the desktop's self-spawned backend does not outlive an app
-    # quit, so a pick still applying when the app closed is re-armed here. In
-    # the background: startup must not wait on a glob, and the apply itself
-    # needs nothing that is not already up.
-    settings_intents_resume: asyncio.Task[int] | None = None
-    try:
-        # Lazily included module: resolve it off the event loop before the
-        # applier is built and the resume task is created (unchanged otherwise).
-        desktop_settings_intents_routes = await desktop_settings_intents.resolved_off_loop(app)
-        settings_intents_resume = asyncio.create_task(
-            desktop_settings_intents_routes.ensure_applier(app).resume(),
-            name="settings-intents-resume",
-        )
-    except Exception:  # noqa: BLE001 — a resume failure must never fail startup
-        logger.warning("settings intents could not be resumed", exc_info=True)
-
-    await _let_handoff_warm_advance()
-    # DURABLE ANSWER INTENTS RESUME AT BOOT, for the same reason: an answer
-    # accepted with 202 is fsynced to ``<config_dir>/answer-intents/<id>.json`` and
-    # applied in the background, so one still pending when the app closed (or
-    # when a retiring daemon handed over) is re-armed here.
-    answer_intents_resume: asyncio.Task[int] | None = None
-    try:
-        desktop_answer_intents_routes = await desktop_answer_intents.resolved_off_loop(app)
-        answer_intents_resume = asyncio.create_task(
-            desktop_answer_intents_routes.resume_answer_intents(app),
-            name="answer-intents-resume",
-        )
-    except Exception:  # noqa: BLE001 — a resume failure must never fail startup
-        logger.warning("answer intents could not be resumed", exc_info=True)
-
-    await _let_handoff_warm_advance()
-    # REMOTE ATTENTION, hosted where no TUI is needed (remote-session parity): a
-    # turn that finishes, or a ``notify``, on a mesh node reaches THIS device's
-    # inbox when this device started that session. The TUI hosts the same
-    # watcher; the store's episode digest keeps the two to one row. A device in
-    # no mesh pays one directory check per poll (``peer_rows`` short-circuits).
-    remote_attention_task: asyncio.Task[None] | None = None
-    try:
-        from local_operator.notifications import remote_attention
-
-        remote_attention_task = asyncio.create_task(
-            remote_attention.run_forever(
-                app.state.config_manager.config_dir,
-                executors=executors,
-            ),
-            name="remote-attention-watch",
-        )
-    except Exception:  # noqa: BLE001 — a forwarder must never fail startup
-        logger.warning("remote attention watch could not start", exc_info=True)
-
-    await _let_handoff_warm_advance()
-    # ONE HUB CONNECTION POOL FOR THE SERVER LOOP. Every desktop Team Bridge
-    # read used to open its own TLS connection to the hub (41-124 ms each,
-    # bridge-instant-load); binding a pool here lets them reuse sockets. The
-    # lifespan OWNS it — closed in the ``finally`` below — because only an owned
-    # loop may hold long-lived sockets (``team_bridge/http_pool.py``). Bound
-    # last before ``yield`` so boot work above keeps its per-request shape.
-    from local_operator.async_http import bundled_ssl_context, remember_missing_sniffio
-    from local_operator.team_bridge.http_pool import bind_hub_pool, unbind_hub_pool
-
-    bind_hub_pool()
-    remember_missing_sniffio()
-
-    # Prewarm the shared TLS CA trust store once off-loop on ``background``
-    # (non-blocking, best-effort) so even the first HTTPS request never parses
-    # CA roots from disk on ``MainThread``.
     async def _prewarm_ssl_context() -> None:
         if warmup_cancelled.is_set():
             return
@@ -1534,91 +1445,458 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — SSL prewarm is strictly best-effort
             logger.debug("bundled SSL context prewarm unavailable", exc_info=True)
 
-    boot_ssl_prewarm_task = asyncio.create_task(
-        _prewarm_ssl_context(),
-        name="boot-ssl-context-prewarm",
-    )
-    app.state.boot_ssl_prewarm_task = boot_ssl_prewarm_task
-    await _let_handoff_warm_advance()
-    phases.mark("intents + hub pool")
-
-    await _let_handoff_warm_advance()
-    # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
-    # On an announced daemon (real ``lop serve`` / desktop backend / reload
-    # child), all five warmers stagger behind initial yield + active paint holds
-    # in two waves on ``executors.background`` so first paint gets an
-    # uncontested GIL. On an unannounced in-process boot (e.g. ``TestClient``),
-    # the library indexer and project-registry warm start eagerly before
-    # ``yield`` to keep lifespan/read-isolation test contracts green while the
-    # remaining warmers still run through the coordinator.
-    stagger_all = announced is not None
-    app.state.boot_sidebar_ready = (
-        asyncio.Event() if stagger_all and desktop_posture().enabled else None
-    )
-    app.state.library_indexer = None
-    if not stagger_all:
+    async def _start_post_commit_side_services() -> None:
+        nonlocal temporary_sweeper_started, orphan_sweep_task, guard_producers_task
+        nonlocal org_hub_thread, settings_intents_resume, answer_intents_resume
+        nonlocal remote_attention_task, boot_ssl_prewarm_task, boot_warmup_task
+        nonlocal idle_update_task
+        # THE TEMPORARY-CHAT SWEEPER. Hosted here too (not only by session
+        # processes) so a temporary chat still expires when the desktop is open and
+        # every runtime has gone: the delegated sweep runs only inside a session.
+        # One daemon thread; the first pass waits a full cadence.
         try:
-            _invoke_start_index_prewarm(config_dir, executors)
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("index prewarm unavailable at startup", exc_info=True)
-        try:
-            from local_operator.library.indexer import ensure_started, is_running
+            from local_operator.session.cleanup import start_temporary_sweeper
 
-            already_running = is_running(config_dir)
-            started = ensure_started(config_dir)
-            app.state.library_indexer = started
-            if not already_running:
-                owned_library_indexer[0] = started
-        except Exception:  # noqa: BLE001 — indexing must never be the failure
-            logger.debug("library indexer unavailable at startup", exc_info=True)
-        try:
-            from local_operator.notifications.items import warm_shared_project_registry
-
-            warm_shared_project_registry(config_dir)
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("inbox project warm unavailable at startup", exc_info=True)
-
-    boot_warmup_task = asyncio.create_task(
-        _boot_warmup_coordinator(
-            app,
-            config_dir,
-            executors,
-            stagger_all=stagger_all,
-            cancelled=warmup_cancelled,
-            owned_library_indexer=owned_library_indexer,
-            boot_side_tasks_gate=boot_side_tasks_gate,
-        ),
-        name="boot-warmup-coordinator",
-    )
-    app.state.boot_warmup_task = boot_warmup_task
-
-    idle_update_task: asyncio.Task[None] | None = None
-    if hasattr(app.state, "desktop_idle_update_control"):
-        from local_operator.server import desktop_idle_update
-
-        idle_update_task = asyncio.create_task(
-            desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
-        )
-    await _let_handoff_warm_advance()
-    phases.mark("warmup arm")
-    # WORK THAT WAITS FOR READINESS. Request-independent boot work used to be
-    # awaited in the body above, inside the measured 1.363 s pre-yield stretch
-    # the moving client's first fetch->headers waited behind (0.136.11 serve
-    # move). Neither task is needed to answer a request: the pairing-attest
-    # socket fails closed until it exists, and the record's rolling contract
-    # reads "unknown" (refuse the reload) until published. Created here so
-    # their first step runs on the loop turn after ``yield`` hands readiness to
-    # uvicorn, and settled in the shutdown half below.
-    post_ready: list[asyncio.Task[None]] = [
-        asyncio.create_task(_start_mesh_pairing_attest(), name="mesh-pairing-attest")
-    ]
-    if serve_publisher is not None and reload_watch is not None:
-        post_ready.append(
-            asyncio.create_task(
-                _publish_rolling_reload_contract(serve_publisher),
-                name="rolling-reload-contract",
+            temporary_sweeper_started = start_temporary_sweeper(
+                app.state.config_manager, config_dir, actor="desktop-server"
             )
+        except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
+            logger.warning("temporary-chat sweeper could not start", exc_info=True)
+
+        await _let_handoff_warm_advance()
+        # THE ORPHAN SWEEP (``asks/orphans.py``): settles inbox rows and ask-index
+        # entries whose conversation left this device by a path that did not
+        # cascade (a manual rm, a crash mid-move), so a "Waiting on you" row can
+        # never outlive its conversation for more than one interval. One pass shortly
+        # after boot, then every ``SWEEP_INTERVAL_S``; index-driven and bounded, so
+        # a pass costs O(sessions with asks or inbox rows), never a store scan.
+        try:
+            from local_operator.asks.orphans import run_forever as run_orphan_sweep
+
+            orphan_sweep_task = asyncio.create_task(
+                run_orphan_sweep(config_dir, executors=executors),
+                name="orphan-sweep",
+            )
+        except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
+            logger.warning("orphan sweep could not start", exc_info=True)
+
+        await _let_handoff_warm_advance()
+        # RADIENT GUARD BACKGROUND PRODUCERS (slice L3). The loop's every tick
+        # first stats ``guard/consent.sqlite3`` and returns when it is absent, so a
+        # non-Team install (or a member who never consented) makes zero network
+        # calls and writes no file; see ``guard/producers.py``.
+        try:
+            from local_operator.guard.producers import (
+                run_forever as run_guard_producers,
+            )
+
+            guard_producers_task = asyncio.create_task(
+                run_guard_producers(app.state.config_manager.config_dir),
+                name="guard-producers",
+            )
+        except Exception:  # noqa: BLE001 - Guard telemetry never fails the daemon
+            logger.debug("guard producers could not start", exc_info=True)
+
+        await _let_handoff_warm_advance()
+        # THE ORG AGENT HUB GATE at daemon start: refresh the cached Radient Team
+        # eligibility and enrol new org items, on a daemon thread so readiness
+        # never waits on a memberships read. Never raises; ineligible = no-op.
+        # The thread handle is kept so the teardown can join it: it atomically
+        # rewrites ``hub/org_catalogue.json`` under the config root, and a daemon
+        # still mid-write when the lifespan returns races whoever removes or reuses
+        # that root next (CI: a test's ``rmtree`` hit its ``.tmp`` file vanishing).
+        try:
+            from local_operator.hub_org import enrol as hub_org_enrol
+
+            org_hub_thread = hub_org_enrol.on_boundary(
+                app.state.config_manager.config_dir, "daemon-start"
+            )
+        except Exception:  # noqa: BLE001 - the org hub is optional; the daemon is not
+            logger.debug("org hub gate refresh could not start", exc_info=True)
+        app.state.org_hub_boot_thread = org_hub_thread
+
+        await _let_handoff_warm_advance()
+        phases.mark("daemon hooks")
+        # DURABLE SETTINGS INTENTS RESUME AT BOOT. A model/effort/fast/cwd pick is
+        # written to ``sessions/<id>/settings-intent.json`` and applied in the
+        # background; the desktop's self-spawned backend does not outlive an app
+        # quit, so a pick still applying when the app closed is re-armed here. In
+        # the background: startup must not wait on a glob, and the apply itself
+        # needs nothing that is not already up.
+        try:
+            desktop_settings_intents_routes = await desktop_settings_intents.resolved_off_loop(app)
+            settings_intents_resume = asyncio.create_task(
+                desktop_settings_intents_routes.ensure_applier(app).resume(),
+                name="settings-intents-resume",
+            )
+        except Exception:  # noqa: BLE001 — a resume failure must never fail startup
+            logger.warning("settings intents could not be resumed", exc_info=True)
+
+        await _let_handoff_warm_advance()
+        # DURABLE ANSWER INTENTS RESUME AT BOOT, for the same reason: an answer
+        # accepted with 202 is fsynced to ``<config_dir>/answer-intents/<id>.json`` and
+        # applied in the background, so one still pending when the app closed (or
+        # when a retiring daemon handed over) is re-armed here.
+        try:
+            desktop_answer_intents_routes = await desktop_answer_intents.resolved_off_loop(app)
+            answer_intents_resume = asyncio.create_task(
+                desktop_answer_intents_routes.resume_answer_intents(app),
+                name="answer-intents-resume",
+            )
+        except Exception:  # noqa: BLE001 — a resume failure must never fail startup
+            logger.warning("answer intents could not be resumed", exc_info=True)
+
+        await _let_handoff_warm_advance()
+        # REMOTE ATTENTION, hosted where no TUI is needed (remote-session parity): a
+        # turn that finishes, or a ``notify``, on a mesh node reaches THIS device's
+        # inbox when this device started that session. The TUI hosts the same
+        # watcher; the store's episode digest keeps the two to one row. A device in
+        # no mesh pays one directory check per poll (``peer_rows`` short-circuits).
+        try:
+            from local_operator.notifications import remote_attention
+
+            remote_attention_task = asyncio.create_task(
+                remote_attention.run_forever(
+                    app.state.config_manager.config_dir,
+                    executors=executors,
+                ),
+                name="remote-attention-watch",
+            )
+        except Exception:  # noqa: BLE001 — a forwarder must never fail startup
+            logger.warning("remote attention watch could not start", exc_info=True)
+
+        await _let_handoff_warm_advance()
+        boot_ssl_prewarm_task = asyncio.create_task(
+            _prewarm_ssl_context(),
+            name="boot-ssl-context-prewarm",
         )
+        app.state.boot_ssl_prewarm_task = boot_ssl_prewarm_task
+        await _let_handoff_warm_advance()
+        phases.mark("intents + hub pool")
+
+        await _let_handoff_warm_advance()
+        # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
+        # On an announced daemon (real ``lop serve`` / desktop backend / reload
+        # child), all five warmers stagger behind initial yield + active paint holds
+        # in two waves on ``executors.background`` so first paint gets an
+        # uncontested GIL. On an unannounced in-process boot (e.g. ``TestClient``),
+        # the library indexer and project-registry warm start eagerly before
+        # ``yield`` to keep lifespan/read-isolation test contracts green while the
+        # remaining warmers still run through the coordinator.
+        stagger_all = announced is not None
+        app.state.boot_sidebar_ready = (
+            asyncio.Event() if stagger_all and desktop_posture().enabled else None
+        )
+        if not stagger_all:
+            try:
+                _invoke_start_index_prewarm(config_dir, executors)
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("index prewarm unavailable at startup", exc_info=True)
+            try:
+                from local_operator.library.indexer import ensure_started, is_running
+
+                already_running = is_running(config_dir)
+                started = ensure_started(config_dir)
+                app.state.library_indexer = started
+                if not already_running:
+                    owned_library_indexer[0] = started
+            except Exception:  # noqa: BLE001 — indexing must never be the failure
+                logger.debug("library indexer unavailable at startup", exc_info=True)
+            try:
+                from local_operator.notifications.items import (
+                    warm_shared_project_registry,
+                )
+
+                warm_shared_project_registry(config_dir)
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("inbox project warm unavailable at startup", exc_info=True)
+
+        boot_warmup_task = asyncio.create_task(
+            _boot_warmup_coordinator(
+                app,
+                config_dir,
+                executors,
+                stagger_all=stagger_all,
+                cancelled=warmup_cancelled,
+                owned_library_indexer=owned_library_indexer,
+                boot_side_tasks_gate=boot_side_tasks_gate,
+            ),
+            name="boot-warmup-coordinator",
+        )
+        app.state.boot_warmup_task = boot_warmup_task
+
+        if hasattr(app.state, "desktop_idle_update_control"):
+            from local_operator.server import desktop_idle_update
+
+            idle_update_task = asyncio.create_task(
+                desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
+            )
+        await _let_handoff_warm_advance()
+        phases.mark("warmup arm")
+        # WORK THAT WAITS FOR READINESS. Request-independent boot work used to be
+        # awaited in the body above, inside the measured 1.363 s pre-yield stretch
+        # the moving client's first fetch->headers waited behind (0.136.11 serve
+        # move). Neither task is needed to answer a request: the pairing-attest
+        # socket fails closed until it exists, and the record's rolling contract
+        # reads "unknown" (refuse the reload) until published. Created here so
+        # their first step runs on the loop turn after ``yield`` hands readiness to
+        # uvicorn, and settled in the shutdown half below.
+        post_ready.append(
+            asyncio.create_task(_start_mesh_pairing_attest(), name="mesh-pairing-attest")
+        )
+        if serve_publisher is not None and reload_watch is not None:
+            post_ready.append(
+                asyncio.create_task(
+                    _publish_rolling_reload_contract(serve_publisher),
+                    name="rolling-reload-contract",
+                )
+            )
+
+    # ONE HUB CONNECTION POOL FOR THE SERVER LOOP. Bound before ``yield`` so
+    # requests served immediately upon cutover share the pool; closed on both
+    # abort and normal shutdown.
+    bind_hub_pool()
+    remember_missing_sniffio()
+
+    if successor_handoff is not None:
+        # Ready-successor warm-boot gate: complete lazy route hydration and
+        # pre-import all post-commit startup modules BEFORE signalling READY
+        # (while the incumbent is still 100% open) so the pause_accept -> ACK
+        # cutover window pays zero module imports and finishes in milliseconds.
+        if boot_hydration_future is not None and not boot_hydration_future.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(boot_hydration_future), timeout=5.0)
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001 — best-effort prewarm
+                pass
+        try:
+            await desktop_settings_intents.resolved_off_loop(app)
+            await desktop_answer_intents.resolved_off_loop(app)
+            from local_operator import async_http as _pre_async_http  # noqa: F401
+            from local_operator import procstate as _pre_procstate  # noqa: F401
+            from local_operator import update as _pre_update  # noqa: F401
+            from local_operator.asks import orphans as _pre_orphans  # noqa: F401
+            from local_operator.guard import producers as _pre_guard  # noqa: F401
+            from local_operator.hub_org import enrol as _pre_hub_org  # noqa: F401
+            from local_operator.network import (  # noqa: F401
+                pairing_attest as _pre_pairing,
+            )
+            from local_operator.notifications import (  # noqa: F401
+                remote_attention as _pre_remote_att,
+            )
+            from local_operator.session import cleanup as _pre_cleanup  # noqa: F401
+            from local_operator.team_bridge import (  # noqa: F401
+                http_pool as _pre_http_pool,
+            )
+        except Exception:  # noqa: BLE001 — pre-import is strictly best-effort
+            pass
+        try:
+            successor_handoff_commit = await serve_reload.await_successor_handoff_commit(
+                app, successor_handoff
+            )
+        except BaseException as exc:
+            if isinstance(exc, serve_reload.HandoffAborted):
+                logger.info("serve handoff: ready successor exiting before serving (%s)", exc)
+            else:
+                serve_reload.report_successor_boot_error(
+                    successor_handoff, f"{type(exc).__name__}: {exc}"
+                )
+            warmup_cancelled.set()
+            pre_tasks: list[asyncio.Task[Any]] = [
+                t
+                for t in (
+                    app.state.aida_boot_task,
+                    app.state.librarian_boot_task,
+                    app.state.bridge_connector_boot_task,
+                    boot_listed_prewarm_task,
+                    boot_hydration_task,
+                    hub_sync_task,
+                    org_team_check_task,
+                )
+                if t is not None
+            ]
+            for pre_task in pre_tasks:
+                if not pre_task.done():
+                    pre_task.cancel()
+            if pre_tasks:
+                await asyncio.gather(*pre_tasks, return_exceptions=True)
+            desktop_sessions_host = getattr(app.state, "desktop_sessions", None)
+            if desktop_sessions_host is not None:
+                try:
+                    await desktop_sessions_host.close()
+                except Exception:  # noqa: BLE001 — teardown never masks abort
+                    pass
+                app.state.desktop_sessions = None
+            if app.state.hub_sync is not None:
+                app.state.hub_sync.stop()
+                app.state.hub_sync = None
+            await app.state.scheduler_service.shutdown()
+            app.state.event_broker.close()
+            try:
+                await unbind_hub_pool()
+            except Exception:  # noqa: BLE001 — teardown never masks abort
+                pass
+            try:
+                await asyncio.to_thread(executors.shutdown, True, True)
+            except Exception:  # noqa: BLE001 — teardown never masks abort
+                pass
+            raise
+        # COMMIT received and live listener adopted: keep serve record
+        # unpublished, scheduler/hub fenced, and background tasks deferred
+        # until AFTER ``create_server`` starts accepting and ``send_ack()``
+        # succeeds (zero split-brain and zero leaked record if ACK fails,
+        # and minimal pause_accept -> ACK cutover latency).
+        phases.mark("handoff commit")
+    else:
+        await _start_post_commit_side_services()
+
+    async def _activate_post_handoff_services(commit: serve_reload.HandoffCommitHandle) -> None:
+        nonlocal boot_listed_prewarm_task, hub_sync_task, org_team_check_task
+        # 1. Refresh agent metadata from disk, load schedules (now that the
+        #    incumbent has drained and stopped accepting), and unfence scheduler.
+        try:
+            registry_svc = getattr(app.state, "agent_registry", None)
+            if registry_svc is not None and hasattr(registry_svc, "refresh_now"):
+                registry_svc.refresh_now()
+            await app.state.scheduler_service.load_all_agent_schedules()
+        except Exception:  # noqa: BLE001 — never leave scheduler permanently fenced
+            logger.warning(
+                "serve handoff: failed to load agent schedules after cutover",
+                exc_info=True,
+            )
+        app.state.scheduler_service.end_reload()
+
+        # 2. Seed carried hot sessions from incumbent (MINOR-2) ahead of the
+        #    sidebar-head facade prewarm.
+        carried_ids = commit.hot_session_ids
+        try:
+            ds_routes = await desktop_sessions.resolved_off_loop(app)
+            if carried_ids:
+                seeded = ds_routes.pool_for(app).seed_prewarm_handoff(carried_ids)
+                logger.warning(
+                    "[facade-prewarm] ready-successor handoff consumed: "
+                    "%d ids, seeded=%d, first=%s",
+                    len(carried_ids),
+                    seeded,
+                    carried_ids[0],
+                )
+            boot_listed_prewarm_task = asyncio.create_task(
+                ds_routes.arm_boot_listed_facade_prewarm(app, carried=carried_ids),
+                name="boot-listed-facade-prewarm",
+            )
+            app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
+        except Exception:  # noqa: BLE001 — warm hint never fails activation
+            logger.debug("ready-successor facade prewarm unavailable", exc_info=True)
+
+        # 3. Unfence hub sync and start its background loops.
+        if app.state.hub_sync is not None:
+            app.state.hub_sync.end_reload()
+            hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
+            org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
+
+        # 4. Release boot side tasks (Aida, Librarian, Bridge connector) and
+        #    start the remaining post-commit daemon services.
+        boot_side_tasks_gate.set()
+        await _start_post_commit_side_services()
+
+    def _on_handoff_serving() -> None:
+        nonlocal post_handoff_activation_task
+        assert successor_handoff_commit is not None
+        # Send ACK FIRST. Raising here triggers ``ListenerOwner.attach_to_loop``
+        # rollback + ``_on_handoff_error`` BEFORE any record is published or any
+        # scheduler/hub/side task is unfenced.
+        successor_handoff_commit.send_ack()
+        # ACK succeeded: we are now the sole live owner of the bound listener.
+        # Publish ``<successor_pid>.json`` synchronously so discovery sees the
+        # successor immediately, then schedule post-ACK service activation.
+        # Never raise back into ``attach_to_loop`` after ACK succeeded.
+        try:
+            _publish_announced_daemon(skip_prune=True)
+        except Exception:  # noqa: BLE001 — listener is live; never tear it down
+            logger.error(
+                "serve handoff: failed to publish successor serve record after ACK",
+                exc_info=True,
+            )
+        try:
+            post_handoff_activation_task = running_loop.create_task(
+                _activate_post_handoff_services(successor_handoff_commit),
+                name="post-handoff-activation",
+            )
+        except Exception:  # noqa: BLE001 — listener is live; never tear it down
+            logger.error(
+                "serve handoff: failed to schedule post-handoff activation after ACK",
+                exc_info=True,
+            )
+
+    def _on_handoff_error(exc: BaseException) -> None:
+        # ``uvicorn.Server._serve`` propagates startup errors from
+        # ``create_server`` / ``on_serving`` WITHOUT calling
+        # ``lifespan.shutdown()``. Clean up every pre-yield resource
+        # synchronously here so zero serve record or fenced task leaks.
+        assert successor_handoff_commit is not None
+        successor_handoff_commit.send_nack(exc)
+        warmup_cancelled.set()
+        for task in (
+            getattr(app.state, "aida_boot_task", None),
+            getattr(app.state, "librarian_boot_task", None),
+            getattr(app.state, "bridge_connector_boot_task", None),
+            boot_listed_prewarm_task,
+            boot_hydration_task,
+            hub_sync_task,
+            org_team_check_task,
+            serve_heartbeat,
+            retire_task,
+            reload_task,
+            loop_beat,
+            post_handoff_activation_task,
+        ):
+            if task is not None and not task.done():
+                task.cancel()
+        if loop_guard is not None:
+            try:
+                loop_guard.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if serve_publisher is not None:
+            try:
+                serve_publisher.close()
+            except Exception:  # noqa: BLE001
+                pass
+            app.state.serve_publisher = None
+        if app.state.hub_sync is not None:
+            try:
+                app.state.hub_sync.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        scheduler_svc = getattr(app.state, "scheduler_service", None)
+        if scheduler_svc is not None:
+            try:
+                scheduler_svc.scheduler.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
+        broker = getattr(app.state, "event_broker", None)
+        if broker is not None:
+            try:
+                broker.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            executors.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
+        if getattr(app.state, "executors", None) is executors:
+            app.state.executors = None
+        if getattr(running_loop, "_default_executor", None) is default_fallback:
+            if isinstance(prior_default_executor, ThreadPoolExecutor):
+                running_loop.set_default_executor(prior_default_executor)
+            else:
+                running_loop._default_executor = None  # type: ignore[attr-defined]
+        try:
+            default_fallback.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
+        if getattr(app.state, "default_executor", None) is default_fallback:
+            app.state.default_executor = None
+        app.state._prior_default_executor = None
 
     async def _settle_post_ready() -> None:
         """Await the post-ready tasks and close the listener one of them binds.
@@ -1639,10 +1917,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 logger.debug("mesh pairing attest close failed", exc_info=True)
             app.state.mesh_pairing_attest = None
 
+    listener_owner = getattr(app.state, "listener_owner", None)
+    if listener_owner is not None and hasattr(listener_owner, "attach_to_loop"):
+        if successor_handoff is not None and successor_handoff_commit is not None:
+            listener_owner.attach_to_loop(
+                running_loop,
+                substitute_master=True,
+                target_port=successor_handoff.port,
+                on_serving=_on_handoff_serving,
+                on_error=_on_handoff_error,
+            )
+        else:
+            listener_owner.attach_to_loop(running_loop)
+
     phases.report()
     yield
     app.state.boot_sidebar_ready = None
     warmup_cancelled.set()
+    if post_handoff_activation_task is not None and not post_handoff_activation_task.done():
+        post_handoff_activation_task.cancel()
+        await asyncio.gather(post_handoff_activation_task, return_exceptions=True)
     if idle_update_task is not None:
         idle_update_task.cancel()
         await asyncio.gather(idle_update_task, return_exceptions=True)
@@ -1714,9 +2008,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 stop_temporary_sweeper()
             except Exception:  # noqa: BLE001 — teardown never raises
                 logger.debug("temporary sweeper stop failed", exc_info=True)
+        if app.state.hub_sync is not None:
+            app.state.hub_sync.stop()
         if hub_sync_task is not None:
-            if app.state.hub_sync is not None:
-                app.state.hub_sync.stop()
             hub_sync_task.cancel()
             await asyncio.gather(hub_sync_task, return_exceptions=True)
         if org_team_check_task is not None:
@@ -1781,6 +2075,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         # Ensure warmup coordinator is cancelled even if an earlier step raised.
         warmup_cancelled.set()
+        if post_handoff_activation_task is not None and not post_handoff_activation_task.done():
+            post_handoff_activation_task.cancel()
+            await asyncio.gather(post_handoff_activation_task, return_exceptions=True)
         # The post-ready tasks and the pairing-attest listener they bind are
         # settled here too: a teardown step that raised above must not leave a
         # task running or its socket open (idempotent after the ``try`` did it).
@@ -1941,10 +2238,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.serve_retire_stop = None
         app.state.serve_reload = None
         app.state.serve_reload_pending = False
+        if listener_owner is not None and hasattr(listener_owner, "detach_from_loop"):
+            listener_owner.detach_from_loop()
+        if successor_handoff_commit is not None:
+            successor_handoff_commit.close()
         if serve_heartbeat is not None and serve_publisher is not None:
             serve_heartbeat.cancel()
             await asyncio.gather(serve_heartbeat, return_exceptions=True)
-            serve_publisher.close()
+            if getattr(app.state, "serve_publisher", None) is serve_publisher:
+                serve_publisher.close()
         app.state.serve_record = None
         app.state.serve_publisher = None
         app.state.serve_heartbeat = None

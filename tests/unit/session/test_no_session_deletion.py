@@ -2658,6 +2658,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "removes the fixed run/serve/prewarm-handoff FILE capture_move_handoff "
         "returned when the exec failed or returned; never a directory, never under sessions/",
     ),
+    (
+        "local_operator/server/reload.py::_remove_handoff_control_dir",
+        "shutil.rmtree",
+        "removes only a private `lop-ho-*` tempfile.mkdtemp directory holding the "
+        "ready-successor AF_UNIX control socket; gated on name.startswith('lop-ho-') "
+        "and never under sessions/",
+    ),
     # Same shape as the browser-bridge/keys writers below: a temp FILE inside
     # the secrets directory replacing master.key in that same directory. Both
     # paths come from `keys.key_path()`, which is `config_dir()/secrets/` plus
