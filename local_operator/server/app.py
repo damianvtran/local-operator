@@ -12,10 +12,10 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib.metadata import version
 from pathlib import Path
 from re import Pattern
@@ -79,6 +79,7 @@ from local_operator.server.utils.executors import (
     run_mesh,
 )
 from local_operator.server.utils.lazy_routes import (
+    hydrate_lazy_router,
     hydrate_lazy_routers,
     include_lazy_router,
     iter_lazy_routers,
@@ -247,6 +248,153 @@ def _release_armed_standby_warm() -> None:
         logger.debug("standby warm could not start", exc_info=True)
 
 
+async def _warm_chunk(executors: ServerExecutors, step: Callable[[], Any], label: str) -> None:
+    """Run one boot-warm chunk on the background lane; never raises.
+
+    WHY CHUNKS (0.136.25 live receipt, 21:49:20 serve move). The cold-open
+    import graph (~0.5 s CPU) and the lazy-route hydration graph (~1.3-1.5 s)
+    each ran as ONE executor call, so a desktop open landing mid-warm queued
+    behind every remaining module/router import for the one GIL: the 121.9 ms
+    by which ``facade_ms`` (740.6) exceeded ``birth_await + cold`` (618.7) was
+    event-loop turn latency racing that boot burst. Driving the same imports
+    one module root / one router per chunk lets the async caller place
+    ``_wait_for_paint_clear`` between them. A chunk failure is logged and the
+    caller's loop continues, as the single-call passes treated one bad module.
+    """
+    try:
+        await asyncio.get_running_loop().run_in_executor(executors.background, step)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("%s boot-warm chunk failed", label, exc_info=True)
+
+
+async def _first_request_dispatch_warm(
+    app: FastAPI,
+    config_dir: Path,
+    executors: ServerExecutors,
+    cancelled: threading.Event,
+    *,
+    paint_cap: float,
+    hydration_task: asyncio.Task[Any] | None = None,
+) -> None:
+    """Warm the first post-boot request's dispatch state, chunked and paint-aware.
+
+    Previously one synchronous executor job (``hydrate_binding_cache`` ->
+    ``warm_first_request_dispatch`` -> ``_legacy_gate_matchers`` ->
+    ``warm_cold_open_imports``), started after the serve-move handoff warm
+    settled. The import graphs in it (lazy-route hydration inside
+    ``warm_route_contexts`` ~1.3-1.5 s, cold-open imports ~0.5 s) never
+    yielded, so a click landing mid-warm sat behind them for the one GIL
+    (0.136.25 live receipt, 21:49:20: the 121.9 ms by which ``facade_ms``
+    740.6 exceeded ``birth_await + cold`` 618.7 was event-loop turn latency
+    racing that burst). Now:
+
+    * binding-cache hydrate + anyio threadpool backend run first, on the
+      background lane (unchanged — they are what an early click needs);
+    * the deferred hydration task (``_hydrate_lazy_routes_after_handoff_warm``)
+      owns the route-module imports, one router per chunk — awaited here so
+      the route-context pass finds every route table without re-importing the
+      graph in one unyielding call;
+    * route contexts + legacy gate matchers on the background lane;
+    * the cold-open graph one module root per chunk, each behind the
+      first-paint-hold wait, so a click pauses the remaining imports and they
+      resume after release.
+
+    Same order, same gates, same modules as before; a failing chunk is logged
+    and the rest still run.
+    """
+
+    def _warm_binding_cache_and_threadpool() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.session import catalog as session_catalog
+
+            hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
+            if callable(hydrate):
+                hydrate(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
+        try:
+            from local_operator.server.utils.first_request_warm import warm_threadpool_backend
+
+            warm_threadpool_backend()
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("threadpool backend warm unavailable at startup", exc_info=True)
+
+    try:
+        await _warm_chunk(executors, _warm_binding_cache_and_threadpool, "binding-cache")
+        if cancelled.is_set():
+            return
+        if hydration_task is not None and not hydration_task.done():
+            try:
+                await asyncio.shield(hydration_task)
+            except asyncio.CancelledError:
+                if not hydration_task.cancelled():
+                    # THIS task was cancelled (shutdown), not the hydration task.
+                    raise
+                # The hydration task was cancelled on its own: the route-context
+                # pass below still runs (it hydrates any router left unresolved
+                # exactly as before).
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("lazy route hydration task failed at boot", exc_info=True)
+        if cancelled.is_set():
+            return
+
+        def _warm_route_contexts_and_gate() -> None:
+            if cancelled.is_set():
+                return
+            try:
+                from local_operator.server.utils.first_request_warm import (
+                    warm_first_request_dispatch,
+                )
+
+                warm_first_request_dispatch(app, cancelled=cancelled)
+                # The legacy managed-mode gate compiles its matchers FROM THE
+                # ROUTER, and the route modules resolve lazily
+                # (``utils.lazy_routes``): the dispatch warm above drains the
+                # hydration of every one of them first (the boot hydration task
+                # already has). Build the matchers HERE, on the boot thread, so
+                # the first gated request reads a cached table instead of
+                # compiling (and, if anything was missed, importing) on the
+                # event loop.
+                if not cancelled.is_set():
+                    try:
+                        _legacy_gate_matchers()
+                    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                        logger.debug(
+                            "legacy gate matchers warm unavailable at startup", exc_info=True
+                        )
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
+
+        await _warm_chunk(executors, _warm_route_contexts_and_gate, "dispatch")
+
+        # The cold-open import graph too: one module root per chunk, each behind
+        # the first-paint-hold wait, so a click pauses the remaining imports at
+        # the next module boundary instead of waiting behind all of them. Same
+        # job after the dispatch warm so a request that lands early still finds
+        # the route cache and worker backend already built.
+        from local_operator.server.utils import first_request_warm as warm_module
+
+        for name in warm_module.cold_open_import_roots():
+            if cancelled.is_set():
+                return
+            await _wait_for_paint_clear(paint_cap)
+            if cancelled.is_set():
+                return
+            await _warm_chunk(
+                executors,
+                partial(warm_module.warm_cold_open_import, name, cancelled=cancelled),
+                f"cold-open import {name}",
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
+
+
 async def _boot_warmup_coordinator(
     app: FastAPI,
     config_dir: Path,
@@ -260,6 +408,7 @@ async def _boot_warmup_coordinator(
     wave2_delay_s: float | None = None,
     paint_wait_cap_s: float | None = None,
     handoff_warm_wait_s: float | None = None,
+    hydration_task: asyncio.Task[Any] | None = None,
 ) -> None:
     """Two-wave paint-aware boot warmup coordinator.
 
@@ -351,51 +500,13 @@ async def _boot_warmup_coordinator(
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("agent avatar prewarm unavailable at startup", exc_info=True)
 
-    def _run_first_request_dispatch_warm() -> None:
-        if cancelled.is_set():
-            return
-        try:
-            from local_operator.session import catalog as session_catalog
-
-            hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
-            if callable(hydrate):
-                hydrate(config_dir)
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
-        if cancelled.is_set():
-            return
-        try:
-            from local_operator.server.utils.first_request_warm import (
-                warm_cold_open_imports,
-                warm_first_request_dispatch,
-            )
-
-            warm_first_request_dispatch(app, cancelled=cancelled)
-            # The legacy managed-mode gate compiles its matchers FROM THE ROUTER,
-            # and the route modules resolve lazily (``utils.lazy_routes``): the
-            # dispatch warm above drains the hydration of every one of them
-            # first. Build the matchers HERE, on the boot thread, so the first
-            # gated request reads a cached table instead of compiling (and, if
-            # anything was missed, importing) on the event loop.
-            if not cancelled.is_set():
-                try:
-                    _legacy_gate_matchers()
-                except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-                    logger.debug("legacy gate matchers warm unavailable at startup", exc_info=True)
-            # The cold-open import graph too: the first desktop open after a
-            # (re)start otherwise imports it on its own path (~0.5 s CPU).
-            # Same job, after the dispatch warm, so a request that lands early
-            # still finds the route cache and worker backend already built.
-            warm_cold_open_imports(cancelled=cancelled)
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
-
     peer_warm_task: asyncio.Task[Any] | None = None
+    dispatch_warm: asyncio.Task[None] | None = None
     try:
         # THE HANDOFF WARM GOES FIRST (0.136.14 live receipt, 05:16 serve move).
         # This job's first executor work -- ``hydrate_binding_cache`` +
-        # ``warm_first_request_dispatch`` + ``warm_cold_open_imports`` (~0.5 s
-        # CPU) -- and the aida/librarian/connector boot tasks that start on the
+        # ``warm_first_request_dispatch`` + the chunked cold-open imports
+        # (~0.5 s CPU) -- and the aida/librarian/connector boot tasks that start on the
         # same first loop turn used to run BESIDE the serve-move handoff facade
         # warm, competing for the one GIL and stretching the on-screen
         # conversation's ~228 ms build to 2 283.7 ms while the click joined it.
@@ -405,7 +516,7 @@ async def _boot_warmup_coordinator(
         await _wait_handoff_warm_settled(app, handoff_wait)
         if boot_side_tasks_gate is not None:
             boot_side_tasks_gate.set()
-        # FIRST-REQUEST DISPATCH WARM, started NOW on its own background worker
+        # FIRST-REQUEST DISPATCH WARM, started NOW on its own background lane
         # and not awaited ahead of any wave. The first desktop open after a
         # daemon start pays fastapi's lazily built route contexts (~78 ms for
         # routers 0..Desktop sessions) plus anyio's lazy worker-thread backend
@@ -414,11 +525,22 @@ async def _boot_warmup_coordinator(
         # can land before it. One job on the 4-worker background lane alongside
         # — never in front of — the serialized waves, so index prewarm, the
         # library indexer and the desktop attach path are not delayed by it.
-        dispatch_warm: asyncio.Future[None] | None = None
+        # It is an async task now (not one executor call): its two import
+        # graphs run as per-router / per-module chunks behind the first-paint
+        # hold wait, and it awaits the deferred hydration task before the
+        # route-context pass so the graph is never imported twice at once.
         if stagger_all:
             try:
-                dispatch_warm = asyncio.get_running_loop().run_in_executor(
-                    executors.background, _run_first_request_dispatch_warm
+                dispatch_warm = asyncio.create_task(
+                    _first_request_dispatch_warm(
+                        app,
+                        config_dir,
+                        executors,
+                        cancelled,
+                        paint_cap=paint_cap,
+                        hydration_task=hydration_task,
+                    ),
+                    name="boot-first-request-dispatch-warm",
                 )
             except Exception:  # noqa: BLE001 — a warm-up must never be the failure
                 dispatch_warm = None
@@ -555,10 +677,14 @@ async def _boot_warmup_coordinator(
             boot_side_tasks_gate.set()
         if peer_warm_task is not None and not peer_warm_task.done():
             peer_warm_task.cancel()
+        if dispatch_warm is not None and not dispatch_warm.done():
+            dispatch_warm.cancel()
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
         if boot_side_tasks_gate is not None:
             boot_side_tasks_gate.set()
+        if dispatch_warm is not None and not dispatch_warm.done():
+            dispatch_warm.cancel()
         logger.debug("boot warmup coordinator failed", exc_info=True)
         # A failure BEFORE the first-paint gate must not leave an armed daemon
         # without its spare for the life of the process: release it here, as
@@ -653,17 +779,33 @@ async def _hydrate_lazy_routes_after_handoff_warm(
     1.3-1.5 s route-module import graph on ``executors.background`` was enough
     to stretch the handoff warm that the arriving client's first click waits
     on. Waits bounded (``BOOT_HANDOFF_WARM_WAIT_S``) for the pool's settle
-    signal, then runs the SAME ``hydrate_lazy_routers`` pass on the background
-    lane -- never the event loop, idempotent against the first-request warm
-    (which drains the same pass), and honouring ``cancelled`` between routers.
+    signal, then hydrates ONE router per executor chunk
+    (``hydrate_lazy_router``) -- never the event loop, idempotent against the
+    first-request warm (which drains the same pass), and honouring
+    ``cancelled`` between routers. Every chunk is preceded by the
+    first-paint-hold wait (``_wait_for_paint_clear``), so a desktop open
+    landing mid-hydration pauses the remaining imports at the next router
+    boundary and they resume after its hold releases (0.136.25 live receipt,
+    21:49:20 serve move: the single-call pass was the boot burst the click
+    raced).
     """
     try:
         await _wait_handoff_warm_settled(app, BOOT_HANDOFF_WARM_WAIT_S)
         if cancelled.is_set():
             return
-        await asyncio.get_running_loop().run_in_executor(
-            executors.background, hydrate_lazy_routers, app.routes, cancelled
-        )
+        for router in list(iter_lazy_routers(app.routes)):
+            if cancelled.is_set():
+                return
+            if router.hydrated:
+                continue
+            await _wait_for_paint_clear(_BOOT_PAINT_WAIT_CAP_S)
+            if cancelled.is_set():
+                return
+            await _warm_chunk(
+                executors,
+                partial(hydrate_lazy_router, router, cancelled),
+                "lazy-route-hydration",
+            )
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
@@ -1620,6 +1762,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 cancelled=warmup_cancelled,
                 owned_library_indexer=owned_library_indexer,
                 boot_side_tasks_gate=boot_side_tasks_gate,
+                hydration_task=boot_hydration_task,
             ),
             name="boot-warmup-coordinator",
         )

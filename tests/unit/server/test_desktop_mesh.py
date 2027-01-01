@@ -2914,7 +2914,7 @@ async def test_boot_warmup_coordinator_warms_avatar_binding_and_peer_rows(
     monkeypatch.setattr(peer_rows, "read_listing", fake_read_listing)
     monkeypatch.setattr(app_module, "desktop_posture", lambda: SimpleNamespace(enabled=False))
     monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
-    monkeypatch.setattr(first_request_warm, "warm_cold_open_imports", lambda *a, **kw: None)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", lambda *a, **kw: 0)
     monkeypatch.setattr(inbox_items, "warm_shared_project_registry", lambda root: None)
     monkeypatch.setattr(tokens, "_ENCODING", object())
     monkeypatch.setattr(bytecode, "warm_bytecode_cache_in_background", lambda: None)
