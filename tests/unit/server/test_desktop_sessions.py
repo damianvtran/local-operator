@@ -12523,6 +12523,258 @@ async def test_image_grid_history_sse_and_capabilities_negotiate(move_api, monke
     assert "Before" in plain_sse.text
 
 
+def _legacy_widget_answer(source: str, *, progress: bool = False) -> Message:
+    """A provider-authored reply after an older worker lost the per-attempt hint."""
+    from local_operator.harness.types import ToolCall, Usage
+    from local_operator.providers.replay import visible_fingerprint
+
+    calls = [ToolCall(id="check", name="read", arguments={"path": "report"})] if progress else []
+    visible = visible_fingerprint(
+        source,
+        [{"id": call.id, "name": call.name, "args": call.arguments} for call in calls],
+    )
+    return Message.assistant(
+        source,
+        tool_calls=calls,
+        stop_reason="toolUse" if progress else "stop",
+        usage=Usage(provider="openai", model_id="sample", output_tokens=42),
+        provider_payload={
+            "native_replay": {
+                "provider": "openai",
+                "model": "sample",
+                "protocol": "openai-responses",
+                "visible": visible,
+                "items": [{"type": "message"}],
+            }
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_desktop_recovers_provider_witnessed_passive_widgets(move_api) -> None:
+    from local_operator.harness.types import CustomMessage
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    grid = (
+        '```lop-ui\n{"type":"image_grid","title":"Screens","images":'
+        '[{"src":"/tmp/b.png"},{"src":"/tmp/a.png"}]}\n```'
+    )
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    control = Message.assistant("Previous result.\n\n" + bar)
+    control._inline_ui_source_version = 1
+    progress = _legacy_widget_answer("Work in progress.\n\n" + grid, progress=True)
+    final = _legacy_widget_answer("Final results.\n\n" + bar + "\n\nDone.")
+    literal = Message.assistant(progress.text)
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    ordinary = _legacy_widget_answer(progress.text, progress=True)
+    await journal.append_custom("attention_started", {"opener": "user", "input_count": 1})
+    await journal.append_messages([user, ordinary, control, ask, progress, final, literal])
+    path = journal.directory / "transcript.jsonl"
+    before = path.read_bytes()
+    url = f"/v1/desktop/sessions/{sid}/history"
+    for opts in ({}, {"open_frame": 1}, {"open_frame": 1, "condensed": 1}):
+        response = await client.get(url, params={**opts, "inline_ui": 1, "inline_ui_image_grid": 1})
+        assert response.status_code == 200, response.text[:200]
+        page = response.json()["result"]
+        overlays = page["inline_ui"]["messages"]
+        entries = {row["id"]: row["payload"] for row in page["entries"]}
+        for answer, kind in [(control, "bar"), (progress, "image_grid"), (final, "bar")]:
+            assert answer.id in overlays, (opts, kind)
+            assert [w["payload"]["type"] for w in overlays[answer.id]["widgets"]] == [kind]
+            body = "".join(b.get("text", "") for b in entries[answer.id]["content"])
+            assert body == overlays[answer.id]["text"]
+            assert "lop-ui" not in body
+        for code in (literal, ordinary):
+            assert code.id not in overlays
+            assert entries[code.id]["content"][0]["text"] == code.text
+    # The page can start *after* the earlier marked answer and its ask.
+    single = await client.get(
+        url,
+        params={"before_id": final.id, "limit": 1, "inline_ui": 1, "inline_ui_image_grid": 1},
+    )
+    assert single.status_code == 200, single.text[:200]
+    single_page = single.json()["result"]
+    assert [row["id"] for row in single_page["entries"]] == [progress.id]
+    assert list(single_page["inline_ui"]["messages"]) == [progress.id]
+    for params in ({}, {"inline_ui": 1}, {"inline_ui_image_grid": 1}):
+        result = (await client.get(url, params=params)).json()["result"]
+        assert progress.id not in result.get("inline_ui", {}).get("messages", {})
+        raw = next(e for e in result["entries"] if e["id"] == progress.id)
+        assert raw["payload"]["content"][0]["text"] == progress.text
+        if "inline_ui" not in params:
+            assert "inline_ui" not in result
+    assert path.read_bytes() == before
+    replay = {row.id: row for row in Transcript(journal.directory).build_llm_history()}
+    original = replay[progress.id]
+    assert isinstance(original, Message)
+    assert original.text == progress.text
+    assert original._inline_ui_source_version is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_widget_recovery_requires_both_admission_and_unchanged_output(
+    tmp_path: Path,
+) -> None:
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.transcript import _fold_pre_cut_message_entry
+
+    journal = Transcript(tmp_path / "test")
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    control = Message.assistant(bar)
+    control._inline_ui_source_version = 1
+    ask = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    code = (
+        "````md\n"
+        + bar
+        + "\n````\n\n"
+        + bar.replace("lop-ui", "json")
+        + '\n\n```lop-ui\n{"type":"bar","data":[]}\n```\n\n'
+        + '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"demo"}}\n```\n\n'
+        + '```lop-ui\n{"type":"actions","title":"Try",'
+        '"items":[{"label":"Try","prompt":"go"}]}\n```\n\n'
+    )
+    mixed = _legacy_widget_answer(code + bar + "\n\nTail.")
+    no_mark = _legacy_widget_answer(bar)
+    changed = _legacy_widget_answer(bar, progress=True)
+    changed.tool_calls[0].arguments["path"] = "edited"
+    folded = _legacy_widget_answer(bar)
+    new_run = _legacy_widget_answer(bar)
+    await journal.append_messages(
+        [
+            user,
+            ask,
+            no_mark,
+            control,
+            ask.model_copy(update={"id": "answered"}),
+            mixed,
+            changed,
+            folded,
+        ]
+    )
+    await journal.append_custom("attention_started", {"opener": "wake", "input_count": 1})
+    await journal.append_message(new_run)
+    entries = list(journal.entries())
+    entries = [_fold_pre_cut_message_entry(e)[0] if e.id == folded.id else e for e in entries]
+    # A post-fold archive has no receipt; plain usage is not a substitute.
+    archive = tmp_path / "folded"
+    archive.mkdir()
+    (archive / TRANSCRIPT_FILENAME).write_text("".join(e.to_json() + "\n" for e in entries))
+    rows = [
+        json.loads(e.to_json())
+        for e in entries
+        if e.id in {m.id for m in (no_mark, mixed, changed, folded, new_run)}
+    ]
+    page = {"entries": rows}
+    result = await recover_widgets(archive, page, image_grid=True, budget=65_536)
+    assert list(result["inline_ui"]["messages"]) == [mixed.id]
+    overlay = result["inline_ui"]["messages"][mixed.id]
+    assert [w["payload"]["type"] for w in overlay["widgets"]] == ["bar"]
+    assert overlay["text"] == code + "\n\nTail."
+    assert (
+        next(r for r in rows if r["id"] == mixed.id)["payload"]["content"][0]["text"] == mixed.text
+    )
+    assert await recover_widgets(archive, page, image_grid=True, budget=8) is page
+    withheld = {**page, "inline_ui": {"version": 1, "messages": {mixed.id: None}}}
+    assert await recover_widgets(archive, withheld, image_grid=True, budget=65_536) is withheld
+    # An archive rewrite can revoke even a warm hit without changing row ids.
+    (archive / TRANSCRIPT_FILENAME).write_text(
+        "".join(_fold_pre_cut_message_entry(e)[0].to_json() + "\n" for e in entries)
+    )
+    assert await recover_widgets(archive, page, image_grid=True, budget=65_536) is page
+
+
+@pytest.mark.asyncio
+async def test_legacy_widget_live_end_replay_and_catchup(tmp_path: Path) -> None:
+    from local_operator.harness.types import (
+        AgentEndEvent,
+        CustomMessage,
+        HistoryDeltaEvent,
+        MessageEndEvent,
+        MessageUpdateEvent,
+    )
+    from local_operator.session.attached import deserialize_event
+    from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    journal = Transcript(tmp_path / "sessions" / sid)
+    grid = '```lop-ui\n{"type":"image_grid","title":"Pair","images":[{"src":"/tmp/b.png"}]}\n```'
+    control = Message.assistant(grid)
+    control._inline_ui_source_version = 1
+    user = Message.user("Compare.", provider_payload={"lop_input_surface": "desktop"})
+    answer = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    await journal.append_messages([user, control, answer])
+    progress = _legacy_widget_answer("Look.\n\n" + grid, progress=True)
+    owner = InlineUiEvents(sidecars=True, image_grid=True)
+    end = owner.dump(MessageEndEvent(message=progress))
+    assert "inline_ui" not in end
+    try:
+        async with pool.session(sid, read=True) as bridge:
+
+            def events(seq, rich=True):
+                return bridge.events(
+                    bridge.subscribe(inline_ui=True, inline_ui_image_grid=rich),
+                    epoch=bridge.epoch,
+                    after_seq=seq,
+                    inline_ui=True,
+                    delta_resume=True,
+                )
+
+            def check(frame):
+                data = frame["payload"]
+                overlay = data["inline_ui"]["messages"][progress.id]
+                assert [w["payload"]["type"] for w in overlay["widgets"]] == ["image_grid"]
+                body = data["message"] if "message" in data else data["messages"][0]
+                assert overlay["text"] == body["content"][0]["text"]
+                assert "lop-ui" not in overlay["text"]
+
+            async with contextlib.aclosing(events(bridge.sequence)) as stream:
+                assert (await anext(stream))["type"] == "open"
+                # An unmarked delta says nothing about provenance. It must not
+                # activate a partial schema, even if a literal opener is visible.
+                bridge._event(
+                    MessageUpdateEvent(
+                        message=Message(role="assistant", id=progress.id),
+                        delta="Look.\n\n```lop-ui",
+                    )
+                )
+                delta = await anext(stream)
+                if delta["type"] == "snapshot":
+                    delta = await anext(stream)
+                assert "inline_ui" not in delta["payload"]
+                cursor = bridge.sequence
+                bridge._event(deserialize_event(end))
+                check(await anext(stream))
+                await journal.append_message(progress)
+                for event in (
+                    AgentEndEvent(messages=[progress]),
+                    HistoryDeltaEvent(messages=[progress]),
+                ):
+                    bridge._event(deserialize_event(owner.dump(event)))
+                    check(await anext(stream))
+            async with contextlib.aclosing(events(cursor)) as stream:
+                await anext(stream)
+                check(await anext(stream))
+            async with contextlib.aclosing(events(cursor, rich=False)) as stream:
+                await anext(stream)
+                raw = (await anext(stream))["payload"]
+                assert "inline_ui" not in raw
+                assert raw["message"]["content"][0]["text"] == progress.text
+    finally:
+        await pool.close()
+
+
 @pytest.mark.asyncio
 async def test_cold_local_first_stream_snapshot_carries_image_grid(tmp_path: Path) -> None:
     """A cold local open's FIRST stream frame already carries the grid placement.
