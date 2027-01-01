@@ -226,7 +226,9 @@ def build_runner_config_values(origin: str) -> dict[str, Any]:
     }
 
 
-def write_runner_config(config_dir: Path, origin: str) -> Path:
+def write_runner_config(
+    config_dir: Path, origin: str, *, resume_model_id: str | None = None
+) -> Path:
     """Atomically write `config.yml` with nested `values` (mode 0600, no secrets)."""
     import yaml
 
@@ -236,7 +238,13 @@ def write_runner_config(config_dir: Path, origin: str) -> Path:
     config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = config_dir / "config.yml"
     existing: dict[str, Any] = {}
-    if path.exists():
+    if resume_model_id is not None:
+        # /resume sends only an ID. Passive laptop history deliberately drops
+        # selected_model, and an early paired checkpoint may not have one yet.
+        # Supply only the authenticated Pass fallback, never a flag that would
+        # override a paired journal's own selection, or settings from the copy.
+        existing = {"hosting": "radient", "model_name": resume_model_id}
+    elif path.exists():
         try:
             loaded = yaml_safe_load(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and isinstance(loaded.get("values"), dict):
@@ -527,14 +535,15 @@ def safe_extract_archive(
     run_token: str = "",
     allow_top_level_dirs: bool = True,
     reserved_dirs: frozenset[str] = frozenset(),
+    scan_dir: Path | None = None,
 ) -> list[str]:
     """Safe streaming tar extract into `dest_dir` with pre-extract byte token scan.
 
     Refuses absolute, parent-traversal, symlink, hardlink, device or FIFO entries
     and duplicate paths; writes regular files with `O_TRUNC` + `O_NOFOLLOW` (so
     restoring over an existing workspace overwrites regular files without ever
-    following symlinks); scans bytes BEFORE writing so token-bearing members never
-    touch `dest_dir` (zero deletion syscalls needed).
+    following symlinks). Scan in private scratch before publishing a file;
+    an in-volume `scan_dir` must be reserved from workspace members.
     """
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -561,9 +570,10 @@ def safe_extract_archive(
                 raise UnsafeSnapshotError("Archive contains duplicate member path.")
             seen.add(rel_key)
             target = dest.joinpath(*parts)
-            resolved_parent = target.parent.resolve()
-            if not resolved_parent.is_relative_to(dest.resolve()):
-                raise UnsafeSnapshotError("Archive member escapes destination root.")
+            # Even a link within the volume could alias the reserved download
+            # scratch or config under a different, otherwise ordinary name.
+            if target.parent.resolve() != dest.resolve().joinpath(*parts[:-1]):
+                raise UnsafeSnapshotError("Archive member has an unsafe parent.")
             if target.is_symlink():
                 raise UnsafeSnapshotError("Archive target path is an existing symlink.")
             if member.isdir():
@@ -571,6 +581,8 @@ def safe_extract_archive(
                 continue
             if not member.isfile():
                 raise UnsafeSnapshotError("Archive contains non-regular or link member.")
+            if target.exists() and target.stat().st_nlink > 1:
+                raise UnsafeSnapshotError("Archive target is linked to another file.")
             if member.size < 0 or member.size > _PER_FILE_SNAPSHOT_CAP:
                 raise UnsafeSnapshotError("Archive member size exceeds limit.")
             total += member.size
@@ -580,11 +592,9 @@ def safe_extract_archive(
             src = tf.extractfile(member)
             if src is None:
                 raise UnsafeSnapshotError("Unreadable archive member.")
-            # Stream into a TemporaryDirectory buffer for scan, then copy into dest
-            # so token-bearing bytes are never written into dest at all.
-            import tempfile as _tf
-
-            with _tf.TemporaryDirectory(prefix="member-scan-", dir=str(dest.parent)) as tmp_d:
+            with tempfile.TemporaryDirectory(
+                prefix="member-scan-", dir=scan_dir or dest.parent
+            ) as tmp_d:
                 tmp_p = Path(tmp_d) / "m.bin"
                 h = hashlib.sha256()
                 nread = 0
@@ -2420,6 +2430,8 @@ class CloudRunnerSupervisor:
         if marked and not session_only_seed:
             return self.state.restore_state
         scratch = self.workspace_root / "tmp" / "snapshots"
+        if scratch.parent.is_symlink() or scratch.is_symlink():
+            return self.state.restore_state
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         workspace_restored = False
@@ -2439,7 +2451,11 @@ class CloudRunnerSupervisor:
                             archive,
                             self.workspace_root,
                             run_token=self._run_token,
-                            reserved_dirs=self._workspace_config_excludes(),
+                            # Only /workspace is writable on ECS. Stage beside
+                            # the verified download, in the private subtree the
+                            # workspace writer already excludes from snapshots.
+                            scan_dir=Path(dl_tmp),
+                            reserved_dirs=self._workspace_config_excludes() | {"tmp"},
                         )
                         workspace_restored = all(
                             isinstance(latest[key], list)
@@ -2595,8 +2611,27 @@ class CloudRunnerSupervisor:
                 bound_port = int(sock.getsockname()[1])
         return server, bound_port
 
-    async def _step5_start_mobile_daemon(self) -> None:
+    async def _step5_start_mobile_daemon(
+        self, *, restore_config: Mapping[str, Any] | None = None
+    ) -> None:
         """Set in-process model auth + nested config.yml, start loopback daemon."""
+        resume_model_id = None
+        if restore_config is not None:
+            # CloudRunnerBootstrap supplies a Radient model ID (possibly
+            # vendor/model), not a provider/model selector. Never split it or
+            # silently substitute the default for an invalid binding.
+            resume_model_id = restore_config.get("model_id")
+            if (
+                restore_config.get("provider") != "radient"
+                or not isinstance(resume_model_id, str)
+                or not 1 <= len(resume_model_id) <= 200
+                or not resume_model_id.isprintable()
+                or resume_model_id.strip() != resume_model_id
+                or _stream_has_forbidden(
+                    resume_model_id.encode(), _forbidden_patterns(self._run_token)
+                )
+            ):
+                raise RunnerBootError("Invalid Cloud restore model binding.")
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         scratch_tmp = self.workspace_root / "tmp"
         scratch_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2610,7 +2645,7 @@ class CloudRunnerSupervisor:
         # task definition does not set LOP_CLOUD_WORKSPACE, so export it here
         # for the in-process daemon to admit exactly the workspace we own.
         os.environ["LOP_CLOUD_WORKSPACE"] = str(self.workspace_root)
-        write_runner_config(self.config_dir, self.origin)
+        write_runner_config(self.config_dir, self.origin, resume_model_id=resume_model_id)
 
         # Heap-only setenv AFTER step-3 probes: `/proc/self/environ` still shows
         # initial exec envp (clean), while session children spawned via
@@ -4364,7 +4399,9 @@ class CloudRunnerSupervisor:
             t_phase = _log_phase("step4c_profile", t_phase)
 
             # Step 5: in-process loopback mobile/daemon uvicorn + config + model env.
-            await self._step5_start_mobile_daemon()
+            await self._step5_start_mobile_daemon(
+                restore_config=bootstrap["session_config"] if restoring else None
+            )
             t_phase = _log_phase("step5_daemon", t_phase)
 
             # Step 6: Gateway on gateway_port with max_stream_seconds=1800.
