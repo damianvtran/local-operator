@@ -4606,6 +4606,82 @@ class CondensedRunSummary:
         )
 
 
+# ---------------------------------------------------------------------------
+# Retained-memory weight of one parsed run (process caches)
+# ---------------------------------------------------------------------------
+#
+# The in-process caches that hold parsed condensed runs — the transcript
+# index's ``condensed_runs``, ``index_read_model._CONDENSED_RUN_CACHE`` and
+# ``condensed_reader._HIDE_CROSS_REPROJECT_CACHE`` — bound memory by a byte
+# figure, so that figure has to follow the real Python object graph: it is the
+# object count (a summary, its bucket tuple, each ActionBucket, its strings)
+# that drives GC pause cost, not the serialized payload size. Before this
+# existed, a run of ~3k segments weighed 512 "units" or its compressed JSON
+# length (~300 KiB) while retaining ~6.5 MB of objects on the heap.
+#
+# Calibrated against a deep ``sys.getsizeof`` walk of a real 80 MB session
+# (13,777 messages, 16 runs, 3,116 collapsed segments, 6,857 action buckets,
+# 6.47 MB retained over 16 runs): the per-segment fit summed to 6.32 MB of
+# 6.32 MB actual, median per-segment error 2.5%. Count-based instead of a
+# graph walk because a session materialises thousands of segments on the open
+# path: walking the graph cost 10-40 ms per store, this loops each segment's
+# counts once (0.3 ms for 3.1k segments). Constants round UP at the margins —
+# a cache budget must bound memory, never under-count it.
+_CONDENSED_RUN_BASE_BYTES = 512
+#: Per seq int in visible_seqs_by_turn / narration_seqs / cross_session_visible_seqs.
+_CONDENSED_SEQ_BYTES = 36
+#: One CondensedSegmentSummary: its slots object plus the strings/tuples every
+#: segment carries (measured ~950 B before its buckets and intents).
+_CONDENSED_SEGMENT_BASE_BYTES = 1024
+#: One ActionBucket (56 B slots object + its own name/op strings + tuple slot).
+_CONDENSED_SEGMENT_BUCKET_BYTES = 208
+#: One normalized intent string + its tuple slot.
+_CONDENSED_SEGMENT_INTENT_BYTES = 112
+#: Per media seq int (journal seq inside the span).
+_CONDENSED_SEGMENT_MEDIA_SEQ_BYTES = 8
+#: Optional wire-shaped dicts a segment may carry. A quiet ``group`` dict has a
+#: fixed shell plus one ``{label, count}`` dict per sender (a 60-sender group
+#: weighed 24.7 KB against 10.1 KB flat-charged).
+_CONDENSED_SEGMENT_GROUP_BYTES = 896
+_CONDENSED_SEGMENT_GROUP_SENDER_BYTES = 256
+_CONDENSED_SEGMENT_INTERNAL_BYTES = 288
+_CONDENSED_SEGMENT_LABEL_KIND_BYTES = 224
+
+
+def condensed_run_bytes(summary: CondensedRunSummary) -> int:
+    """Approximate retained bytes of one parsed :class:`CondensedRunSummary`.
+
+    Deliberately count-based (see the calibration note above): a generous
+    over-estimate at the margins is the safe direction for a cache budget.
+    """
+    total = _CONDENSED_RUN_BASE_BYTES + _CONDENSED_SEQ_BYTES * (
+        len(summary.visible_seqs_by_turn)
+        + len(summary.narration_seqs)
+        + len(summary.cross_session_visible_seqs)
+    )
+    for segments in (summary.segments_by_turn, summary.segments_by_response):
+        if not segments:
+            continue
+        for seg in segments:
+            total += (
+                _CONDENSED_SEGMENT_BASE_BYTES
+                + _CONDENSED_SEGMENT_BUCKET_BYTES * len(seg.action_buckets)
+                + _CONDENSED_SEGMENT_INTENT_BYTES * len(seg.intents)
+                + _CONDENSED_SEGMENT_INTENT_BYTES * len(seg.non_cross_session_intents or ())
+                + _CONDENSED_SEGMENT_MEDIA_SEQ_BYTES * len(seg.media_seqs)
+            )
+            if seg.group is not None:
+                total += _CONDENSED_SEGMENT_GROUP_BYTES
+                senders = seg.group.get("senders")
+                if isinstance(senders, (list, tuple)):
+                    total += _CONDENSED_SEGMENT_GROUP_SENDER_BYTES * len(senders)
+            if seg.internal is not None:
+                total += _CONDENSED_SEGMENT_INTERNAL_BYTES
+            if seg.label_kind is not None:
+                total += _CONDENSED_SEGMENT_LABEL_KIND_BYTES
+    return total
+
+
 @dataclass(frozen=True, slots=True)
 class RawRunRow:
     """One raw journal row belonging to a run, paired with its projected CondenseRecord."""
