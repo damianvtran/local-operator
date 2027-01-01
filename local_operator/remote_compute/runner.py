@@ -1013,6 +1013,7 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     Quarantining sidecars or skipping index rebuilds alone is not sufficient.
     The seed writer materializes a plain journal before packing the copy set.
     """
+    from local_operator.harness.rows import is_harness_injection
     from local_operator.session import compression
     from local_operator.session.transcript import (
         CUSTOM_KIND_MESSAGE,
@@ -1025,6 +1026,13 @@ def _project_seed_history(source: Path, output: Path) -> bool:
 
     if compression.archive_path(source) is not None:
         return False  # no shadow journal alongside the projected copy
+    # A cut may name a rendered aside. Repoint it at the next retained
+    # message, or use replay's null cut (just after the marker) if none
+    # survives. Keep only IDs here, never the bodies of a large journal.
+    cuts: dict[str, str | None] = {}
+    pending: list[str] = []
+    forward: set[str] = set()
+    user_ids: set[str] = set()
     has_history = False
     with (
         compression.plain_path(source).open(encoding="utf-8") as journal,
@@ -1032,10 +1040,14 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     ):
         for line in journal:
             entry = TranscriptEntry.from_json(line, warn_malformed=False)
-            if entry is None:
-                return False
+            if entry is None or not entry.id or entry.id in cuts:
+                return False  # ambiguous IDs cannot establish provenance or a unique cut
             if entry.type == ENTRY_MESSAGE:
-                if entry.payload.get("kind", CUSTOM_KIND_MESSAGE) != CUSTOM_KIND_MESSAGE:
+                if entry.payload.get(
+                    "kind", CUSTOM_KIND_MESSAGE
+                ) != CUSTOM_KIND_MESSAGE or is_harness_injection(entry.payload):
+                    cuts[entry.id] = None
+                    pending.append(entry.id)
                     continue
                 # Use the journal's decoder without hydrating media or logging
                 # an archive-provided ID. A valid envelope alone isn't history.
@@ -1043,11 +1055,50 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                 if _entry_to_message(check) is None:
                     return False
                 entry.payload.pop("producer_command_id", None)
+                if entry.payload.get("role") == "user":
+                    user_ids.add(entry.id)
+                for skipped in pending:
+                    cuts[skipped] = entry.id
+                pending.clear()
                 has_history = True
-            elif entry.type not in (ENTRY_COMPACTION, ENTRY_PRUNE):
+            elif entry.type == ENTRY_COMPACTION:
+                anchor = entry.payload.get("first_kept_entry_id")
+                if anchor is not None:
+                    if not isinstance(anchor, str):
+                        return False
+                    if anchor in cuts:
+                        entry.payload["first_kept_entry_id"] = cuts[anchor]
+                    else:
+                        # Imported journals can point at the marker itself
+                        # or a later row. Verify those exact IDs at EOF.
+                        forward.add(anchor)
+                # Removing the original custom rows also removes the journal's
+                # injection-ID lookup. Never turn their stored copies into user
+                # prompts. Preserve the cumulative count for normal replay's
+                # elision notice, not the old aside's text or instructions.
+                turns = entry.payload.get("preserved_user_turns")
+                if turns:
+                    if not isinstance(turns, list):
+                        return False
+                    kept = [
+                        turn
+                        for turn in turns
+                        if isinstance(turn, dict)
+                        and isinstance(turn.get("id"), str)
+                        and turn["id"] in user_ids
+                    ]
+                    shed = entry.payload.get("preserved_turns_shed", 0)
+                    if not isinstance(shed, int) or shed < 0:
+                        return False
+                    if len(kept) != len(turns):
+                        entry.payload["preserved_user_turns"] = kept
+                        entry.payload["preserved_turns_shed"] = shed + len(turns) - len(kept)
+            elif entry.type != ENTRY_PRUNE:
                 continue
+            cuts[entry.id] = entry.id
             history.write(entry.to_json() + "\n")
-    return has_history
+    # An unresolved cut would make normal replay resurrect the entire prefix.
+    return has_history and all(cuts.get(anchor) == anchor for anchor in forward)
 
 
 def restore_session_transcript_archive(

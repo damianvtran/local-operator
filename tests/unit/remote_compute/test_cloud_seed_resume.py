@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import uuid
@@ -11,9 +12,18 @@ from typing import Any
 import httpx
 import pytest
 
-from local_operator.harness.types import DocumentContent, Message
+from local_operator.compaction.cutpoint import elision_counts_of, injection_payload
+from local_operator.harness.types import (
+    CustomMessage,
+    DocumentContent,
+    Message,
+    ModelSpec,
+)
+from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
 from local_operator.remote_compute import runner
 from local_operator.remote_compute.session_seed import build_session_seed_archive
+from local_operator.session.runtime.serving import ServingSessionHandle
+from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from tests.unit.remote_compute.test_cloud_runner import (
     _bootstrap_fixture,
@@ -75,6 +85,103 @@ def test_matching_malformed_id_is_not_a_marker(invalid: str) -> None:
     latest["workspace_sha256"] = None
     config["seed"]["session_only_snapshot_id"] = latest["session_snapshot_id"] = invalid
     assert not runner._is_session_only_seed(boot, config, latest)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["wake", "skill", "aside", "rendered", "empty", "forward", "missing", "duplicate"]
+)
+async def test_compacted_seed_keeps_the_cut_and_user_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Replay through the real Session constructor, not just the on-disk rows."""
+    source = tmp_path / "laptop"
+    journal = Transcript(source / "sessions" / PRIOR)
+    first = Message.user("retain my request")
+    await journal.append_message(first, producer_command_id="stale")
+    await journal.append_message(Message.assistant("already summarized" + "x" * 80_000))
+    aside = CustomMessage(custom_type="session_state", details={"text": "earlier harness status"})
+    anchor = CustomMessage(
+        custom_type="skill_prompt" if case == "skill" else WAKE_PROMPT_MESSAGE_TYPE,
+        details={"text": "do not reissue"},
+    )
+    await journal.append_message(aside)
+    await journal.append_message(anchor)
+    preserved = [{"id": first.id, "text": first.text}]
+    if case == "aside":
+        preserved.append({"id": aside.id, "text": aside.details["text"]})
+    elif case == "rendered":
+        injected = Message.user("earlier harness status", provider_payload=injection_payload())
+        await journal.append_message(injected)
+        preserved.append({"id": injected.id, "text": injected.text})
+    elif case == "duplicate":
+        await journal.append_message(first)
+    last = Message.user("last real question")
+    if case not in ("empty", "forward"):
+        await journal.append_message(last)
+        await journal.append_message(Message.assistant("last real response"))
+    cut = last.id if case in ("aside", "rendered", "forward") else anchor.id
+    await journal.append_compaction(
+        "summary",
+        "absent" if case == "missing" else cut,
+        10000,
+        preserved_user_turns=preserved,
+        preserved_turns_shed=2 if case == "aside" else 0,
+    )
+    if case == "forward":  # harness_import can place the first retained row after the marker
+        await journal.append_message(last)
+        await journal.append_message(Message.assistant("last real response"))
+    await journal.append_message(Message.user("after compaction"))
+    await journal.append_custom("wake_schedules", {"schedules": [{"id": "ignored"}]})
+    journal.flush()
+    archive = build_session_seed_archive(source, PRIOR, tmp_path / "seed")
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    ok = runner.restore_session_transcript_archive(
+        archive.path, cfg, PRIOR, run_token="", session_only_seed=True
+    )
+    folder = cfg / "sessions" / PRIOR
+    if case in ("missing", "duplicate"):
+        assert not ok and not folder.exists()
+        return
+    assert ok
+
+    def no_model(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("a restore must not start a model turn")
+
+    resumed = Session(
+        model=ModelSpec(provider="test", model_id="offline", context_window=100000),
+        stream_fn=no_model,
+        tools=[],
+        transcript=Transcript(folder),
+        session_id=PRIOR,
+        system_blocks_provider=lambda: ["stable"],
+    )
+    # The real owner hook binds the queue; an unattached Session has none.
+    owner = ServingSessionHandle(
+        resumed, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=cfg, cloud_owner=True
+    )
+    try:
+        context = list(resumed.history())
+        assert not resumed.ask_queue().records()
+        assert not owner._approval_grant().auto
+    finally:
+        await owner.dispose()
+    assert isinstance(context[0], CustomMessage) and context[0].custom_type == "compaction_summary"
+    assert all(isinstance(m, Message) for m in context[1:])
+    messages = [m for m in context if isinstance(m, Message)]
+    expected = [first.text]
+    if case != "empty":
+        expected += [last.text, "last real response"]
+    expected.append("after compaction")
+    assert [m.text for m in messages if elision_counts_of(m) == (0, 0)] == expected
+    assert sum(elision_counts_of(m)[1] for m in messages) == {"aside": 3, "rendered": 1}.get(
+        case, 0
+    )
+    assert not any((cfg / kind / f"{PRIOR}.json").exists() for kind in ("wakes", "monitors"))
+    raw = (folder / "transcript.jsonl").read_text()
+    assert all(text not in raw for text in ("earlier harness status", "do not reissue", "stale"))
+    assert "already summarized" in raw  # audit scrollback survives outside the active window
 
 
 @pytest.mark.asyncio
