@@ -608,21 +608,29 @@ _KNOWN_TYPE_VALUE_BYTES: Final[dict[str, int]] = {
     "compaction": 12,  # "compaction"
 }
 
+_MISSING: Final[object] = object()
+
 
 def _cache_entry_wire_size(row: dict[str, Any], size: int, memo: StripMemo) -> None:
     """Record a computed wire size on ``memo`` guarded by every envelope field."""
     rget = row.get
+    jseq = rget("journal_seq", _MISSING)
+    inv = rget("invocation_start", _MISSING)
+    eid = rget("id", _MISSING)
+    ts = rget("ts", _MISSING)
+    etype = rget("type", _MISSING)
+    ts_src = rget("ts_source", _MISSING)
     memo._entry_sizes[id(row)] = (
         row,
         len(row),
-        rget("payload"),
-        rget("truncated"),
-        rget("journal_seq"),
-        rget("invocation_start"),
-        rget("id"),
-        rget("ts"),
-        rget("type"),
-        rget("ts_source"),
+        rget("payload", _MISSING),
+        rget("truncated", _MISSING),
+        (type(jseq), jseq),
+        (type(inv), inv),
+        (type(eid), eid),
+        (type(ts), ts),
+        (type(etype), etype),
+        (type(ts_src), ts_src),
         size,
     )
 
@@ -688,15 +696,27 @@ def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo, *, cache: bool = T
         hit = memo._entry_sizes.get(id(row))
         if hit is not None and hit[0] is row and hit[1] == len(row):
             rget = row.get
+            jseq = rget("journal_seq", _MISSING)
+            inv = rget("invocation_start", _MISSING)
+            eid = rget("id", _MISSING)
+            ts = rget("ts", _MISSING)
+            etype = rget("type", _MISSING)
+            ts_src = rget("ts_source", _MISSING)
             if (
-                hit[2] is rget("payload")
-                and hit[3] is rget("truncated")
-                and hit[4] == rget("journal_seq")
-                and hit[5] == rget("invocation_start")
-                and hit[6] == rget("id")
-                and hit[7] == rget("ts")
-                and hit[8] == rget("type")
-                and hit[9] == rget("ts_source")
+                hit[2] is rget("payload", _MISSING)
+                and hit[3] is rget("truncated", _MISSING)
+                and hit[4][0] is type(jseq)
+                and hit[4][1] == jseq
+                and hit[5][0] is type(inv)
+                and hit[5][1] == inv
+                and hit[6][0] is type(eid)
+                and hit[6][1] == eid
+                and hit[7][0] is type(ts)
+                and hit[7][1] == ts
+                and hit[8][0] is type(etype)
+                and hit[8][1] == etype
+                and hit[9][0] is type(ts_src)
+                and hit[9][1] == ts_src
             ):
                 return hit[10]
     total, all_known = _measure_entry_wire_size(row, memo)
@@ -3133,6 +3153,8 @@ def _materialize_deferred_tail_suffix(
     reproject_view_key: tuple[Any, ...] | None = None,
     raw_entry_cache: dict[int, TranscriptEntry] | None = None,
     costs_out: list[int] | None = None,
+    reprojected_out: list[bool] | None = None,
+    trimmed_out: list[bool] | None = None,
 ) -> tuple[list[CondensedRunSummary], bool] | None:
     """Keep only the newest deferred runs whose wire cost can reach the budget.
 
@@ -3157,6 +3179,8 @@ def _materialize_deferred_tail_suffix(
     """
     decoded: list[CondensedRunSummary] = []
     decoded_costs: list[int] = []
+    decoded_reprojected: list[bool] = []
+    decoded_trimmed: list[bool] = []
     accumulated = 0
     trimmed_any = False
     total_deferred = deferred.count
@@ -3167,6 +3191,7 @@ def _materialize_deferred_tail_suffix(
                 run = reader.load_run(logical_idx)
                 if not run.settled:
                     return None
+                was_reprojected = False
                 if hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
                     # Deferred runs are older than the runs already held in
                     # ``runs``, so they are never the tail run;
@@ -3186,6 +3211,7 @@ def _materialize_deferred_tail_suffix(
                     if not hit or cached is None:
                         return None
                     run = cached
+                    was_reprojected = True
                 cost, trimmed = _settled_run_tail_cost(
                     run,
                     fetch_ranges=reader,
@@ -3209,11 +3235,14 @@ def _materialize_deferred_tail_suffix(
                     raw_entry_cache=raw_entry_cache,
                 )
                 accumulated += cost
+                was_trimmed = trimmed is not None
                 if trimmed is not None:
                     run = trimmed
                     trimmed_any = True
                 decoded.append(run)
                 decoded_costs.append(cost)
+                decoded_reprojected.append(was_reprojected)
+                decoded_trimmed.append(was_trimmed)
                 if accumulated >= remaining_bytes:
                     break
     except index_read_model.DeferredWitnessLost as exc:
@@ -3225,6 +3254,10 @@ def _materialize_deferred_tail_suffix(
     selected = list(reversed(decoded))
     if costs_out is not None:
         costs_out.extend(reversed(decoded_costs))
+    if reprojected_out is not None:
+        reprojected_out.extend(reversed(decoded_reprojected))
+    if trimmed_out is not None:
+        trimmed_out.extend(reversed(decoded_trimmed))
     return selected, trimmed_any or len(selected) < total_deferred
 
 
@@ -3746,6 +3779,11 @@ def _assemble_indexed_page(
     ] = {}
     start_run_idx = 0
     end_run_idx = len(runs) - 1
+    # Number of older deferred runs dropped when a strict suffix splice
+    # discards runs before ``runs[0]``. Added to ``idx + deferred_runs`` so
+    # ``older_rows_exist`` and budget-saturation checks keep the eager window's
+    # logical run index even after ``deferred`` is cleared.
+    logical_run_offset = 0
 
     # Publication-scoped memo view for hide-cross run re-projections: the
     # companion publication is immutable and content-addressed (signature +
@@ -3886,10 +3924,13 @@ def _assemble_indexed_page(
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
-            # ``idx + deferred_runs`` is the LOGICAL index (the eager path's): with
-            # deferred older runs the newest sits at physical 0 but older runs DO
-            # exist, so an exact budget hit must saturate here exactly as eager does.
-            if om_older or (raw_acc_bytes >= max_wire_bytes and idx + deferred_runs > 0):
+            # ``idx + deferred_runs + logical_run_offset`` is the LOGICAL index
+            # (the eager path's): with deferred or skipped older runs the newest
+            # sits at physical 0 but older runs DO exist, so an exact budget hit
+            # must saturate here exactly as eager does.
+            if om_older or (
+                raw_acc_bytes >= max_wire_bytes and idx + deferred_runs + logical_run_offset > 0
+            ):
                 # Saturated: older runs are never read. Physical indices stay valid
                 # from here on: everything below only touches ``start_run_idx..``
                 # (this raw run), and ``next_before_id`` comes from the surviving
@@ -3914,6 +3955,8 @@ def _assemble_indexed_page(
                 # batch ``materialize_deferred_runs`` path.
                 tail_suffix: tuple[list[CondensedRunSummary], bool] | None = None
                 tail_suffix_costs: list[int] = []
+                tail_suffix_reprojected: list[bool] = []
+                tail_suffix_trimmed: list[bool] = []
                 if (
                     max_wire_bytes < CONDENSED_HISTORY_MAX_WIRE_BYTES
                     and around_id is None
@@ -3946,6 +3989,8 @@ def _assemble_indexed_page(
                         reproject_view_key=reproject_view_key,
                         raw_entry_cache=raw_entry_cache,
                         costs_out=tail_suffix_costs,
+                        reprojected_out=tail_suffix_reprojected,
+                        trimmed_out=tail_suffix_trimmed,
                     )
                 if tail_suffix is not None:
                     older_runs, skipped_older = tail_suffix
@@ -3964,12 +4009,25 @@ def _assemble_indexed_page(
                     for k, v in older_ranges.items():
                         node_ranges.setdefault(k, v)
                 n_older = len(older_runs)
+                if tail_suffix is not None and n_older < deferred_runs:
+                    logical_run_offset += deferred_runs - n_older
                 runs = older_runs + runs
                 preloaded_raw = {k + n_older: v for k, v in preloaded_raw.items()}
+                trimmed_tail = {k + n_older: v for k, v in trimmed_tail.items()}
                 tail_trim_cost = {k + n_older: v for k, v in tail_trim_cost.items()}
-                if tail_suffix is not None and len(tail_suffix_costs) == n_older:
-                    for i_cost, c_val in enumerate(tail_suffix_costs):
-                        tail_trim_cost[i_cost] = c_val
+                hide_cross_precomputed = {k + n_older: v for k, v in hide_cross_precomputed.items()}
+                if tail_suffix is not None:
+                    if len(tail_suffix_costs) == n_older:
+                        for i_cost, c_val in enumerate(tail_suffix_costs):
+                            tail_trim_cost[i_cost] = c_val
+                    if len(tail_suffix_reprojected) == n_older:
+                        for i_rep, is_rep in enumerate(tail_suffix_reprojected):
+                            if is_rep:
+                                hide_cross_precomputed[i_rep] = older_runs[i_rep]
+                    if len(tail_suffix_trimmed) == n_older:
+                        for i_trim, is_trim in enumerate(tail_suffix_trimmed):
+                            if is_trim:
+                                trimmed_tail[i_trim] = older_runs[i_trim]
                 run_modes = [
                     _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
                 ] + run_modes
@@ -4067,7 +4125,8 @@ def _assemble_indexed_page(
                         last_seq=run_r.last_seq,
                         settled=True,
                         is_tail_run=(idx_r == len(runs) - 1 and tail_reaches_eof),
-                        older_rows_exist=has_more or (idx_r + deferred_runs) > 0,
+                        older_rows_exist=has_more
+                        or (idx_r + deferred_runs + logical_run_offset) > 0,
                         supplements=supplements,
                         diff_bindings=diff_bindings,
                     )
@@ -4130,7 +4189,7 @@ def _assemble_indexed_page(
                         selection_window_valid = False
                 acc_bytes += cost_r
                 if acc_bytes >= max_wire_bytes and (not hide_cross_session or dropped_item_in_run):
-                    if idx_r + deferred_runs > start_run_idx:
+                    if idx_r + deferred_runs + logical_run_offset > start_run_idx:
                         batched_capped_older = True
                         start_run_idx = idx_r
                     saturated_on_runs = True
@@ -4139,6 +4198,8 @@ def _assemble_indexed_page(
         if not saturated_on_runs:
             tail_suffix_s: tuple[list[CondensedRunSummary], bool] | None = None
             tail_suffix_s_costs: list[int] = []
+            tail_suffix_s_reprojected: list[bool] = []
+            tail_suffix_s_trimmed: list[bool] = []
             if (
                 can_bound_runs
                 and not blocked_by_hide_cross
@@ -4170,6 +4231,8 @@ def _assemble_indexed_page(
                     reproject_view_key=reproject_view_key,
                     raw_entry_cache=raw_entry_cache,
                     costs_out=tail_suffix_s_costs,
+                    reprojected_out=tail_suffix_s_reprojected,
+                    trimmed_out=tail_suffix_s_trimmed,
                 )
             if tail_suffix_s is not None:
                 older_runs_s, skipped_older_s = tail_suffix_s
@@ -4185,14 +4248,25 @@ def _assemble_indexed_page(
                 for k, v in older_ranges_s.items():
                     node_ranges.setdefault(k, v)
             n_older_s = len(older_runs_s)
+            if tail_suffix_s is not None and n_older_s < deferred_runs:
+                logical_run_offset += deferred_runs - n_older_s
             runs = older_runs_s + runs
             preloaded_raw = {k + n_older_s: v for k, v in preloaded_raw.items()}
             trimmed_tail = {k + n_older_s: v for k, v in trimmed_tail.items()}
             tail_trim_cost = {k + n_older_s: v for k, v in tail_trim_cost.items()}
-            if tail_suffix_s is not None and len(tail_suffix_s_costs) == n_older_s:
-                for i_cost, c_val in enumerate(tail_suffix_s_costs):
-                    tail_trim_cost[i_cost] = c_val
             hide_cross_precomputed = {k + n_older_s: v for k, v in hide_cross_precomputed.items()}
+            if tail_suffix_s is not None:
+                if len(tail_suffix_s_costs) == n_older_s:
+                    for i_cost, c_val in enumerate(tail_suffix_s_costs):
+                        tail_trim_cost[i_cost] = c_val
+                if len(tail_suffix_s_reprojected) == n_older_s:
+                    for i_rep, is_rep in enumerate(tail_suffix_s_reprojected):
+                        if is_rep:
+                            hide_cross_precomputed[i_rep] = older_runs_s[i_rep]
+                if len(tail_suffix_s_trimmed) == n_older_s:
+                    for i_trim, is_trim in enumerate(tail_suffix_s_trimmed):
+                        if is_trim:
+                            trimmed_tail[i_trim] = older_runs_s[i_trim]
             run_modes = [
                 _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs_s)
             ] + run_modes
@@ -4256,17 +4330,21 @@ def _assemble_indexed_page(
             mid_cut_run_idx = idx
             for s in range(run.first_seq, cursor_seq):
                 extra_full_run_seqs.add(s)
+        elif idx in hide_cross_precomputed:
+            # Already resolved from ``_HIDE_CROSS_REPROJECT_CACHE`` (including
+            # any strict deferred tail-suffix splice): never re-lookup or
+            # overwrite a trimmed summary with its untrimmed cached run.
+            hide_cross_reproj_indices.add(idx)
+            continue
         elif hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
             hide_cross_reproj_indices.add(idx)
-            if idx in hide_cross_precomputed:
-                continue
             cache_key = _reproject_run_cache_key(
                 reproject_view_key,
                 first_seq=run.first_seq,
                 last_seq=run.last_seq,
                 settled=True,
                 is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
-                older_rows_exist=has_more or (idx + deferred_runs) > 0,
+                older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                 supplements=supplements,
                 diff_bindings=diff_bindings,
             )
@@ -4470,7 +4548,7 @@ def _assemble_indexed_page(
                 _add_settled_run_seqs(run_obj, idx)
                 bound_acc += cost
                 if bound_acc >= max_wire_bytes:
-                    if idx + deferred_runs > start_run_idx:
+                    if idx + deferred_runs + logical_run_offset > start_run_idx:
                         # Older runs cannot reach the page: never load their
                         # seqs and never project them in Step 3.
                         batched_capped_older = True
@@ -4549,7 +4627,7 @@ def _assemble_indexed_page(
                     cut_entries,
                     settled=True,
                     is_tail_run=False,
-                    older_rows_exist=has_more or (idx + deferred_runs) > 0,
+                    older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                     supplements=supplements,
                     diff_bindings=diff_bindings,
                     cache_view=reproject_view_key,
@@ -4563,7 +4641,7 @@ def _assemble_indexed_page(
                     ),
                     settled=True,
                     is_tail_run=False,
-                    older_rows_exist=has_more or (idx + deferred_runs) > 0,
+                    older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                 )
             if reproj is None:
                 continue
@@ -4581,7 +4659,7 @@ def _assemble_indexed_page(
                     full_entries,
                     settled=True,
                     is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
-                    older_rows_exist=has_more or (idx + deferred_runs) > 0,
+                    older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                     supplements=supplements,
                     diff_bindings=diff_bindings,
                     cache_view=reproject_view_key,

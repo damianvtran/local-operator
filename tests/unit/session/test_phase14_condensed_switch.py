@@ -836,6 +836,251 @@ def test_entry_wire_size_cache_invalidates_on_all_envelope_mutations() -> None:
     row["payload"] = {"role": "user", "content": [{"type": "text", "text": "a" * 500}]}
     assert condensed_reader._entry_wire_size(row, memo) == row_clip.wire_size(row)
 
+    # Wave 1 Finding #2 regressions: exact scalar type changes with equal Python
+    # values (1 vs 1.0, True vs 1) and swapping a None-valued known key for an
+    # unknown key at the same dict length must all invalidate the cache.
+    typed_row: dict[str, Any] = {
+        "id": "m-typed",
+        "ts": 1,
+        "type": "message",
+        "invocation_start": True,
+        "ts_source": None,
+        "payload": {"role": "user", "content": [{"type": "text", "text": "ok"}]},
+    }
+    assert condensed_reader._entry_wire_size(typed_row, memo) == row_clip.wire_size(typed_row)
+    typed_row["ts"] = 1.0
+    assert condensed_reader._entry_wire_size(typed_row, memo) == row_clip.wire_size(typed_row)
+    typed_row["invocation_start"] = 1
+    assert condensed_reader._entry_wire_size(typed_row, memo) == row_clip.wire_size(typed_row)
+    del typed_row["ts_source"]
+    typed_row["extra_key_long"] = "hello"
+    assert condensed_reader._entry_wire_size(typed_row, memo) == row_clip.wire_size(typed_row)
+
+
+@pytest.mark.parametrize("tail_settled", [True, False])
+def test_strict_deferred_tail_suffix_preserves_logical_offset_and_trimmed_hide_cross_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tail_settled: bool
+) -> None:
+    """Wave 1 Finding #1 regression: strict suffix splice under ``hide_cross_session=True``.
+
+    Four runs (R0..R3) where R1 contains a large internal wake episode
+    (``seg.internal is not None``, so ``_run_needs_hide_cross_reprojection``
+    stays True even after hide-cross reprojection) and 50 narration/tool steps,
+    while R2 + R3 occupy ~30 KiB. Under ``max_wire_bytes=45_000`` the deferred
+    tail suffix keeps ``[R1_trimmed, R2]`` and drops R0:
+    - ``older_rows_exist`` for R1 MUST remain ``True`` (never reprojected with
+      ``older_rows_exist=False``).
+    - Warm Calls 2 and 3 MUST hit ``_HIDE_CROSS_REPROJECT_CACHE`` (0 extra
+      reprojections) and pread ONLY the trimmed suffix rows (never the full
+      untrimmed R1).
+    - Output MUST match forced-eager byte-for-byte on every call.
+    """
+    sid = f"p14-strict-suffix-hide-cross-{int(tail_settled)}"
+    lines: list[bytes] = []
+    # R0: ordinary settled run that will be dropped by the 45 KiB tail budget.
+    lines.extend(_settled_turn(0, tool_pairs=1, payload_chars=200, base_ts=1_700_000_000.0))
+
+    # R1: settled user turn with 50 narration/tool steps + 2 KiB answer + internal
+    # wake episode (``seg.internal is not None`` stays True even after hide-cross
+    # reprojection, triggering Step 2's cache lookup on warm opens).
+    t = 1_700_010_000.0
+    lines.append(
+        _entry_line(
+            "r1-u",
+            t,
+            "message",
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Open R1 before wake"}],
+            },
+        )
+    )
+    for step in range(80):
+        cid = f"r1-call-{step}"
+        t += 1.0
+        lines.append(
+            _entry_line(
+                f"r1-narr-{step}",
+                t,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Narration step {step}: " + ("N" * 400),
+                        }
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "name": "bash",
+                            "arguments": {"command": f"echo {step}", "i": f"Step {step}"},
+                        }
+                    ],
+                },
+            )
+        )
+        t += 1.0
+        lines.append(
+            _entry_line(
+                f"r1-res-{step}",
+                t,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"out-{step}-" + ("x" * 120)}],
+                },
+            )
+        )
+    t += 1.0
+    lines.append(
+        _entry_line(
+            "r1-ans",
+            t,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "R1 final answer " + ("R" * 2_000)}],
+            },
+        )
+    )
+    t += 1.0
+    lines.append(
+        _entry_line(
+            "r1-wake",
+            t,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "wake_prompt",
+                "details": {"text": "Scheduled wake check", "wake_id": "w-1"},
+            },
+        )
+    )
+    t += 1.0
+    lines.append(
+        _entry_line(
+            "r1-wake-ac",
+            t,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "r1-wake-c",
+                        "name": "bash",
+                        "arguments": {"command": "echo wake", "i": "Checking wake"},
+                    }
+                ],
+            },
+        )
+    )
+    t += 1.0
+    lines.append(
+        _entry_line(
+            "r1-wake-tr",
+            t,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "r1-wake-c",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "wake ok"}],
+            },
+        )
+    )
+    t += 1.0
+    lines.append(
+        _entry_line(
+            "r1-wake-ans",
+            t,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Wake check complete"}],
+            },
+        )
+    )
+    t += 1.0
+    lines.append(
+        _entry_line(
+            "r1-ca",
+            t,
+            "custom",
+            {"custom_type": "completion_attention", "details": {"reason": "done"}},
+        )
+    )
+
+    # R2: settled ~15 KiB run.
+    lines.extend(_settled_turn(2, tool_pairs=1, payload_chars=15_000, base_ts=1_700_050_000.0))
+    # R3: either settled ~15 KiB run (Pre-Step-2 splice) or unsettled ~15 KiB run (Step-1 splice).
+    if tail_settled:
+        lines.extend(_settled_turn(3, tool_pairs=1, payload_chars=15_000, base_ts=1_700_060_000.0))
+    else:
+        lines.extend(
+            _unsettled_turn("r3-live", tool_pairs=5, payload_chars=2_400, base_ts=1_700_060_000.0)
+        )
+
+    sdir, _journal = _build_session(tmp_path, sid, lines)
+    condensed_reader._HIDE_CROSS_REPROJECT_CACHE.clear()
+
+    reproj_calls: list[tuple[tuple[int, int] | None, bool]] = []
+    pread_counts: list[int] = []
+    orig_reproj = condensed_reader._reproject_run_hide_cross
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _spy_reproj(*a: Any, **kw: Any) -> Any:
+        reproj_calls.append((kw.get("seq_span"), bool(kw.get("older_rows_exist"))))
+        return orig_reproj(*a, **kw)
+
+    def _spy_pread(journal: Path, ranges: Any, **kw: Any) -> Any:
+        if pread_counts:
+            pread_counts[-1] += len(ranges)
+        return orig_pread(journal, ranges, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_reproject_run_hide_cross", _spy_reproj)
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _spy_pread)
+
+    read_kw: dict[str, Any] = dict(
+        limit_turns=12,
+        session_id=sid,
+        max_wire_bytes=45_000,
+        display_mode="by-response",
+        hide_cross_session=True,
+        journal_order=True,
+    )
+
+    eager_want = _page_json(_read_eager(monkeypatch, sdir, **read_kw))
+    # Reset cache/spies after computing eager reference so Call 1 is truly cold.
+    condensed_reader._HIDE_CROSS_REPROJECT_CACHE.clear()
+    reproj_calls.clear()
+    pread_counts.clear()
+
+    call_reprojs: list[list[tuple[tuple[int, int] | None, bool]]] = []
+    for _call_idx in range(3):
+        before_reproj = len(reproj_calls)
+        pread_counts.append(0)
+        got = condensed_reader.read_condensed_page(sdir, **read_kw)
+        assert _page_json(got) == eager_want
+        call_reprojs.append(reproj_calls[before_reproj:])
+
+    # R1 must NEVER be reprojected with ``older_rows_exist=False``.
+    assert all(older for _span, older in reproj_calls), reproj_calls
+    # Call 1 populates the hide-cross cache; warm Calls 2 and 3 must NOT miss
+    # the cache or trigger any additional reprojection.
+    assert len(call_reprojs[0]) >= 1, call_reprojs
+    assert call_reprojs[1] == [], f"Call 2 should hit hide-cross cache, got {call_reprojs[1]}"
+    assert call_reprojs[2] == [], f"Call 3 should hit hide-cross cache, got {call_reprojs[2]}"
+    # Warm Calls 2 and 3 must pread only the trimmed suffix (far below R1's 80+
+    # visible narration rows and 165+ total rows).
+    assert pread_counts[1] < 55, f"Call 2 pread too many rows (untrimmed?): {pread_counts}"
+    assert pread_counts[2] < 55, f"Call 3 pread too many rows (untrimmed?): {pread_counts}"
+    assert pread_counts[2] == pread_counts[1], pread_counts
+
 
 def test_strip_entry_deferred_copy_and_already_visible_parity() -> None:
     """Silent custom rows drop with zero payload copy; standalone strip_entry unchanged."""

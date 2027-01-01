@@ -2689,14 +2689,17 @@ def condensed_window(
     coordinates for every row the caller must ``pread`` so the caller touches only
     the visible rows and media-bearing attachment refs.
 
-    ``defer_older_runs`` (tail/``before_id`` reads only): when the newest selected
-    run is unsettled and the read is exact (not append-prefix), decode and fetch
-    ONLY that run and hand the older rows back undecoded in
-    :attr:`CondensedWindowSelection.deferred_older`, witnessed to this publication.
-    A reader whose newest raw run already fills the wire budget never looks at the
-    older runs, and decoding them was most of a ``before_id`` page's selector
-    cost; a reader that does need them calls :func:`materialize_deferred_runs`.
-    The SQL and the selected positions are identical either way.
+    ``defer_older_runs`` (tail/``before_id`` reads only; ``around_id`` stays
+    eager): on plain-tail reads (both unsettled and settled newest runs,
+    including active ``is_prefix=True`` append-prefix reads) and unsettled
+    ``before_id`` reads, run a PK-only ``SELECT position`` query, fetch and
+    decode ONLY the newest run's ``payload`` BLOB, and store the older ascending
+    positions in :attr:`DeferredOlderRuns.older_positions` (witnessed to this
+    publication). A reader whose newest run fills the wire budget never reads or
+    decodes the older BLOBs; a reader that needs older runs either loads them in
+    bulk via :func:`materialize_deferred_runs` or steps backward one position at
+    a time via :func:`deferred_run_range_reader`. The selected positions and
+    witness semantics are identical to the eager path.
 
     ``raw_batch_rows`` opts the backward reader into fetching only its first
     batch of a large exact unsettled tail here. The unconsumed prefix still
