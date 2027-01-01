@@ -4940,6 +4940,11 @@ def apply_device_rotation(
 # ---------------------------------------------------------------------------
 
 
+#: Path-free fixed refusal sentence for a transient authority-store lock (M1).
+#: Never interpolate ``str(exc)`` here: OS errors embed absolute local file paths.
+_STORE_BUSY_SENTENCE = "this device's network record is temporarily busy; retry shortly"
+
+
 class StoreView(NetworkState):
     """The authoriser's world: the store, read per question rather than cached.
 
@@ -4954,13 +4959,25 @@ class StoreView(NetworkState):
         self._sessions = sessions or (lambda: set())
 
     def network(self, network_id: str) -> NetworkRecord | None:
+        """Fresh record from disk, ``None`` ONLY when absent (never on a lock).
+
+        Non-absent ``OSError`` after store retries propagates so authority
+        callers (``Authorizer`` via ``_network_for``, ``_refusal_reason``) fail
+        closed with a transient ``busy`` refusal instead of mislabelling a lock
+        as ``not_a_member`` or serving last-known-good (B1/M1).
+        """
         try:
             return store.load(network_id, self._root)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return None
 
     def raw_network(self, network_id: str) -> dict[str, Any] | None:
-        """The record as stored, undecoded (:func:`store.load_raw`); ``None`` if unreadable."""
+        """Fresh stored JSON (:func:`store.load_raw`); ``None`` when unreadable.
+
+        ``load_raw`` raises non-absent ``OSError`` after retries (never last-good),
+        caught here so ``_raw_view_grant`` returns False and ``_egress_admitted``
+        refuses without pinning ``_view_admission`` under a new stat signature (B2).
+        """
         try:
             return store.load_raw(network_id, self._root)
         except OSError:
@@ -6563,12 +6580,24 @@ class ServerPolicy(ListenerPolicy):
         self._server = server
         self._network_id = network_id
         self._record: NetworkRecord | None = None
+        # Authority read (B1): load FRESH record and secrets, never last-known-good.
+        # Reading load_secrets directly keeps non-absent OSError distinct from
+        # missing-secret MeshRefusal so a lock cannot be mistaken for "no secret".
         try:
             self._record = store.load(network_id, server.root)
-            self._state = store.require_secrets(network_id, server.root)
+            self._state = store.load_secrets(network_id, server.root)
         except (FileNotFoundError, MeshRefusal):
+            # Genuinely absent record/secrets (ENOENT): keep network_known False.
             self._record = None
             self._state = SecretState(network_id=network_id, epoch=0)
+        except OSError:
+            # Lock surviving bounded retries: NEVER pair stale last-good trust/
+            # epoch with fresh secrets (or admit on cached trust='active'). Refuse
+            # the handshake with a fixed path-free MeshRefusal (M1); callers in
+            # _run_inbound_handshake and _send_removal_notice both catch MeshRefusal.
+            self._record = None
+            self._state = SecretState(network_id=network_id, epoch=0)
+            raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
 
     @property
     def current_epoch(self) -> int:
@@ -9609,7 +9638,14 @@ class RelayServer:
         if self._refusal_reason(network_id):
             _close_quietly(sock)
             return
-        record = store.load(network_id, self.root) if network_id else None
+        try:
+            record = store.load(network_id, self.root) if network_id else None
+        except OSError:
+            # Record locked at welcome build (outside the handshake try above):
+            # never admit a link we could not read authority from, and never let
+            # OSError escape this post-try block into the listener thread.
+            _close_quietly(sock)
+            return
         welcome = handshake.welcome_frame(
             phase=result.phase,
             epoch=result.epoch,
@@ -9699,6 +9735,7 @@ class RelayServer:
             "invite_wrong_inviter": "wrong_device",
             "invite_invalid": "policy",
             "self_link": "policy",
+            "busy": "busy",
         }.get(refusal.code, "policy")
         if verified and declared_device:
             actor = declared_device
@@ -9780,11 +9817,15 @@ class RelayServer:
         AN ABSENT RECORD IS NOT ``untrusted``: a network this device does not know has
         no trust to read, and the handshake refuses those at the challenge. Treating a
         missing file as a compromise would turn a store read into a link nobody can
-        explain.
+        explain. An UNREADABLE record (lock surviving retries) returns ``"busy"``:
+        never admitted on an unverified trust read and never ``untrusted``.
         """
         if self._stop.is_set():
             return "stopping"
-        record = self.store_view.network(network_id)
+        try:
+            record = self.store_view.network(network_id)
+        except OSError:
+            return "busy"
         if record is not None and record.trust != "active":
             return "untrusted"
         return ""
@@ -10268,6 +10309,11 @@ class RelayServer:
             granted = self.authorizer.check(link.context, frame)
         except Refusal as refusal:
             return wire.refusal_frame(req, refusal.sentence)
+        except OSError:
+            # ``link.context`` resolves role capabilities from the store before
+            # ``Authorizer.check`` runs. A lock surviving retries must NEVER reach
+            # ``PeerLink._read_loop`` (which closes live links on ``OSError``).
+            return wire.refusal_frame(req, _STORE_BUSY_SENTENCE)
         # DISPATCH ON THE OP THAT ARRIVED, not on what the authoriser resolved it
         # TO. For every op but a carrier those are the same string; for
         # ``net_forward`` they are not — the chokepoint deliberately resolves the
@@ -10332,7 +10378,14 @@ class RelayServer:
         """
         req = frame.get("req")
         try:
-            result = handler(link, frame)
+            try:
+                result = handler(link, frame)
+            except OSError:
+                # Handlers reading records/secrets via store.load / StoreView may
+                # hit a lock past retries: convert to a clean busy MeshRefusal so
+                # the refusal is audited as busy (in CAUSES), never leaks local
+                # paths through the generic Exception branch, and keeps link up.
+                raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
         except MeshRefusal as refusal:
             # THE CODE CROSSES THIS BOUNDARY, and it did not used to. ``refusal_frame``
             # sent the sentence alone, so a client that branched on the inner code (the
@@ -17039,8 +17092,24 @@ class RelayServer:
         ``link.peer_addr`` report.
         """
         budget = self.settings.handshake_timeout_s if timeout_s is None else float(timeout_s)
-        record = store.load(network_id, self.root)
-        state = store.require_secrets(network_id, self.root)
+        # Keep load/require_secrets errors inside dial's (link, reason) contract:
+        # non-absent OSError locks and busy secret refusals return reason 'busy'
+        # (and close a pre-connected probe socket) instead of escaping as OSError.
+        try:
+            record = store.load(network_id, self.root)
+            state = store.require_secrets(network_id, self.root)
+        except FileNotFoundError:
+            raise
+        except MeshRefusal as refusal:
+            if refusal.code != "busy":
+                raise
+            if connected is not None:
+                _close_quietly(connected)
+            return None, "busy"
+        except OSError:
+            if connected is not None:
+                _close_quietly(connected)
+            return None, "busy"
         if mode != "join":
             expected_device = _current_member_id(record, expected_device)
         # THE CARRIER IS TYPED AS THE SOCKET IT STANDS IN FOR. A ``host:port``

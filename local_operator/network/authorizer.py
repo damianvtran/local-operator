@@ -116,6 +116,10 @@ class NetworkState(Protocol):
         return ""
 
 
+#: Fixed sentence for a transient store read lock: no local paths, not non-membership.
+_BUSY_RECORD_SENTENCE = "this device's network record is temporarily busy; retry shortly"
+
+
 class Authorizer:
     """The chokepoint. Construct once per relay; ``check`` per inbound frame."""
 
@@ -227,10 +231,34 @@ class Authorizer:
             self._refused(link, effective, refusal, frame, capability=capability)
             raise refusal
 
-        session_id = self._session_scope(link, effective, frame, outer_op=outer_op)
+        try:
+            session_id = self._session_scope(link, effective, frame, outer_op=outer_op)
+        except OSError:
+            # Session-scope readers (replica cursor / tombstone store) may hit a
+            # transient file lock too: never leak OSError into PeerLink._read_loop.
+            refusal = Refusal("busy", _BUSY_RECORD_SENTENCE)
+            self._refused(link, effective, refusal, frame)
+            raise refusal from None
         return Granted(action=effective, session_id=session_id, capability=capability)
 
     # -- steps --------------------------------------------------------------
+
+    def _network_for(self, network_id: str) -> NetworkRecord | None:
+        """Network record, or ``None`` ONLY when the record is absent.
+
+        A non-absent ``OSError`` after store retries means the authority file is
+        locked, NOT that membership ended. Convert it to a ``busy`` ``Refusal``
+        (in ``audit.CAUSES``) so callers never say ``not_a_member`` and raw
+        ``OSError`` never escapes ``check`` into ``PeerLink._read_loop``, which
+        closes live links on ``OSError`` (M1). ``StoreView.network`` never serves
+        last-known-good here, so a lock never re-admits stale trust or epoch (B1).
+        """
+        try:
+            return self._networks.network(network_id)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            raise Refusal("busy", _BUSY_RECORD_SENTENCE) from None
 
     def _device_label(self, link: LinkContext) -> str:
         """The name to use for ``link``'s device in a sentence, or its id.
@@ -240,14 +268,21 @@ class Authorizer:
         row). Its ABSENCE is the one case that falls back to the id: a link the table no
         longer holds a row for — a rotation that carried the membership away under a live
         link — is still a device a refusal has to name, and an unnamed device beats no
-        sentence at all.
+        sentence at all. A lock or label lookup failure also falls back to the id.
         """
-        record = self._networks.network(link.network_id)
+        try:
+            record = self._network_for(link.network_id)
+        except (OSError, Refusal):
+            return link.device_id
         row = record.member(link.device_id) if record is not None else None
         return str(getattr(row, "name", "") or "") or link.device_id
 
     def _check_epoch(self, link: LinkContext, op: str, frame: dict[str, Any]) -> None:
-        record = self._networks.network(link.network_id)
+        try:
+            record = self._network_for(link.network_id)
+        except Refusal as refusal:
+            self._refused(link, op, refusal, frame)
+            raise
         if record is None:
             refusal = Refusal(
                 "not_a_member",
@@ -484,6 +519,8 @@ _CAUSE_FOR: dict[str, str] = {
     "unknown_op": "policy",
     "protocol_error": "policy",
     "self_link": "policy",
+    # Transient store lock: deferral whose remedy is time, not non-membership.
+    "busy": "busy",
 }
 
 

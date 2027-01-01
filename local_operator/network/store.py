@@ -64,8 +64,12 @@ not be quietly reinterpreted: a record that failed to parse and was then
 replaced would silently forget who is a member. QUARANTINE IS FOR PARSE
 FAILURES ONLY, NEVER FOR A READ FAILURE: on Windows a sharing violation or AV
 lock (``PermissionError``) while another writer runs ``os.replace`` says nothing
-about the bytes on disk, so ``OSError`` retries briefly and falls back to
-last-known-good rather than moving or deleting a valid record (GH #6216).
+about the bytes on disk, so ``OSError`` retries briefly and NEVER moves, unlinks
+or quarantines the file. Only ``list_networks`` (display listings) falls back to
+last-known-good for a record that survives retries locked. SECURITY AUTHORITY
+READS (``load``, ``load_raw``, ``load_secrets``, ``require_secrets``) NEVER serve
+last-known-good: stale ``trust``/``epoch``/members or stale key material are
+worse than a transient refusal, so they fail closed after retries (GH #6216).
 
 THE ``run/peers`` ACCESSORS ARE FUNCTION-LOCAL IMPORTS of
 ``session.runtime.registry``: this module is imported by ``network/cli.py`` on the
@@ -1016,9 +1020,9 @@ def purge_identity(root: Path | None = None) -> list[str]:
 
 def load(network_id: str, root: Path | None = None) -> NetworkRecord:
     path = record_path(network_id, root)
-    # ``raise_oserror=True``: a transient lock with no cached good copy raises the
-    # real OSError, never a fake FileNotFoundError that the authoriser's StoreView
-    # would translate into ``not_a_member`` (GH #6216).
+    # Authority read: NEVER last-known-good (B1). ``raise_oserror=True`` makes a
+    # lock surviving retries raise real OSError (never FileNotFoundError, which
+    # callers read as absent), so callers fail closed with a transient refusal.
     data = _read_json(path, raise_oserror=True)
     if data is None:
         raise FileNotFoundError(f"no network record at {path}")
@@ -1040,14 +1044,19 @@ def record_signature(network_id: str, root: Path | None = None) -> tuple[int, ..
 
 
 def load_raw(network_id: str, root: Path | None = None) -> dict[str, Any] | None:
-    """The network record's parsed JSON EXACTLY as stored, or ``None`` if unreadable.
+    """The network record's parsed JSON as stored, or ``None`` if absent/corrupt.
 
     For a caller that must not accept what :func:`load` quietly repairs: the decoder drops
     rows that are not objects and gives a missing field its default, which is right for
     display and wrong for an authority decision (an absent ``capabilities`` list reads as
     "no capabilities" rather than "this record cannot be trusted").
+
+    NEVER returns last-known-good (B2): a non-absent ``OSError`` surviving bounded
+    retries is raised so authority callers (``StoreView.raw_network`` →
+    ``_egress_admitted``) fail closed instead of caching a stale grant under a
+    new file's stat signature.
     """
-    return _read_json(record_path(network_id, root))
+    return _read_json(record_path(network_id, root), raise_oserror=True)
 
 
 def load_secrets(network_id: str, root: Path | None = None) -> SecretState:
@@ -1111,14 +1120,29 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
     rule the CLI's whole error surface now follows.
     """
     path = secrets_path(network_id, root)
-    if not path.exists():
+    try:
+        exists = path.exists()
+    except OSError:
+        # stat itself is blocked by a sharing/AV lock: not evidence of absence.
+        exists = True
+    if not exists:
         raise MeshRefusal(
             "no_network_secret",
             "this device has no secret for that network: it was forgotten with "
             "`lop network rm`, deleted by `lop network disconnect`, or never written. "
             "Re-join with `lop network join` and a fresh invite from a member.",
         )
-    return load_secrets(network_id, root)
+    try:
+        return load_secrets(network_id, root)
+    except FileNotFoundError:
+        # Corrupt JSON secrets (or vanished mid-read) keep their FileNotFoundError.
+        raise
+    except OSError:
+        # A lock must never be reported as "this device left / has no secret"
+        # (no_network_secret) and must never leak local paths in str(exc).
+        raise MeshRefusal(
+            "busy", "network secrets are temporarily unreadable; retry shortly"
+        ) from None
 
 
 #: Stat-validated cache for network store JSON files so repeated reads
@@ -1128,23 +1152,26 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
 _JSON_FILE_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=512)
 
 #: Backoff sleeps before retrying a non-absent ``OSError`` on ``read_text``: one
-#: initial read plus two retries = at most 45 ms slept, and ONLY after real
-#: ``OSError``s (never after a decode error or ENOENT). ``list_networks`` sits on
-#: relay and CLI read paths, so retries must ride out a brief Windows sharing
-#: lock without blocking hot loops on a persistently locked file (GH #6216).
-_READ_RETRY_DELAYS_S: tuple[float, ...] = (0.015, 0.03)
+#: initial read plus two retries = at most 75 ms slept, and ONLY after real
+#: ``OSError``s (never after a decode error or ENOENT). Rides out brief Windows
+#: sharing locks on hot relay/CLI paths without blocking on persistent locks.
+_READ_RETRY_DELAYS_S: tuple[float, ...] = (0.025, 0.05)
 
-#: Last-known-good parsed JSON by normalised absolute path, storing
-#: ``(parent_dir_key, data)`` for directory-listing fallback.
+#: DISPLAY-LISTING-ONLY last-known-good state for :func:`list_networks` (GH #6216).
 #:
-#: Served ONLY when the path is present but unreadable with a non-absent
-#: ``OSError`` after retries. NEVER consulted on ``FileNotFoundError`` /
-#: ``NotADirectoryError`` (a deleted network must disappear on the next read,
-#: never be resurrected from memory) and NEVER on decode/schema failure
-#: (genuine corruption must be quarantined, never masked by stale bytes).
+#: Populated and read ONLY by ``list_networks`` (and cleared by ``forget``,
+#: ``_quarantine`` and observed absence). ``_LAST_GOOD_JSON`` maps a normalised
+#: record path to ``(parent_dir_key, data)``; ``_LAST_GOOD_LISTINGS`` maps a
+#: normalised directory to the record filenames seen by its last successful
+#: ``scandir`` (so a ``scandir``-locked fallback never blind-unions stale files
+#: and never includes ``.secrets.json``). NEVER touched by ``_read_json`` or any
+#: authority reader: serving stale ``trust``/``epoch``/members/secrets to the
+#: handshake, authoriser or egress checks is a security bypass, not availability.
 _LAST_GOOD_MAX_ENTRIES = 512
+_LAST_GOOD_MAX_LISTINGS = 64
 _LAST_GOOD_LOCK = threading.Lock()
 _LAST_GOOD_JSON: dict[str, tuple[str, dict[str, Any]]] = {}
+_LAST_GOOD_LISTINGS: dict[str, list[str]] = {}
 
 
 def _is_absent_error(exc: OSError) -> bool:
@@ -1195,6 +1222,7 @@ def _last_good_key(path: Path) -> str:
 
 
 def _remember_good_json(path: Path, data: dict[str, Any]) -> None:
+    """Store a validated ``list_networks`` record dict (never non-record files)."""
     key = _last_good_key(path)
     parent = _last_good_key(path.parent)
     stored = clone_json(data)
@@ -1203,6 +1231,21 @@ def _remember_good_json(path: Path, data: dict[str, Any]) -> None:
         _LAST_GOOD_JSON[key] = (parent, stored)
         while len(_LAST_GOOD_JSON) > _LAST_GOOD_MAX_ENTRIES:
             _LAST_GOOD_JSON.pop(next(iter(_LAST_GOOD_JSON)))
+
+
+def _remember_good_listing(directory: Path, names: list[str]) -> None:
+    key = _last_good_key(directory)
+    saved = list(names)
+    with _LAST_GOOD_LOCK:
+        _LAST_GOOD_LISTINGS.pop(key, None)
+        _LAST_GOOD_LISTINGS[key] = saved
+        while len(_LAST_GOOD_LISTINGS) > _LAST_GOOD_MAX_LISTINGS:
+            _LAST_GOOD_LISTINGS.pop(next(iter(_LAST_GOOD_LISTINGS)))
+
+
+def _forget_good_listing(directory: Path) -> None:
+    with _LAST_GOOD_LOCK:
+        _LAST_GOOD_LISTINGS.pop(_last_good_key(directory), None)
 
 
 def _last_good_json(path: Path) -> dict[str, Any] | None:
@@ -1217,8 +1260,13 @@ def _last_good_json(path: Path) -> dict[str, Any] | None:
 
 
 def _forget_last_good(path: Path) -> None:
+    key = _last_good_key(path)
+    dir_key = _last_good_key(path.parent)
     with _LAST_GOOD_LOCK:
-        _LAST_GOOD_JSON.pop(_last_good_key(path), None)
+        _LAST_GOOD_JSON.pop(key, None)
+        names = _LAST_GOOD_LISTINGS.get(dir_key)
+        if names is not None and path.name in names:
+            _LAST_GOOD_LISTINGS[dir_key] = [n for n in names if n != path.name]
 
 
 def _last_good_network(path: Path) -> NetworkRecord | None:
@@ -1232,15 +1280,52 @@ def _last_good_network(path: Path) -> NetworkRecord | None:
 
 
 def _last_good_networks_in(directory: Path) -> list[NetworkRecord]:
+    """``scandir``-locked fallback: candidates from last ``scandir``, stat-checked.
+
+    Each candidate filename is checked with ``os.stat`` first: an external
+    ``unlink`` (another process's ``lop network rm``) raises ``FileNotFoundError``
+    and is NEVER resurrected from memory (m1). Still-present candidates are
+    fresh-read from disk when readable and served from record last-good only on
+    non-absent read ``OSError``.
+    """
     parent = _last_good_key(directory)
     with _LAST_GOOD_LOCK:
-        rows = [data for folder, data in _LAST_GOOD_JSON.values() if folder == parent]
+        names = list(_LAST_GOOD_LISTINGS.get(parent, ()))
     found: list[NetworkRecord] = []
-    for data in rows:
-        try:
-            found.append(NetworkRecord.from_json(clone_json(data)))
-        except (TypeError, ValueError):
+    for name in names:
+        if (
+            not name.endswith(".json")
+            or name.endswith(".secrets.json")
+            or name.endswith(CORRUPT_SUFFIX)
+        ):
             continue
+        path = directory / name
+        try:
+            os.stat(path)
+        except OSError as exc:
+            if _is_absent_error(exc):
+                _forget_last_good(path)
+                continue
+        try:
+            data = _load_json_dict(path)
+            record = NetworkRecord.from_json(data)
+        except OSError as exc:
+            _JSON_FILE_CACHE.invalidate(path)
+            if _is_absent_error(exc):
+                _forget_last_good(path)
+            else:
+                cached = _last_good_network(path)
+                if cached is not None:
+                    found.append(cached)
+            continue
+        except (TypeError, ValueError):
+            # Never serve last-good over bytes that fail decode/schema. Leave the
+            # file in place; the normal pass quarantines once scandir is readable.
+            _JSON_FILE_CACHE.invalidate(path)
+            continue
+        _JSON_FILE_CACHE.invalidate(path)
+        _remember_good_json(path, data)
+        found.append(record)
     return sorted(found, key=lambda record: (record.name, record.network_id))
 
 
@@ -1274,12 +1359,14 @@ def list_networks(root: Path | None = None) -> list[NetworkRecord]:
                 key=lambda entry: entry.name,
             )
     except (FileNotFoundError, NotADirectoryError):
+        _forget_good_listing(directory)
         return []
     except OSError:
         # Directory listing itself briefly locked (AV / concurrent replace):
-        # report last-known-good for this directory rather than claiming "no
-        # networks on this device" (which reads downstream as not_a_member).
+        # candidates from last scandir, stat-verified so deleted files stay gone.
         return _last_good_networks_in(directory)
+
+    _remember_good_listing(directory, [entry.name for entry in entries])
 
     for entry in entries:
         path = Path(entry.path)
@@ -1373,6 +1460,7 @@ def forget(network_id: str, root: Path | None = None) -> list[str]:
     that was removed. Deliberately does NOT touch the audit log — the trail of
     what happened outlives the membership.
     """
+    _forget_last_good(record_path(network_id, root))
     removed: list[str] = []
     for path in (record_path(network_id, root), secrets_path(network_id, root)):
         if path.exists():
@@ -1381,21 +1469,20 @@ def forget(network_id: str, root: Path | None = None) -> list[str]:
     return removed
 
 
-def _read_json(
-    path: Path,
-    *,
-    use_last_good: bool = True,
-    raise_oserror: bool = False,
-) -> dict[str, Any] | None:
-    """Read a JSON object through the stat cache without conflating ``OSError``.
+def _read_json(path: Path, *, raise_oserror: bool = False) -> dict[str, Any] | None:
+    """Read a JSON object through the stat cache; NEVER reads or writes last-good.
+
+    ``_read_json`` serves authority loaders (``load``, ``load_raw``,
+    ``load_secrets``) and pending loaders, none of which may serve cached
+    last-good over a locked or corrupt file on disk (B1/M2). The last-known-good
+    pool belongs exclusively to :func:`list_networks`, so this function neither
+    populates, evicts nor consults it.
 
     * Absent (``FileNotFoundError``/``NotADirectoryError``) or decode failure
-      (``ValueError``): returns ``None`` — never last-known-good bytes for a
-      deleted or corrupt file, and never quarantines on an ``OSError``.
-    * Non-absent ``OSError`` after retries: returns a clone of last-known-good
-      when ``use_last_good`` and one exists; otherwise raises the real
-      ``OSError`` when ``raise_oserror`` is set (so callers never report a
-      locked file as deleted) or returns ``None``.
+      (``ValueError``): returns ``None``.
+    * Non-absent ``OSError`` after retries: raises when ``raise_oserror=True``
+      (never a fake ``FileNotFoundError``), else returns ``None`` (callers
+      returning ``None`` on ``OSError`` never quarantine on ``data is None``).
     """
     try:
         st: os.stat_result | None = os.stat(path)
@@ -1415,28 +1502,17 @@ def _read_json(
     except OSError as exc:
         _JSON_FILE_CACHE.invalidate(path)
         if _is_absent_error(exc):
-            _forget_last_good(path)
             return None
-        if use_last_good:
-            good = _last_good_json(path)
-            if good is not None:
-                return good
         if raise_oserror:
             raise
         return None
     except (TypeError, ValueError):
-        # Never return last-known-good for bytes that decoded badly. Keep any
-        # stored last-good entry itself until absence/quarantine confirms the
-        # old copy is gone: a single torn read from a non-atomic writer can be
-        # transient, and ``list_networks`` confirms on a fresh re-read first.
         _JSON_FILE_CACHE.invalidate(path)
         return None
 
     if data is None:
-        # ``_load_json_dict`` returns a dict or raises; never cache None by stat.
         _JSON_FILE_CACHE.invalidate(path)
         return None
-    _remember_good_json(path, data)
     return data
 
 
@@ -1773,7 +1849,7 @@ def queued_frames(device_id: str, root: Path | None = None) -> list[tuple[Path, 
     queued: list[tuple[Path, dict[str, Any]]] = []
     for path in sorted(directory.glob("*.frame")):
         try:
-            data = _read_json(path, use_last_good=False, raise_oserror=True)
+            data = _read_json(path, raise_oserror=True)
         except OSError:
             continue
         if data is None:

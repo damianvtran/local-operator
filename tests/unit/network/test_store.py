@@ -290,13 +290,15 @@ def test_a_record_with_the_wrong_shape_is_quarantined_too(root: Path) -> None:
 @pytest.fixture(autouse=True)
 def _isolate_store_read_caches() -> Iterator[None]:
     store._JSON_FILE_CACHE.clear()
-    last_good = getattr(store, "_LAST_GOOD_JSON", None)
-    if last_good is not None:
-        last_good.clear()
+    pools = [getattr(store, name, None) for name in ("_LAST_GOOD_JSON", "_LAST_GOOD_LISTINGS")]
+    for pool in pools:
+        if pool is not None:
+            pool.clear()
     yield
     store._JSON_FILE_CACHE.clear()
-    if last_good is not None:
-        last_good.clear()
+    for pool in pools:
+        if pool is not None:
+            pool.clear()
 
 
 def _inject_read_errors(
@@ -431,11 +433,14 @@ def test_list_networks_uses_last_known_good_only_on_oserror(
     assert [r.name for r in after] == ["renamed-after-lock"]
 
 
-def test_relay_authorizer_and_store_load_keep_membership_during_read_lock(
+def test_relay_authority_fails_closed_during_lock_and_recovers_unchanged(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The exact incident chain: read lock → store.load FileNotFoundError → StoreView None →
-    Authorizer refuses ``not_a_member`` and audits ``authorisation_refused``.
+    """Authority paths never serve last-good on lock: fail closed busy, never not_a_member.
+
+    Display ``list_networks`` still serves last-known-good so status listings keep
+    the membership visible; authority readers retry then fail closed until disk
+    is readable again.
     """
     from local_operator.network import authorizer as az
     from local_operator.network.relay import StoreView
@@ -463,31 +468,52 @@ def test_relay_authorizer_and_store_load_keep_membership_during_read_lock(
         phase="member",
         peer_addr="127.0.0.1:1",
     )
-    # Baseline healthy link authorises cleanly.
     granted = auth.check(ctx, {"op": "net_member_list", "epoch": original.epoch})
     assert granted.action == "net_member_list"
-    assert audit.events == []
-
-    # Sustained lock outlasting retries, and bypassing the stat cache via a fresh StoreView/load.
+    # Prime display last-good too: authority readers must NOT consult even a warm pool.
+    assert len(store.list_networks(root)) == 1
     store._JSON_FILE_CACHE.clear()
+    ctl = {"locked": True}
     _inject_read_errors(
         monkeypatch,
         lambda p, n: (
-            PermissionError(13, "Permission denied", os.fspath(p)) if p == target else None
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == target and ctl["locked"]
+            else None
         ),
     )
-    view = StoreView(root)
-    loaded = view.network(NETWORK)
-    assert loaded is not None and loaded.network_id == NETWORK
-    assert store.load(NETWORK, root).network_id == NETWORK
+    # Display listing keeps membership from last-known-good and never quarantines.
     assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
-    granted_during = auth.check(ctx, {"op": "net_member_list", "epoch": original.epoch})
-    assert granted_during.action == "net_member_list"
-    # Also reconcile / broker / catalog style ops that read the same StoreView.
-    auth.check(ctx, {"op": "net_catalog", "epoch": original.epoch})
+
+    for reader in (
+        lambda: store.load(NETWORK, root),
+        lambda: store.load_raw(NETWORK, root),
+        lambda: StoreView(root).network(NETWORK),
+    ):
+        with pytest.raises(OSError) as raised:
+            reader()
+        assert not isinstance(raised.value, FileNotFoundError)
+
+    view = StoreView(root)
+    assert view.raw_network(NETWORK) is None, "raw authority view must fail closed on lock"
+
+    for op in ("net_member_list", "net_catalog"):
+        with pytest.raises(az.Refusal) as refused:
+            auth.check(ctx, {"op": op, "epoch": original.epoch})
+        assert refused.value.code == "busy"
+        assert refused.value.code != "not_a_member"
+    assert [e.cause for e in audit.events] == ["busy", "busy"]
     assert not [e for e in audit.events if getattr(e, "cause", None) == "not_a_member"]
-    assert not [e for e in audit.events if e.event == "authorisation_refused"]
     assert target.exists() and _corrupt_files(root) == []
+
+    # Clear lock without touching the file: fresh authority read serves immediately.
+    ctl["locked"] = False
+    assert view.network(NETWORK) is not None
+    assert view.raw_network(NETWORK) is not None
+    assert store.load(NETWORK, root).network_id == NETWORK
+    assert auth.check(ctx, {"op": "net_member_list", "epoch": original.epoch}).action == (
+        "net_member_list"
+    )
 
 
 def test_deleted_network_is_never_resurrected_from_last_known_good(root: Path) -> None:
@@ -717,7 +743,7 @@ def test_decode_failure_then_fresh_reread_oserror_still_never_quarantines(
     assert target.exists() and _corrupt_files(root) == []
 
 
-def test_load_secrets_and_require_secrets_survive_transient_oserror(
+def test_load_secrets_and_require_secrets_retry_then_fail_closed_on_lock(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret_hex = wire.b64u(b"s" * 32)
@@ -737,16 +763,29 @@ def test_load_secrets_and_require_secrets_survive_transient_oserror(
     assert store.load_secrets(NETWORK, root).secret == secret_hex
     assert cold[secrets_file] == 2
 
-    # Persistent lock beyond retries after a prior good read: serves last-good SecretState.
+    # Persistent lock beyond retries after a prior good read: NEVER serve stale key.
     store._JSON_FILE_CACHE.clear()
+    ctl = {"locked": True}
     _inject_read_errors(
         monkeypatch,
         lambda p, n: (
-            PermissionError(13, "Permission denied", os.fspath(p)) if p == secrets_file else None
+            PermissionError(13, "Permission denied", os.fspath(p))
+            if p == secrets_file and ctl["locked"]
+            else None
         ),
     )
+    with pytest.raises(OSError) as raised:
+        store.load_secrets(NETWORK, root)
+    assert not isinstance(raised.value, FileNotFoundError)
+    with pytest.raises(types.MeshRefusal) as refused:
+        store.require_secrets(NETWORK, root)
+    assert refused.value.code == "busy"
+    assert str(secrets_file) not in str(refused.value)
+    assert secrets_file.exists()
+    assert _corrupt_files(root) == []
+
+    ctl["locked"] = False
     assert store.require_secrets(NETWORK, root).secret == secret_hex
-    assert store.load_secrets(NETWORK, root).epoch == 2
 
 
 def test_secrets_cold_persistent_lock_is_not_filenotfound_and_deletion_still_wins(
@@ -766,8 +805,11 @@ def test_secrets_cold_persistent_lock_is_not_filenotfound_and_deletion_still_win
     with pytest.raises(OSError) as raised:
         store.load_secrets(NETWORK, root)
     assert not isinstance(raised.value, FileNotFoundError)
+    with pytest.raises(types.MeshRefusal) as busy_refusal:
+        store.require_secrets(NETWORK, root)
+    assert busy_refusal.value.code == "busy"
 
-    # Genuine deletion after last-good was cached still makes the secret absent.
+    # Genuine deletion after reads happened still makes the secret absent.
     monkeypatch.undo()
     assert store.load_secrets(NETWORK, root).secret == secret_hex  # populate last-good
     secrets_file.unlink()
@@ -806,7 +848,7 @@ def test_queued_frames_never_unlinks_or_serves_stale_on_transient_oserror(
     assert len(recovered) == 1 and recovered[0][1]["epoch"] == 7
 
 
-def test_pending_loaders_do_not_drop_or_quarantine_on_transient_oserror(
+def test_pending_loaders_never_quarantine_or_serve_last_good_on_oserror(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pending = types.PendingPairing(
@@ -824,25 +866,30 @@ def test_pending_loaders_do_not_drop_or_quarantine_on_transient_oserror(
     store.save_pair_decision(decision, root)
     p_path = store.pending_path("inv_lock_test", root)
     d_path = store.decision_path("inv_lock_test", root)
-    # Prime last-good for both.
     assert store.pending_pairing("inv_lock_test", root) is not None
     assert store.pair_decision("inv_lock_test", root) is not None
     store._JSON_FILE_CACHE.clear()
 
+    locked = True
     _inject_read_errors(
         monkeypatch,
         lambda p, n: (
             PermissionError(13, "Permission denied", os.fspath(p))
-            if p in (p_path, d_path)
+            if p in (p_path, d_path) and locked
             else None
         ),
     )
+    # Non-listing loaders never serve last-good and NEVER quarantine on a lock.
+    assert store.pending_pairing("inv_lock_test", root) is None
+    assert store.pair_decision("inv_lock_test", root) is None
+    assert p_path.exists() and d_path.exists()
+    assert list(store.pending_dir(root).glob(f"*{store.CORRUPT_SUFFIX}")) == []
+
+    locked = False
     got_pending = store.pending_pairing("inv_lock_test", root)
     got_decision = store.pair_decision("inv_lock_test", root)
     assert got_pending is not None and got_pending.invite_id == "inv_lock_test"
     assert got_decision is not None and got_decision.decision == "admit"
-    assert p_path.exists() and d_path.exists()
-    assert list(store.pending_dir(root).glob(f"*{store.CORRUPT_SUFFIX}")) == []
 
 
 def test_list_networks_survives_stat_and_scandir_oserror_without_raising(
@@ -888,14 +935,31 @@ def test_list_networks_survives_stat_and_scandir_oserror_without_raising(
     mode = "scandir"
     assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
 
-    # 3. Without last-good (cold process): returns [] rather than raising, and quarantines nothing.
+    # 3. scandir locked but files readable: fresh-reads them from disk via stat existence.
     last_good = getattr(store, "_LAST_GOOD_JSON", None)
     saved_good = dict(last_good) if last_good is not None else {}
     if last_good is not None:
         last_good.clear()
     store._JSON_FILE_CACHE.clear()
-    assert store.list_networks(root) == []
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
     assert _corrupt_files(root) == []
+
+    # With both scandir and file reads locked and no last-good: [] rather than raising.
+    if last_good is not None:
+        last_good.clear()
+    store._JSON_FILE_CACHE.clear()
+    with monkeypatch.context() as sub:
+        sub.setattr(
+            Path,
+            "read_text",
+            lambda self, *a, **k: (_ for _ in ()).throw(
+                PermissionError(13, "Permission denied", os.fspath(self))
+            ),
+        )
+        store._JSON_FILE_CACHE.clear()
+        assert store.list_networks(root) == []
+        assert _corrupt_files(root) == []
+        store._JSON_FILE_CACHE.clear()
     if last_good is not None:
         last_good.update(saved_good)
 
@@ -950,27 +1014,40 @@ def test_concurrent_replace_and_sharing_lock_windows_never_quarantine(
 
     n_readers = 3
     barrier = threading.Barrier(n_readers + 1, timeout=30)
+    phase2_barrier = threading.Barrier(n_readers + 1, timeout=30)
     errors: list[BaseException] = []
     locked_results: list[list[str]] = []
+
+    authority_lock_failures = [0]
+
+    def check_authority(fn: Callable[[], Any]) -> None:
+        try:
+            value = fn()
+        except FileNotFoundError as exc:
+            raise AssertionError("transient lock misreported as FileNotFoundError") from exc
+        except OSError:
+            with counter_lock:
+                authority_lock_failures[0] += 1
+            return
+        assert getattr(value, "network_id", NETWORK) == NETWORK
 
     def reader(index: int) -> None:
         try:
             # Phase 1: sustained lock while all readers read before meeting the barrier.
             listed = store.list_networks(root)
-            one = store.load(NETWORK, root)
             with counter_lock:
                 locked_results.append([r.network_id for r in listed])
-            assert one.network_id == NETWORK
-            assert store.load_secrets(NETWORK, root).secret == wire.b64u(b"k" * 32)
+            check_authority(lambda: store.load(NETWORK, root))
+            check_authority(lambda: store.load_secrets(NETWORK, root))
             barrier.wait()  # all readers have completed locked reads; lock still held
-            # Phase 2: keep reading while writer does real atomic replaces + lock windows.
-            while not done.is_set():
+            # Phase 2: bounded 25 rounds each while writer does atomic replaces.
+            for _ in range(25):
                 for row in store.list_networks(root):
                     assert row.network_id == NETWORK
                     assert row.name.startswith("home-net")
-                loaded = store.load(NETWORK, root)
-                assert loaded.network_id == NETWORK
-                assert store.load_secrets(NETWORK, root).secret == wire.b64u(b"k" * 32)
+                check_authority(lambda: store.load(NETWORK, root))
+                check_authority(lambda: store.load_secrets(NETWORK, root))
+            phase2_barrier.wait()
         except BaseException as exc:  # noqa: BLE001 - reported in the main assertion below
             with counter_lock:
                 errors.append(exc)
@@ -979,32 +1056,45 @@ def test_concurrent_replace_and_sharing_lock_windows_never_quarantine(
         threading.Thread(target=reader, args=(i,), name=f"store-read-lock-{i}")
         for i in range(n_readers)
     ]
+    store._JSON_FILE_CACHE.clear()
     all_locked.set()
     lock_active.set()
     for t in threads:
         t.start()
-    # Readers reach the barrier only AFTER finishing their locked reads, so this
-    # rendezvous proves every reader completed phase 1 under ``all_locked``.
-    barrier.wait()
-    assert all_locked.is_set()
-    all_locked.clear()
-    for i in range(80):
-        lock_active.set()
-        with store.mutate(NETWORK, root) as current:
-            current.name = f"home-net-{i % 3}"
-            store.save(current, root)
-        store.save_secrets(
-            types.SecretState(network_id=NETWORK, epoch=1, secret=wire.b64u(b"k" * 32)),
-            root,
-        )
+    writer_writes = 0
+    try:
+        # Readers reach the barrier only AFTER finishing their locked reads, so this
+        # rendezvous proves every reader completed phase 1 under ``all_locked``.
+        barrier.wait()
+        assert all_locked.is_set()
+        all_locked.clear()
+        for i in range(80):
+            lock_active.set()
+            try:
+                # ``mutate`` -> ``load`` now fails closed (PermissionError) on a
+                # locked read instead of writing back stale last-good: retry next
+                # lock window exactly as a real writer retries a sharing lock.
+                with store.mutate(NETWORK, root) as current:
+                    current.name = f"home-net-{i % 3}"
+                writer_writes += 1
+            except PermissionError:
+                pass
+            lock_active.clear()
         lock_active.clear()
-    done.set()
-    for t in threads:
-        t.join(timeout=30)
+        phase2_barrier.wait()
+    finally:
+        lock_active.clear()
+        done.set()
+        for t in threads:
+            t.join(timeout=30)
 
+    assert writer_writes > 0, "writer must complete real atomic updates outside locks"
     assert not any(t.is_alive() for t in threads), "a reader never returned"
     assert errors == [], f"readers raised during transient locks: {errors[:3]!r}"
     assert lock_reads > 0, "lock injection must actually have fired"
+    assert (
+        authority_lock_failures[0] > 0
+    ), "sustained lock windows must have exercised authority fail-closed paths"
     assert len(locked_results) == n_readers
     assert all(
         ids == [NETWORK] for ids in locked_results
@@ -1013,6 +1103,227 @@ def test_concurrent_replace_and_sharing_lock_windows_never_quarantine(
     assert target.exists()
     final = store.load(NETWORK, root)
     assert final.network_id == NETWORK and final.name.startswith("home-net")
+
+
+def test_last_good_pool_holds_only_list_network_record_entries(root: Path) -> None:
+    """M2: ``.frame``/pending/secret reads never write to or evict last-good records."""
+    _save_with_peer(root)
+    rec_path = store.record_path(NETWORK, root)
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+
+    pool = getattr(store, "_LAST_GOOD_JSON", None)
+    assert pool is not None
+
+    # 520 queued frame files + 40 pending files (560 non-record files > 512 LRU cap).
+    device_id = "d_" + "b" * 32
+    out_dir = store.ensure_peer_outbox_dir(device_id, root)
+    for i in range(520):
+        (out_dir / f"{i:013d}-1-{i:08x}.frame").write_text(
+            json.dumps({"op": "net_epoch", "epoch": i}), encoding="utf-8"
+        )
+    store.ensure_pending_dir(root)
+    template = types.PendingPairing(
+        invite_id="tmpl",
+        network_id=NETWORK,
+        network_name="home-net",
+        joiner_device_id="d_" + "c" * 32,
+        joiner_name="joiner",
+        sas="123456",
+        fingerprint="fp",
+        expires_at=time_now() + 600,
+    )
+    for i in range(40):
+        body = template.to_json()
+        body["invite_id"] = f"inv_m2_{i}"
+        store.pending_path(f"inv_m2_{i}", root).write_text(json.dumps(body), encoding="utf-8")
+
+    # Read them all through the real store loaders.
+    assert len(store.queued_frames(device_id, root)) == 520
+    for i in range(40):
+        assert store.pending_pairing(f"inv_m2_{i}", root) is not None
+    store.save_secrets(types.SecretState(network_id=NETWORK, epoch=1, secret="s"), root)
+    assert store.load_secrets(NETWORK, root).secret == "s"
+
+    assert set(pool) == {
+        store._last_good_key(rec_path)
+    }, f"last-good pool must contain ONLY the list_networks record key, got {len(pool)} keys"
+    assert store._last_good_network(rec_path) is not None, "record last-good must not be evicted"
+
+    # forget() clears the record's last-good entry immediately.
+    store.forget(NETWORK, root)
+    assert pool == {}
+    assert store.list_networks(root) == []
+
+
+def test_scandir_lock_never_resurrects_externally_deleted_network(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m1: externally unlinked B is excluded by stat even under scandir + read locks."""
+    other_id = "n_ffffffffffffffffffffffff"
+    store.save(_record(), root)
+    store.save(_record(other_id, name="b-net"), root)
+    other_root = root / "other"
+    other_net_id = "n_eeeeeeeeeeeeeeeeeeeeeeee"
+    store.save(_record(other_net_id, name="c-net"), other_root)
+
+    assert len(store.list_networks(root)) == 2
+    assert [r.network_id for r in store.list_networks(other_root)] == [other_net_id]
+
+    # External unlink (another process's `lop network rm` bypasses this process's cache).
+    store.record_path(other_id, root).unlink()
+
+    real_scandir = os.scandir
+    directory = store.networks_dir(root)
+    other_dir = store.networks_dir(other_root)
+    scandir_locked = True
+    lock_both = False
+
+    @contextmanager
+    def fake_scandir(path: Any) -> Iterator[Any]:
+        if scandir_locked and isinstance(path, (str, os.PathLike)):
+            target_str = os.fspath(path)
+            if target_str == os.fspath(directory) or (
+                lock_both and target_str == os.fspath(other_dir)
+            ):
+                raise PermissionError(13, "Permission denied", target_str)
+        with real_scandir(path) as it:
+            yield list(it)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    # First: scandir locked, files on disk readable.
+    listed = store.list_networks(root)
+    assert [r.network_id for r in listed] == [NETWORK]
+
+    # Second: also lock A's read_text so A is served from record last-good and B could
+    # ONLY be excluded by the os.stat existence check (not by a fresh read of A).
+    a_path = store.record_path(NETWORK, root)
+    store._JSON_FILE_CACHE.clear()
+    with monkeypatch.context() as sub:
+        real_rt = Path.read_text
+
+        def locked_a_read(self: Path, *a: Any, **k: Any) -> str:
+            if self == a_path:
+                raise PermissionError(13, "Permission denied", os.fspath(self))
+            return real_rt(self, *a, **k)
+
+        sub.setattr(Path, "read_text", locked_a_read)
+        listed_locked = store.list_networks(root)
+        assert [r.network_id for r in listed_locked] == [
+            NETWORK
+        ], "deleted B must never be resurrected from last-good under scandir lock"
+    store._JSON_FILE_CACHE.clear()
+
+    # Cross-root scoping preserved even with BOTH directories' scandir locked.
+    lock_both = True
+    assert [r.network_id for r in store.list_networks(other_root)] == [other_net_id]
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+    lock_both = False
+
+    # Recovery once scandir unlocks.
+    scandir_locked = False
+    assert [r.network_id for r in store.list_networks(root)] == [NETWORK]
+    assert _corrupt_files(root) == []
+
+
+def test_secrets_and_pending_loaders_never_use_last_good_on_corrupt_json(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 7: corrupt/tampered JSON never falls back to an earlier good value."""
+    secret_hex = wire.b64u(b"q" * 32)
+    store.save_secrets(types.SecretState(network_id=NETWORK, epoch=3, secret=secret_hex), root)
+    secrets_file = store.secrets_path(NETWORK, root)
+    assert store.load_secrets(NETWORK, root).secret == secret_hex
+    store.save(_record(), root)
+    assert len(store.list_networks(root)) == 1
+
+    for bad in ('{"network_id": "x", broken', "[1, 2]"):
+        secrets_file.write_text(bad, encoding="utf-8")
+        store._JSON_FILE_CACHE.clear()
+        with pytest.raises((OSError, ValueError, TypeError)) as load_err:
+            store.load_secrets(NETWORK, root)
+        assert getattr(load_err.value, "secret", None) != secret_hex
+        with pytest.raises((OSError, ValueError, TypeError, types.MeshRefusal)) as req_err:
+            store.require_secrets(NETWORK, root)
+        assert secret_hex not in str(req_err.value)
+    # Secrets file itself is never quarantined.
+    assert not list(store.networks_dir(root).glob("*.secrets.json*.corrupt"))
+
+    # Pending loaders on corrupt JSON return None, never an earlier parsed object.
+    now = time_now()
+    invite_id = "inv_corrupt_check"
+    pre_id = "inv_corrupt_pre"
+    pj_id = "join_corrupt_pj"
+    ja_id = "ans_corrupt_ja"
+    objects: list[tuple[Any, Any, Any, Any]] = [
+        (
+            store.save_pending_pairing,
+            store.pending_pairing,
+            store.pending_path,
+            types.PendingPairing(
+                invite_id=invite_id,
+                network_id=NETWORK,
+                network_name="n",
+                joiner_device_id="d_" + "c" * 32,
+                joiner_name="j",
+                sas="1",
+                fingerprint="f",
+                expires_at=now + 600,
+            ),
+        ),
+        (
+            store.save_pair_decision,
+            store.pair_decision,
+            store.decision_path,
+            types.PairDecision(invite_id=invite_id, decision="admit", matched=True),
+        ),
+        (
+            store.save_pre_approval,
+            lambda iid, r: store.pre_approval(iid, r, now=now + 10),
+            store.pre_approval_path,
+            types.PairPreApproval(
+                invite_id=pre_id,
+                network_id=NETWORK,
+                joiner_device_id="d_" + "c" * 32,
+                answered_by="",
+                expires_at=now + 600,
+            ),
+        ),
+        (
+            store.save_pending_join,
+            store.pending_join,
+            store.parked_join_path,
+            types.PendingJoin(
+                invite_id=pj_id,
+                network_id=NETWORK,
+                network_name="n",
+                inviter_device_id="d_" + "a" * 32,
+                inviter_name="inv",
+                sas="1",
+                fingerprint="f",
+                expires_at=now + 600,
+            ),
+        ),
+        (
+            store.save_join_answer,
+            store.join_answer,
+            store.join_answer_path,
+            types.JoinAnswer(invite_id=ja_id, decision="admit", code="1"),
+        ),
+    ]
+    for saver, loader, resolver, obj in objects:
+        saver(obj, root)
+        iid = obj.invite_id
+        assert loader(iid, root) is not None, f"{obj} fixture failed to load valid object"
+        target = resolver(iid, root)
+        target.write_text('{"invite_id": "x", tampered', encoding="utf-8")
+        store._JSON_FILE_CACHE.clear()
+        assert loader(iid, root) is None, f"{iid} returned stale object on corrupt JSON"
+        assert target.exists(), f"{iid} corrupt JSON must not be unlinked"
+
+    pool = getattr(store, "_LAST_GOOD_JSON", {})
+    for key in pool:
+        assert ".pending.json" not in key and ".frame" not in key and ".secrets.json" not in key
 
 
 def test_forget_removes_this_devices_own_copy_only(root: Path) -> None:
