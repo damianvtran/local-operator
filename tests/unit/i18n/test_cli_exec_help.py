@@ -97,13 +97,11 @@ def _without_slow_gc_telemetry():
     original_slow_pause_ms = gc_policy._slow_pause_ms
     gc.callbacks[:] = [cb for cb in gc.callbacks if cb is not gc_policy._slow_gc_callback]
     gc_policy._gc_starts.clear()
-    # A >=1 s GC pause before this window (on a large CI worker heap) spawns
-    # the asynchronous ``gc-heap-histogram`` daemon thread. Wait for any
-    # already-running thread to finish emitting its warning before ``cli.main``
-    # redirects root logging onto ``capsys`` stderr.
-    hist_thread = gc_policy._histogram_thread
-    if hist_thread is not None and hist_thread.is_alive():
-        hist_thread.join(timeout=5.0)
+    # A >=1 s GC pause before this window (on a large CI worker heap) queues
+    # the asynchronous ``gc-heap-histogram`` walk on the persistent worker
+    # thread. Wait for any pending/in-flight walk to finish emitting its
+    # warning before ``cli.main`` redirects root logging onto ``capsys`` stderr.
+    gc_policy.wait_for_heap_histogram(timeout=5.0)
     try:
         yield
     finally:
@@ -290,10 +288,8 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
         # record_locale) so the zero-threshold probe measures the guard itself.
         gc.disable()
         # On a large CI worker heap, ``real_collect()`` above can take >=1 s
-        # and spawn ``gc-heap-histogram``; drain it before clearing caplog/capsys.
-        hist_thread = gc_policy._histogram_thread
-        if hist_thread is not None and hist_thread.is_alive():
-            hist_thread.join(timeout=5.0)
+        # and queue ``gc-heap-histogram``; drain it before clearing caplog/capsys.
+        gc_policy.wait_for_heap_histogram(timeout=5.0)
         caplog.clear()
         capsys.readouterr()
 
@@ -324,23 +320,26 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
 
 
 def test_without_slow_gc_telemetry_joins_inflight_histogram_thread(monkeypatch):
-    """An already-running gc-heap-histogram thread must finish before the window yields."""
+    """An in-flight gc-heap-histogram walk must finish before the window yields."""
 
     finished = threading.Event()
 
-    def _slow_walk() -> None:
+    def _slow_walk(elapsed_ms: float, generation: object, tid: int) -> None:
+        del elapsed_ms, generation, tid
         time.sleep(0.03)
         finished.set()
 
-    thread = threading.Thread(target=_slow_walk, name="gc-heap-histogram", daemon=True)
-    monkeypatch.setattr(gc_policy, "_histogram_thread", thread)
-    thread.start()
+    gc_policy.reset_for_tests()
     try:
+        gc_policy.tune_serve_gc(force=True, histogram_ms=1_000.0)
+        monkeypatch.setattr(gc_policy, "_log_heap_histogram", _slow_walk)
+        gc_policy._request_heap_histogram(1_200.0, 2, 1)
         with _without_slow_gc_telemetry():
             assert finished.is_set()
-            assert not thread.is_alive()
+            assert gc_policy._histogram_request is None
+            assert not gc_policy._histogram_active.is_set()
     finally:
-        thread.join(timeout=2.0)
+        gc_policy.reset_for_tests()
 
 
 def test_real_entrypoint_still_fails_when_entrypoint_emits_log_records(

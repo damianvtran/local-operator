@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import threading
+import time
 import types
 from collections.abc import Iterator
 from pathlib import Path
@@ -150,7 +151,7 @@ def test_slow_gc_callback_logs_pid_counts_frozen_only_when_slow(
     assert caplog.records == []
 
     # Slow pause (>= 250 ms, < 1 s) emits pid, tid, counts and frozen counters
-    # only: no heap walk, no histogram thread.
+    # only: no heap walk, no histogram request.
     get_objects_calls = 0
     slow_ticks = iter([2_000_000_000, 2_450_000_000])  # 450 ms
     monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(slow_ticks))
@@ -158,7 +159,8 @@ def test_slow_gc_callback_logs_pid_counts_frozen_only_when_slow(
         gc_policy._slow_gc_callback("start", {"generation": 2})
         gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 12, "uncollectable": 0})
     assert get_objects_calls == 0
-    assert gc_policy._histogram_thread is None
+    assert gc_policy._histogram_worker_thread is not None
+    assert gc_policy._histogram_request is None
     assert len(caplog.records) == 1
     msg = caplog.records[0].getMessage()
     assert f"pid={os.getpid()}" in msg
@@ -167,6 +169,153 @@ def test_slow_gc_callback_logs_pid_counts_frozen_only_when_slow(
     assert "frozen=" in msg
     assert "tracked=" not in msg
     assert "elapsed=450.0ms" in msg
+
+
+def test_slow_gc_callback_requests_histogram_without_walking_or_starting_threads(
+    _reset_gc_policy: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
+
+    class _FakeWakeup:
+        def __init__(self) -> None:
+            self.set_calls = 0
+
+        def set(self) -> None:
+            self.set_calls += 1
+
+    fake_wakeup = _FakeWakeup()
+    get_objects_calls = 0
+    real_get_objects = gc.get_objects
+
+    def spy_get_objects(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal get_objects_calls
+        get_objects_calls += 1
+        return real_get_objects(*args, **kwargs)
+
+    monkeypatch.setattr(gc_policy.gc, "get_objects", spy_get_objects)
+    start_calls = 0
+    real_start = threading.Thread.start
+
+    def spy_start(self: threading.Thread, *args: Any, **kwargs: Any) -> None:
+        nonlocal start_calls
+        start_calls += 1
+        real_start(self, *args, **kwargs)
+
+    monkeypatch.setattr(threading.Thread, "start", spy_start)
+    # A monkeypatch context restores the real worker wakeup before the test
+    # ends, so the teardown reset can wake and join the worker thread.
+    with monkeypatch.context() as mp:
+        mp.setattr(gc_policy, "_histogram_wakeup", fake_wakeup)
+        ticks = iter([1_000_000_000, 2_300_000_000])  # 1.3 s pause
+        mp.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+        with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+            gc_policy._slow_gc_callback("start", {"generation": 2})
+            gc_policy._slow_gc_callback(
+                "stop", {"generation": 2, "collected": 7, "uncollectable": 0}
+            )
+    # The stop callback only stores a request and wakes the worker: no heap
+    # walk, and no thread start (Thread.start() waited ~28 ms for the new
+    # thread's first gc.get_objects() GIL slice at a 1.5 M-object heap).
+    assert get_objects_calls == 0
+    assert start_calls == 0
+    assert fake_wakeup.set_calls == 1
+    assert gc_policy._histogram_request == (1300.0, 2, threading.get_ident())
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert "elapsed=1300.0ms" in msg
+    assert "tracked=" not in msg
+
+
+def test_histogram_walk_is_bounded_sampled_and_cooldown_throttled(
+    _reset_gc_policy: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        gc_policy.tune_serve_gc(
+            slow_pause_ms=250.0,
+            histogram_ms=1_000.0,
+            histogram_cooldown_s=300.0,
+            histogram_sample_max=400,
+        )
+        is True
+    )
+    heap = [{"n": i} for i in range(1_200)]
+    get_objects_calls = 0
+    real_get_objects = gc.get_objects
+
+    def spy_get_objects(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal get_objects_calls
+        get_objects_calls += 1
+        return real_get_objects(*args, **kwargs)
+
+    monkeypatch.setattr(gc_policy.gc, "get_objects", spy_get_objects)
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._log_heap_histogram(1_200.0, 2, 7)
+    assert get_objects_calls == 1
+    line = caplog.records[-1].getMessage()
+    tracked = int(line.split("tracked=")[1].split()[0])
+    sampled = int(line.split("sampled=")[1].split()[0])
+    assert tracked > 400
+    assert 0 < sampled <= 400
+    assert f"pid={os.getpid()}" in line and "tid=7" in line and "frozen=" in line
+    assert "top=" in line and "dict=" in line
+
+    # A second >= 1 s pause inside the 300 s cooldown skips the O(heap) walk.
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._log_heap_histogram(1_300.0, 2, 7)
+    assert get_objects_calls == 1
+    assert "slow GC heap histogram: skipped (cooldown=300s" in caplog.records[-1].getMessage()
+
+    # Once the window elapses a walk runs again.
+    monkeypatch.setattr(gc_policy, "_histogram_last_walk", time.monotonic() - 301.0)
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._log_heap_histogram(1_400.0, 2, 7)
+    assert get_objects_calls == 2
+    assert "tracked=" in caplog.records[-1].getMessage()
+    del heap
+
+
+def test_histogram_worker_walks_heap_off_callback_for_slow_pause(
+    _reset_gc_policy: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        gc_policy.tune_serve_gc(
+            slow_pause_ms=250.0,
+            histogram_ms=1_000.0,
+            histogram_cooldown_s=0.0,
+            histogram_sample_max=500,
+        )
+        is True
+    )
+    worker = gc_policy._histogram_worker_thread
+    assert worker is not None and worker.is_alive()
+    ticks = iter([5_000_000_000, 6_300_000_000])  # 1.3 s pause
+    monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+    histogram_line = ""
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._slow_gc_callback("start", {"generation": 2})
+        gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 3, "uncollectable": 0})
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            for record in caplog.records:
+                message = record.getMessage()
+                if "slow GC heap histogram: " in message and "skipped" not in message:
+                    histogram_line = message
+                    break
+            if histogram_line:
+                break
+            time.sleep(0.01)
+    assert histogram_line, [r.getMessage() for r in caplog.records]
+    assert "elapsed=1300.0ms" in histogram_line
+    assert "tracked=" in histogram_line
+    assert "sampled=" in histogram_line
+    assert "top=" in histogram_line
+    assert gc_policy._histogram_request is None
 
 
 @pytest.mark.asyncio

@@ -241,11 +241,11 @@ def test_slow_gc_stop_callback_uses_cheap_counters_never_get_objects(
         raise AssertionError("gc.get_objects() ran inside the GC stop callback")
 
     monkeypatch.setattr(gc_policy.gc, "get_objects", forbidden_get_objects)
-    spawns: list[tuple[float, object, int]] = []
+    requests: list[tuple[float, object, int]] = []
     monkeypatch.setattr(
         gc_policy,
-        "_spawn_heap_histogram",
-        lambda elapsed_ms, generation, tid: spawns.append((elapsed_ms, generation, tid)),
+        "_request_heap_histogram",
+        lambda elapsed_ms, generation, tid: requests.append((elapsed_ms, generation, tid)),
     )
     real_get_count = gc.get_count
     seen_counts: list[tuple[int, int, int]] = []
@@ -262,7 +262,7 @@ def test_slow_gc_stop_callback_uses_cheap_counters_never_get_objects(
         gc_policy._slow_gc_callback("start", {"generation": 2})
         gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 7, "uncollectable": 0})
     assert get_objects_calls == 0
-    assert spawns == []
+    assert requests == []
     assert seen_counts, "the pause line must carry gc.get_count()"
     [record] = [rec for rec in caplog.records if "slow GC pause" in rec.getMessage()]
     message = record.getMessage()
@@ -282,32 +282,33 @@ def test_a_multi_second_pause_spawns_the_heap_histogram_off_the_callback(
 
     assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
     done = threading.Event()
-    spawned: list[tuple[float, object, int]] = []
-    real_spawn = gc_policy._spawn_heap_histogram
+    requested: list[tuple[float, object, int]] = []
+    walked: list[tuple[float, object, int]] = []
+    real_request = gc_policy._request_heap_histogram
 
-    def recording_spawn(elapsed_ms: float, generation: object, tid: int) -> None:
-        spawned.append((elapsed_ms, generation, tid))
-        real_spawn(elapsed_ms, generation, tid)
+    def recording_request(elapsed_ms: float, generation: object, tid: int) -> None:
+        requested.append((elapsed_ms, generation, tid))
+        real_request(elapsed_ms, generation, tid)
 
     def fake_histogram(elapsed_ms: float, generation: object, tid: int) -> None:
-        # Runs on the spawned daemon thread, never inside the stop callback.
-        spawned.append((-elapsed_ms, generation, threading.get_ident()))
+        # Runs on the persistent histogram worker, never inside the stop callback.
+        walked.append((-elapsed_ms, generation, threading.get_ident()))
         done.set()
 
     main_ident = threading.get_ident()
-    monkeypatch.setattr(gc_policy, "_spawn_heap_histogram", recording_spawn)
+    monkeypatch.setattr(gc_policy, "_request_heap_histogram", recording_request)
     monkeypatch.setattr(gc_policy, "_log_heap_histogram", fake_histogram)
     ticks = iter([1_000_000_000, 2_200_000_000])  # 1 200 ms: crosses the histogram floor
     monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
     with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
         gc_policy._slow_gc_callback("start", {"generation": 2})
         gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 3, "uncollectable": 0})
-    assert done.wait(timeout=5.0), "the spawn never ran the histogram thread"
-    assert spawned[0][1:] == (2, main_ident)
-    assert spawned[0][0] == pytest.approx(1200.0, abs=10.0)
-    assert spawned[1][0] < 0
-    assert spawned[1][0] == pytest.approx(-spawned[0][0])
-    assert spawned[1][2] != main_ident, "the histogram walk ran inline in the GC stop callback"
+    assert done.wait(timeout=5.0), "the histogram worker never ran the walk"
+    assert requested[0][1:] == (2, main_ident)
+    assert requested[0][0] == pytest.approx(1200.0, abs=10.0)
+    assert walked[0][0] < 0
+    assert walked[0][0] == pytest.approx(-requested[0][0])
+    assert walked[0][2] != main_ident, "the histogram walk ran inline in the GC stop callback"
 
 
 def test_heap_histogram_logs_tracked_count_and_top_types(
