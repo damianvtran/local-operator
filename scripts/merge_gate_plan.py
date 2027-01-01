@@ -297,7 +297,7 @@ def _full_plan(tier: str, reason: str) -> GatePlan:
         lane="full",
         reason=reason,
         run_unit=True,
-        shards=(0, 1, 2, 3, 4, 5, 6, 7),
+        shards=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
         unit_shards=(),
         e2e_mode="full",
         run_e2e=True,

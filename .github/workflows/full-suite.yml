@@ -186,7 +186,7 @@ jobs:
               echo "lane=full"
               echo "reason=$1"
               echo "run_unit=true"
-              echo "shards_json=[0, 1, 2, 3, 4, 5, 6, 7]"
+              echo "shards_json=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]"
               echo "e2e_mode=full"
               echo "run_e2e=true"
               echo "e2e_shards_json=[0, 1, 2, 3]"
@@ -376,8 +376,8 @@ jobs:
               echo "lane=full"
               echo "reason=$1"
               echo "run_unit=true"
-              echo "shards_json=[0, 1, 2, 3, 4, 5, 6, 7]"
-              echo "shard_count=8"
+              echo "shards_json=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]"
+              echo "shard_count=12"
               echo "e2e_mode=full"
               echo "run_e2e=true"
               echo "e2e_shards_json=[0, 1, 2, 3]"
@@ -479,9 +479,9 @@ jobs:
       record_test_cache: ${{ (needs.precondition.outputs.release_bump_batch != 'true' || (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
-      # Run all 8x2=16 nightly unit shards in one wave alongside 4 e2e jobs
-      # (20/20 account pool capacity); PR, 6-hourly, and release-bump runs
-      # execute all 8 shards concurrently.
+      # Run all 12 PR/6h/release-bump unit shards + 4 e2e shards in one wave
+      # (16/20 pool capacity); cap nightly 2-Python x 12-shard runs at 16
+      # concurrent unit jobs alongside 4 e2e jobs (20/20 account pool capacity).
       max-parallel: 16
       matrix:
         # PR merge gates, 6-hourly rolling batches, and verified 1-line
@@ -491,8 +491,8 @@ jobs:
         python-version: ${{ fromJSON((github.event_name == 'pull_request' || (github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *') || needs.precondition.outputs.release_bump_batch == 'true') && '["3.13"]' || '["3.12", "3.13"]') }}
         # Dynamic shard matrix: Tier 1/2/3A (including incremental release-bump
         # deltas) boot only the needed shards (ZERO idle VMs); Tier 3B and full
-        # runs boot all 8 shards [0..7].
-        shard: ${{ fromJSON(needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]') }}
+        # runs boot all 12 shards [0..11].
+        shard: ${{ fromJSON(needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') }}
     env:
       # 4 workers (1/vCPU, ~4 GB/worker) avoids OOM kills on 16 GB ubuntu-latest
       # (6 workers OOM-killed gw0 in PR #6203 run 53058469806).
@@ -556,7 +556,7 @@ jobs:
         env:
           LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
           SHARD_INDEX: ${{ matrix.shard }}
-          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]' }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]' }}
           RELEASE_BUMP_BASE: ${{ needs.precondition.outputs.release_bump_base }}
           RELEASE_BUMP_PARENT: ${{ needs.precondition.outputs.release_bump_parent }}
           PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
@@ -624,7 +624,7 @@ jobs:
             cat shard_tests.txt
           else
             python scripts/shard_tests.py \
-              --shard ${{ matrix.shard }} --total 8 --out shard_tests.txt
+              --shard ${{ matrix.shard }} --total 12 --out shard_tests.txt
           fi
 
       - name: Prepare cross-branch test cache
@@ -638,7 +638,7 @@ jobs:
           LANE_REASON: ${{ needs.precondition.outputs.lane_reason || needs.changes.outputs.lane_reason }}
           RELEASE_BUMP_BATCH: ${{ needs.precondition.outputs.release_bump_batch }}
           HAS_FULL_SUITE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-suite') && 'true' || 'false' }}
-          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]' }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]' }}
           PINNED_TEST_CACHE_KEYS: ${{ needs.precondition.outputs.pinned_test_cache_keys || '[]' }}
           RECORD_TEST_CACHE: ${{ (needs.precondition.outputs.release_bump_batch != 'true' || (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
         run: |
@@ -801,7 +801,7 @@ jobs:
           LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
           PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
           SHARD_INDEX: ${{ matrix.shard }}
-          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7]' }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]' }}
           RUN_SERIAL_CONTROLS: ${{ (needs.changes.outputs.run_serial_controls != 'false' && needs.precondition.outputs.run_serial_controls != 'false') && 'true' || 'false' }}
         run: |
           set -uo pipefail
@@ -889,7 +889,7 @@ jobs:
               sys.exit(f"shard index {idx} out of range for {total} shard(s)")
           weights, fallback = shard_tests.load_weights(pathlib.Path("tests/durations.json"))
           # Reserve shard-0 serial-controls fixed load ONLY when this run runs
-          # serial controls on shard 0 (full 8-shard batches), never on tiered runs.
+          # serial controls on shard 0 (full 12-shard batches), never on tiered runs.
           fixed_zero = (
               shard_tests.TREES["unit"].shard_zero_fixed_load_seconds
               if (

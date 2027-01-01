@@ -633,8 +633,8 @@ def test_the_unresolved_error_names_the_string_that_was_tried(
 
 def test_unit_shard_capacity_changes_without_relaxing_timeout() -> None:
     """The fleet repair buys parallel capacity, never fewer tests or a higher cap."""
-    assert _shard_plan("test") == ("unit", 8)
-    assert shard_tests.TREES["unit"].default_shards == 8
+    assert _shard_plan("test") == ("unit", 12)
+    assert shard_tests.TREES["unit"].default_shards == 12
     assert _ci_jobs()["test"]["timeout-minutes"] == 38
 
 
@@ -1503,7 +1503,7 @@ def test_lpt_reserves_serial_load_before_assigning_files(
     """
     tree, total = _shard_plan(job)
     load = _serial_step_ceiling_seconds() * CI_UNIT_WORKERS
-    files = [f"test_{i}.py" for i in range(total)]
+    files = [f"test_{i:02d}.py" for i in range(total)]
     shards = shard_tests.partition(files, {}, load + delta, total, tree=tree)
     assert files[0] in shards[first_shard]
     assert files[-1] in shards[last_shard]

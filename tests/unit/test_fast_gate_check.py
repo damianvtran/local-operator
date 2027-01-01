@@ -577,11 +577,11 @@ NON_BUMP_RELEASE_COMMIT = {
     "files": [{"filename": "CHANGELOG.md", "patch": "@@ -1 +1 @@\n-a\n+b"}],
 }
 
-#: Live 8-shard 3.13 + 4-shard Linux push (full batch fallback, in progress).
+#: Live 12-shard 3.13 + 4-shard Linux push (full batch fallback, in progress).
 IN_FLIGHT_FULL_BATCH = jobs(
     ("changes", "success"),
     ("precondition", "success"),
-    *(("test (3.13, " + str(i) + ")", None) for i in range(8)),
+    *(("test (3.13, " + str(i) + ")", None) for i in range(12)),
     *(("tui-e2e (ubuntu-latest, " + str(i) + ")", None) for i in range(4)),
 )
 
@@ -944,7 +944,7 @@ BUMP_PATCH = '@@ -5,3 +5,3 @@\n-version = "0.113.27"\n+version = "0.113.28"'
 GREEN_BATCH = jobs(
     ("changes", "success"),
     ("precondition", "success"),
-    *(("test (3.13, " + str(i) + ")", "success") for i in range(8)),
+    *(("test (3.13, " + str(i) + ")", "success") for i in range(12)),
     *(("tui-e2e (ubuntu-latest, " + str(i) + ")", "success") for i in range(4)),
     ("Merge gate (full suite)", "success"),
 )

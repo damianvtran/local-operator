@@ -1682,7 +1682,7 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
             "LANE": "full",
             "RELEASE_BUMP_BATCH": "true",
             "RECORD_TEST_CACHE": "true",
-            "SHARDS_JSON": "[0, 1, 2, 3, 4, 5, 6, 7]",
+            "SHARDS_JSON": "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
         }
     )
     assert out_push["lookup"] == "false"

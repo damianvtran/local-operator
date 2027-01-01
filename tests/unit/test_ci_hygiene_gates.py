@@ -111,7 +111,7 @@ def test_every_heavy_full_suite_job_is_gated_on_the_precondition() -> None:
     plan_bump = next(st for st in pre_steps if st.get("id") == "plan_bump")
     assert required_bump_clauses <= _conjunctive_clauses(str(plan_bump.get("if") or ""))
     assert "--allow-version-only-pyproject" in plan_bump["run"]
-    assert "shards_json=[0, 1, 2, 3, 4, 5, 6, 7]" in plan_bump["run"]
+    assert "shards_json=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]" in plan_bump["run"]
     assert "e2e_shards_json=[0, 1, 2, 3]" in plan_bump["run"]
     assert "--allow-version-only-pyproject" not in str(jobs["changes"])
     # The trusted tree is the live main tip `changes` resolved, never the stale
@@ -320,16 +320,7 @@ def test_pr_merge_gate_path_still_runs_every_shard() -> None:
     )
     assert " ".join(jobs["test"]["if"].split()) == unit_gate
     assert " ".join(jobs["tui-e2e"]["if"].split()) == e2e_gate
-    assert _eval_full_shard_fallback(jobs["test"]["strategy"]["matrix"]["shard"]) == [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-    ]
+    assert _eval_full_shard_fallback(jobs["test"]["strategy"]["matrix"]["shard"]) == list(range(12))
     assert _eval_full_shard_fallback(jobs["tui-e2e"]["strategy"]["matrix"]["shard"]) == [0, 1, 2, 3]
     assert _eval_pr_conditional_matrix(
         jobs["test"]["strategy"]["matrix"]["python-version"], "pull_request"

@@ -135,7 +135,7 @@ def test_non_pr_events_always_run_full_suite(tmp_path: Path, event: str) -> None
     assert (p.tier, p.lane, p.shards, p.e2e_mode, p.e2e_shards) == (
         "full",
         "full",
-        (0, 1, 2, 3, 4, 5, 6, 7),
+        (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
         "full",
         (0, 1, 2, 3),
     )
@@ -314,7 +314,7 @@ def test_tier2_unplaced_prod_file_escalates_safely_to_tier3b(tmp_path: Path) -> 
     )
     assert p.tier == "3b"
     assert p.lane == "full"
-    assert p.shards == (0, 1, 2, 3, 4, 5, 6, 7)
+    assert p.shards == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 
 
 def test_tier3a_hub_file_selects_owning_subsystem_plus_smoke_pack(tmp_path: Path) -> None:
@@ -355,7 +355,7 @@ def test_tier3b_hard_denylist_forces_full_suite(tmp_path: Path, path: str) -> No
     p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=[path])
     assert p.tier == "3b"
     assert p.lane == "full"
-    assert p.shards == (0, 1, 2, 3, 4, 5, 6, 7)
+    assert p.shards == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
     assert p.e2e_mode == "full"
     assert p.e2e_shards == (0, 1, 2, 3)
 
@@ -396,7 +396,7 @@ def test_run_full_suite_label_escalates_tier0_and_tier1_to_tier3b(tmp_path: Path
             "full",
             True,
             True,
-            (0, 1, 2, 3, 4, 5, 6, 7),
+            (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
             (0, 1, 2, 3),
         )
 
@@ -556,7 +556,7 @@ def test_hub_file_never_downgrades_unplaced_files_from_tier3b_to_tier3a(tmp_path
         )
         assert alone.tier == "3b" and alone.lane == "full", (unplaced, alone)
         assert with_hub.tier == "3b" and with_hub.lane == "full", (unplaced, with_hub)
-        assert with_hub.shards == (0, 1, 2, 3, 4, 5, 6, 7)
+        assert with_hub.shards == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
         assert with_hub.e2e_mode == "full"
 
     # Real-repo regression pin for PR #4880 (system.md + session_factory.py).
@@ -982,7 +982,7 @@ def test_cli_writes_outputs_and_plan_json(tmp_path: Path) -> None:
     assert rc == 0
     out_map = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
     assert out_map["tier"] == "full"
-    assert out_map["shards_json"] == "[0, 1, 2, 3, 4, 5, 6, 7]"
+    assert out_map["shards_json"] == "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]"
     payload = json.loads(plan_file.read_text())
     assert payload["lane"] == "full"
     assert "Merge gate plan: Tier FULL" in summary.read_text()

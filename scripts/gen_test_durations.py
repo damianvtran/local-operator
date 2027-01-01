@@ -254,9 +254,9 @@ def _workflow_shards(workflow: str, *, require_default_checkout: bool = False) -
             raise ValueError("source workflow: shard must be a literal integer sequence")
         else:
             values = [int(value.value) for value in shards.value]
-        if values not in [list(range(n)) for n in (5, 6, 8)]:
+        if values not in [list(range(n)) for n in (5, 6, 8, 12)]:
             raise ValueError(
-                "source workflow: expected contiguous literal five/six/eight shard matrix"
+                "source workflow: expected contiguous literal five/six/eight/twelve shard matrix"
             )
         return values
     except yaml.YAMLError as exc:
@@ -454,9 +454,15 @@ def ci_run(
         raise ValueError(f"run {run_id} attempt {attempt} did not complete successfully")
     if run["path"] not in SHARD_WORKFLOWS:
         raise ValueError(f"not a comparable CI workflow: {run['path']}")
+
+    def _shard_sort_key(job: dict[str, Any]) -> tuple[int, str]:
+        name = str(job.get("name", ""))
+        match = re.search(r",\s*(\d+)\)$", name)
+        return (int(match.group(1)) if match else -1, name)
+
     shards = sorted(
         (j for j in jobs if j["name"].startswith(f"test ({python}, ")),
-        key=lambda j: j["name"],
+        key=_shard_sort_key,
     )
     if not shards:
         raise ValueError(f"run {run_id}: no unit shard jobs for source validation")

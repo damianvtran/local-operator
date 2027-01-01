@@ -210,7 +210,7 @@ TREES: dict[str, Tree] = {
         name="unit",
         glob="tests/unit/**/test_*.py",
         manifest=REPO / "tests" / "durations.json",
-        default_shards=8,
+        default_shards=12,
         # The full-suite workflow runs a serial step only on shard 0. Reserve
         # its entire 60 s wall-time ceiling in the scheduler's test-seconds
         # (four xdist workers). The CI hygiene guard checks both workflow inputs.
