@@ -41,7 +41,7 @@ import time
 import zlib
 from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
@@ -332,6 +332,10 @@ class CondensedWindowSelection:
     #: Only the newest raw run can be partial. At and above ``loaded_from``
     #: an absent ordinal really is a hole; below it we have not looked yet.
     raw_ranges: DeferredRawRanges | None = None
+    #: Updated live journal signature witnessed when a ``ready`` Attempt-1 read
+    #: was promoted to an append-prefix selection after a concurrent live append
+    #: (eliminating a wasted ``retry=1`` full SQLite re-scan).
+    live_source: tuple[int, int, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -353,6 +357,10 @@ class PublicationWitness:
     st_ino: int
     st_size: int
     st_mtime_ns: int
+    #: True when the witness belongs to an append-prefix read (journal has grown
+    #: monotonically past ``signature`` on the same inode), so reopened handles
+    #: verify :func:`_prefix_current` instead of strict :func:`_current`.
+    is_prefix: bool = False
 
 
 @dataclass(frozen=True)
@@ -1688,6 +1696,26 @@ def _same_content_address(pub: Publication, prior: Publication) -> bool:
     )
 
 
+#: Bounded memory-mapped read window for immutable SQLite companions (8 MiB).
+#: Avoids per-page ``pread`` syscalls during B-tree traversal while keeping
+#: virtual address space bounded; ``closing(conn)`` unmaps cleanly on close.
+_READ_MMAP_BYTES = 8 * 1024 * 1024
+
+#: Maximum unindexed append delta accepted when promoting a ``ready`` Attempt-1
+#: selection to an append-prefix result on concurrent live append (matching
+#: ``condensed_reader.CONDENSED_PREFIX_MAX_BYTES``).
+_APPEND_PREFIX_ACCEPT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _configure_read_db(db: sqlite3.Connection) -> None:
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA query_only=ON")
+    try:
+        db.execute(f"PRAGMA mmap_size={_READ_MMAP_BYTES}")
+    except sqlite3.Error:
+        pass
+
+
 def _read(
     root: str | Path,
     sid: str,
@@ -1697,6 +1725,7 @@ def _read(
     prefix_ok: bool = False,
     witness_file: bool = False,
     retries_out: list[int] | None = None,
+    accept_grown_prefix: Callable[[Publication, Any, tuple[int, int, float]], Any] | None = None,
 ) -> Result:
     """One read-only handle per attempt; bounded retry on publication motion.
 
@@ -1789,13 +1818,34 @@ def _read(
                 with closing(
                     sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)
                 ) as db:
-                    db.execute("PRAGMA trusted_schema=OFF")
-                    db.execute("PRAGMA query_only=ON")
+                    _configure_read_db(db)
                     value = select(db, pub, _meta(db, pub))
                 if initial is not None and _file_identity(pub.path) != initial:
                     continue
                 if current(pub):
                     return Result("ready", (pub, value) if with_publication else value)
+                # When a ``ready`` read under ``prefix_ok=True`` fails strict
+                # ``_current(pub)`` ONLY because the live runtime appended rows
+                # monotonically on the same inode within the prefix budget,
+                # promote Attempt 1 directly instead of discarding it for a full
+                # ``retry=1`` SQLite re-scan. Callers opt in via
+                # ``accept_grown_prefix`` so selectors that branch on live-tail
+                # state (e.g. ``checkpoint_manifest``) keep retrying cleanly.
+                if (
+                    prefix_ok
+                    and current is _current
+                    and accept_grown_prefix is not None
+                    and _prefix_current(pub)
+                ):
+                    live_after = _journal_signature(root_path, sid)
+                    if (
+                        live_after is not None
+                        and live_after[1] >= pub.signature[1]
+                        and (live_after[1] - pub.signature[1]) <= _APPEND_PREFIX_ACCEPT_MAX_BYTES
+                        and _extends(pub, live_after)
+                    ):
+                        promoted = accept_grown_prefix(pub, value, live_after)
+                        return Result("ready", (pub, promoted) if with_publication else promoted)
                 previous = (pub, value, initial, live_before)
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
                 if not current(pub):
@@ -2460,7 +2510,18 @@ def cold_tail_facts(
             spend_seq=validated.get("spend_seq"),
         )
 
-    return _read(root, sid, select, prefix_ok=prefix_ok)
+    def _promote_tail_facts(
+        _pub: Publication, facts: TailFacts, _live_after: tuple[int, int, float]
+    ) -> TailFacts:
+        return replace(facts, is_prefix=True)
+
+    return _read(
+        root,
+        sid,
+        select,
+        prefix_ok=prefix_ok,
+        accept_grown_prefix=_promote_tail_facts if prefix_ok else None,
+    )
 
 
 def _fetch_seq_range(
@@ -2686,7 +2747,12 @@ def condensed_window(
 
         def witness() -> PublicationWitness:
             return PublicationWitness(
-                pub, pub.path, pub.signature, generation, *_file_identity(pub.path)
+                pub,
+                pub.path,
+                pub.signature,
+                generation,
+                *_file_identity(pub.path),
+                is_prefix=is_prefix,
             )
 
         runs: list[CondensedRunSummary] = []
@@ -2721,7 +2787,6 @@ def condensed_window(
             and raw_batch_rows > 0
             and runs
             and not runs[-1].settled
-            and not is_prefix
             and not has_newer
             and around_id is None
             and (cursor_seq is None or runs[-1].first_seq < cursor_seq <= runs[-1].last_seq)
@@ -2761,6 +2826,29 @@ def condensed_window(
             _fetch_seq_range(
                 db, raw_ranges.loaded_from, raw_ranges.loaded_through, covered_end, node_ranges
             )
+            # On an append-prefix tail read, extending the unsettled tail into
+            # the appended suffix can cross silent trailing rows in
+            # ``(tail.last_seq, covered_rows)``. Fetch that small trailing gap
+            # on this handle so Step 1 avoids a second SQLite open, while
+            # ignoring corrupt trailing rows here so non-extended reads keep
+            # exact eager parity.
+            if (
+                is_prefix
+                and cursor_seq is None
+                and raw_batch_rows is not None
+                and raw_ranges.loaded_through < scan.rows - 1
+                and (scan.rows - 1 - raw_ranges.loaded_through) <= raw_batch_rows
+            ):
+                trailing: dict[int, tuple[str, int, int]] = {}
+                try:
+                    _fetch_seq_range(
+                        db, raw_ranges.loaded_through + 1, scan.rows - 1, covered_end, trailing
+                    )
+                except ValueError:
+                    trailing = {}
+                else:
+                    node_ranges.update(trailing)
+                    raw_ranges = replace(raw_ranges, loaded_through=scan.rows - 1)
         return CondensedWindowSelection(
             runs=runs,
             node_ranges=node_ranges,
@@ -2781,6 +2869,33 @@ def condensed_window(
             raw_ranges=raw_ranges,
         )
 
+    def _promote_condensed_window(
+        _pub: Publication,
+        selection: CondensedWindowSelection | None,
+        live_after: tuple[int, int, float],
+    ) -> CondensedWindowSelection | None:
+        if selection is None:
+            return None
+        promoted_deferred = selection.deferred_older
+        if promoted_deferred is not None and not promoted_deferred.witness.is_prefix:
+            promoted_deferred = replace(
+                promoted_deferred,
+                witness=replace(promoted_deferred.witness, is_prefix=True),
+            )
+        promoted_raw = selection.raw_ranges
+        if promoted_raw is not None and not promoted_raw.witness.is_prefix:
+            promoted_raw = replace(
+                promoted_raw,
+                witness=replace(promoted_raw.witness, is_prefix=True),
+            )
+        return replace(
+            selection,
+            is_prefix=True,
+            live_source=live_after,
+            deferred_older=promoted_deferred,
+            raw_ranges=promoted_raw,
+        )
+
     result = _read(
         root,
         sid,
@@ -2788,6 +2903,7 @@ def condensed_window(
         prefix_ok=prefix_ok,
         witness_file=around_id is None and (defer_older_runs or raw_batch_rows is not None),
         retries_out=retries_out,
+        accept_grown_prefix=_promote_condensed_window if prefix_ok else None,
     )
     if result.state == "ready" and result.value is None:
         return Result("missing")
@@ -2868,6 +2984,13 @@ def decode_deferred_run(payload: Any) -> CondensedRunSummary:
 RawRangeFetch = Callable[[int, int], dict[int, tuple[str, int, int]]]
 
 
+def _witness_current(wit: PublicationWitness) -> bool:
+    """Whether ``wit``'s canonical head and journal still satisfy its read contract."""
+    if wit.is_prefix:
+        return _prefix_current(wit.pub)
+    return _current(wit.pub)
+
+
 @contextmanager
 def raw_range_reader(witness: PublicationWitness) -> Iterator[RawRangeFetch]:
     """Share one immutable handle for the rest of a single backward span.
@@ -2881,7 +3004,7 @@ def raw_range_reader(witness: PublicationWitness) -> Iterator[RawRangeFetch]:
         def fetch(lo: int, hi: int) -> dict[int, tuple[str, int, int]]:
             nonlocal db
             if db is None:
-                if not _current(witness.pub):
+                if not _witness_current(witness):
                     raise DeferredWitnessLost("publication moved before batch read")
                 db = stack.enter_context(_witnessed_reader(witness))
             ranges: dict[int, tuple[str, int, int]] = {}
@@ -2917,8 +3040,7 @@ def _witnessed_reader(wit: PublicationWitness) -> Iterator[sqlite3.Connection]:
     check_file()
     try:
         with closing(sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("PRAGMA query_only=ON")
+            _configure_read_db(db)
             # Signature and generation first, so a different publication is reported
             # as a lost witness (redo) and never as corruption of this one.
             if _witnessed_meta(db) != (wit.signature, wit.journal_generation):
@@ -2933,7 +3055,7 @@ def _witnessed_reader(wit: PublicationWitness) -> Iterator[sqlite3.Connection]:
             raise DeferredWitnessLost(f"publication moved during read: {exc}") from exc
         raise
     check_file()
-    if not _current(pub):
+    if not _witness_current(wit):
         raise DeferredWitnessLost("publication moved during read")
 
 

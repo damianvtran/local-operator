@@ -22,6 +22,52 @@ _SERVE_QOS_ACTIVE: bool = False
 _WORKER_QOS_LOCK = threading.Lock()
 _WORKER_SET_QOS: Any = None
 _WORKER_SET_QOS_CHECKED: bool = False
+_THREAD_BOOTSTRAP_LOCK = threading.Lock()
+_THREAD_BOOTSTRAP_ORIG: Any = None
+_THREAD_BOOTSTRAP_WRAPPER: Any = None
+
+
+def _install_thread_bootstrap_hook() -> bool:
+    """Install a one-time, idempotent wrapper on ``threading.Thread._bootstrap_inner``.
+
+    Ensures EVERY Python thread spawned inside a ``lop serve`` process —
+    including third-party pools (``anyio.WorkerThread``), child reapers, and
+    ad-hoc daemon threads — promotes to ``QOS_CLASS_USER_INITIATED`` on startup,
+    eliminating macOS XNU GIL priority inversion structurally rather than only
+    at manually wired pool initializers.
+    """
+    global _THREAD_BOOTSTRAP_ORIG, _THREAD_BOOTSTRAP_WRAPPER
+    with _THREAD_BOOTSTRAP_LOCK:
+        if _THREAD_BOOTSTRAP_WRAPPER is not None:
+            return True
+        if not hasattr(threading.Thread, "_bootstrap_inner"):
+            return False
+        orig = getattr(threading.Thread, "_bootstrap_inner")
+
+        def _qos_bootstrap_inner(self: threading.Thread) -> Any:
+            try:
+                prioritize_worker_thread()
+            except Exception:  # noqa: BLE001 — never crash thread startup
+                pass
+            return orig(self)
+
+        _THREAD_BOOTSTRAP_ORIG = orig
+        _THREAD_BOOTSTRAP_WRAPPER = _qos_bootstrap_inner
+        setattr(threading.Thread, "_bootstrap_inner", _qos_bootstrap_inner)
+        return True
+
+
+def _uninstall_thread_bootstrap_hook() -> bool:
+    """Restore ``threading.Thread._bootstrap_inner`` (for tests and clean teardown)."""
+    global _THREAD_BOOTSTRAP_ORIG, _THREAD_BOOTSTRAP_WRAPPER
+    with _THREAD_BOOTSTRAP_LOCK:
+        if _THREAD_BOOTSTRAP_WRAPPER is None:
+            return False
+        if getattr(threading.Thread, "_bootstrap_inner", None) is _THREAD_BOOTSTRAP_WRAPPER:
+            setattr(threading.Thread, "_bootstrap_inner", _THREAD_BOOTSTRAP_ORIG)
+        _THREAD_BOOTSTRAP_ORIG = None
+        _THREAD_BOOTSTRAP_WRAPPER = None
+        return True
 
 
 def _get_worker_set_qos() -> Any:
@@ -63,6 +109,7 @@ def prioritize_serve_loop() -> bool:
         applied = _apply_policy(lib, task)
         if applied:
             _SERVE_QOS_ACTIVE = True
+            _install_thread_bootstrap_hook()
         return applied
     except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
         logging.getLogger(__name__).debug("serve scheduling unavailable", exc_info=True)

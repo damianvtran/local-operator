@@ -1069,7 +1069,14 @@ def test_an_unknown_provider_makes_no_request() -> None:
 
 
 def test_a_credential_alias_reaches_the_same_listing() -> None:
-    client = _StubClient([_Response(200, {"data": [{"id": "grok-4"}]})])
+    client = _StubClient(
+        [
+            _Response(200, {"data": [{"id": "grok-4"}]}),
+            # The subscription route also asks the Grok CLI proxy for effort
+            # metadata; an empty catalogue leaves the api.x.ai rows as they are.
+            _Response(200, {"data": []}),
+        ]
+    )
     rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
 
     assert rows is not None
@@ -1078,7 +1085,12 @@ def test_a_credential_alias_reaches_the_same_listing() -> None:
 
 
 def test_a_credential_alias_merges_the_vendor_registry_rows(tmp_path) -> None:
-    client = _StubClient([_Response(200, {"data": [{"id": "grok-4"}]})])
+    client = _StubClient(
+        [
+            _Response(200, {"data": [{"id": "grok-4"}]}),
+            _Response(200, {"data": []}),
+        ]
+    )
     models, status = available_models(
         "xai-oauth", api_key="tok", is_oauth=True, client=client, cache_dir=tmp_path
     )
@@ -1091,6 +1103,234 @@ def test_a_credential_alias_merges_the_vendor_registry_rows(tmp_path) -> None:
     assert set(static_models("xai")) <= set(by_id)
     priced = next(row for name, row in by_id.items() if name in static_models("xai"))
     assert priced.input_price > 0
+
+
+# -- xAI: api.x.ai availability, Grok CLI proxy effort ladders ----------------
+
+
+#: The subset of the two live xAI listings that matters here, captured
+#: 2026-12-31: api.x.ai lists the subscription's models with NO effort fields
+#: (twelve ids, image/video products included), while the Grok CLI proxy
+#: answers four entries carrying ``reasoning_efforts`` option objects.
+_XAI_API_BODY = {
+    "data": [
+        {"id": "grok-4.7"},
+        {"id": "grok-4.5"},
+        {"id": "grok-4.3"},
+        {"id": "grok-4.20-0309-reasoning"},
+        {"id": "grok-imagine-image"},
+    ]
+}
+_XAI_PROXY_BODY = {
+    "object": "list",
+    "data": [
+        {
+            "id": "grok-4.7",
+            "reasoning_effort": "high",
+            "supports_reasoning_effort": True,
+            # Descending on the wire, as the proxy sends it.
+            "reasoning_efforts": [
+                {"id": "xhigh", "value": "xhigh", "label": "Extra High", "default": False},
+                {"id": "high", "value": "high", "label": "High", "default": True},
+                {"id": "medium", "value": "medium", "label": "Medium", "default": False},
+                {"id": "low", "value": "low", "label": "Low", "default": False},
+            ],
+        },
+        {
+            "id": "grok-4.5",
+            "reasoning_effort": "high",
+            "supports_reasoning_effort": True,
+            "reasoning_efforts": [
+                {"id": "high", "value": "high", "default": True},
+                {"id": "medium", "value": "medium", "default": False},
+                {"id": "low", "value": "low", "default": False},
+            ],
+        },
+    ],
+}
+
+
+def test_the_subscription_listing_overlays_the_grok_cli_ladders_onto_api_ids() -> None:
+    client = _StubClient([_Response(200, _XAI_API_BODY), _Response(200, _XAI_PROXY_BODY)])
+    rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
+
+    assert rows is not None
+    by_id = {row.id: row for row in rows}
+    # Every id api.x.ai listed survives: the proxy's catalogue is NOT an
+    # availability list (four CLI ids vs twelve subscription ids).
+    assert set(by_id) == {
+        "grok-4.7",
+        "grok-4.5",
+        "grok-4.3",
+        "grok-4.20-0309-reasoning",
+        "grok-imagine-image",
+    }
+    # Ascending after ingest, default off the flagged option.
+    assert by_id["grok-4.7"].reasoning_efforts == ("low", "medium", "high", "xhigh")
+    assert by_id["grok-4.7"].reasoning_default_effort == "high"
+    assert by_id["grok-4.5"].reasoning_efforts == ("low", "medium", "high")
+    assert by_id["grok-4.5"].reasoning_default_effort == "high"
+    # Rows the proxy is silent about stay UNSTATED (None), never a denial, so
+    # `model.effort`'s table still answers for them.
+    assert by_id["grok-4.3"].reasoning_efforts is None
+    assert by_id["grok-4.20-0309-reasoning"].reasoning_efforts is None
+    assert by_id["grok-imagine-image"].reasoning_efforts is None
+    assert client.calls[1][0] == discovery.XAI_GROK_CLI_CATALOGUE_URL
+    assert client.calls[1][1]["X-XAI-Token-Auth"] == "xai-grok-cli"
+    assert client.calls[1][1]["Authorization"] == "Bearer tok"
+
+
+def test_the_api_key_route_never_spends_its_key_on_the_grok_cli_proxy() -> None:
+    client = _StubClient([_Response(200, _XAI_API_BODY)])
+    rows = fetch_models("xai", api_key="key", client=client)
+
+    assert rows is not None
+    assert [row.id for row in rows] == [
+        "grok-4.7",
+        "grok-4.5",
+        "grok-4.3",
+        "grok-4.20-0309-reasoning",
+        "grok-imagine-image",
+    ]
+    assert [call[0] for call in client.calls] == ["https://api.x.ai/v1/models"]
+    assert all(row.reasoning_efforts is None for row in rows)
+
+
+def test_a_failed_grok_cli_proxy_keeps_the_api_listing_unladdered() -> None:
+    client = _StubClient([_Response(200, _XAI_API_BODY), _Response(503, {})])
+    rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
+
+    assert rows is not None
+    assert [row.id for row in rows] == [
+        "grok-4.7",
+        "grok-4.5",
+        "grok-4.3",
+        "grok-4.20-0309-reasoning",
+        "grok-imagine-image",
+    ]
+    assert all(row.reasoning_efforts is None for row in rows)
+
+
+def test_a_proxy_timeout_never_discards_the_api_listing() -> None:
+    """A transport error on the overlay must not escalate to "no listing".
+
+    ``fetch_models`` maps any transport exception to ``None`` — which would throw
+    away the api.x.ai rows already in hand and send the picker to the registry —
+    so the proxy call swallows its own failures.
+    """
+    client = _StubClient([_Response(200, _XAI_API_BODY), httpx.ConnectTimeout("slow")])
+    rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
+
+    assert rows is not None
+    assert [row.id for row in rows] == [
+        "grok-4.7",
+        "grok-4.5",
+        "grok-4.3",
+        "grok-4.20-0309-reasoning",
+        "grok-imagine-image",
+    ]
+    assert all(row.reasoning_efforts is None for row in rows)
+
+
+def test_a_proxy_entry_denying_reasoning_effort_states_no_ladder() -> None:
+    proxy = {
+        "data": [
+            {
+                "id": "grok-4.7",
+                "supports_reasoning_effort": False,
+                "reasoning_efforts": [{"value": "high", "default": True}],
+            }
+        ]
+    }
+    client = _StubClient([_Response(200, _XAI_API_BODY), _Response(200, proxy)])
+    rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
+
+    assert rows is not None
+    assert next(row for row in rows if row.id == "grok-4.7").reasoning_efforts is None
+
+
+def test_the_proxy_ladder_drops_unknown_rungs_and_an_off_ladder_default() -> None:
+    proxy = {
+        "data": [
+            {
+                "id": "grok-4.7",
+                # Value is preferred over id; duplicate/unknown words drop out
+                # and a default not on the resulting ladder is not carried.
+                "reasoning_efforts": [
+                    {"id": "ignored", "value": "high"},
+                    {"id": "also-ignored", "value": "turbo", "default": True},
+                ],
+            }
+        ]
+    }
+    client = _StubClient([_Response(200, _XAI_API_BODY), _Response(200, proxy)])
+    rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
+
+    assert rows is not None
+    row = next(row for row in rows if row.id == "grok-4.7")
+    assert row.reasoning_efforts == ("high",)
+    assert row.reasoning_default_effort is None
+
+
+def test_the_top_level_reasoning_effort_is_the_default_when_none_is_flagged() -> None:
+    proxy = {
+        "data": [
+            {
+                "id": "grok-4.7",
+                "reasoning_effort": "medium",
+                "reasoning_efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+            }
+        ]
+    }
+    client = _StubClient([_Response(200, _XAI_API_BODY), _Response(200, proxy)])
+    rows = fetch_models("xai-oauth", api_key="tok", is_oauth=True, client=client)
+
+    assert rows is not None
+    row = next(row for row in rows if row.id == "grok-4.7")
+    assert row.reasoning_efforts == ("low", "medium", "high")
+    assert row.reasoning_default_effort == "medium"
+
+
+def test_the_xai_ladder_and_default_survive_the_listing_cache_round_trip(tmp_path) -> None:
+    client = _StubClient([_Response(200, _XAI_API_BODY), _Response(200, _XAI_PROXY_BODY)])
+    first, status = available_models(
+        "xai-oauth", api_key="tok", is_oauth=True, client=client, cache_dir=tmp_path
+    )
+    assert status == "ok"
+
+    # A fresh cache serves the document with no request; the ladder and its
+    # default must read back identically (normalised, not re-derived).
+    cached_client = _StubClient([])
+    second, cached_status = available_models(
+        "xai-oauth", api_key="tok", is_oauth=True, client=cached_client, cache_dir=tmp_path
+    )
+    assert cached_status == "cached"
+    assert cached_client.calls == []
+    a = {row.id: row for row in first}
+    b = {row.id: row for row in second}
+    assert b["grok-4.7"].reasoning_efforts == ("low", "medium", "high", "xhigh")
+    assert b["grok-4.7"].reasoning_default_effort == "high"
+    assert b["grok-4.7"].reasoning_efforts == a["grok-4.7"].reasoning_efforts
+    assert b["grok-4.3"].reasoning_efforts is None
+
+
+def test_the_merge_carries_the_overlaid_ladder_for_a_live_row() -> None:
+    live = [
+        DiscoveredModel(
+            id="grok-4.7",
+            reasoning_efforts=("low", "medium", "high", "xhigh"),
+            reasoning_default_effort="high",
+        ),
+        DiscoveredModel(id="grok-4.3"),
+    ]
+    merged = merge_models(static_models("xai"), live)
+
+    by_id = {row.id: row for row in merged}
+    assert by_id["grok-4.7"].reasoning_efforts == ("low", "medium", "high", "xhigh")
+    assert by_id["grok-4.7"].reasoning_default_effort == "high"
+    # A static-only registry row (no live statement) keeps None rather than
+    # inheriting another row's ladder.
+    assert by_id["grok-4.3"].reasoning_efforts is None
 
 
 # -- merge rules --------------------------------------------------------------
