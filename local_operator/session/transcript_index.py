@@ -1311,6 +1311,10 @@ class TranscriptIndex:
     _incremental_base: tuple[tuple[int, int, int] | None, dict[str, int]] | None = field(
         default=None, repr=False, compare=False
     )
+    #: Process-only calibrated weight from :func:`_estimate_index_bytes`; never
+    #: serialized. ``init=False`` keeps constructors/replace unchanged, and
+    #: ``_detached()``'s ``copy`` carries it to the memo's view.
+    _retained_bytes: int | None = field(default=None, repr=False, compare=False, init=False)
     version: int = TRANSCRIPT_INDEX_VERSION
     # Process-only identity of the JSON FD that supplied naming+source facts.
     # Never serialized; delayed migration must not overwrite a newer naming write.
@@ -1755,11 +1759,13 @@ def _estimate_index_bytes(index: "TranscriptIndex") -> int:
       intents, optional dicts) — previously a flat 512 B per run;
     * runs/checkpoints/views: small, kept at measured per-record cost.
 
-    Cached on the instance: ``_detached()`` copies it with the shallow copy,
-    so the event-loop ``_remember`` reuses the worker's computation and does
-    not walk a large session's object lists on the loop thread.
+    Cached on the ``_retained_bytes`` field: ``_detached()`` copies it with the
+    shallow copy, so the event-loop ``_remember`` after a worker publish reuses
+    the worker's computation. A cold ``probe_index`` that parsed from disk still
+    pays this once on the loop thread (6.4 ms for the 80 MB fixture, 27 ms for
+    a 330 MB one).
     """
-    cached = getattr(index, "_retained_bytes", None)
+    cached = index._retained_bytes
     if cached is not None:
         return cached
     getsizeof = sys.getsizeof

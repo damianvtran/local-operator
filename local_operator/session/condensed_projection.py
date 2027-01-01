@@ -4639,8 +4639,11 @@ _CONDENSED_SEGMENT_BUCKET_BYTES = 208
 _CONDENSED_SEGMENT_INTENT_BYTES = 112
 #: Per media seq int (journal seq inside the span).
 _CONDENSED_SEGMENT_MEDIA_SEQ_BYTES = 8
-#: Optional wire-shaped dicts a segment may carry.
+#: Optional wire-shaped dicts a segment may carry. A quiet ``group`` dict has a
+#: fixed shell plus one ``{label, count}`` dict per sender (a 60-sender group
+#: weighed 24.7 KB against 10.1 KB flat-charged).
 _CONDENSED_SEGMENT_GROUP_BYTES = 896
+_CONDENSED_SEGMENT_GROUP_SENDER_BYTES = 256
 _CONDENSED_SEGMENT_INTERNAL_BYTES = 288
 _CONDENSED_SEGMENT_LABEL_KIND_BYTES = 224
 
@@ -4664,10 +4667,14 @@ def condensed_run_bytes(summary: CondensedRunSummary) -> int:
                 _CONDENSED_SEGMENT_BASE_BYTES
                 + _CONDENSED_SEGMENT_BUCKET_BYTES * len(seg.action_buckets)
                 + _CONDENSED_SEGMENT_INTENT_BYTES * len(seg.intents)
+                + _CONDENSED_SEGMENT_INTENT_BYTES * len(seg.non_cross_session_intents or ())
                 + _CONDENSED_SEGMENT_MEDIA_SEQ_BYTES * len(seg.media_seqs)
             )
             if seg.group is not None:
                 total += _CONDENSED_SEGMENT_GROUP_BYTES
+                senders = seg.group.get("senders")
+                if isinstance(senders, (list, tuple)):
+                    total += _CONDENSED_SEGMENT_GROUP_SENDER_BYTES * len(senders)
             if seg.internal is not None:
                 total += _CONDENSED_SEGMENT_INTERNAL_BYTES
             if seg.label_kind is not None:

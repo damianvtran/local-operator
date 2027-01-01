@@ -423,6 +423,23 @@ def test_estimate_index_bytes_charges_condensed_run_segments_and_buckets() -> No
         bucket_delta
     )
 
+    # A quiet-group wire dict's per-sender entries and the filtered non-cross
+    # intent tuple are retained objects too.
+    seg0 = _estimate_segment(0)
+    plain_one = _estimate_run([seg0])
+    extras = _estimate_run(
+        [
+            replace(
+                seg0,
+                group={"senders": [{"label": "peer-1", "count": 1}] * 60},
+                non_cross_session_intents=("send", "send"),
+            )
+        ]
+    )
+    assert condensed_run_bytes(extras) - condensed_run_bytes(plain_one) == (
+        896 + 60 * 256 + 2 * 112
+    )
+
 
 def test_estimate_index_bytes_charges_pep393_text_storage() -> None:
     """MessageDoc.text weighs its real str storage (PEP-393), not its codepoint count."""
