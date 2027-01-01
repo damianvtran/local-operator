@@ -7046,28 +7046,34 @@ async def amain(operator_cap: bytes | None = None) -> int:
         options: SpawnOptions = {}
         if raw_goal_wake_due:
             options["goal_wake_due"] = int(raw_goal_wake_due)
-        if cloud_fd is not None:
-            options["cloud_owner"] = True
-        handle: ServingSessionHandle = await spawn_owned_session(
-            loop,
-            cwd=cwd,
-            provider=provider,
-            model_id=model_id,
-            birth_effort=birth_effort,
-            birth_fast=birth_fast,
-            resume=resume,
-            model_selection_override=os.environ.get("LOP_MODEL_SELECTION_OVERRIDE") == "1",
-            **options,
-        )
-        if cloud_fd is not None:
-            import socket
+        owner_sock = None
+        cutoff = 0
+        try:
+            if cloud_fd is not None:
+                import socket
 
-            from local_operator.remote_compute.runner_requests import receive_cutoff
-            from local_operator.session.runtime.cloud_requests import attach_owner
+                from local_operator.remote_compute.runner_requests import receive_cutoff
 
-            owner_sock = socket.socket(fileno=int(cloud_fd))
-            try:
+                # A restored owner is only a candidate until the supervisor sees
+                # /resume acknowledge this ID. Read the private spawn preamble
+                # before even constructing the session: it can load scheduled work.
+                options["cloud_owner"] = True
+                owner_sock = socket.socket(fileno=int(cloud_fd))
                 cutoff = await receive_cutoff(owner_sock)
+            handle: ServingSessionHandle = await spawn_owned_session(
+                loop,
+                cwd=cwd,
+                provider=provider,
+                model_id=model_id,
+                birth_effort=birth_effort,
+                birth_fast=birth_fast,
+                resume=resume,
+                model_selection_override=os.environ.get("LOP_MODEL_SELECTION_OVERRIDE") == "1",
+                **options,
+            )
+            if owner_sock is not None:
+                from local_operator.session.runtime.cloud_requests import attach_owner
+
                 attach_owner(
                     handle,
                     owner_sock,
@@ -7075,9 +7081,10 @@ async def amain(operator_cap: bytes | None = None) -> int:
                     int(os.environ["LOP_CLOUD_GENERATION"]),
                     segment_cutoff_ns=cutoff,
                 )
-            except BaseException:
+        except BaseException:
+            if owner_sock is not None:
                 owner_sock.close()
-                raise
+            raise
     except SessionLeaseHeldError as exc:
         # LOSING THE LEASE IS NOT AN ERROR. Under ``engage_runtime`` every
         # contender is allowed to spawn a candidate and the lease decides which

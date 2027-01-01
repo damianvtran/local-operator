@@ -251,7 +251,12 @@ async def test_paired_checkpoint_never_backfills_from_the_laptop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["missing", "wrong", "unavailable", "timeout"])
-async def test_no_second_start_when_original_resume_is_unconfirmed(outcome: str) -> None:
+@pytest.mark.parametrize("marked", [True, False])
+async def test_no_second_start_when_resume_is_unconfirmed(outcome: str, marked: bool) -> None:
+    boot = _bootstrap()
+    if not marked:
+        del boot["session_config"]["seed"]["session_only_snapshot_id"]
+        boot["latest_snapshot"].update(workspace_snapshot_id=REPLACEMENT, workspace_sha256="0" * 64)
     calls = []
 
     def reply(request: httpx.Request) -> httpx.Response:
@@ -269,7 +274,7 @@ async def test_no_second_start_when_original_resume_is_unconfirmed(outcome: str)
         with pytest.raises(runner.RunnerBootError):
             await runner.create_or_resume_daemon_session(
                 client,
-                bootstrap={**_bootstrap(), "cloud_session_id": "cloud-1"},
+                bootstrap={**boot, "cloud_session_id": "cloud-1"},
                 mobile_password="fixture",
                 restore_state="restored",
             )
@@ -410,13 +415,16 @@ async def test_seed_resume_uses_only_verified_passive_history(
                 for kind in ("wake", "monitor"):
                     assert dormant.latest_custom(kind + "_schedules") is None
                     assert not (supervisor.config_dir / (kind + "s") / f"{PRIOR}.json").exists()
+            if case not in ("original", "offline_copy"):
+                assert state == "history_only"
+                with pytest.raises(runner.RunnerBootError):
+                    await supervisor._step8_start_session_and_drain(boot)
+                assert not any(captured.values())
+                assert not control.posts
+                return
             active = await supervisor._step8_start_session_and_drain(boot)
             assert control.posts[-1][1]["daemon_session_id"] == active
             assert not captured["commands"]
-            if case not in ("original", "offline_copy"):
-                assert state == "history_only" and active == NEW
-                assert not captured["resume_bodies"] and len(captured["start_bodies"]) == 1
-                return
             assert state == "restored" and active == PRIOR
             assert captured["resume_bodies"] == [{"session_id": PRIOR}]
             assert not captured["start_bodies"]

@@ -176,6 +176,7 @@ class RunnerRequests:
         hosts: frozenset[str],
         target: Callable[[], str | None],
         control: Any,
+        pending_restore: str | None = None,
     ) -> None:
         self.session_id = session_id
         self.generation = generation
@@ -188,6 +189,18 @@ class RunnerRequests:
         self.target = target
         self.control = control
         self._channels: dict[str, _Channel] = {}
+        self._pending_restore = pending_restore
+
+    def _preamble(self) -> dict[str, int]:
+        return {"segment_cutoff_ns": self.segment.cutoff() if self.segment else 0}
+
+    async def confirm_restore(self, sid: str) -> None:
+        """Release only the child spawned for the acknowledged /resume."""
+        channel = self._channels.get(sid)
+        if self._stopping or sid != self._pending_restore or channel is None:
+            raise Refused("session_not_running")
+        await channel.send(self._preamble())
+        self._pending_restore = None
 
     @contextlib.contextmanager
     def child(
@@ -201,12 +214,14 @@ class RunnerRequests:
             env["LOP_CLOUD_SESSION_ID"] = self.session_id
             env["LOP_CLOUD_GENERATION"] = str(self.generation)
             try:
-                # Private spawn preamble; neither environment nor session data
-                # can upgrade an old control plane to an actionable one.
-                startup = wire.encode(
-                    {"segment_cutoff_ns": self.segment.cutoff() if self.segment else 0}
-                )
-                parent.sendall(len(startup).to_bytes(4, "big") + startup)
+                # /resume can spawn before its HTTP response is lost. Withhold
+                # the existing private startup frame until the supervisor sees
+                # the exact prior ID. On refusal the child sees EOF, not a grant.
+                if self._pending_restore is None:
+                    startup = wire.encode(self._preamble())
+                    parent.sendall(len(startup).to_bytes(4, "big") + startup)
+                elif sid != self._pending_restore:
+                    raise Refused("session_not_running")
                 yield (child.fileno(),)
                 loop.call_soon_threadsafe(self.attach, sid, parent, exited)
             except BaseException:
