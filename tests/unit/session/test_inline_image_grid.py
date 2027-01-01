@@ -83,12 +83,13 @@ def test_image_grid_defaults_strips_top_level_and_keeps_original_title() -> None
     assert widget["terminal"] == "**Shots view**\n\n![my shot.png](/tmp/my%20shot.png)"
 
 
-def test_grid_items_source_normalizes_before_projection_and_pinning() -> None:
+@pytest.mark.parametrize("key", ["items", "images"])
+def test_grid_items_source_normalizes_before_projection_and_pinning(key: str) -> None:
     images = [
         {"src": "/tmp/one.png", "label": "Before"},
         {"src": "/tmp/two.png", "label": "After"},
     ]
-    alias = {"type": "image_grid", "columns": 2, "items": images}
+    alias = {"type": "image_grid", "columns": 2, key: images}
     assert _validate_widget(alias) is None  # Wire payloads remain canonical only.
     source = "Intro.\n\n" + _fence(alias) + "\n\nDone."
     rich = frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1})

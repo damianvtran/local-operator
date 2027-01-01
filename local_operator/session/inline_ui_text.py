@@ -562,10 +562,18 @@ def _decode(source: str, *, old_fence: str | None = None) -> _Widget | None:
     # Older authoring guidance called the images “items”. Normalize that
     # spelling only in model-authored fences, never in a wire placement. Both
     # projection and raster pinning must see the same canonical payload.
-    if isinstance(value, dict) and value.get("type") == "image_grid" and "items" in value:
-        if set(value) - {"type", "title", "columns", "items"}:
+    if (
+        isinstance(value, dict)
+        and value.get("type") == "image_grid"
+        and ("items" in value or ("title" not in value and old_fence is None))
+    ):
+        # A captioned grid can omit its title with either spelling. Old writers
+        # salvaged untitled `images` as prose, not a literal `items` fence; let
+        # the old-basis pass reconstruct that prose for later sibling offsets.
+        key = "items" if "items" in value else "images"
+        if set(value) - {"type", "title", "columns", key}:
             return None  # In particular, never choose between two image arrays.
-        images = value.pop("items")
+        images = value.pop(key, None)
         if not isinstance(images, list) or not 1 <= len(images) <= _MAX_GRID_IMAGES:
             return None
         value["images"] = images

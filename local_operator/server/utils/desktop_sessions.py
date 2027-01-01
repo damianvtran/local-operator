@@ -88,6 +88,7 @@ from local_operator.server.utils.attention_coordinator import (
     AttentionCoordinator,
 )
 from local_operator.server.utils.desktop_widget_recovery import (
+    PendingFence,
     read_local_page,
     recover_widgets,
 )
@@ -7669,6 +7670,7 @@ class DesktopSessionBridge:
         inline_ui_image_grid: bool = False,
         trace_open_id: str | None = None,
         open_timing: OpenFrameTiming | None = None,
+        pending_fence: PendingFence | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
 
@@ -8006,6 +8008,8 @@ class DesktopSessionBridge:
             history.get("cursor_missing") or self._view_is_retained()
         ):
             self._opened_on_less = True
+        if inline_ui and inline_ui_image_grid and self.remote_row is None:
+            state = (pending_fence or PendingFence()).frontend(state)
         frame = {
             "session_id": self.session_id,
             "epoch": epoch,
@@ -12365,6 +12369,8 @@ class DesktopSessionBridge:
                 sub.captured = True
                 cut_while_down = sub.awaiting_live = self._view_is_retained()
 
+            seeded = PendingFence()
+
             async def cut_snapshot(
                 trace_id: str | None = None, *, timing: OpenFrameTiming | None = None
             ) -> dict[str, Any]:
@@ -12389,6 +12395,7 @@ class DesktopSessionBridge:
                         {"diff_bindings": True} if sub.diff_bindings else {},
                     ),
                     on_capture=captured,
+                    pending_fence=seeded,
                     trace_open_id=trace_id,
                     open_timing=timing,
                 )
@@ -12502,12 +12509,32 @@ class DesktopSessionBridge:
             # record updates cannot repaint newer snapshot text with old deltas.
             # The open frame is metadata, NOT permission to skip this replay.
 
+            # The snapshot follows the historical replay. Don't let replayed
+            # deltas overwrite the live prefix captured at its watermark.
+            fence = PendingFence() if snapshot is not None else seeded
+            if not gap and self.remote_row is None and self._sub_image_grid_capable(sub):
+                # A reconnect cursor can split the opener from its JSON. Seed
+                # from the bounded, already retained prefix, not the journal.
+                for prior, _ in self.replay:
+                    if prior["seq"] > after_seq:
+                        break
+                    if prior.get("type") == "event":
+                        fence.update(prior["payload"])
+
             async def settled_frame(frame: dict[str, Any]) -> dict[str, Any]:
-                # Never project tentative deltas or mutate a shared PreEncodedFrame.
-                # A stale owner's authoritative end can precede the next page read.
-                if self.remote_row is not None or not sub.inline_ui or frame.get("type") != "event":
+                if self.remote_row is not None or not sub.inline_ui:
                     return frame
                 data = frame["payload"]
+                if self._sub_image_grid_capable(sub):
+                    if frame.get("type") == "event" and data.get("type") == "message_update":
+                        update = fence.update(data)
+                        return frame if update is data else {**frame, "payload": update}
+                    if isinstance(frontend := data.get("frontend"), dict):
+                        state = fence.frontend(frontend)
+                        if state is not frontend:
+                            return {**frame, "payload": {**data, "frontend": state}}
+                if frame.get("type") != "event":
+                    return frame
                 if data.get("type") not in ("message_end", "agent_end", "history_delta"):
                     return frame
                 recovered = await recover_widgets(
@@ -12532,6 +12559,7 @@ class DesktopSessionBridge:
                         session=self.session_id,
                         **trace_fields,
                     )
+                fence = seeded
                 yield snapshot
             # Frames still to deliver, in queue order. A deque rather than the
             # old straight iteration because an in-band resync (below) must be

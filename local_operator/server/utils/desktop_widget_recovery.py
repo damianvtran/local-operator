@@ -1,10 +1,11 @@
-"""Read-only repair of passive widgets from workers that lost a hint at an ask.
+"""Read-only repair of passive widgets after an ask or scheduled continuation.
 
-Older workers could drop the active desktop run's admission on an answer. Their
-journal contains literal fences, indistinguishable on the renderer from ordinary
-examples. Check the local run and the original provider receipt on the server,
-never upgrade a Message or edit the journal. The caller supplies only negotiated
-local desktop views; the shared page, replay ring and other viewers stay literal.
+Older workers could lose the desktop hint on an answer. Scheduled runs also
+start without a human viewer declaration. Their journals contain literal fences,
+indistinguishable on the renderer from ordinary examples. Check the local run and
+the original provider receipt on the server, never upgrade a Message or edit the
+journal. The caller supplies only negotiated local desktop views; the shared
+page, replay ring and other viewers stay literal.
 """
 
 from __future__ import annotations
@@ -26,6 +27,12 @@ from local_operator.session import compression, open_io
 from local_operator.session.condensed_reader import (
     _MAX_INDEXED_ROW_BYTES,
     widget_admission,
+)
+from local_operator.session.inline_ui_text import (
+    _LINE_END,
+    _MAYBE_OPENER,
+    _SHORT_OPENER,
+    _TAG,
 )
 from local_operator.session.input_classifiers import INPUT_SURFACE_KEY
 from local_operator.session.row_clip import wire_size
@@ -85,12 +92,13 @@ def _witnessed(message: dict[str, Any], source: str) -> bool:
     return replay.get("visible") == visible_fingerprint(source, calls)
 
 
-def _steer_opted_in(directory: Path, payload: dict[str, Any]) -> bool:
+def _opted_in(directory: Path, payload: dict[str, Any], *, allow_prompt: bool = False) -> bool:
     """After a new human input the old marker alone is no longer evidence.
 
     A spooled steer retains its command id, not its presentation flag. Match
-    the original desktop receipt, never the current viewer or a retry. Only
-    reconstruct a plain steer; missing fields or a changed body fail closed.
+    the original desktop receipt, never the current viewer or a retry. A
+    scheduled continuation can follow either a prompt or a steer. Only plain
+    inputs are reconstructible; missing fields or a changed body fail closed.
     """
     from local_operator.server.routes.desktop_sessions import Prompt
     from local_operator.server.utils.desktop_receipts import DesktopReceipts
@@ -117,7 +125,25 @@ def _steer_opted_in(directory: Path, payload: dict[str, Any]) -> bool:
         input_mode=payload.get("input_mode"),
         input_path=payload.get("input_path"),
     )
-    return receipts.fingerprint(prompt.model_dump()) == stored
+    body = prompt.model_dump()
+    return receipts.fingerprint(body) == stored or (
+        allow_prompt and receipts.fingerprint({**body, "mode": "prompt"}) == stored
+    )
+
+
+# Scheduled runs inherit the last human driver, not the current subscriber.
+# Require the matching journaled trigger too: an attention marker alone is not
+# an input, and a new human/peer task must not inherit presentation authority.
+_SCHEDULED = {"monitor": "monitor_prompt", "wake": "wake_prompt", "resume_catchup": "wake_prompt"}
+
+
+def _injected(payload: dict[str, Any]) -> bool:
+    provider = payload.get("provider_payload") or {}
+    return (
+        provider.get("harness_injected") is True
+        and INPUT_SURFACE_KEY not in provider
+        and not payload.get("producer_command_id")
+    )
 
 
 @dataclass
@@ -133,6 +159,12 @@ class _Proofs:
     marked: bool = False
     answered: bool = False
     receipt: bool = False
+    # Remember an offset, not the user's words. Only resolve it when a real
+    # scheduled input follows, not for every prompt in a long conversation.
+    driver: int | None = None
+    driver_opted_in: bool | None = None
+    trigger: str | None = None
+    automatic: bool = False
     cut: int = 0
     tail: bytes = b""
 
@@ -196,7 +228,11 @@ def _eligible(
                 return set()
             found = {mid for mid, source in wanted.items() if proof.matches(mid, source)}
             # The owner emits message_end before persisting the tool-loop batch.
-            if proof.answered and pending_end and (mid := pending_end["id"]) not in proof.positions:
+            if (
+                (proof.answered or proof.automatic)
+                and pending_end
+                and (mid := pending_end["id"]) not in proof.positions
+            ):
                 if mid in wanted and _witnessed(pending_end, wanted[mid]):
                     found.add(mid)
             return found
@@ -235,10 +271,14 @@ def _independent_tail(handle: BinaryIO, size: int) -> int:
         if b'"role":"user"' in line[:256] or b'"attention_started"' in line[:256]:
             row = json.loads(line)
             payload = row["payload"]
-            if payload.get("custom_type") == "attention_started" or (
+            if (
+                payload.get("custom_type") == "attention_started"
+                and payload.get("details", {}).get("opener") not in _SCHEDULED
+            ) or (
                 row["type"] == "message"
                 and payload.get("role") == "user"
                 and not payload.get("producer_command_id")
+                and not _injected(payload)
             ):
                 return end
     return 0
@@ -314,8 +354,9 @@ def _scan(
                 if b'"payload":{"kind":"message","role":"assistant"' in line[:256]:
                     # Avoid scanning provider envelopes for every marker type
                     # when the compact header already identifies the row.
-                    if not desktop or not (
-                        b'"inline_ui_source_' in line or (answered and b"lop-ui" in line)
+                    if not (desktop or proof.automatic) or not (
+                        b'"inline_ui_source_' in line
+                        or ((answered or proof.automatic) and b"lop-ui" in line)
                     ):
                         continue
                 elif not any(key in line for key in _RELEVANT):
@@ -324,7 +365,24 @@ def _scan(
             payload = row["payload"]
             kind = payload.get("custom_type")
             if kind in ("attention_started", "completion_attention"):
-                desktop = marked = answered = receipt = False
+                desktop = marked = answered = receipt = proof.automatic = False
+                details = payload.get("details", {})
+                proof.trigger = None
+                if kind == "attention_started":
+                    proof.trigger = _SCHEDULED.get(details.get("opener"))
+                    if not proof.trigger:
+                        proof.driver = None
+                elif not (
+                    details.get("origin", "desktop") == "desktop"
+                    and not details.get("cause")
+                    and (
+                        details.get("kind") == "complete"
+                        or ("kind" not in details and details.get("eligible") is False)
+                    )
+                ):
+                    # A quiet completion carries no origin. An interruption,
+                    # cancellation or change of driver breaks the chain.
+                    proof.driver = None
             if row["type"] == "compaction":
                 # Match context_cut_index: only strictly pre-cut messages lose
                 # native_replay to the archive fold, never post-cut rows.
@@ -332,19 +390,46 @@ def _scan(
                 proof.cut = positions.get(anchor, 0) if anchor is not None else position
             if row["type"] != "message":
                 continue
+            if proof.trigger:
+                # attention_started and its opening input are committed in order.
+                if (
+                    proof.driver is not None
+                    and kind == proof.trigger
+                    and payload.get("kind") == "custom"
+                    and payload.get("attribution") == "user"
+                ):
+                    if proof.driver_opted_in is None:
+                        handle.seek(proof.driver)
+                        driver = json.loads(handle.readline(_MAX_INDEXED_ROW_BYTES))["payload"]
+                        handle.seek(position)
+                        proof.driver_opted_in = _opted_in(directory, driver, allow_prompt=True)
+                    proof.automatic = proof.driver_opted_in
+                if not proof.automatic:
+                    proof.driver = None
+                proof.trigger = None
             if payload.get("role") == "user":
+                if _injected(payload):
+                    continue
                 desktop = (payload.get("provider_payload") or {}).get(
                     INPUT_SURFACE_KEY
                 ) == "desktop"
-                marked = receipt = desktop and marked and _steer_opted_in(directory, payload)
-                answered = False
-            elif kind == "ask_response":
-                answered = (
-                    desktop
-                    and marked
-                    and payload.get("attribution") == "user"
-                    and payload.get("details", {}).get("status") == "answered"
+                proof.driver = (
+                    position - len(line) if desktop and payload.get("producer_command_id") else None
                 )
+                marked = receipt = desktop and marked and _opted_in(directory, payload)
+                proof.driver_opted_in = True if receipt else None
+                answered = proof.automatic = False
+            elif kind == "ask_response":
+                proof.automatic = False
+                details = payload.get("details", {})
+                accepted = (
+                    payload.get("attribution") == "user"
+                    and details.get("status") == "answered"
+                    and (details.get("answered_by") or {}).get("surface", "desktop") == "desktop"
+                )
+                if not accepted:
+                    proof.driver = None
+                answered = desktop and marked and accepted
             elif payload.get("role") == "assistant":
                 if "inline_ui_source_version" in row or "inline_ui_source_blocks" in row:
                     version = row.get("inline_ui_source_version")
@@ -354,16 +439,16 @@ def _scan(
                         and version == 1
                         and bool(_read_inline_ui_blocks(row.get("inline_ui_source_blocks")))
                     )
-                    answered = False
+                    answered = proof.automatic = False
                 elif (
-                    answered
+                    (answered or proof.automatic)
                     and "lop-ui" in (source := passive_source(payload))
                     and len(source) <= _MAX_SIDECAR_BYTES
                 ):
                     digest = hashlib.sha256(source.encode()).digest()
                     if _witnessed(payload, source):
                         rows[mid] = digest
-                    elif receipt and _folded_response(payload):
+                    elif (receipt or proof.automatic) and _folded_response(payload):
                         folded[mid] = (position, digest)
         handle.seek(max(0, size - DEFAULT_BUFFER_SIZE))
         proof.tail = hashlib.sha256(handle.read(min(size, DEFAULT_BUFFER_SIZE))).digest()
@@ -374,7 +459,7 @@ def _scan(
 
 
 def _folded_response(payload: dict[str, Any]) -> bool:
-    """Only with a verified steer receipt AND a proven archive cut.
+    """Only with a verified desktop receipt AND a proven archive cut.
 
     Folding removes the native envelope, not the provider response id or the
     per-call accounting. Never substitute these for a mismatching witness.
@@ -400,9 +485,87 @@ _RELEVANT = (
     b'"attention_started"',
     b'"completion_attention"',
     b'"ask_response"',
+    b'"monitor_prompt"',
+    b'"wake_prompt"',
     b'"inline_ui_source_version"',
     b'"inline_ui_source_blocks"',
 )
+
+
+@dataclass
+class PendingFence:
+    """Hold a possible raw widget suffix until the authoritative end replaces it.
+
+    Unmarked deltas have no provider witness. Never grant a placement, rewrite
+    a shared frame or parse an ever-growing reply here. Retain just an unfinished
+    opener, then one bit. A rejected example is delivered intact at message_end.
+    """
+
+    mid: str = ""
+    pending: str | None = ""
+    held: bool = False
+
+    def _prefix(self, delta: str) -> str:
+        if self.held:
+            return ""
+        text = (self.pending or "") + delta
+        start = 0
+        for end in _LINE_END.finditer(text):
+            line = text[start : end.start()]
+            if (
+                self.pending is not None
+                and (opener := _MAYBE_OPENER.fullmatch(line))
+                and opener[1] == _TAG
+            ):
+                self.held = True
+                return text[:start]
+            self.pending = ""
+            start = end.end()
+        tail = text[start:]
+        if self.pending is not None and (
+            (len(tail) <= 3 and not tail.strip(" "))
+            or _SHORT_OPENER.fullmatch(tail)
+            or ((partial := _MAYBE_OPENER.fullmatch(tail)) and _TAG.startswith(partial[1]))
+        ):
+            self.pending = tail
+            if len(tail) > _MAX_SIDECAR_BYTES:
+                self.held, self.pending = True, ""
+            return text[:start]
+        self.pending = None if tail else ""
+        return text
+
+    def update(self, event: dict[str, Any], *, seed: bool = False) -> dict[str, Any]:
+        message = event.get("message")
+        if event.get("type") != "message_update" or not isinstance(message, dict):
+            return event
+        if message.get("role") != "assistant" or not (mid := message.get("id")):
+            return event
+        if seed or mid != self.mid:
+            self.mid, self.pending, self.held = mid, "", False
+        body = passive_source(message)
+        if seed:
+            visible = self._prefix(body)
+        else:
+            # Provider shells can contain a cumulative copy as well as a delta.
+            visible = PendingFence()._prefix(body) if "`" in body or "~" in body else body
+        delta = event.get("delta", "")
+        prefix = self._prefix(delta) if delta else delta
+        if visible == body and prefix == delta:
+            return event
+        patched = dict(message)
+        if visible != body:
+            replace_text_content(patched, visible)
+        return {**event, "message": patched, "delta": prefix}
+
+    def frontend(self, frontend: dict[str, Any]) -> dict[str, Any]:
+        snapshot = frontend.get("snapshot") or {}
+        events = snapshot.get("live_events")
+        if not events:
+            return frontend
+        safe = [self.update(event, seed=True) for event in events]
+        if all(a is b for a, b in zip(events, safe, strict=True)):
+            return frontend
+        return {**frontend, "snapshot": {**snapshot, "live_events": safe}}
 
 
 async def recover_widgets(
