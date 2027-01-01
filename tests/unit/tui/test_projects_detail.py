@@ -22,6 +22,7 @@ from local_operator.projects import (
     ProjectMilestone,
     ProjectRegistry,
 )
+from local_operator.tui import projects_render
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.projects_render import (
     detail_meta_line,
@@ -108,7 +109,12 @@ async def test_format_short_date_says_dates_the_way_a_person_does() -> None:
     assert format_short_date("sometime") == "sometime"
 
 
-async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set() -> None:
+async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pin `today_iso` to 2026 so yearless short-date assertions stay stable past
+    # year rollover (matches `test_format_short_date_says_dates_the_way_a_person_does`).
+    monkeypatch.setattr(projects_render, "today_iso", lambda: "2026-09-29")
     view = _row(
         owner="damian",
         team="core",

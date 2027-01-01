@@ -413,8 +413,8 @@ SHARD_JOBS: dict[str, str] = {"test": "unit", "tui-e2e": "e2e"}
 SHARD_JOB_IDS = sorted(SHARD_JOBS)
 
 
-def _shard_step_run(job: str) -> str:
-    """The `run:` body of `job`'s partition step, found by what it invokes.
+def _shard_step(job: str) -> dict[str, Any]:
+    """`job`'s partition step dict, found by what it invokes.
 
     Found by the script it calls rather than by step NAME: a name is prose, so
     renaming a step would silently detach every assertion below from the thing
@@ -422,7 +422,12 @@ def _shard_step_run(job: str) -> str:
     """
     steps = [s for s in _steps(job) if "scripts/shard_tests.py" in (s.get("run") or "")]
     assert len(steps) == 1, f"{job} must have exactly one shard partition step, got {len(steps)}"
-    return steps[0]["run"]
+    return steps[0]
+
+
+def _shard_step_run(job: str) -> str:
+    """The `run:` body of `job`'s partition step."""
+    return str(_shard_step(job)["run"])
 
 
 #: A shell command substitution: `$(cat e2e_tests.txt | tr '\n' ' ')`. Replaced
@@ -447,10 +452,38 @@ def _pytest_argv(run: str) -> list[str]:
 
 
 def _shard_plan(job: str) -> tuple[str, int]:
-    """`(tree, total)` as `job` declares them, read from ci.yml."""
-    run = _shard_step_run(job)
+    """`(tree, total)` as `job` declares them, read from full-suite.yml.
+
+    Accepts either a literal ``--total N`` or dynamic ``--total "$shard_total"``
+    derived from ``SHARDS_JSON`` / ``E2E_SHARDS_JSON`` (whose fail-open fallback
+    must agree with both the inline default and the matrix fallback).
+    """
+    step = _shard_step(job)
+    run = str(step["run"])
     total_match = re.search(r"--total\s+(\d+)", run)
-    assert total_match, f"no --total in {job}'s partition step: {run!r}"
+    if total_match:
+        total = int(total_match.group(1))
+    else:
+        assert re.search(
+            r'--total\s+"?\$shard_total"?', run
+        ), f"no --total in {job}'s partition step: {run!r}"
+        dyn_match = re.search(
+            r'shard_total="\$\(python3 -c \'[^\']*os\.environ\.get\("([A-Z0-9_]+)"\)'
+            r"[^\']*else\s+(\d+)\)\'\)\"",
+            run,
+        )
+        assert dyn_match, f"dynamic --total in {job} must derive shard_total from env: {run!r}"
+        env_var, fallback_total = dyn_match.group(1), int(dyn_match.group(2))
+        step_env = step.get("env") or {}
+        assert env_var in step_env, f"{job}'s partition step must bind {env_var} in env:"
+        env_fallback = re.search(r"\|\|\s*'(\[[^\']+\])'", str(step_env[env_var]))
+        assert env_fallback, f"{job}'s {env_var} env must declare a literal JSON list fallback"
+        env_list = json.loads(env_fallback.group(1))
+        assert len(env_list) == fallback_total, (
+            f"{job}'s {env_var} fallback has {len(env_list)} shard(s) while "
+            f"shard_total defaults to {fallback_total}"
+        )
+        total = fallback_total
     tree_match = re.search(r"--tree\s+(\w+)", run)
     tree = tree_match.group(1) if tree_match else "unit"
     assert tree in shard_tests.TREES, f"{job} shards unknown tree {tree!r}"
@@ -458,7 +491,35 @@ def _shard_plan(job: str) -> tuple[str, int]:
         f"{job} shards tree {tree!r}, expected {SHARD_JOBS[job]!r}: the two jobs "
         "would otherwise shard the same tree to two different degrees"
     )
-    return tree, int(total_match.group(1))
+    return tree, total
+
+
+@pytest.mark.parametrize(
+    ("job", "env_var", "skew_json", "skew_total", "default_total"),
+    [
+        ("test", "SHARDS_JSON", "[0, 1, 2, 3, 4, 5]", 6, 12),
+        ("tui-e2e", "E2E_SHARDS_JSON", "[0, 1]", 2, 4),
+    ],
+)
+def test_partition_step_derives_total_dynamically_from_shards_json(
+    job: str, env_var: str, skew_json: str, skew_total: int, default_total: int
+) -> None:
+    """Base/head shard-count skew must never orphan trailing shards."""
+    run = _shard_step_run(job)
+    line = next(
+        (ln.strip() for ln in run.splitlines() if ln.strip().startswith("shard_total=")),
+        "",
+    )
+    assert line, f"{job} partition step does not compute shard_total dynamically"
+    for raw, expected in ((skew_json, skew_total), ("", default_total)):
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f'{line}\nprintf "%s" "$shard_total"'],
+            env={**os.environ, env_var: raw},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout == str(expected), (job, raw, proc.stdout, proc.stderr)
 
 
 @pytest.mark.parametrize("job", SHARD_JOB_IDS)

@@ -623,8 +623,12 @@ jobs:
             echo "Tiered shard $SHARD_INDEX ($(wc -l < shard_tests.txt) targets):"
             cat shard_tests.txt
           else
+            # Derive --total from the actual SHARDS_JSON matrix (not a hardcoded
+            # constant) so a base/head shard-count skew during a PR's own merge
+            # gate never orphans trailing shards.
+            shard_total="$(python3 -c 'import json, os; s = json.loads(os.environ.get("SHARDS_JSON") or "[]"); print(len(s) if isinstance(s, list) and s else 12)')"
             python scripts/shard_tests.py \
-              --shard ${{ matrix.shard }} --total 12 --out shard_tests.txt
+              --shard ${{ matrix.shard }} --total "$shard_total" --out shard_tests.txt
           fi
 
       - name: Prepare cross-branch test cache
@@ -1371,6 +1375,7 @@ jobs:
       - name: Partition the e2e suite
         env:
           E2E_MODE: ${{ needs.precondition.outputs.e2e_mode || needs.changes.outputs.e2e_mode }}
+          E2E_SHARDS_JSON: ${{ needs.precondition.outputs.e2e_shards_json || needs.changes.outputs.e2e_shards_json || '[0, 1, 2, 3]' }}
           RELEASE_BUMP_BASE: ${{ needs.precondition.outputs.release_bump_base }}
           RELEASE_BUMP_PARENT: ${{ needs.precondition.outputs.release_bump_parent }}
           PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
@@ -1418,8 +1423,11 @@ jobs:
           PY
             [ -s e2e_tests.txt ] || { echo "::error::e2e smoke mode produced no targets"; exit 1; }
           else
+            # Derive --total from the actual E2E_SHARDS_JSON matrix so a base/head
+            # e2e shard-count skew never orphans trailing e2e shards.
+            shard_total="$(python3 -c 'import json, os; s = json.loads(os.environ.get("E2E_SHARDS_JSON") or "[]"); print(len(s) if isinstance(s, list) and s else 4)')"
             python scripts/shard_tests.py \
-              --tree e2e --shard ${{ matrix.shard }} --total 4 --out e2e_tests.txt
+              --tree e2e --shard ${{ matrix.shard }} --total "$shard_total" --out e2e_tests.txt
           fi
 
       - name: Print the shard's file list
