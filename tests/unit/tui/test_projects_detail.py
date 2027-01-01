@@ -108,7 +108,12 @@ async def test_format_short_date_says_dates_the_way_a_person_does() -> None:
     assert format_short_date("sometime") == "sometime"
 
 
-async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set() -> None:
+async def test_detail_meta_sheds_whole_clauses_and_states_nothing_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Keep the dates in the same year so the width checks exercise clause shedding,
+    # not the extra year labels covered by the cross-year test above.
+    monkeypatch.setattr("local_operator.tui.projects_render.today_iso", lambda: "2026-09-29")
     view = _row(
         owner="damian",
         team="core",
