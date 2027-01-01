@@ -246,6 +246,10 @@ def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
             collections_in_window.append(collected)
         return collected
 
+    # A worker can inherit a root handler pointing at a closed capture stream.
+    # Give the 0 ms probe a fresh sink before even automatic collections can
+    # warn. cli.main() still replaces it with its real stderr handler below.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
     try:
         gc_policy.tune_serve_gc(force=True, slow_pause_ms=0.0)
         assert gc_policy._slow_gc_callback in gc.callbacks
