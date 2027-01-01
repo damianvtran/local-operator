@@ -69,6 +69,7 @@ from local_operator.computer_use.trajectory import (
 )
 
 if TYPE_CHECKING:
+    from local_operator.computer_use.navigation import NavigationTurn
     from local_operator.computer_use.system1 import System1VisualAdapter
     from local_operator.harness.types import AgentTool
     from local_operator.providers.model_tiers import TierTarget
@@ -400,6 +401,9 @@ class ComputerUseWorkerRecord:
     hud_enabled: bool = False
     hud_generation_token: int = 0
     hud_turn_id: str = ""
+    # A worker can outlive its assigning turn. Its generated goal and later
+    # model steers are never a replacement for the user's selection constraint.
+    navigation: NavigationTurn | None = field(default=None, repr=False)
     # The parent assignment survives pause/release, unlike the active lease.
     required_mode: LeaseMode | None = None
     cursor_scope: CursorScope = "app"
@@ -624,6 +628,10 @@ class ComputerUseWorkerController:
 
     def _parent_session(self) -> "Session | None":
         return self._parent_session_ref() if self._parent_session_ref is not None else None
+
+    def navigation_turn(self) -> NavigationTurn | None:
+        ledger = getattr(self._parent_session(), "active_ledger", None)
+        return getattr(ledger, "navigation", None)
 
     def _effective_session_dir(self) -> Path:
         if self._session_dir is not None:
@@ -1087,7 +1095,18 @@ class ComputerUseWorkerController:
         obs_id = getattr(warm_obs, "observation_id", None)
         if not isinstance(obs_id, str) or not obs_id:
             return False
+        # Every direct op can see the same speech-onset sample. Register it
+        # once, never promote it above a later AX/frame capture or restore a
+        # stale copy over a merged observation.
+        if obs_id in self._recent_observations:
+            return obs_id == next(reversed(self._recent_observations))
         if isinstance(obs_dict, Mapping):
+            captured = obs_dict.get("captured_at")
+            if isinstance(captured, (int, float)) and any(
+                isinstance(t := other.get("captured_at"), (int, float)) and t >= captured
+                for other in self._recent_observations.values()
+            ):
+                return False
             self.remember_observation(obs_dict)
         frame_id = getattr(warm_obs, "frame_id", None)
         image_bytes = getattr(warm_obs, "image_bytes", None)
@@ -1947,6 +1966,7 @@ class ComputerUseWorkerController:
             hud_enabled=hud_enabled,
             hud_generation_token=hud_token,
             hud_turn_id=hud_turn_id,
+            navigation=self.navigation_turn(),
             goal=clean_goal,
             trajectory=trajectory,
             target=target,
@@ -3156,6 +3176,7 @@ class ComputerUseWorkerController:
         escalation_id: str | None = None,
         steer_id: str | None = None,
         widen_desktop_scope: bool = False,
+        navigation: NavigationTurn | None = None,
     ) -> dict[str, Any]:
         """Mid-flight steer a live worker (instruct / pause / resume / cancel).
 
@@ -3247,6 +3268,8 @@ class ComputerUseWorkerController:
             gen = record.generation
             if clean_instruction is not None:
                 record.latest_instruction = clean_instruction
+            if navigation is not None and command in ("instruct", "resume"):
+                record.navigation = navigation
             scope_widened = False
             if (
                 widen_desktop_scope

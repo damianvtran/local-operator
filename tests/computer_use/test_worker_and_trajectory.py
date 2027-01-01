@@ -1893,20 +1893,32 @@ async def test_worker_start_stop_race_launch_failure_and_bootstrap_timeout(
         # Race C: bootstrap times out AFTER lease_acquire -> releases partial lease and
         # Turn-1 prompt strictly matches runtime state (no stale lease claim).
         monkeypatch.setattr(subagent_mod, "run_subagent", orig_run_subagent)
-        orig_observe = controller.client.observe
+        # A fixed delay can finish inside the bootstrap budget if AX does
+        # not need a second capture. Hold the actual leased observation until
+        # the production timeout cancels it, then check both sides released it.
+        cancelled_lease = asyncio.Event()
 
-        async def slow_observe(*args: Any, **kwargs: Any) -> Any:
-            await asyncio.sleep(1.5)
-            return await orig_observe(*args, **kwargs)
+        async def blocked_observe(*args: Any, **kwargs: Any) -> Any:
+            live = mock_computer_host.active_lease
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if live and kwargs.get("lease_id") == live["lease_id"]:
+                    cancelled_lease.set()
+                raise
 
-        monkeypatch.setattr(controller.client, "observe", slow_observe)
+        monkeypatch.setattr(controller.client, "observe", blocked_observe)
         seen_prompts.clear()
-        rec_c = await controller.start(
-            goal="Bootstrap timeout after lease",
-            app_ids=["com.example.Notes"],
-            lease_mode="input",
-            max_steps=5,
+        rec_c = await asyncio.wait_for(
+            controller.start(
+                goal="Bootstrap timeout after lease",
+                app_ids=["com.example.Notes"],
+                lease_mode="input",
+                max_steps=5,
+            ),
+            timeout=5.0,
         )
+        assert cancelled_lease.is_set()
         assert rec_c.lease_id is None
         assert mock_computer_host.active_lease is None
         assert rec_c._watcher_task is not None

@@ -24,6 +24,7 @@ from local_operator.jobs import JobManager
 from local_operator.providers import registry
 from local_operator.providers.auth_store import AuthStore
 from local_operator.scheduler_service import SchedulerService
+from local_operator.server.app import app as server_app
 from local_operator.server.app import desktop_validation_error, managed_desktop_boundary
 from local_operator.server.routes import (
     agents,
@@ -38,6 +39,10 @@ from local_operator.server.routes import (
     sse,
 )
 from local_operator.server.utils.event_broker import EventBroker
+from local_operator.server.utils.lazy_routes import (
+    hydrate_lazy_routers,
+    iter_lazy_routers,
+)
 from tests.unit.providers.test_radient_account_retention import _verified_login_result
 
 TOKEN = "desktop-contract-test-token"
@@ -102,6 +107,11 @@ async def desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    # The boundary consults the production route table, not this fixture's app.
+    # ASGITransport skips boot hydration; a cold table intentionally fails closed
+    # even for inline edit. Don't rely on a route census running first.
+    hydrate_lazy_routers(server_app.routes)
+    assert all(router.hydrated for router in iter_lazy_routers(server_app.routes))
     app = FastAPI()
     app.include_router(capabilities.router)
     app.include_router(auth.router)

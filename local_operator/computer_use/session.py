@@ -65,6 +65,7 @@ from local_operator.computer_use.hud_tool import (
     build_computer_hud_tool,
     plain_hud_text,
 )
+from local_operator.computer_use.navigation import NavigationTurn
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.turn_bus import ACTION_OWNER_REFLEX, TurnBus, TurnEvent
 from local_operator.computer_use.turn_bus import close as close_turn_bus
@@ -648,7 +649,8 @@ class ComputerSession(Session):
         if controller is not None and callable(
             getattr(controller, "register_warm_observation", None)
         ):
-            controller.register_warm_observation(warm_obs)
+            if controller.register_warm_observation(warm_obs) is False:
+                return None
         return warm_obs
 
     # -- Model tier resolution -----------------------------------------------
@@ -2899,6 +2901,8 @@ class ComputerSession(Session):
 
             # 3. Recheck both Stop and steer fences *after* both lookups.
             snapshot, tiers = await self._reflex_context()
+            if snapshot is not None:
+                ledger.navigation.note_context(snapshot.window_title)
 
             if epoch != self._abort_epoch:
                 raise RuntimeError("Computer prompt interrupted before admission")
@@ -3347,6 +3351,15 @@ class ComputerSession(Session):
         except RuntimeError:
             return []
         epoch = self._abort_epoch
+        # Capture one trusted turn for all workers now. The parent ledger may
+        # already have settled, or may change before the scheduled steer runs.
+        navigation = None
+        if widen_desktop_scope:
+            navigation = (
+                self._active_ledger.navigation
+                if self._active_ledger is not None
+                else NavigationTurn(instruction)
+            )
         steered_ids: list[str] = []
         for row in controller.list_workers():
             state = str(row.get("state") or "")
@@ -3365,6 +3378,7 @@ class ComputerSession(Session):
                         instruction=instruction,
                         steer_id=steer_id,
                         widen_desktop_scope=widen_desktop_scope,
+                        navigation=navigation,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -3425,11 +3439,15 @@ class ComputerSession(Session):
             self._cancel_goal_directives("voice_steer_superseded")
             self._system2_computer_active = False
             if self._active_ledger is not None:
+                previous = self._active_ledger
                 self._active_ledger = TurnActionLedger(
                     turn_id=self._current_turn_id or f"ct-{uuid.uuid4().hex[:10]}",
                     generation=gen_new,
                     utterance=text,
                 )
+                # Only a local human steer can replace the original user constraint.
+                if not owner_typed or machine_input or mesh_origin is not None:
+                    self._active_ledger.navigation = previous.navigation
             # 2. Preempt obsolete non-tool System-2 stream with zero failover penalty.
             self.interrupt_stream_for_steer("voice_steer_superseded")
             # 3. Steer all active ComputerUseWorkers in-flight without stopping them
@@ -3438,7 +3456,7 @@ class ComputerSession(Session):
             #    the parent session's desktop scope ceiling so the user can pivot
             #    across apps (e.g. Steam -> Slack) seamlessly.
             is_human_user_steer = bool(
-                owner_typed and not machine_input and not harness_injected and not mesh_origin
+                owner_typed and not machine_input and not harness_injected and mesh_origin is None
             )
             steered_ids = self._schedule_worker_steers(
                 text,

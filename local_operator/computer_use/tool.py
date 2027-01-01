@@ -65,6 +65,7 @@ from local_operator.computer_use.backend import (
 from local_operator.computer_use.navigation import (
     Destination,
     DirectControl,
+    NavigationTurn,
     command_destination,
     destination_ax_target,
     destination_click,
@@ -161,6 +162,7 @@ from local_operator.computer_use.system1 import (
     COMMAND_MAX_ZOOMS_PER_STEP,
     COMMAND_ZOOM_KIND,
     COMMAND_ZOOM_MIN_CROP_PT,
+    CommandStepDecision,
     VisualGroundingResult,
 )
 from local_operator.computer_use.targeting import (
@@ -1357,6 +1359,8 @@ class _OpContext:
     lease: ComputerLease | None
     effective_allowed_apps: list[str] | None
     record_event: Callable[..., None]
+    navigation: NavigationTurn | None = None
+    navigation_title: str | None = None
     parent_allowed_app_ids: tuple[str, ...] | None = None
 
     @property
@@ -2081,6 +2085,11 @@ async def _call_with_reflex_lease(
             or not status.frontmost_app_id
             or status.permissions.accessibility != "granted"
             or status.permissions.input != "granted"
+            or (
+                oc.navigation
+                and oc.navigation.target
+                and normalize_app_id(status.frontmost_app_id) != normalize_app_id(target.app_id)
+            )
             or not available()
         ):
             return None, _error_result(ErrorCode.PERMISSION_DENIED.value, "Input unavailable.")
@@ -2243,6 +2252,79 @@ async def _maybe_auto_switch_worker_desktop_lease(
     return None
 
 
+async def _focused_window_identity(
+    oc: _OpContext, target: Target, title: str | None
+) -> tuple[int, str] | None:
+    """Correlate an app-only AX capture with the host's physical window roster."""
+    if not title:
+        return None
+    try:
+        roster = await oc.client.apps(
+            operation="list",
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            cursor_scope=oc.cursor_scope,
+            auto_start=False,
+            timeout_s=COMMAND_PLAN_TIMEOUT_S,
+        )
+    except (ComputerHostError, ComputerHostUnreachable):
+        return None
+    focused = roster.get("focused_window_id")
+    front = [
+        a for a in roster.get("apps") or () if isinstance(a, Mapping) and a.get("frontmost") is True
+    ]
+    if len(front) != 1 or not isinstance(focused, str) or not focused.strip():
+        return None
+    app = front[0]
+    pid = app.get("pid")
+    if (
+        type(pid) is not int
+        or pid <= 0
+        or normalize_app_id(str(app.get("app_id"))) != normalize_app_id(target.app_id)
+    ):
+        return None
+    # The app-only AX root has no CG ID. A second matching title (or a
+    # contradictory focus flag) leaves no unique physical correspondence.
+    candidates = [
+        w
+        for w in app.get("windows") or ()
+        if isinstance(w, Mapping)
+        and (w.get("focused") or w.get("title") == title or w.get("window_id") == focused)
+    ]
+    if len(candidates) != 1:
+        return None
+    window = candidates[0]
+    if (
+        window.get("focused") is not True
+        or window.get("window_id") != focused
+        or window.get("title") != title
+        or window.get("minimized")
+        or not window.get("onscreen", True)
+    ):
+        return None
+    return pid, focused
+
+
+async def _navigation_in_foreground(
+    oc: _OpContext, target: Target, *, post_title: str | None = None
+) -> bool:
+    """A valid lease does not imply that physical input left focus alone."""
+    status = await oc.client.status(
+        session_id=oc.session_id, turn_id=oc.turn_id, worker_id=oc.worker_id
+    )
+    if (
+        status.secure_input
+        or not status.frontmost_app_id
+        or (normalize_app_id(status.frontmost_app_id) != normalize_app_id(target.app_id))
+    ):
+        return False
+    anchor = oc.navigation.focused_window if oc.navigation else None
+    return anchor is None or anchor == await _focused_window_identity(
+        oc, target, post_title or oc.navigation_title
+    )
+
+
 async def _call_with_direct_input_lease_retry(
     oc: _OpContext,
     target: Target,
@@ -2250,9 +2332,8 @@ async def _call_with_direct_input_lease_retry(
 ) -> tuple[_RpcT | None, ToolResult | None]:
     """Ensure a direct foreground ``input`` lease and transparently re-acquire ONCE on expiry.
 
-    Native companion handlers validate the lease before dispatching any focus,
-    launch, or input side effects, so retrying once after ``lease_expired`` or
-    ``lease_invalid`` is side-effect-free. If a parallel sibling call already
+    Bare lease errors precede input. Never retry an error carrying evidence
+    of a partially executed batch. If a parallel sibling call already
     replaced the expired lease with a compatible fresh direct ``input`` lease
     targeting the same app/window and ``cursor_scope``, adopts that replacement
     without issuing a redundant ``lease_acquire`` or clobbering it. Never
@@ -2261,6 +2342,22 @@ async def _call_with_direct_input_lease_retry(
     ``background``/``stream`` leases, interrupted sessions, or calls carrying an
     explicit ``lease_id``.
     """
+
+    async def dispatch() -> tuple[_RpcT | None, ToolResult | None]:
+        # A steer may land during policy checks, capture, or lease acquisition.
+        if oc.navigation is not None:
+            if (
+                oc.navigation.target
+                and oc.params.op in {"act", "batch"}
+                and not await _navigation_in_foreground(oc, target)
+            ):
+                return None, _error_result(
+                    ErrorCode.STALE_OBSERVATION.value, "The foreground input target changed."
+                )
+            if refusal := _command_interrupt_refusal(oc):
+                return None, refusal
+        return await rpc_fn(), None
+
     if current := REFLEX_FENCE.get():
         return await _call_with_reflex_lease(oc, target, rpc_fn, current)
     if oc.worker_record is not None:
@@ -2269,10 +2366,13 @@ async def _call_with_direct_input_lease_retry(
     elif lease_err := await _ensure_direct_input_lease(oc, target):
         return None, lease_err
     try:
-        return await rpc_fn(), None
+        return await dispatch()
     except ComputerHostError as exc:
         if not (
             exc.code in _EXPIRED_LEASE_CODES
+            # Only a bare pre-admission lease rejection is replay-safe.
+            # Batch progress, even a failure at index zero, is not one.
+            and not exc.details
             and _is_auto_direct_input_eligible(oc)
             and oc.lease is not None
             and oc.lease.mode == "input"
@@ -2281,7 +2381,7 @@ async def _call_with_direct_input_lease_retry(
         current = oc.controller.direct_lease
         if _is_compatible_replacement_direct_lease(oc, current, expired=oc.lease, target=target):
             oc.lease = current
-            return await rpc_fn(), None
+            return await dispatch()
         if not (current is None or _same_lease(current, oc.lease)):
             raise
         prev_scope = oc.lease.cursor_scope
@@ -2293,7 +2393,7 @@ async def _call_with_direct_input_lease_retry(
         oc.controller.pending_direct_cursor_scope = oc.params.cursor_scope or prev_scope
         if lease_err := await _ensure_direct_input_lease(oc, target):
             return None, lease_err
-        return await rpc_fn(), None
+        return await dispatch()
 
 
 def _observe_lease_id_for_target(oc: _OpContext, target: Target | None) -> str | None:
@@ -4748,6 +4848,8 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     except ValueError as exc:
         return _error_result(ErrorCode.OUT_OF_BOUNDS.value, str(exc))
 
+    if result := await _direct_navigation(oc, rpc_target, [parsed_action], parsed_obs):
+        return result
     cursor_intent = _cursor_intent(oc, rpc_target, [parsed_action], cached_obs)
     rpc_timeout_s = compute_actions_rpc_timeout_s(
         [parsed_action], base_timeout_s=DEFAULT_CALL_TIMEOUT_S
@@ -4858,7 +4960,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     )
 
 
-async def _op_batch(oc: _OpContext) -> ToolResult:
+async def _op_batch(oc: _OpContext, *, planned: bool = False) -> ToolResult:
     params = oc.params
     if not params.actions:
         return _error_result(
@@ -4997,6 +5099,9 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
                     "remaining": len(parsed_actions),
                 },
             )
+    if not planned:
+        if result := await _direct_navigation(oc, rpc_target, parsed_actions, parsed_obs):
+            return result
     long_ms = _long_step_duration_ms(parsed_actions)
     if long_ms >= 2_000 and oc.lease is not None and oc.lease.mode == "input":
         oc.controller.send_cursor_heartbeat_nowait(
@@ -5389,17 +5494,55 @@ def _window_ref(observation: Observation) -> str | None:
     return None
 
 
+def _titled_window(obs: Observation) -> bool:
+    return bool(
+        _window_ref(obs)
+        and obs.tree
+        and obs.tree.kind == "full"
+        and obs.window_title
+        and obs.tree.nodes[0].name == obs.window_title
+    )
+
+
+async def _anchor_navigation_window(oc: _OpContext, obs: Observation) -> None:
+    """Only a titled, unpinned AX window can need a ref-transition witness."""
+    turn = oc.navigation
+    if not turn or not obs.target or obs.target.window_id or not _titled_window(obs):
+        return
+    oc.navigation_title = obs.window_title
+    if turn.focused_window is None:
+        identity = await _focused_window_identity(oc, obs.target, obs.window_title)
+        if identity is None or turn.focused_window not in (None, identity):
+            raise TargetingError("The active window could not be uniquely identified.")
+        turn.focused_window = identity
+
+
 def _fresh_destination_observation(
-    previous: Sequence[Observation], current: Observation, *, require_root: bool = False
+    previous: Sequence[Observation],
+    current: Observation,
+    *,
+    require_root: bool = False,
+    verified_retitle: bool = False,
 ) -> bool:
     """Reject stale or replayed evidence, including the latest preflight."""
     # An unpinned target identifies the app, not its window. Keep the same
     # AXWindow through the postcondition, even across intervening OCR frames.
     if current.target and not current.target.window_id and current.mode == "ax":
-        roots = [_window_ref(s) for s in previous if s.mode == "ax" or s.tree]
+        windows = [s for s in previous if s.mode == "ax" or s.tree]
+        roots = {_window_ref(s) for s in windows}
         if require_root or any(roots):
             root = _window_ref(current)
-            if not root or not roots or any(ref != root for ref in roots):
+            if not root or None in roots or len(roots) != 1:
+                return False
+            # AXControl equality includes the title. Only bridge the exact
+            # title transition after activation, never a changed preflight.
+            if root not in roots and not (
+                verified_retitle
+                and _titled_window(current)
+                and all(
+                    _titled_window(s) and s.window_title != current.window_title for s in windows
+                )
+            ):
                 return False
     return (
         current.target is not None
@@ -5520,8 +5663,10 @@ async def _command_prepare_picker(
     destination: Destination,
     title: str,
     completed: list[str],
-    digest: str,
+    digest: str | None,
     crop: Rect | None,
+    *,
+    allow_shortcut: bool = True,
 ) -> dict[str, Any] | ToolResult:
     """Resolve a keyboard proposal to one observation-bound row selection.
 
@@ -5556,14 +5701,29 @@ async def _command_prepare_picker(
         completed.append(action["kind"])
         return None
 
-    before = await refresh()
-    ref = picker_row(before, destination, title)
-    if not ref and before.truncated and host_supports_capability(oc.client, "vision_ocr"):
-        # A web app may publish just the window shell. Check the visible
-        # list before changing the view, bound to an unchanged native frame.
-        proof = await _command_control_ocr(oc, target, evidence, digest, crop)
-        if isinstance(proof, ToolResult):
-            return proof
+    # Direct calls have no intervening vision round. Their first live AX
+    # snapshot and one native OCR frame are the evidence (not the display
+    # frame accompanying a previous action, even if it claims window mode).
+    before = await refresh() if digest is not None else evidence[-1].tree
+    if not before or before.kind != "full":
+        raise TargetingError("The active window has no current accessibility snapshot.")
+    # Repeated AX snapshots can agree on stale bounds while a list scrolls.
+    # Prefer a live visual row over coordinates inferred from an AX ref.
+    if (before.truncated or oc.navigation or not allow_shortcut) and host_supports_capability(
+        oc.client, "vision_ocr"
+    ):
+        if digest is not None:
+            proof = await _command_control_ocr(oc, target, evidence, digest, crop)
+            if isinstance(proof, ToolResult):
+                return proof
+        else:
+            shot = await _command_capture_screenshot(oc, target, include_ocr=True)
+            if isinstance(shot, ToolResult):
+                return shot
+            proof = shot[0]
+            if proof.window_title != title or not _fresh_destination_observation(evidence, proof):
+                raise TargetingError("The requested window changed before selection.")
+            evidence.append(proof)
         if point := picker_ocr_row(destination, title, proof.ocr_blocks or ()):
             if refusal := _command_interrupt_refusal(oc):
                 return refusal
@@ -5580,12 +5740,20 @@ async def _command_prepare_picker(
                 before,
                 None,
                 proof.ocr_blocks or (),
+                title=title,
             )
+        # Do not bind a ref from before OCR to the screenshot observation.
+        before = await refresh()
+    ref = picker_row(before, destination, title)
     if not ref:
-        if destination.from_row:
-            raise TargetingError("A picker shortcut requires an explicit destination.")
+        if not allow_shortcut or (destination.from_row and oc.navigation is None):
+            raise TargetingError("No exact row in the visible list. Reveal it before selecting.")
         if not picker_may_open(before, destination, title):
             raise TargetingError("The current focus does not support opening a picker.")
+        if oc.navigation is not None:
+            if oc.navigation.picker_started:
+                raise TargetingError("A picker shortcut already ran; do not toggle it again.")
+            oc.navigation.picker_started = True
         if error := await dispatch(kind="key", keys=["meta", "k"]):
             return error
         panel = await refresh()
@@ -5631,25 +5799,217 @@ async def _command_prepare_picker(
     }
 
 
+async def _selection_result(
+    oc: _OpContext,
+    target: Target,
+    lines: list[str],
+    receipt: dict[str, Any],
+    *,
+    active_crop: Rect | None = None,
+) -> ToolResult:
+    """Capture the requested frame after settling, not during the navigation."""
+    extra_blocks: list[Content] = []
+    post_error: str | None = None
+    if oc.params.return_diff and oc.params.op in {"act", "batch"}:
+        summary, diff, post_error = await _resolve_post_diff(
+            oc,
+            inline_obs=None,
+            rpc_target=target,
+            cursor_intent=_cursor_intent(oc, target),
+            base_observation_id=receipt.get("base_observation_id"),
+        )
+        if summary:
+            lines.append(summary)
+        receipt["post_observation"] = diff
+    if oc.params.return_screenshot and not post_error:
+        post = await _command_capture_screenshot(oc, target, crop=active_crop)
+        if isinstance(post, ToolResult):
+            err_payload = post.details if isinstance(post.details, Mapping) else {}
+            post_error = str(err_payload.get("code") or ErrorCode.ACTION_FAILED.value)
+        else:
+            final_obs, _final_bytes, _final_mime = post
+            final_frame = final_obs.frame
+            if final_frame is not None:
+                image_block, caption, _geom, _ref = await asyncio.to_thread(
+                    _decode_frame_to_image_content,
+                    final_frame,
+                    worker_record=oc.worker_record,
+                    observation_id=final_obs.observation_id,
+                )
+                if image_block is not None:
+                    extra_blocks.append(image_block)
+                    receipt["observation_id"] = final_obs.observation_id
+                    receipt["frame_id"] = final_frame.frame_id
+                    if caption:
+                        lines.append(caption)
+    return _mutation_result(oc, lines, receipt, post_error, extra_blocks=extra_blocks)
+
+
+async def _direct_navigation(
+    oc: _OpContext,
+    target: Target,
+    actions: Sequence[ComputerAction],
+    observed: Observation | None,
+) -> ToolResult | None:
+    """Constrain direct and batched proposals *after* validation, before input.
+
+    No planned point or old observation is an activation capability. A trusted
+    selection can instead be completed in this call, without a vision round.
+    Ordinary operations stay on the original fast path.
+    """
+    turn = oc.navigation
+    if turn is None:
+        return None
+    completed: list[str] = []
+    try:
+        title = observed.window_title if observed else None
+        requested = turn.requested(title)
+        proposal = [a.model_dump(mode="json", exclude_none=True) for a in actions]
+        if requested is None and (title or not turn.needs_context):
+            turn.guard_unbound_picker(proposal)
+            return None
+        selecting = turn.direct_selection(proposal, requested) if requested else None
+        scrolling = any(a.kind == "scroll" for a in actions)
+        if selecting is False and not turn.verified and not scrolling:
+            return None
+        if refusal := _command_interrupt_refusal(oc):
+            return refusal
+        async with asyncio.timeout(COMMAND_PLAN_TIMEOUT_S):
+            live = await _command_capture_ax(oc, target)
+            if (
+                not live
+                or not live.target
+                or not live.window_title
+                or live.secure_input
+                or (not live.target.window_id and not _window_ref(live))
+                or (target.window_id and live.target.window_id != target.window_id)
+                or (
+                    observed
+                    and (
+                        observed.captured_at >= live.captured_at
+                        or observed.observation_id == live.observation_id
+                        or (
+                            observed.target
+                            and observed.window_title
+                            and observed.window_title != live.window_title
+                        )
+                        or (_window_ref(observed) and _window_ref(observed) != _window_ref(live))
+                    )
+                )
+            ):
+                raise TargetingError("Re-observe the active window before selecting a row.")
+            destination = turn.requested(live.window_title)
+            if requested and (not destination or destination.name != requested.name):
+                raise TargetingError("The requested view could not be identified.")
+            if not destination:
+                turn.guard_unbound_picker(proposal)
+                return None
+            turn.bind(destination, live.target)
+            await _anchor_navigation_window(oc, live)
+            if selecting is None:
+                # A display frame (or a keyboard-only proposal) did not
+                # establish the type. Classify against this same live AX read
+                # before allowing *any* input, not just a known shortcut.
+                selecting = turn.direct_selection(proposal, destination)
+            if not selecting and not turn.verified:
+                if not scrolling or not turn.visible_plan(live.window_title, live.tree):
+                    return None
+            elif not selecting:
+                if not destination.matches(live.window_title):
+                    raise TargetingError("The active view changed after selection.")
+                if not turn.completed_request or any(edit_payload(a) is not None for a in proposal):
+                    return None
+            evidence = [live]
+            if not destination.matches(live.window_title):
+                if turn.attempted:
+                    raise TargetingError(
+                        "A selection already ran. Check the view; do not click again."
+                    )
+                selection = await _command_prepare_picker(
+                    oc,
+                    target,
+                    evidence,
+                    destination,
+                    live.window_title,
+                    completed,
+                    None,
+                    None,
+                    allow_shortcut=any(a.kind == "key" for a in actions),
+                )
+                if isinstance(selection, ToolResult):
+                    return selection
+                if turn.attempted:
+                    raise TargetingError("Another selection is already in progress.")
+                turn.attempted = True
+                result = await _command_execute_step(oc, [selection])
+                if result.is_error:
+                    return result
+                completed.append(selection["kind"])
+                if oc.worker_record is None and oc.params.lease_id is None:
+                    oc.lease = oc.controller.direct_lease
+            if not await _command_verify_destination(oc, target, evidence, destination):
+                raise TargetingError("The active window did not confirm the requested view.")
+            turn.verified = True
+            receipt: dict[str, Any] = {
+                "op": oc.params.op,
+                "verified_by": "window_title",
+                "observation_id": evidence[-1].observation_id,
+                "completed": len(completed),
+                "actions": completed,
+            }
+            if oc.params.return_diff:
+                receipt["base_observation_id"] = live.observation_id
+            return await _selection_result(
+                oc,
+                target,
+                ["Requested view verified open. Do not replay input or submission."],
+                receipt,
+            )
+    except (TargetingError, TimeoutError) as exc:
+        return _error_result(
+            ErrorCode.ACTION_FAILED.value,
+            str(exc) or "Destination check timed out.",
+            details={
+                "stop_reason": "unverified_target",
+                "completed": len(completed),
+                "actions": completed,
+            },
+        )
+
+
 async def _command_verify_destination(
     oc: _OpContext, target: Target, evidence: list[Observation], destination: Destination
 ) -> bool:
     """A successful batch or pixel change says nothing about the selected item.
 
     Query the live AX window rather than a cached screenshot title. Give a
-    still-settling app one short retry. Never repeat the click on a mismatch.
+    still-settling app bounded, staggered retries. Never repeat the click.
     """
-    for attempt in range(2):
-        if attempt:
-            await asyncio.sleep(0.12)
+    for delay in (0, 0.06, 0.12, 0.24):
+        if delay:
+            await asyncio.sleep(delay)
         if _command_interrupt_refusal(oc) is not None:
             break
         post = await _command_capture_ax(oc, target, title_only=True)
-        if post is None or not _fresh_destination_observation(evidence, post):
+        if post is None:
+            break
+        reached = destination.matches(post.window_title)
+        turn = oc.navigation
+        if (
+            reached
+            and turn
+            and not await _navigation_in_foreground(oc, target, post_title=post.window_title)
+        ):
+            return False
+        if not _fresh_destination_observation(
+            evidence,
+            post,
+            verified_retitle=bool(reached and turn and turn.attempted and turn.focused_window),
+        ):
             break
         evidence.append(post)
-        if destination.matches(post.window_title):
-            return True
+        if reached:
+            return _command_interrupt_refusal(oc) is None
     return False
 
 
@@ -5760,7 +6120,7 @@ async def _command_execute_step(oc: _OpContext, actions: Sequence[Mapping[str, A
             "return_screenshot": False,
         }
     )
-    return await _op_batch(replace(oc, params=step_params))
+    return await _op_batch(replace(oc, params=step_params), planned=True)
 
 
 def _command_stop_reason_for_code(code: str, *, default: str) -> str:
@@ -5787,7 +6147,11 @@ def _command_interrupt_refusal(oc: _OpContext) -> ToolResult | None:
     further round trip.
     """
     if oc.worker_record is not None:
+        if oc.navigation is not oc.worker_record.navigation:
+            return _error_result(ErrorCode.USER_INTERRUPTED.value, "The worker turn changed.")
         return _worker_call_refusal(oc.controller, oc.worker_record, "command")
+    if oc.navigation is not None and oc.navigation is not oc.controller.navigation_turn():
+        return _error_result(ErrorCode.USER_INTERRUPTED.value, "The Computer turn changed.")
     if oc.controller.direct_interrupted:
         return _error_result(
             ErrorCode.USER_INTERRUPTED.value,
@@ -6015,29 +6379,51 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 esc_row["error"] = code or "action_failed"
             continue
 
+        # Anchor before the model round, not after it: focus can move to a
+        # sibling showing the same title while the planner is running.
+        if oc.navigation and not target.window_id and _titled_window(evidence[-1]):
+            try:
+                if oc.navigation.requested(step_title):
+                    await _anchor_navigation_window(oc, evidence[-1])
+            except TargetingError as exc:
+                stop_reason = "unverified_target"
+                stop_error = _error_result(ErrorCode.ACTION_FAILED.value, str(exc))
+                break
+
         # Re-sample AFTER the observe: a round only buys a vision call when one
         # can still finish inside the wall budget.
         remaining = deadline - time.monotonic()
         if remaining < COMMAND_MIN_PLAN_BUDGET_S:
             stop_reason = "time_budget"
             break
-        plan = await adapter.plan_command_step(
-            command_text,
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-            frame_geometry=frame.geometry,
-            observation_id=observation.observation_id,
-            frame_id=frame.frame_id,
-            history=steps,
-            max_steps=max_steps,
-            timeout_s=min(COMMAND_PLAN_TIMEOUT_S, remaining),
-            max_action_duration_ms=int(remaining * 1000),
-            element_directory=(
-                None
-                if vision_only_replan
-                else format_ax_directory(ax_tree, geometry=frame.geometry)
-            ),
-        )
+        # The other lane may already have finished this exact request. Run
+        # the usual live title/window verification below, without buying a
+        # new plan that can scroll away from a confirmed selection.
+        plan = None
+        if oc.navigation:
+            completed_view = oc.navigation.completed_request
+            if completed_view and not steps:
+                plan = CommandStepDecision(done=True, destination=completed_view.name)
+            elif not ax_stale:
+                plan = oc.navigation.visible_plan(step_title, ax_tree)
+        if plan is None:
+            plan = await adapter.plan_command_step(
+                command_text,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                frame_geometry=frame.geometry,
+                observation_id=observation.observation_id,
+                frame_id=frame.frame_id,
+                history=steps,
+                max_steps=max_steps,
+                timeout_s=min(COMMAND_PLAN_TIMEOUT_S, remaining),
+                max_action_duration_ms=int(remaining * 1000),
+                element_directory=(
+                    None
+                    if vision_only_replan
+                    else format_ax_directory(ax_tree, geometry=frame.geometry)
+                ),
+            )
         vision_only_replan = False
         if plan.mode == "unavailable":
             stop_reason = "system1_unavailable"
@@ -6072,10 +6458,11 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             # A split picker tail belongs to the preceding selection. A new
             # edit is different, but still needs the same view and workspace,
             # even across intermediate steps. Reuse this round's observations.
+            turn = oc.navigation
             tail = bool(
                 verified_selection
                 and steps[-1].get("verified_by")
-                and selection_tail(plan, verified_selection[0])
+                and selection_tail(plan, verified_selection[0], turn.text if turn else command_text)
             )
             if verified_selection and (
                 tail or any(edit_payload(a) is not None for a in plan.actions)
@@ -6091,13 +6478,35 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 check, anchor = verified_selection
                 evidence.insert(0, anchor)
             else:
+                # The nested instruction may paraphrase a goal, not erase it
+                # or authorize a new write on the user's behalf.
+                constraint = turn.requested(step_title) if turn else None
+                if turn and not step_title and (constraint or turn.needs_context):
+                    raise TargetingError("Observe the active window before navigation.")
+                if turn and not constraint and not plan.destination:
+                    turn.guard_unbound_picker(plan.actions)
+                if turn and constraint and observation.target:
+                    turn.bind(constraint, observation.target)
+                    if turn.verified and (
+                        not constraint.matches(step_title)
+                        or any(
+                            s.window_title and not constraint.matches(s.window_title)
+                            for s in evidence
+                        )
+                    ):
+                        raise TargetingError("The active view changed after selection.")
                 check = command_destination(
-                    command_text,
+                    (
+                        turn.text
+                        if turn and (constraint or plan.destination or turn.editing)
+                        else command_text
+                    ),
                     step_title,
                     plan,
                     ax_tree,
                     frame.geometry,
-                    previously_verified=verified_selection is not None,
+                    previously_verified=verified_selection is not None
+                    or bool(turn and turn.editing and constraint and turn.verified),
                     previously_completed=any(
                         step.get("completed") and any(k != "wait" for k in step["actions"])
                         for step in steps
@@ -6114,6 +6523,12 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     and observation.target.window_id != target.window_id
                 ):
                     raise TargetingError("The destination requires the requested target window.")
+                if destination and oc.navigation:
+                    oc.navigation.bind(destination, observation.target)
+                    if oc.navigation.attempted and not destination.matches(step_title):
+                        raise TargetingError(
+                            "A selection already ran. Check the view; do not click again."
+                        )
                 if (
                     destination
                     and not observation.target.window_id
@@ -6128,10 +6543,15 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 if interrupt := _command_interrupt_refusal(oc):
                     stop_reason, stop_error = "interrupted", interrupt
                     break
-                async with asyncio.timeout(min(2.5, deadline - time.monotonic())):
+                async with asyncio.timeout(
+                    min(COMMAND_PLAN_TIMEOUT_S, deadline - time.monotonic())
+                ):
                     if destination and (not plan.actions or destination.matches(step_title)):
                         if not await _command_verify_destination(oc, target, evidence, destination):
                             raise TargetingError("The requested view is not confirmed open.")
+                        if oc.navigation:
+                            oc.navigation.verified = True
+                            last_observation = evidence[-1]
                         steps.append(
                             {
                                 "index": step_index,
@@ -6174,7 +6594,14 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                                 for action in plan.actions
                             ]
                         next_input = label or ""
-                    elif plan.actions[0].get("kind") == "click":
+                    elif (
+                        plan.actions[0].get("kind") == "click"
+                        and not oc.navigation
+                        and not (ax_tree and ax_tree.truncated)
+                        and not any("scroll" in step.get("actions", ()) for step in steps)
+                    ):
+                        # Legacy point-only plans can use the spatial prior only
+                        # on an intact list, never after it was moved.
                         prepared = await _command_ground_destination(
                             oc,
                             target,
@@ -6202,6 +6629,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                             picker_actions,
                             shot_digest,
                             active_crop,
+                            allow_shortcut=plan.actions[0].get("kind") != "click",
                         )
                         if isinstance(selection, ToolResult):
                             stop_error = selection
@@ -6429,6 +6857,14 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         # ``done=True`` with actions means "run these final actions, then stop":
         # the actions are executed (never silently dropped) and the stop reason
         # becomes ``done`` only if they all succeeded.
+        if destination and oc.navigation:
+            if oc.navigation.attempted:
+                stop_reason = "unverified_target"
+                stop_error = _error_result(
+                    ErrorCode.ACTION_FAILED.value, "A selection already ran."
+                )
+                break
+            oc.navigation.attempted = True
         step_result = await _command_execute_step(oc, resolved_actions)
         step_details = step_result.details if isinstance(step_result.details, Mapping) else {}
         # The shared batch pipeline auto-acquires or switches the foreground
@@ -6466,6 +6902,11 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             stop_reason = _command_stop_reason_for_code(code, default="action_failed")
             break
         input_label, input_target = next_input, observation.target
+        # Focus and list positions can change before the host's pixel digest
+        # catches up. Never reuse the pre-input AX tree after scrolling.
+        if any(a.get("kind") == "scroll" for a in resolved_actions):
+            ax_stale = True
+            ax_unavailable = False
         if destination:
             try:
                 async with asyncio.timeout(min(1.5, deadline - time.monotonic())):
@@ -6481,6 +6922,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 )
                 break
             row["verified_by"] = "window_title"
+            if oc.navigation is not None:
+                oc.navigation.verified = True
             verified_selection = destination, evidence[-1]
             ax_stale = True
         if plan.done:
@@ -6488,6 +6931,16 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             stop_reason = "done"
             break
 
+    if (
+        oc.navigation
+        and oc.navigation.destination
+        and not oc.navigation.verified
+        and not stop_error
+        and stop_reason != "done"
+    ):
+        stop_error = _error_result(
+            ErrorCode.ACTION_FAILED.value, "The requested view is not verified."
+        )
     elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000)))
     final_observation_id = last_observation.observation_id if last_observation is not None else None
     final_frame_id = (
@@ -6533,6 +6986,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         line = f"[{row['index']}] {row['outcome']} {kinds}" + (
             f" completed={row['completed']}" if "completed" in row else ""
         )
+        if row.get("verified_by") == "window_title":
+            line += " requested view verified open"
         if "changed" in row:
             line += " changed=" + ("yes" if row["changed"] else "no")
         if row["outcome"] == "no_change":
@@ -6570,29 +7025,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     lines.append(
                         f"  click[{dropped.get('index')}] dropped: repeat on an unchanged screen"
                     )
-    extra_blocks: list[Content] = []
-    post_error: str | None = None
-    if params.return_screenshot:
-        post = await _command_capture_screenshot(oc, target, crop=active_crop)
-        if isinstance(post, ToolResult):
-            err_payload = post.details if isinstance(post.details, Mapping) else {}
-            post_error = str(err_payload.get("code") or ErrorCode.ACTION_FAILED.value)
-        else:
-            final_obs, _final_bytes, _final_mime = post
-            final_frame = final_obs.frame
-            if final_frame is not None:
-                image_block, caption, _geom, _ref = await asyncio.to_thread(
-                    _decode_frame_to_image_content,
-                    final_frame,
-                    worker_record=oc.worker_record,
-                    observation_id=final_obs.observation_id,
-                )
-                if image_block is not None:
-                    extra_blocks.append(image_block)
-                    receipt["observation_id"] = final_obs.observation_id
-                    receipt["frame_id"] = final_frame.frame_id
-                    if caption:
-                        lines.append(caption)
+
     oc.record_event(
         "command",
         step_delta=0,
@@ -6600,7 +7033,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         summary=f"command stop={stop_reason} steps={len(steps)}/{max_steps}",
         data={"command": command_text[:200], "stop_reason": stop_reason, "steps": steps},
     )
-    return _mutation_result(oc, lines, receipt, post_error, extra_blocks=extra_blocks)
+    return await _selection_result(oc, target, lines, receipt, active_crop=active_crop)
 
 
 async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
@@ -7607,6 +8040,9 @@ def build_computer_tool(
             lease=lease,
             effective_allowed_apps=effective_allowed,
             record_event=_record_worker_event,
+            navigation=(
+                resolved_worker.navigation if resolved_worker else controller.navigation_turn()
+            ),
             parent_allowed_app_ids=parent_allowed_tuple,
         )
 

@@ -17,6 +17,7 @@ from local_operator.computer_use.protocol import (
     Node,
     OcrBlock,
     Rect,
+    Target,
     Tree,
 )
 from local_operator.computer_use.system1 import CommandStepDecision
@@ -192,6 +193,53 @@ def edit_payload(action: Mapping[str, Any]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _Edit:
+    instruction: str
+    location: str
+
+
+def _edit_location(phrase: str) -> str:
+    # A bare field or an explicit reference to the current draft does not
+    # name a view. Keep a complete label + category for live resolution.
+    phrase = phrase.removeprefix("the ")
+    if "#" not in phrase:
+        field = phrase.removeprefix("current ").removeprefix("this ")
+        if " " not in field:
+            return ""
+    return phrase
+
+
+def _authored_edit(command: str) -> _Edit | None:
+    """Keep an explicitly addressed view separate from the authored text.
+
+    Only split a location at the edge of the edit instruction. In particular,
+    a marker in the payload never names a view, even if it matches a row.
+    """
+    instruction = command.removeprefix("please ")
+    location = ""
+    if instruction.startswith("in "):
+        location, _, instruction = instruction[3:].partition(", ")
+        instruction = instruction.removeprefix("please ")
+    verb, _, rest = instruction.partition(" ")
+    if verb not in {"type", "paste", "draft", "escribe"} and not (
+        verb == "add" and " to " in rest and _mentions(rest, "draft")
+    ):
+        return None
+    location = _edit_location(location)
+    # Split once, after a quoted payload if present. A later "in" may
+    # belong to the multi-word destination itself.
+    closing = {'"': '"', "“": "”", "'": "'", "‘": "’"}.get(rest[:1])
+    start = rest.find(closing, 1) + 1 if closing else 0
+    boundary = rest.find(" in ", start)
+    if boundary >= 0 and (trailing := _edit_location(rest[boundary + 4 :])):
+        if location:
+            raise TargetingError("The edit specifies conflicting locations.")
+        location = trailing
+        instruction = f"{verb} {rest[:boundary]}"
+    return _Edit(instruction, location)
+
+
 def _literal_edit(
     command: str, action: Mapping[str, Any], names: set[str], *, typed: set[str], verified: bool
 ) -> bool:
@@ -202,6 +250,11 @@ def _literal_edit(
     """
     if action.get("kind") not in {"type", "paste_text"}:
         return False
+    edit = _authored_edit(command)
+    if edit and edit.location:
+        if not verified:
+            return False
+        command = edit.instruction
     payload = " ".join((edit_payload(action) or "").casefold().split())
     if not _mentions(command, payload):
         return False
@@ -294,7 +347,7 @@ def _check_picker(actions: Sequence[Mapping[str, Any]], destination: Destination
     raise TargetingError("A picker requires a named view and an exact selection.")
 
 
-def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
+def selection_tail(plan: CommandStepDecision, selected: Destination, command: str = "") -> bool:
     """Identify an already executed query without consulting the newly focused editor.
 
     Split plans can propose the query and submit separately, with passive
@@ -302,6 +355,14 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     original selection. Do not replay a tail mixed with unrelated actions.
     """
     steps = [a for a in plan.actions if a.get("kind") != "wait"]
+    # An authored edit may intentionally contain the selected label. It
+    # still goes through the live destination and literal checks below.
+    if (
+        len(steps) == 1
+        and edit_payload(steps[0]) is not None
+        and _authored_edit(command.casefold())
+    ):
+        return False
     if steps and not any(
         (payload := edit_payload(a)) is not None and _label(payload) == selected.name for a in steps
     ):
@@ -328,6 +389,207 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     return True
 
 
+def _selection_operand(text: str) -> str:
+    """Only a positive selection directive may drive a plan without the planner.
+
+    Keep the entire object, including any continuation. A mention, field
+    payload or quoted instruction is not evidence of a terminal selection.
+    """
+    instruction = text.removeprefix("please ")
+    match = re.match(r"(?:(?:find and )?(?:open|select)|(?:go|navigate|switch) to) ", instruction)
+    return instruction[match.end() :].removeprefix("the ") if match else ""
+
+
+def _requested_names(text: str, category: str) -> tuple[set[str], set[str], str]:
+    """Extract literal labels, never instructions, from the caller's own words."""
+    marked = {s.rstrip(".") for s in re.findall(r"(?<![\w#])#([\w][\w.-]*)", text)}
+    # Parse a whole noun phrase, not the word nearest the type. In particular,
+    # a visible suffix of a missing multi-word name is never a substitute.
+    operand = _selection_operand(text) or text
+    typed: set[str] = set()
+    # A #identifier denotes a channel in a named-view selection, even when
+    # the current view is a different type. Match the same type when spoken.
+    # Neither a marker nor a label turns a search or edit into a selection.
+    kind = ""
+    for view_type in dict.fromkeys((category, "channel")):
+        if not view_type:
+            continue
+        for match in re.finditer(r"\s+" + re.escape(view_type) + r"(?![\w-]|\.\w)", operand):
+            phrase = operand[: match.start()]
+            # A bare article describes the control ("the channel header"),
+            # whereas a quoted or marked article is an explicit name.
+            if phrase.rpartition(" ")[2] not in {"a", "an", "the"}:
+                name = _label(phrase.strip("\"“”'‘’"))
+                if name:
+                    typed.add(name)
+        if typed:
+            kind = view_type
+            break
+    if marked and not typed:
+        kind = "channel"
+    return marked, typed, kind
+
+
+@dataclass
+class NavigationTurn:
+    """Intent shared by both Computer lanes and their workers, never tool arguments.
+
+    The observation can establish the current view type and scope. It cannot
+    supply a new goal or turn a failed selection into permission to edit.
+    Keep only identity and progress; re-read controls before every mutation.
+    """
+
+    text: str
+    destination: Destination | None = None
+    target: Target | None = None
+    picker_started: bool = False
+    attempted: bool = False
+    verified: bool = False
+    view_type: str = ""
+    # The native host retires AX refs on title changes. Only an independent
+    # foreground (process, physical window) pair can bridge such a change.
+    focused_window: tuple[int, str] | None = None
+
+    def __post_init__(self) -> None:
+        self.text = " ".join(self.text.casefold().split())
+
+    def note_context(self, title: str | None) -> None:
+        # The speech-onset title is a hint for classifying the request only.
+        # Always bind the request to a live target before activation.
+        self.view_type = _title_parts(title)[1]
+
+    @property
+    def editing(self) -> bool:
+        return _authored_edit(self.text) is not None
+
+    @property
+    def needs_context(self) -> bool:
+        # A transitive instruction may contain a label and a view type we
+        # won't know until we see the window. This safety check must not
+        # depend on recognizing a verb from the narrower planning fast path.
+        edit = _authored_edit(self.text)
+        return bool(edit.location) if edit else " " in self.text.partition(" ")[2]
+
+    def requested(self, title: str | None) -> Destination | None:
+        edit = _authored_edit(self.text)
+        if edit and not edit.location:
+            return None
+        active, category, scope = _title_parts(title)
+        marked, typed, kind = _requested_names(
+            edit.location if edit else self.text, category or self.view_type
+        )
+        names = marked | typed
+        if not names:
+            if edit and title:
+                raise TargetingError("The edit location cannot be verified in this window.")
+            return self.destination
+        if len(names) != 1:
+            raise TargetingError("The requested destination is ambiguous.")
+        return Destination(next(iter(names)), kind, scope, active)
+
+    @property
+    def completed_request(self) -> Destination | None:
+        """Only coalesce a terminal name, never discard an explicit continuation."""
+        if not self.verified or not self.destination:
+            return None
+        return self.destination if self._terminal(self.destination) else None
+
+    def _terminal(self, destination: Destination) -> bool:
+        operand = _selection_operand(self.text).rstrip(" .!?")
+        literal = operand.removesuffix(" " + destination.category).strip("\"“”'‘’")
+        return _label(literal) == destination.name
+
+    def visible_plan(self, title: str | None, tree: Tree | None) -> CommandStepDecision | None:
+        """Skip positioning only for a complete, unambiguous selection.
+
+        This is a proposal, not dispatch evidence. The usual live row, policy
+        and postcondition checks must still succeed before reporting success.
+        """
+        if not title or not tree or tree.kind != "full" or self.verified:
+            return None
+        try:
+            requested = self.requested(title)
+            if not requested or not self._terminal(requested):
+                return None
+            if requested.matches(title):
+                return CommandStepDecision(done=True, destination=requested.name)
+            ref = picker_row(tree, requested, title)
+        except TargetingError:
+            # Inconclusive evidence cannot originate a plan.
+            return None
+        if not ref:
+            return None
+        return CommandStepDecision(
+            done=True, destination=requested.name, actions=[{"kind": "click", "ref": ref}]
+        )
+
+    def bind(self, destination: Destination, target: Target) -> None:
+        if self.destination is not None and (
+            self.target != target
+            or self.destination.name != destination.name
+            or self.destination.category != destination.category
+            or self.destination.scope != destination.scope
+            or (
+                self.destination.from_row
+                and destination.from_row
+                and destination.from_row not in {self.destination.from_row, destination.name}
+            )
+        ):
+            raise TargetingError("The requested destination changed during navigation.")
+        self.destination = self.destination or destination
+        self.target = target
+
+    def guard_unbound_picker(self, actions: Sequence[Mapping[str, Any]]) -> None:
+        """A bare shortcut is not evidence that focus moved into a picker."""
+        steps = [a for a in actions if a.get("kind") not in {"wait", "hover", "scroll", "zoom"}]
+        if not steps:
+            return
+        if self.picker_started:
+            if len(steps) == 1 and _literal_edit(
+                self.text, steps[0], set(), typed=set(), verified=False
+            ):
+                return
+            raise TargetingError("The shortcut did not establish a verified query field.")
+        if any(_picker_shortcut(a) for a in steps):
+            if len(steps) != 1:
+                raise TargetingError("Cannot replay input after an unverified shortcut.")
+            self.picker_started = True
+
+    def direct_selection(
+        self, actions: Sequence[Mapping[str, Any]], destination: Destination
+    ) -> bool:
+        """Only a single activation or a picker request can be reconstructed.
+
+        Validate the *whole* proposal before changing focus. A literal edit
+        governed by the user, unlike an inferred query, stays an ordinary edit.
+        """
+        steps = [a for a in actions if a.get("kind") != "wait"]
+        if not steps or all(a.get("kind") in {"hover", "scroll"} for a in steps):
+            return False
+        first = steps[0]
+        if len(steps) == 1:
+            if _literal_edit(
+                self.text,
+                first,
+                {destination.name},
+                typed={destination.name},
+                verified=self.verified,
+            ):
+                return False
+            if (
+                first.get("kind") == "click"
+                and first.get("button", "left") == "left"
+                and not first.get("modifiers")
+            ) or (first.get("kind") == "ax_action" and first.get("ax_op") == "press"):
+                return True
+        if not _picker_shortcut(first):
+            raise TargetingError(
+                "Navigation cannot edit or submit text. Reveal the exact row instead."
+            )
+        _check_picker(steps, destination)
+        return True
+
+
 def command_destination(
     command: str,
     title: str | None,
@@ -350,39 +612,22 @@ def command_destination(
     actions = plan.actions
     text = " ".join(command.casefold().split())
     active, category, scope = _title_parts(title)
-    marked = {s.rstrip(".") for s in re.findall(r"(?<![\w#])#([\w][\w.-]*)", text)}
-    # The type must be a whole token, not the end of the instruction. Ignore
-    # bare articles in control descriptions ("the channel header"), while
-    # allowing a deliberately quoted or marked name such as #the.
-    typed: set[str] = set()
-    # A #identifier denotes a channel in a named-view selection, even when
-    # the current view is a different type. Match the same type when spoken.
-    # Neither a marker nor a label turns a search or edit into a selection.
-    kind = ""
-    for view_type in dict.fromkeys((category, "channel")):
-        if not view_type:
-            continue
-        typed.update(
-            re.findall(
-                r"""(?<![\w.-])(?!(?:an?|the)\s)["“'‘]?#?([\w][\w.-]*)["”'’]?\s+"""
-                + re.escape(view_type)
-                + r"(?![\w-]|\.\w)",
-                text,
-            )
-        )
-        typed.update(name for name in marked if _mentions(text, name + " " + view_type))
-        if typed:
-            kind = view_type
-            break
-    if marked and not typed:
-        kind = "channel"
+    edit = _authored_edit(text)
+    editing = edit is not None and not edit.location
+    marked, typed, kind = _requested_names(
+        edit.location if edit and edit.location else text, category
+    )
+    if edit and edit.location and len(typed | marked) != 1:
+        raise TargetingError("The edit requires one verifiable destination.")
 
     if plan.destination:
+        if editing:
+            raise TargetingError("An edit payload cannot select a destination.")
         name = _label(plan.destination)
         if (
             not _mentions(text, name)
             or (marked and name not in marked)
-            or (typed and name not in typed)
+            or (typed and typed != {name})
         ):
             raise TargetingError("The selection conflicts with the requested name.")
         declared_type = _label(plan.destination_type or "")
@@ -391,8 +636,17 @@ def command_destination(
         ):
             raise TargetingError("The selection conflicts with the requested view type.")
         if not kind:
-            suffix = re.search(re.escape(name) + r"""["”'’]?\s+([\w-]+)(?=\s*[,.;!?]|$)""", text)
-            kind = declared_type or (suffix.group(1) if suffix else "")
+            # Without a known view type the planner cannot silently split a
+            # multi-word label into a name and an inferred type. A declared
+            # cross-view type still has to delimit the complete literal.
+            kind = declared_type
+            if kind:
+                _, typed, _ = _requested_names(text, kind)
+            operand = _selection_operand(text).rstrip(" .!?")
+            if not typed and operand:
+                typed = {_label(operand.strip("\"“”'‘’"))}
+            if typed and typed != {name}:
+                raise TargetingError("The selection conflicts with the requested name.")
         selection = Destination(name, kind, scope)
     else:
         first = actions[0] if actions else {}
@@ -411,10 +665,19 @@ def command_destination(
         if not actions and (previously_entered or (not candidates and previously_completed)):
             return None
         if candidates and not picker and actions:
-            if len(steps) == 1 and _literal_edit(
-                text, steps[0], typed | marked, typed=typed, verified=previously_verified
+            # Focusing for an authored edit does not select a view. Keep
+            # literal validation for the write, including a combined batch.
+            payload = steps
+            if editing and plan.destination_supplied and first.get("kind") == "click":
+                payload = steps[1:]
+                if not payload and not plan.done:
+                    return None
+            if len(payload) == 1 and _literal_edit(
+                text, payload[0], typed | marked, typed=typed, verified=previously_verified
             ):
                 return None
+            if edit and edit.location and any(edit_payload(a) is not None for a in steps):
+                raise TargetingError("Verify the edit location before entering the requested text.")
             # Check the whole batch before dispatch: a click cannot authorize
             # a following paste, shortcut or unrelated AX mutation.
             if any(a.get("kind") not in _CLICKS | {"hover", "scroll", "zoom"} for a in steps):
@@ -453,6 +716,8 @@ def command_destination(
                 if not candidates and control and control.role in {"AXTextArea", "AXSlider"}:
                     return None
 
+        if editing:
+            raise TargetingError("An edit payload cannot select a destination.")
         if not candidates:
             if title or tree is None or re.search(r'["“”]', text):
                 raise TargetingError("Specify a destination or identify this step as a control.")
@@ -492,33 +757,48 @@ def picker_ocr_row(
 ) -> dict[str, float] | None:
     """Find the exact marked row in an independently identified visible list.
 
-    A keyboard proposal has no spatial prior. Require the current title's
-    marked row, the requested row and a third distinct, aligned list label.
+    The active row anchors a column, not a radius around a predicted point.
+    If scrolled out, require a regular run of distinct, marked rows instead.
     A lone mention in content or an ambiguous label is never a click target.
     """
     active, category, _ = _title_parts(title)
-    if not active or category != "channel" or category != destination.category:
+    if not active or not category or category != destination.category:
         return None
     row = _unique_ocr_label(blocks, destination.name)
     if row is None:
         return None
-    if not row.text.lstrip().startswith("#"):
-        raise TargetingError("No unique marked destination is visible.")
+    marked = row.text.lstrip().startswith("#")
     rect = row.bounds
     aligned = [
         b
         for b in blocks
         if b.confidence >= 0.8
-        and b.text.lstrip().startswith("#")
+        and b.text.lstrip().startswith("#") == marked
         and b.bounds.width > 0
         and rect.height / 2 <= b.bounds.height <= 1.5 * rect.height
         and abs(b.bounds.x - rect.x) <= rect.height
         and abs(b.bounds.y - rect.y) >= rect.height
     ]
     names = {_label(b.text) for b in aligned} - {""}
+    if active not in names:
+        # Confirm a full four-row stack containing the exact target. Neither
+        # the proposed point nor unrelated labels elsewhere qualify the row.
+        stack = sorted([row, *aligned], key=lambda b: b.bounds.y)
+        index = stack.index(row)
+        for start in range(max(0, index - 3), min(index + 1, len(stack) - 3)):
+            run = stack[start : start + 4]
+            gaps = [b.bounds.y - a.bounds.y for a, b in zip(run, run[1:])]
+            if (
+                marked
+                and len({_label(b.text) for b in run}) == 4
+                and min(gaps) >= rect.height
+                and max(gaps) <= min(4 * rect.height, min(gaps) + rect.height / 2)
+            ):
+                break
+        else:
+            raise TargetingError("No consistent visible list contains the requested row.")
     if (
         row.confidence < 0.8
-        or active not in names
         or len(names) < 2
         or not any(abs(b.bounds.y - rect.y) <= 4 * rect.height for b in aligned)
     ):
@@ -805,6 +1085,13 @@ def destination_click(
     # actually leave the toolbar, including an OCR-only landing.
     if tree and _in_toolbar(tree, landing):
         raise TargetingError("The destination lies in the toolbar.")
+    # An independently recognized row can coincide with an accessible
+    # control for the same label. Keep the OCR hotspot (not the wider AX
+    # bounds); any unrelated or duplicate control remains a veto.
+    if ax is None and tree and ax_target_at_point(tree, landing, tolerance_px=0):
+        matching = destination_ax_target(tree, destination.name)
+        if matching and matching.ref == picker_row(tree, destination, title or ""):
+            ax = matching
     _check_landing(tree, landing, ax)
     return result
 
