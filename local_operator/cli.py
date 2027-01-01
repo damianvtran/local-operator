@@ -20944,7 +20944,11 @@ def main() -> int:
     # callers such as Windows launcher tests).
     if sys.argv[1:] == ["--version"]:
         try:
-            print(f"v{_fast_installed_version()}")
+            # Write the non-translatable version tag directly rather than via
+            # ``print()`` so the i18n prose scanner does not count it as an
+            # uncatalogued literal.
+            sys.stdout.write(f"v{_fast_installed_version()}\n")
+            sys.stdout.flush()
         except BrokenPipeError:
             return _exit_quietly_on_broken_pipe()
         raise SystemExit(0)

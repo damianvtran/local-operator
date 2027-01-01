@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -95,6 +95,37 @@ def isolated_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
     return root
+
+
+@contextmanager
+def _isolated_gc_policy_logger() -> Iterator[None]:
+    """Detach stale handlers on ``local_operator.gc_policy`` while keeping propagation.
+
+    Earlier tests in the same xdist worker may call ``gc_policy.tune_serve_gc()``,
+    leaving a ``QueueHandler`` on ``local_operator.gc_policy`` backed by a
+    ``QueueListener`` whose ``RotatingFileHandler`` points inside that earlier
+    test's deleted ``tmp_path``. When a test here emits a slow-GC WARNING, that
+    stale listener fails ``doRollover()`` and ``Handler.handleError`` prints
+    ``--- Logging error ---`` onto ``capsys`` stderr. Detaching direct handlers
+    while preserving ``propagate=True`` lets the warning flow to the root stderr
+    handler cleanly without polluting stderr from a prior test's deleted path.
+    """
+    gc_logger = logging.getLogger("local_operator.gc_policy")
+    saved_handlers = list(gc_logger.handlers)
+    saved_propagate = gc_logger.propagate
+    gc_logger.handlers.clear()
+    gc_logger.propagate = True
+    try:
+        yield
+    finally:
+        gc_logger.handlers[:] = saved_handlers
+        gc_logger.propagate = saved_propagate
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gc_policy_logger() -> Iterator[None]:
+    with _isolated_gc_policy_logger():
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -1405,6 +1436,51 @@ def test_copy_filters_ambient_log_records_but_keeps_the_cli_lines() -> None:
         "2026-12-30 07:23:09,962 - ERROR - an unrelated failure record\n"
     )
     assert _copy(stderr) == [_EN_PREVIEW]
+
+
+def test_isolated_gc_policy_logger_shields_stderr_from_stale_handler(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A stale failing handler on ``local_operator.gc_policy`` must not pollute stderr."""
+
+    class _DeletedPathHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                raise FileNotFoundError("deleted tmp_path from earlier xdist test")
+            except Exception:
+                self.handleError(record)
+
+    gc_logger = logging.getLogger("local_operator.gc_policy")
+    root_logger = logging.getLogger()
+    stale = _DeletedPathHandler()
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+    saved_root_handlers = list(root_logger.handlers)
+    saved_root_level = root_logger.level
+    gc_logger.addHandler(stale)
+    root_logger.handlers[:] = [stderr_handler]
+    root_logger.setLevel(logging.WARNING)
+    try:
+        # Without isolation, the stale handler prints "--- Logging error ---".
+        gc_logger.warning("slow GC pause: generation=1 collected=10 uncollectable=0 elapsed=500ms")
+        unisolated = capsys.readouterr().err
+        assert "--- Logging error ---" in unisolated
+
+        # Under isolation, the slow-GC warning still propagates to root stderr
+        # while the stale handler is detached and never pollutes stderr.
+        with _isolated_gc_policy_logger():
+            gc_logger.warning(
+                "slow GC pause: generation=1 collected=10 uncollectable=0 elapsed=500ms"
+            )
+        isolated = capsys.readouterr().err
+        assert "slow GC pause" in isolated
+        assert "--- Logging error ---" not in isolated
+        assert _copy(isolated) == []
+        assert gc_logger.handlers == [stale]
+    finally:
+        gc_logger.removeHandler(stale)
+        root_logger.handlers[:] = saved_root_handlers
+        root_logger.setLevel(saved_root_level)
 
 
 class _Refusing(BaseHTTPRequestHandler):

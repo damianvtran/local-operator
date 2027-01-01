@@ -161,7 +161,10 @@ def _run_real_entrypoint(
         assert result.value.code == 0
         output = capsys.readouterr()
     assert output.out and not output.err
-    assert resolved == [expected]
+    # PR #6214 fast-paths bare ``--version`` before parser construction and
+    # ``help_locale()`` resolution; all startup side-effect guards above still
+    # apply to every case.
+    assert resolved == ([] if argv == ["--version"] else [expected])
     assert text.active_locale() == previous
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == payload
