@@ -11820,11 +11820,32 @@ def _serve_moves(before: dict[int, Any], after: dict[int, Any]) -> tuple[ServeMo
     itself waits on (``services._await_relocations``), never a version compare,
     because a same-version rebuild is this host's ordinary case. A daemon that
     appeared while the stage ran has no prior record and cannot claim a move.
+
+    A ready-successor handoff replaces the serving PID on the SAME bound
+    ``(host, port)`` while unpublishing the old PID, so when ``before.get(pid)``
+    misses we also match a departed prior record on the same ``(host, port)``
+    with a different ``instance_id``.
     """
+    before_by_addr: dict[tuple[str, int], Any] = {}
+    for prior_pid, prior in before.items():
+        if prior_pid in after and after[prior_pid].instance_id != prior.instance_id:
+            continue
+        host = str(getattr(prior, "host", "") or "")
+        port = getattr(prior, "port", 0)
+        if host and isinstance(port, int) and port > 0:
+            before_by_addr[(host, port)] = prior
+
     moves: list[ServeMove] = []
     for pid in sorted(after):
         record = after[pid]
         previous = before.get(pid)
+        if previous is None:
+            host = str(getattr(record, "host", "") or "")
+            port = getattr(record, "port", 0)
+            if host and isinstance(port, int) and port > 0:
+                candidate = before_by_addr.get((host, port))
+                if candidate is not None and candidate.instance_id != record.instance_id:
+                    previous = before_by_addr.pop((host, port))
         moves.append(
             ServeMove(
                 pid=pid,

@@ -125,6 +125,19 @@ _AMBIENT_VARS = (
     # exit early, changing what the serve cells assert. Scrubbed; deadline
     # cells set their own.
     "LOCAL_OPERATOR_SERVE_ADOPT_BOOT_DEADLINE_SECONDS",
+    # Ready-successor reload handoff controls and internal bootstrap channel
+    # (``server/reload.py``): an operator's exported handoff mode/override or
+    # inherited socket/token variables would steer reload policy or cause an
+    # unrelated test boot to dial a live predecessor's control socket. Scrubbed
+    # here; handoff tests set their own values explicitly via monkeypatch.
+    "LOCAL_OPERATOR_RELOAD_HANDOFF_MODE",
+    "LOCAL_OPERATOR_RELOAD_ALLOW_PID_CHANGE",
+    "LOCAL_OPERATOR_HANDOFF_SOCKET",
+    "LOCAL_OPERATOR_HANDOFF_TOKEN",
+    "LOCAL_OPERATOR_HANDOFF_TARGET_HOST",
+    "LOCAL_OPERATOR_HANDOFF_TARGET_PORT",
+    "LOCAL_OPERATOR_HANDOFF_LISTENER_INO",
+    "LOCAL_OPERATOR_HANDOFF_PREDECESSOR_PID",
     # A suite launched from a leased command (a `pytest -n 8` through the bash
     # tool) inherits the operator's slot marker; it names the REAL lease dir, so
     # it can only fail verification here, but a cell asserting the queue must

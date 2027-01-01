@@ -322,14 +322,21 @@ class ListenerOwner:
             if on_serving is not None:
                 try:
                     on_serving()
-                except BaseException:
+                except BaseException as exc:
                     # Split-brain guard: if ACK could not reach the predecessor,
                     # the predecessor may have resumed accepting. Drop the
-                    # listener immediately rather than serving two leaders.
+                    # listener immediately rather than serving two leaders, and
+                    # notify on_error so caller resources clean up deterministically
+                    # even when uvicorn skips lifespan.shutdown().
                     server.close()
                     self.servers = []
                     self.accepting = False
                     self.close_master()
+                    if on_error is not None:
+                        try:
+                            on_error(exc)
+                        except Exception:  # noqa: BLE001 — never mask ACK failure
+                            pass
                     raise
             return server
 

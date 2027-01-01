@@ -28,18 +28,27 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
 
 from local_operator import service_handoff as handoff
+from local_operator import services as lop_services
+from local_operator import update as lop_update
+from local_operator.agents import AgentEditFields, AgentRegistry
+from local_operator.server import app as serve_app_mod
 from local_operator.server import desktop
 from local_operator.server import registry as serve_registry
 from local_operator.server import reload as serve_reload
+from local_operator.types import Schedule, ScheduleUnit
 
 POSIX_ONLY = pytest.mark.skipif(
     os.name == "nt" or serve_reload.RELOAD_SIGNAL is None,
@@ -165,53 +174,100 @@ def test_exec_and_smoke_strip_bytecode_vars_for_generation_targets(
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_venv(root: Path) -> Path:
+def _make_fake_venv(root: Path, *, version: str | None = None) -> Path:
     interp = root / "bin" / "python3"
     interp.parent.mkdir(parents=True, exist_ok=True)
     interp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     interp.chmod(0o755)
+    if version is not None:
+        dist_info = (
+            root / "lib" / "python3.14" / "site-packages" / f"local_operator-{version}.dist-info"
+        )
+        dist_info.mkdir(parents=True, exist_ok=True)
+        (dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: local-operator\nVersion: {version}\n",
+            encoding="utf-8",
+        )
     return interp
 
 
+def _valid_verified_receipt(
+    root: Path, interp: Path, *, version: str = "0.136.24"
+) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "check_server": True,
+        "install_root": str(root),
+        "interpreter": str(interp),
+        "version": version,
+        "verified_at": time.time(),
+    }
+
+
 def test_verified_health_receipt_validation_is_fail_closed(tmp_path: Path) -> None:
-    gen = tmp_path / "gen-1"
+    gen = tmp_path / "generations" / "20270101T000000Z-0.136.24"
     root = gen / "tools" / "local-operator"
-    interp = _make_fake_venv(root)
+    interp = _make_fake_venv(root, version="0.136.24")
     receipt = root / ".verified"
 
     assert serve_reload.has_verified_health_receipt(root, interp) is False
 
-    # Valid receipt under install root
-    receipt.write_text(
-        json.dumps({"ok": True, "install_root": str(root), "interpreter": str(interp)}),
-        encoding="utf-8",
-    )
+    # Valid receipt under immutable generation install root
+    valid = _valid_verified_receipt(root, interp, version="0.136.24")
+    receipt.write_text(json.dumps(valid), encoding="utf-8")
     assert serve_reload.has_verified_health_receipt(root, interp) is True
 
-    # Non-ok / check_server=False / wrong root / corrupt JSON all fail closed
-    for bad in (
-        json.dumps({"ok": False, "install_root": str(root)}),
-        json.dumps({"ok": True, "check_server": False, "install_root": str(root)}),
-        json.dumps({"ok": True, "install_root": str(tmp_path / "other")}),
-        json.dumps({"ok": True, "interpreter": str(tmp_path / "other-python")}),
+    # Fail-closed on bare {"ok": true}, missing/false check_server, missing or
+    # mismatched install_root/interpreter/version/verified_at, and corrupt JSON.
+    bad_payloads: tuple[str, ...] = (
+        json.dumps({"ok": True}),
+        json.dumps({**valid, "ok": False}),
+        json.dumps({k: v for k, v in valid.items() if k != "check_server"}),
+        json.dumps({**valid, "check_server": False}),
+        json.dumps({k: v for k, v in valid.items() if k != "install_root"}),
+        json.dumps({**valid, "install_root": str(tmp_path / "other")}),
+        json.dumps({k: v for k, v in valid.items() if k != "interpreter"}),
+        json.dumps({**valid, "interpreter": str(tmp_path / "other-python")}),
+        json.dumps({k: v for k, v in valid.items() if k != "version"}),
+        json.dumps({**valid, "version": "0.136.99"}),
+        json.dumps({k: v for k, v in valid.items() if k != "verified_at"}),
+        json.dumps({**valid, "verified_at": True}),
+        json.dumps({**valid, "verified_at": time.time() + 3600.0}),
         "{not json",
-    ):
+    )
+    for bad in bad_payloads:
         receipt.write_text(bad, encoding="utf-8")
-        assert serve_reload.has_verified_health_receipt(root, interp) is False
+        assert serve_reload.has_verified_health_receipt(root, interp) is False, f"accepted {bad}"
 
-    # Generation-level receipt (<gen>/.verified) also accepted when valid
+    # Stale receipt mtime (older than interpreter) must fail closed
+    receipt.write_text(json.dumps(valid), encoding="utf-8")
+    stale_time = interp.stat().st_mtime - 60.0
+    os.utime(receipt, (stale_time, stale_time))
+    assert serve_reload.has_verified_health_receipt(root, interp) is False
+
+    # Generation-level receipt (<generations>/<id>/.verified) accepted when full schema is valid
     receipt.unlink()
-    (gen / ".verified").write_text(json.dumps({"ok": True}), encoding="utf-8")
+    gen_receipt = gen / ".verified"
+    gen_receipt.write_text(json.dumps(valid), encoding="utf-8")
     assert serve_reload.has_verified_health_receipt(root, interp) is True
+
+    # Non-generation mutable uv-tool layout (~/.local/share/uv/tools/local-operator)
+    # must NEVER trust parent or local .verified receipts.
+    uv_root = tmp_path / "uv" / "tools" / "local-operator"
+    uv_interp = _make_fake_venv(uv_root, version="0.136.24")
+    uv_payload = json.dumps(_valid_verified_receipt(uv_root, uv_interp, version="0.136.24"))
+    (uv_root / ".verified").write_text(uv_payload, encoding="utf-8")
+    (tmp_path / "uv" / ".verified").write_text(uv_payload, encoding="utf-8")
+    assert serve_reload.has_verified_health_receipt(uv_root, uv_interp) is False
 
 
 def test_inplace_execve_skips_smoke_when_verified_receipt_present(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    gen_root = tmp_path / "gen-verified" / "tools" / "local-operator"
-    interp = _make_fake_venv(gen_root)
+    gen_root = tmp_path / "generations" / "20270101T000000Z-0.136.24" / "tools" / "local-operator"
+    interp = _make_fake_venv(gen_root, version="0.136.24")
     (gen_root / ".verified").write_text(
-        json.dumps({"ok": True, "install_root": str(gen_root), "interpreter": str(interp)}),
+        json.dumps(_valid_verified_receipt(gen_root, interp, version="0.136.24")),
         encoding="utf-8",
     )
 
@@ -954,3 +1010,646 @@ c.close()
             owner.close_master()
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 1 remediation regressions (BLOCKER-1..3, MAJOR-1..3, MINOR-1..2)
+# ---------------------------------------------------------------------------
+
+
+def test_services_await_relocations_and_update_serve_moves_detect_pid_changing_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BLOCKER-1: Ready-successor PID change on the same (host, port) settles cleanly."""
+    old_rec = SimpleNamespace(
+        pid=1001,
+        host="127.0.0.1",
+        port=1111,
+        instance_id="iid-old",
+        version="0.136.22",
+        source_ref="",
+        install_root="/gen/old",
+    )
+    new_rec = SimpleNamespace(
+        pid=2002,
+        host="127.0.0.1",
+        port=1111,
+        instance_id="iid-new",
+        version="0.136.23",
+        source_ref="",
+        install_root="/gen/new",
+    )
+    unrelated_rec = SimpleNamespace(
+        pid=3003,
+        host="127.0.0.1",
+        port=1112,
+        instance_id="iid-other",
+        version="0.136.23",
+        source_ref="",
+        install_root="/gen/new",
+    )
+
+    # First poll sees both incumbent and successor transiently; second poll sees
+    # incumbent unpublished and successor live -> settles immediately without retry.
+    polls = iter([[old_rec, new_rec], [new_rec]])
+    now = [0.0]
+
+    def _monotonic() -> float:
+        return now[0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += dt
+
+    monkeypatch.setattr(lop_services, "_current_stamp", lambda: None)
+    retries: list[Any] = []
+    out = lop_services._await_relocations(
+        [old_rec],
+        scan=lambda: next(polls, [new_rec]),
+        wait_s=10.0,
+        monotonic=_monotonic,
+        sleep=_sleep,
+        retry=lambda *a, **kw: retries.append((a, kw)) or True,
+    )
+    assert len(out) == 1
+    assert out[0].warnings == ()
+    assert "0.136.23" in out[0].lines[0]
+    assert "(pid 2002)" in out[0].lines[0]
+    assert retries == []
+
+    # An unrelated daemon on a DIFFERENT port must NOT satisfy old_rec's relocation.
+    now[0] = 0.0
+    retries_miss: list[Any] = []
+    out_miss = lop_services._await_relocations(
+        [old_rec],
+        scan=lambda: [unrelated_rec],
+        wait_s=0.3,
+        monotonic=_monotonic,
+        sleep=_sleep,
+        retry=lambda *a, **kw: retries_miss.append((a, kw)) or True,
+    )
+    assert len(out_miss) == 1
+    assert len(retries_miss) == 1
+    assert out_miss[0].warnings
+    assert "retrying" in out_miss[0].warnings[0].lower()
+
+    # update._serve_moves reports moved=True for PID-changing handoff on same (host, port)
+    # and moved=False for an unrelated daemon on another port.
+    moves = lop_update._serve_moves(
+        before={1001: old_rec},
+        after={2002: new_rec, 3003: unrelated_rec},
+    )
+    by_pid = {m.pid: m for m in moves}
+    assert by_pid[2002] == lop_update.ServeMove(
+        pid=2002, before="0.136.22", after="0.136.23", moved=True, instance="iid-new"
+    )
+    assert by_pid[3003] == lop_update.ServeMove(
+        pid=3003, before="", after="0.136.23", moved=False, instance="iid-other"
+    )
+
+
+@POSIX_ONLY
+def test_ack_timeout_rollback_closes_conn_and_reaps_successor_before_resuming(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """BLOCKER-2a: On ACK timeout, conn is closed and proc is reaped BEFORE resume_accept."""
+    stalled_script = tmp_path / "gen-stall" / "bin" / "python3"
+    stalled_script.parent.mkdir(parents=True, exist_ok=True)
+    helper = tmp_path / "stalled_peer.py"
+    helper.write_text(
+        """
+import json, os, socket, time
+from local_operator import service_handoff as sh
+sock_path = os.environ["LOCAL_OPERATOR_HANDOFF_SOCKET"]
+token = os.environ["LOCAL_OPERATOR_HANDOFF_TOKEN"]
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+c.connect(sock_path)
+ready = {"op": "ready", "token": token, "pid": os.getpid(), "instance_id": "stall-1"}
+sh.send_control_frame(c, json.dumps(ready).encode())
+decision = json.loads(sh.recv_control_frame(c).decode())
+if decision.get("op") == "commit_fd":
+    transferred, _payload = sh.receive_listener(c)
+    time.sleep(30.0)
+""".strip() + "\n",
+        encoding="utf-8",
+    )
+    stalled_script.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(helper))}\n",
+        encoding="utf-8",
+    )
+    stalled_script.chmod(0o755)
+
+    events: list[str] = []
+    real_reap = serve_reload._reap_successor
+
+    def _spy_reap(proc: subprocess.Popen[Any]) -> None:
+        events.append("reap_start")
+        real_reap(proc)
+        assert proc.poll() is not None, "successor must be dead after reap"
+        events.append("reap_done")
+
+    class _OrderFence:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def begin_reload(self) -> None:
+            events.append(f"{self.label}.begin")
+
+        def end_reload(self) -> None:
+            events.append(f"{self.label}.end")
+
+        def reload_blocker(self) -> str | None:
+            return None
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        master = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        master.bind(("127.0.0.1", 0))
+        master.listen(8)
+        port = master.getsockname()[1]
+        owner = handoff.ListenerOwner(object(), servers=[], listener=master)
+        owner.attach_to_loop(loop)
+        srv = await loop.create_server(asyncio.Protocol, sock=master)
+
+        orig_resume = owner.resume_accept
+
+        async def _spy_resume() -> None:
+            events.append("resume_accept")
+            await orig_resume()
+
+        monkeypatch.setattr(owner, "resume_accept", _spy_resume)
+        monkeypatch.setattr(serve_reload, "_reap_successor", _spy_reap)
+        monkeypatch.setattr(serve_reload, "HANDOFF_ACK_TIMEOUT_S", 0.2)
+        monkeypatch.setattr("local_operator.update.current_interpreter", lambda: stalled_script)
+        monkeypatch.setattr(
+            "local_operator.update.current_install_root", lambda: tmp_path / "gen-stall"
+        )
+        monkeypatch.setattr(
+            "local_operator.update.process_install_root", lambda: str(tmp_path / "gen-old")
+        )
+        monkeypatch.delenv(desktop.TOKEN_ENV, raising=False)
+        monkeypatch.setattr(desktop, "_SPAWN_BEARER", None)
+        monkeypatch.delenv(serve_reload.HANDOFF_MODE_ENV, raising=False)
+        monkeypatch.delenv(serve_reload.ALLOW_PID_CHANGE_ENV, raising=False)
+
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                **{
+                    serve_reload.LISTENER_FD_ATTR: owner.socket.fileno(),
+                    serve_registry.ANNOUNCED_STATE_ATTR: ("127.0.0.1", port),
+                    serve_reload.FENCE_ATTR: True,
+                    serve_reload.REQUESTS_ATTR: 0,
+                    serve_reload.ADMISSION_ATTR: False,
+                    "hub_sync": _OrderFence("hub"),
+                    "scheduler_service": _OrderFence("scheduler"),
+                    "desktop_sessions": None,
+                    "listener_owner": owner,
+                }
+            )
+        )
+        watch = serve_reload.ReloadWatch(cast(Any, app))
+        try:
+            with pytest.raises(serve_reload.ReloadRefusal, match="did not ACK"):
+                await watch.perform()
+            assert "reap_done" in events
+            assert "resume_accept" in events
+            assert events.index("reap_done") < events.index("resume_accept")
+            assert events.index("reap_done") < events.index("hub.end")
+            assert events.index("reap_done") < events.index("scheduler.end")
+            probe = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            probe.close()
+        finally:
+            owner.pause_accept()
+            for s in owner.servers:
+                await s.wait_closed()
+            srv.close()
+            await srv.wait_closed()
+            owner.close_master()
+
+    asyncio.run(scenario())
+
+
+@POSIX_ONLY
+def test_accept_ready_connection_never_drops_connections_across_rapid_poll_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MAJOR-1: Persistent accept task drops 0/40 rapid connections under 2ms poll ticks."""
+    monkeypatch.setattr(serve_reload, "HANDOFF_WAIT_POLL_S", 0.002)
+
+    class _AliveProc:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        control_dir, control_sock, sock_path = serve_reload._create_handoff_control_socket()
+        try:
+            for idx in range(40):
+                tok = f"tok-{idx}"
+                delay = (idx % 6) * 0.001
+
+                def _dial(token_val: str = tok, wait_s: float = delay) -> None:
+                    time.sleep(wait_s)
+                    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        c.connect(str(sock_path))
+                        frame = json.dumps(
+                            {
+                                "op": "ready",
+                                "token": token_val,
+                                "pid": os.getpid(),
+                                "instance_id": f"i-{token_val}",
+                            }
+                        ).encode("utf-8")
+                        handoff.send_control_frame(c, frame)
+                        # Keep peer open briefly until server reads the frame.
+                        time.sleep(0.01)
+                    finally:
+                        c.close()
+
+                t = threading.Thread(target=_dial, daemon=True)
+                t.start()
+                conn, msg = await serve_reload._accept_ready_connection(
+                    control_sock,
+                    cast(Any, _AliveProc()),
+                    token=tok,
+                    timeout_s=2.0,
+                )
+                conn.close()
+                t.join(timeout=2.0)
+                assert msg["token"] == tok
+        finally:
+            control_sock.close()
+            serve_reload._remove_handoff_control_dir(control_dir)
+
+    asyncio.run(scenario())
+
+
+@POSIX_ONLY
+def test_successor_rejects_mismatched_predecessor_pid_before_sending_token() -> None:
+    """MINOR-1: Successor checks peer_pid == predecessor_pid BEFORE revealing token."""
+    raw_dir = tempfile.mkdtemp(prefix="lop-ho-")
+    sock_path = Path(raw_dir) / "c.sock"
+    if len(os.fsencode(str(sock_path))) > 96:
+        serve_reload._remove_handoff_control_dir(Path(raw_dir))
+        raw_dir = tempfile.mkdtemp(prefix="lop-ho-", dir="/tmp")  # noqa: S108
+        sock_path = Path(raw_dir) / "c.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = bytearray()
+
+    def _accept_and_read() -> None:
+        conn, _ = srv.accept()
+        try:
+            conn.settimeout(1.0)
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                received.extend(chunk)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(2)
+        reader = threading.Thread(target=_accept_and_read, daemon=True)
+        reader.start()
+        env = serve_reload.SuccessorHandoffEnv(
+            socket_path=sock_path,
+            token="canary-secret-token-must-never-be-sent",
+            host="127.0.0.1",
+            port=1111,
+            listener_ino="0:0",
+            predecessor_pid=os.getpid() + 99999,
+        )
+        with pytest.raises(serve_reload.HandoffAborted, match="peer pid mismatch"):
+            serve_reload._exchange_successor_ready_and_commit(env, "succ-iid")
+        reader.join(timeout=2.0)
+        assert b"canary-secret-token" not in bytes(received)
+        assert bytes(received) == b""
+    finally:
+        srv.close()
+        serve_reload._remove_handoff_control_dir(Path(raw_dir))
+
+
+@POSIX_ONLY
+def test_ready_successor_carries_hot_session_ids_across_commit() -> None:
+    """MINOR-2: Incumbent hot session IDs travel in COMMIT and populate HandoffCommitHandle."""
+
+    class _Pool:
+        def prewarm_handoff_ids(self) -> tuple[str, ...]:
+            return ("sess-alpha", "sess-beta", "sess-alpha")
+
+    incumbent_app = SimpleNamespace(state=SimpleNamespace(desktop_sessions=_Pool()))
+    captured = serve_reload._capture_hot_session_ids(incumbent_app)
+    assert captured == ("sess-alpha", "sess-beta")
+
+    async def scenario() -> None:
+        raw_dir = tempfile.mkdtemp(prefix="lop-ho-")
+        sock_path = Path(raw_dir) / "c.sock"
+        if len(os.fsencode(str(sock_path))) > 96:
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+            raw_dir = tempfile.mkdtemp(prefix="lop-ho-", dir="/tmp")  # noqa: S108
+            sock_path = Path(raw_dir) / "c.sock"
+        ctrl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        master = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bootstrap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            ctrl.bind(str(sock_path))
+            ctrl.listen(2)
+            master.bind(("127.0.0.1", 0))
+            master.listen(4)
+            port = int(master.getsockname()[1])
+            bootstrap.bind(("127.0.0.1", 0))
+            bootstrap.listen(4)
+            inc_owner = handoff.ListenerOwner(object(), servers=[], listener=master)
+            succ_owner = handoff.ListenerOwner(object(), servers=[], listener=bootstrap)
+            token = "commit-hot-token"
+
+            def _predecessor() -> None:
+                conn, _ = ctrl.accept()
+                try:
+                    raw = handoff.recv_control_frame(conn)
+                    assert json.loads(raw.decode())["op"] == "ready"
+                    handoff.send_control_frame(
+                        conn, json.dumps({"op": "commit_fd", "token": token}).encode()
+                    )
+                    commit_frame = json.dumps(
+                        {
+                            "op": "commit",
+                            "token": token,
+                            "listener_ino": inc_owner.listener_ino,
+                            "host": "127.0.0.1",
+                            "port": port,
+                            "from_pid": os.getpid(),
+                            "hot_session_ids": list(captured),
+                        }
+                    ).encode()
+                    inc_owner.pass_control(conn, commit_frame)
+                    ack = json.loads(handoff.recv_control_frame(conn).decode())
+                    assert ack["op"] == "ack"
+                finally:
+                    conn.close()
+
+            pred = threading.Thread(target=_predecessor, daemon=True)
+            pred.start()
+            succ_app = SimpleNamespace(
+                state=SimpleNamespace(listener_owner=succ_owner, instance_id="succ-hot")
+            )
+            env = serve_reload.SuccessorHandoffEnv(
+                socket_path=sock_path,
+                token=token,
+                host="127.0.0.1",
+                port=port,
+                listener_ino=inc_owner.listener_ino,
+                predecessor_pid=os.getpid(),
+            )
+            handle = await serve_reload.await_successor_handoff_commit(succ_app, env)
+            assert handle.hot_session_ids == ("sess-alpha", "sess-beta")
+            handle.send_ack()
+            pred.join(timeout=3.0)
+            inc_owner.close_master()
+            succ_owner.close_master()
+        finally:
+            ctrl.close()
+            master.close()
+            bootstrap.close()
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+
+    asyncio.run(scenario())
+
+
+@POSIX_ONLY
+def test_ready_successor_defers_record_and_schedules_until_after_ack_and_cleans_up_on_ack_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """BLOCKER-2b & MAJOR-2: Zero record/schedule load before ACK; clean rollback on ACK failure."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
+
+    orig_resolved = serve_app_mod.desktop_sessions.resolved_off_loop
+
+    async def _run_lifespan_case(*, fail_ack: bool) -> None:
+        raw_dir = tempfile.mkdtemp(prefix="lop-ho-")
+        sock_path = Path(raw_dir) / "c.sock"
+        if len(os.fsencode(str(sock_path))) > 96:
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+            raw_dir = tempfile.mkdtemp(prefix="lop-ho-", dir="/tmp")  # noqa: S108
+            sock_path = Path(raw_dir) / "c.sock"
+        ctrl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        master = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bootstrap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        created_schedule_id: list[str] = []
+        ready_seen = threading.Event()
+        release_commit = threading.Event()
+        ack_received: list[dict[str, Any]] = []
+        predecessor_error: list[BaseException] = []
+        try:
+            ctrl.bind(str(sock_path))
+            ctrl.listen(2)
+            master.bind(("127.0.0.1", 0))
+            master.listen(4)
+            port = int(master.getsockname()[1])
+            bootstrap.bind(("127.0.0.1", 0))
+            bootstrap.listen(4)
+            inc_owner = handoff.ListenerOwner(object(), servers=[], listener=master)
+            succ_owner = handoff.ListenerOwner(object(), servers=[], listener=bootstrap)
+            token = f"lifespan-tok-{fail_ack}"
+
+            def _predecessor() -> None:
+                try:
+                    conn, _ = ctrl.accept()
+                    try:
+                        raw = handoff.recv_control_frame(conn)
+                        assert json.loads(raw.decode())["op"] == "ready"
+                        ready_seen.set()
+                        assert release_commit.wait(timeout=10.0)
+                        handoff.send_control_frame(
+                            conn, json.dumps({"op": "commit_fd", "token": token}).encode()
+                        )
+                        commit_frame = json.dumps(
+                            {
+                                "op": "commit",
+                                "token": token,
+                                "listener_ino": inc_owner.listener_ino,
+                                "host": "127.0.0.1",
+                                "port": port,
+                                "from_pid": os.getpid(),
+                                "hot_session_ids": ["11111111-1111-1111-1111-111111111111"],
+                            }
+                        ).encode()
+                        inc_owner.pass_control(conn, commit_frame)
+                        if fail_ack:
+                            # Simulate incumbent ACK-timeout rollback closing conn BEFORE ACK.
+                            conn.close()
+                            return
+                        ack_raw = handoff.recv_control_frame(conn)
+                        ack_received.append(json.loads(ack_raw.decode()))
+                    finally:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                except BaseException as exc:  # noqa: BLE001
+                    predecessor_error.append(exc)
+
+            pred = threading.Thread(target=_predecessor, daemon=True)
+            pred.start()
+
+            monkeypatch.setenv(serve_reload.HANDOFF_SOCKET_ENV, str(sock_path))
+            monkeypatch.setenv(serve_reload.HANDOFF_TOKEN_ENV, token)
+            monkeypatch.setenv(serve_reload.HANDOFF_HOST_ENV, "127.0.0.1")
+            monkeypatch.setenv(serve_reload.HANDOFF_PORT_ENV, str(port))
+            monkeypatch.setenv(serve_reload.HANDOFF_INO_ENV, inc_owner.listener_ino)
+            monkeypatch.setenv(serve_reload.HANDOFF_PREDECESSOR_PID_ENV, str(os.getpid()))
+
+            test_app = FastAPI(lifespan=serve_app_mod.lifespan)
+            test_app.state.listener_owner = succ_owner
+            seeded_hot_ids: list[tuple[str, ...]] = []
+
+            async def _spy_desktop_sessions(app_arg: Any) -> Any:
+                mod = await orig_resolved(app_arg)
+                orig_pool_for = mod.pool_for
+
+                class _PoolProxy:
+                    def __init__(self, inner: Any) -> None:
+                        self._inner = inner
+
+                    def seed_prewarm_handoff(self, ids: Any) -> int:
+                        seeded_hot_ids.append(tuple(ids))
+                        return 0
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._inner, name)
+
+                def _patched_pool_for(a: Any) -> Any:
+                    return _PoolProxy(orig_pool_for(a))
+
+                return SimpleNamespace(
+                    pool_for=_patched_pool_for,
+                    arm_boot_handoff_prewarm=mod.arm_boot_handoff_prewarm,
+                    arm_boot_listed_facade_prewarm=lambda *_a, **_kw: asyncio.sleep(0, result=0),
+                )
+
+            monkeypatch.setattr(
+                serve_app_mod,
+                "desktop_sessions",
+                SimpleNamespace(resolved_off_loop=_spy_desktop_sessions),
+            )
+
+            cm = test_app.router.lifespan_context(test_app)
+            enter_task = asyncio.create_task(cm.__aenter__())
+            try:
+                # Wait for successor to reach READY (while incumbent is still open).
+                deadline = time.monotonic() + 15.0
+                while not ready_seen.is_set():
+                    if enter_task.done():
+                        await enter_task
+                    assert time.monotonic() < deadline, "successor never reached READY"
+                    await asyncio.sleep(0.02)
+
+                # While parked at READY (before COMMIT/ACK):
+                # 1. No serve record exists yet.
+                assert serve_registry.scan(config_dir, reap=False) == []
+                # 2. Scheduler loaded ZERO schedules (MAJOR-2).
+                assert test_app.state.scheduler_service.scheduler.get_jobs() == []
+                assert not test_app.state.scheduler_service._reload_admission.is_set()
+
+                # Simulate a brand-new agent + recurring schedule created on the
+                # open incumbent WHILE successor is parked at READY.
+                if not fail_ack:
+                    reg = AgentRegistry(config_dir=config_dir, refresh_interval=0.0)
+                    agent = reg.create_agent(
+                        AgentEditFields.model_validate(
+                            {"name": "mid-boot-agent", "description": "created during boot"}
+                        )
+                    )
+                    sched_id = uuid4()
+                    sched = Schedule(
+                        id=sched_id,
+                        agent_id=UUID(agent.id),
+                        prompt="post-cutover recurring job",
+                        interval=15,
+                        unit=ScheduleUnit.MINUTES,
+                        start_time_utc=datetime(2099, 1, 1, tzinfo=timezone.utc),
+                        is_active=True,
+                    )
+                    state = reg.load_agent_state(agent.id)
+                    state.schedules.append(sched)
+                    reg.save_agent_state(agent.id, state)
+                    created_schedule_id.append(str(sched_id))
+
+                release_commit.set()
+                await enter_task
+
+                # Even right after COMMIT / lifespan __aenter__ (BEFORE create_server + ACK):
+                # ZERO serve record on disk and scheduler STILL fenced with ZERO jobs!
+                assert serve_registry.scan(config_dir, reap=False) == []
+                assert test_app.state.scheduler_service.scheduler.get_jobs() == []
+                assert not test_app.state.scheduler_service._reload_admission.is_set()
+
+                loop = asyncio.get_running_loop()
+                if fail_ack:
+                    # Wait briefly for predecessor thread to close its end of conn
+                    # so send_ack() hits BrokenPipeError / ECONNRESET deterministically.
+                    pred.join(timeout=3.0)
+                    with pytest.raises((OSError, handoff.HandoffError)):
+                        await loop.create_server(asyncio.Protocol, sock=bootstrap)
+                    # Let AsyncIOScheduler's call_soon_threadsafe shutdown tick run.
+                    await asyncio.sleep(0)
+                    # Do NOT call cm.__aexit__() — simulating uvicorn skipping
+                    # lifespan.shutdown() on startup failure!
+                    assert serve_registry.scan(config_dir, reap=False) == []
+                    assert succ_owner.accepting is False
+                    assert succ_owner.servers == []
+                    assert succ_owner.socket.fileno() == -1
+                    assert not test_app.state.scheduler_service.scheduler.running
+                    return
+
+                srv = await loop.create_server(asyncio.Protocol, sock=bootstrap)
+                try:
+                    pred.join(timeout=3.0)
+                    assert predecessor_error == []
+                    assert len(ack_received) == 1 and ack_received[0]["op"] == "ack"
+                    # Serve record is published immediately after ACK succeeds.
+                    live = [
+                        r for r, st in serve_registry.scan(config_dir, reap=False) if st == "live"
+                    ]
+                    assert [r.pid for r in live] == [os.getpid()]
+                    assert live[0].port == port
+
+                    # Post-ACK activation refreshes AgentRegistry, loads the schedule
+                    # created during warm-boot, unfences scheduler, and seeds hot IDs.
+                    act_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < act_deadline:
+                        sched = test_app.state.scheduler_service.scheduler
+                        job_ids = {j.id for j in sched.get_jobs()}
+                        if created_schedule_id[0] in job_ids and seeded_hot_ids:
+                            break
+                        await asyncio.sleep(0.02)
+                    sched = test_app.state.scheduler_service.scheduler
+                    job_ids = {j.id for j in sched.get_jobs()}
+                    assert created_schedule_id[0] in job_ids
+                    assert test_app.state.scheduler_service._reload_admission.is_set()
+                    assert seeded_hot_ids == [("11111111-1111-1111-1111-111111111111",)]
+                finally:
+                    srv.close()
+                    await srv.wait_closed()
+                    await cm.__aexit__(None, None, None)
+            finally:
+                if not enter_task.done():
+                    enter_task.cancel()
+                    await asyncio.gather(enter_task, return_exceptions=True)
+                inc_owner.close_master()
+                succ_owner.close_master()
+        finally:
+            ctrl.close()
+            master.close()
+            bootstrap.close()
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+
+    asyncio.run(_run_lifespan_case(fail_ack=True))
+    asyncio.run(_run_lifespan_case(fail_ack=False))
