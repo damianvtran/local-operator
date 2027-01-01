@@ -497,6 +497,93 @@ async def test_complete_label_from_titleless_observation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_text,payload,route,expected",
+    [
+        ("In #harbor, type hello", "hello", "act", None),
+        ("In #harbor, type hello", "hello", "batch", None),
+        ("Type hello in #harbor", "hello", "observed", None),
+        ("In #harbor, type hello", "hello", "unverified_command", None),
+        ("In #harbor, type hello", "hello", "missing", None),
+        ("In #harbor or #plaza, type hello", "hello", "select", None),
+        ("In #harbor, type hello in #plaza", "hello", "act", None),
+        ("In #harbor, type hello", "hello", "drift", None),
+        ("In the harbor channel, type #plaza", "#plaza", "select", "harbor"),
+        ("Type #plaza in #harbor", "#plaza", "select", "harbor"),
+        ("In #harbor, type #harbor", "#harbor", "command", "harbor"),
+        ('Type "meet in #plaza" in #harbor', "meet in #plaza", "mixed", "harbor"),
+        ("Type hello in the New York album", "hello", "select", "new york"),
+        ('Type "meet in #harbor"', "meet in #harbor", "act", "lobby"),
+    ],
+)
+async def test_scoped_literal_requires_live_location(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request_text: str,
+    payload: str,
+    route: str,
+    expected: str | None,
+) -> None:
+    edit = {"kind": "type", "text": payload}
+    replies = [{"done": True, "actions": [edit], "destination": None}]
+    if route == "command":
+        replies.insert(0, {"done": False, "actions": [{"kind": "click", "x": 0.1, "y": 0.8}]})
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as env:
+        host, controller, tool, ctx, _, _ = env
+        _turn(monkeypatch, controller, request_text)
+        category = "Album" if "album" in request_text else "Channel"
+        target = "new york" if category == "Album" else "harbor"
+        hits = _install_list_window(
+            monkeypatch,
+            host,
+            labels=("lobby", "york" if route == "missing" else target, "plaza"),
+            start_title=f"lobby ({category}) - Workspace",
+            post_title=f"{target} ({category}) - Workspace",
+        )
+        dispatch = host._dispatch
+        active = "lobby"
+        writes: list[tuple[str, str]] = []
+
+        def serve(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            nonlocal active
+            status, body = dispatch(path, env)
+            params = env["params"]
+            if path == "/observe" and status == 200:
+                if params["mode"] == "ax":
+                    body["result"]["tree"] = _sparse_window_tree()
+                if hits:
+                    active = hits[-1] if route != "drift" or active == "lobby" else "plaza"
+                    body["result"]["window_title"] = f"{active} ({category}) - Workspace"
+            if path in {"/act", "/batch"} and status == 200:
+                for action in params.get("actions", [params.get("action")]):
+                    if action["kind"] == "type":
+                        writes.append((active, action["text"]))
+            return status, body
+
+        monkeypatch.setattr(host, "_dispatch", serve)
+
+        async def run(op: str, **params: Any) -> Any:
+            return await tool.execute(op, dict(op=op, app_id=APP_A, **params), None, None, ctx)
+
+        if route == "observed":
+            assert not (await run("observe", mode="ax")).is_error
+        if route in {"select", "drift", "missing", "mixed"}:
+            selected = await run("act", action={"kind": "key", "keys": ["meta", "k"]})
+            if expected or route == "drift":
+                assert not selected.is_error and hits == [target], selected.text
+            else:
+                assert selected.is_error and not hits
+        if route in {"command", "unverified_command", "mixed"}:
+            result = await run("command", command="Type the requested text")
+        elif route == "batch":
+            result = await run("batch", actions=[edit])
+        else:
+            result = await run("act", action=edit)
+        assert writes == ([(expected, payload)] if expected else []), result.text
+        assert result.is_error == (expected is None), result.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["verified", "visible", "continuation"])
 async def test_verified_turn_rechecks_instead_of_scrolling_past_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str

@@ -6334,10 +6334,11 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             # A split picker tail belongs to the preceding selection. A new
             # edit is different, but still needs the same view and workspace,
             # even across intermediate steps. Reuse this round's observations.
+            turn = oc.navigation
             tail = bool(
                 verified_selection
                 and steps[-1].get("verified_by")
-                and selection_tail(plan, verified_selection[0])
+                and selection_tail(plan, verified_selection[0], turn.text if turn else command_text)
             )
             if verified_selection and (
                 tail or any(edit_payload(a) is not None for a in plan.actions)
@@ -6355,7 +6356,6 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             else:
                 # The nested instruction may paraphrase a goal, not erase it
                 # or authorize a new write on the user's behalf.
-                turn = oc.navigation
                 constraint = turn.requested(step_title) if turn else None
                 if turn and not step_title and (constraint or turn.needs_context):
                     raise TargetingError("Observe the active window before navigation.")
@@ -6363,7 +6363,13 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     turn.guard_unbound_picker(plan.actions)
                 if turn and constraint and observation.target:
                     turn.bind(constraint, observation.target)
-                    if turn.verified and not constraint.matches(step_title):
+                    if turn.verified and (
+                        not constraint.matches(step_title)
+                        or any(
+                            s.window_title and not constraint.matches(s.window_title)
+                            for s in evidence
+                        )
+                    ):
                         raise TargetingError("The active view changed after selection.")
                 check = command_destination(
                     (
@@ -6375,7 +6381,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     plan,
                     ax_tree,
                     frame.geometry,
-                    previously_verified=verified_selection is not None,
+                    previously_verified=verified_selection is not None
+                    or bool(turn and turn.editing and constraint and turn.verified),
                     previously_completed=any(
                         step.get("completed") and any(k != "wait" for k in step["actions"])
                         for step in steps

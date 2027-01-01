@@ -193,18 +193,51 @@ def edit_payload(action: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _edit_instruction(command: str) -> str:
-    """Separate an explicit edit from mentions inside the authored payload."""
-    if command.startswith("in "):
-        command = command.partition(", ")[2]
-    return command.removeprefix("please ")
+@dataclass(frozen=True)
+class _Edit:
+    instruction: str
+    location: str
 
 
-def _authored_edit(command: str) -> bool:
-    verb, _, rest = _edit_instruction(command).partition(" ")
-    return verb in {"type", "paste", "draft", "escribe"} or (
+def _edit_location(phrase: str) -> str:
+    # A bare field or an explicit reference to the current draft does not
+    # name a view. Keep a complete label + category for live resolution.
+    phrase = phrase.removeprefix("the ")
+    if "#" not in phrase:
+        field = phrase.removeprefix("current ").removeprefix("this ")
+        if " " not in field:
+            return ""
+    return phrase
+
+
+def _authored_edit(command: str) -> _Edit | None:
+    """Keep an explicitly addressed view separate from the authored text.
+
+    Only split a location at the edge of the edit instruction. In particular,
+    a marker in the payload never names a view, even if it matches a row.
+    """
+    instruction = command.removeprefix("please ")
+    location = ""
+    if instruction.startswith("in "):
+        location, _, instruction = instruction[3:].partition(", ")
+        instruction = instruction.removeprefix("please ")
+    verb, _, rest = instruction.partition(" ")
+    if verb not in {"type", "paste", "draft", "escribe"} and not (
         verb == "add" and " to " in rest and _mentions(rest, "draft")
-    )
+    ):
+        return None
+    location = _edit_location(location)
+    # Split once, after a quoted payload if present. A later "in" may
+    # belong to the multi-word destination itself.
+    closing = {'"': '"', "“": "”", "'": "'", "‘": "’"}.get(rest[:1])
+    start = rest.find(closing, 1) + 1 if closing else 0
+    boundary = rest.find(" in ", start)
+    if boundary >= 0 and (trailing := _edit_location(rest[boundary + 4 :])):
+        if location:
+            raise TargetingError("The edit specifies conflicting locations.")
+        location = trailing
+        instruction = f"{verb} {rest[:boundary]}"
+    return _Edit(instruction, location)
 
 
 def _literal_edit(
@@ -217,6 +250,11 @@ def _literal_edit(
     """
     if action.get("kind") not in {"type", "paste_text"}:
         return False
+    edit = _authored_edit(command)
+    if edit and edit.location:
+        if not verified:
+            return False
+        command = edit.instruction
     payload = " ".join((edit_payload(action) or "").casefold().split())
     if not _mentions(command, payload):
         return False
@@ -235,7 +273,9 @@ def _literal_edit(
     instruction = before.rstrip(" \"“'‘")
     if verified:
         instruction = re.split(r"(?:,|\b(?:and|then)) ", instruction)[-1]
-    instruction = _edit_instruction(instruction)
+    elif instruction.startswith("in "):
+        instruction = instruction.partition(", ")[2]
+    instruction = instruction.removeprefix("please ")
     if instruction == "escribe":
         instruction = "type"
     if instruction == operation or instruction == "draft":
@@ -307,7 +347,7 @@ def _check_picker(actions: Sequence[Mapping[str, Any]], destination: Destination
     raise TargetingError("A picker requires a named view and an exact selection.")
 
 
-def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
+def selection_tail(plan: CommandStepDecision, selected: Destination, command: str = "") -> bool:
     """Identify an already executed query without consulting the newly focused editor.
 
     Split plans can propose the query and submit separately, with passive
@@ -315,6 +355,14 @@ def selection_tail(plan: CommandStepDecision, selected: Destination) -> bool:
     original selection. Do not replay a tail mixed with unrelated actions.
     """
     steps = [a for a in plan.actions if a.get("kind") != "wait"]
+    # An authored edit may intentionally contain the selected label. It
+    # still goes through the live destination and literal checks below.
+    if (
+        len(steps) == 1
+        and edit_payload(steps[0]) is not None
+        and _authored_edit(command.casefold())
+    ):
+        return False
     if steps and not any(
         (payload := edit_payload(a)) is not None and _label(payload) == selected.name for a in steps
     ):
@@ -409,22 +457,28 @@ class NavigationTurn:
 
     @property
     def editing(self) -> bool:
-        return _authored_edit(self.text)
+        return _authored_edit(self.text) is not None
 
     @property
     def needs_context(self) -> bool:
         # A transitive instruction may contain a label and a view type we
         # won't know until we see the window. This safety check must not
         # depend on recognizing a verb from the narrower planning fast path.
-        return not self.editing and " " in self.text.partition(" ")[2]
+        edit = _authored_edit(self.text)
+        return bool(edit.location) if edit else " " in self.text.partition(" ")[2]
 
     def requested(self, title: str | None) -> Destination | None:
-        if self.editing:
+        edit = _authored_edit(self.text)
+        if edit and not edit.location:
             return None
         active, category, scope = _title_parts(title)
-        marked, typed, kind = _requested_names(self.text, category or self.view_type)
+        marked, typed, kind = _requested_names(
+            edit.location if edit else self.text, category or self.view_type
+        )
         names = marked | typed
         if not names:
+            if edit and title:
+                raise TargetingError("The edit location cannot be verified in this window.")
             return self.destination
         if len(names) != 1:
             raise TargetingError("The requested destination is ambiguous.")
@@ -555,8 +609,13 @@ def command_destination(
     actions = plan.actions
     text = " ".join(command.casefold().split())
     active, category, scope = _title_parts(title)
-    editing = _authored_edit(text)
-    marked, typed, kind = _requested_names(text, category)
+    edit = _authored_edit(text)
+    editing = edit is not None and not edit.location
+    marked, typed, kind = _requested_names(
+        edit.location if edit and edit.location else text, category
+    )
+    if edit and edit.location and len(typed | marked) != 1:
+        raise TargetingError("The edit requires one verifiable destination.")
 
     if plan.destination:
         if editing:
@@ -614,6 +673,8 @@ def command_destination(
                 text, payload[0], typed | marked, typed=typed, verified=previously_verified
             ):
                 return None
+            if edit and edit.location and any(edit_payload(a) is not None for a in steps):
+                raise TargetingError("Verify the edit location before entering the requested text.")
             # Check the whole batch before dispatch: a click cannot authorize
             # a following paste, shortcut or unrelated AX mutation.
             if any(a.get("kind") not in _CLICKS | {"hover", "scroll", "zoom"} for a in steps):
