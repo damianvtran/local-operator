@@ -1,0 +1,145 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "tui.cloud_requests",
+  "history_sha256": "e70777a81d7e2c873ad78aa6008cb9b15ea4f7d61721860ca4972993001a95fb",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent i18n-auditor",
+        "session": "3f67e7369216",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent translation audit 3f67e7369216: 15/15. C3: optional es denegar terminology follow-up. T-C1 fixed; UI-only T-C2 open: two read-only legacy requests show answer hint. Second independent audit separate.",
+      "target_sha256": "551b8561a86642be1a8abfa196cbe1069761b1b8ade190f41a3596222ee7dbb2",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6",
+      "source": "local_operator/i18n/catalogues/en/tui.cloud_requests.json",
+      "target": "local_operator/i18n/catalogues/es/tui.cloud_requests.json",
+      "context": "local_operator/i18n/catalogues/en/tui.cloud_requests.context.json",
+      "style_guide": "i18n/style-guides/es.md",
+      "glossary": "i18n/glossary.md",
+      "base": "f15fb77b95efd3529b087bfe8e2b762861c2757a",
+      "scope": "Full TUI translation namespace, not release or widget sign-off",
+      "keys": [
+        "tui.cloud_requests.card.unsigned",
+        "tui.cloud_requests.card.deny_only",
+        "tui.cloud_requests.card.legacy",
+        "tui.cloud_requests.card.original",
+        "tui.cloud_requests.card.paired",
+        "tui.cloud_requests.card.unavailable",
+        "tui.cloud_requests.card.edit",
+        "tui.cloud_requests.queue.edit",
+        "tui.cloud_requests.queue.partial",
+        "tui.cloud_requests.queue.waiting",
+        "tui.cloud_requests.receipt.answered",
+        "tui.cloud_requests.receipt.delivering",
+        "tui.cloud_requests.receipt.declined",
+        "tui.cloud_requests.receipt.unconfirmed",
+        "tui.cloud_requests.receipt.stale"
+      ],
+      "semantic_review": "« sin firma » and « no es una aprobación » preserve both boundaries. « Has decidido no responder » declines a question; « Sin confirmar » is not refusal. Pendientes is a fixed label before the count. Optional terminology nit C3.",
+      "copy_findings": [
+        {
+          "id": "C3",
+          "severity": "NIT",
+          "locale": "es",
+          "key": "tui.cloud_requests.card.deny_only",
+          "current": "Solo rechazo · aquí no se puede aprobar",
+          "suggested": "Solo se puede denegar · aquí no se puede aprobar",
+          "reason": "The noun rechazo is understandable, but “Solo rechazo” can also read as first-person speech; denegar matches the visible relay.asks.pending.deny option and states availability without instructing denial.",
+          "disposition": "Optional follow-up; current no-approval restriction is explicit."
+        }
+      ],
+      "ui_findings": [
+        "T-C2"
+      ],
+      "runtime": {
+        "tests": 22,
+        "measurements": {
+          "tui.cloud_requests.card.unsigned": 42,
+          "tui.cloud_requests.card.deny_only": 39,
+          "tui.cloud_requests.card.legacy": 31,
+          "tui.cloud_requests.card.original": 27,
+          "tui.cloud_requests.card.paired": 37,
+          "tui.cloud_requests.card.unavailable": 35,
+          "tui.cloud_requests.card.edit": 39,
+          "tui.cloud_requests.queue.edit": 16,
+          "tui.cloud_requests.queue.partial": 13,
+          "tui.cloud_requests.queue.waiting": 17,
+          "tui.cloud_requests.receipt.answered": 43,
+          "tui.cloud_requests.receipt.delivering": 44,
+          "tui.cloud_requests.receipt.declined": 25,
+          "tui.cloud_requests.receipt.unconfirmed": 35,
+          "tui.cloud_requests.receipt.stale": 39
+        },
+        "header_count": 7,
+        "counters": [
+          "Pendientes: 0",
+          "Pendientes: 1",
+          "Pendientes: 2",
+          "Pendientes: 3",
+          "Pendientes: 11",
+          "Pendientes: 21",
+          "Pendientes: 101",
+          "Pendientes: 10000"
+        ],
+        "receipt_wraps": {
+          "tui.cloud_requests.receipt.answered": 2,
+          "tui.cloud_requests.receipt.delivering": 2,
+          "tui.cloud_requests.receipt.declined": 1,
+          "tui.cloud_requests.receipt.unconfirmed": 1,
+          "tui.cloud_requests.receipt.stale": 2
+        },
+        "rtl_source": false
+      }
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "target_sha256": "551b8561a86642be1a8abfa196cbe1069761b1b8ade190f41a3596222ee7dbb2",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent core i18n-auditor",
+        "session": "d85ea57547ca",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent catalogue audit by copy-reviewer d85ea57547ca; translator 967b36d4852d. 15 keys, count and trust reviewed. C3 NIT deferred: align rechazo with denegar. Widget fit tracked separately."
+    }
+  ]
+}

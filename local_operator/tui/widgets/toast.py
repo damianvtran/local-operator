@@ -806,6 +806,10 @@ class Toast(Static):
         event.stop()
         self.dismiss_toast()
 
+    def refit(self) -> None:
+        """Re-anchor an unchanged card when the containing viewport resizes."""
+        self._refit()
+
     def _card_width(self) -> int:
         """The card's outer width for the message it is currently showing.
 

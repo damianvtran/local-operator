@@ -419,6 +419,17 @@ class AskRow:
     #: "no reply was sent" sentence rather than inventing a reason.
     dismissed_at: int | None = None
     dismissed_reason: str | None = None
+    # Remote rows may be visible without supporting every local gesture.
+    # Never turn viewing a permission into declining an ordinary question.
+    can_decline: bool = True
+    can_dismiss: bool = True
+    allow_free_text: bool = True
+    read_only: bool = False
+    card_title: str = ""
+    receipt_label: str = ""
+    display_id: str = ""
+    can_revise: bool = False
+    edit_label: str = ""
 
     @property
     def question_count(self) -> int:
@@ -451,7 +462,9 @@ class AskRow:
         for question in self.questions:
             text = str(question.get("question") or "").strip()
             if text:
-                return text
+                # Bar, list and pointer map each reserve ONE line. Preserve
+                # the unabridged multiline question on the picker itself.
+                return " ".join(text.split())
         return ""
 
     @property
@@ -613,6 +626,8 @@ def settled_chip(row: AskRow) -> tuple[str, str]:
     status this surface cannot name is still a fact about the row, and inventing
     a friendlier word for it would be the surface lying about the fold.
     """
+    if row.receipt_label:
+        return row.receipt_label, "muted"
     return SETTLED_CHIPS.get(row.status, (row.status or "settled", "muted"))
 
 
@@ -652,10 +667,11 @@ def _openable(row: AskRow) -> bool:
     An ANSWERABLE row opens its answer card. A LAPSED row opens the same card
     READ-ONLY (#2481 UX U1): the list row is one truncated line, and the card is
     the only place the whole question and its options can be read. Seeing it is
-    the explicit look Ben asked for, and the card sends nothing (D10). Every
-    other settled row, and a delivering one, stays inert.
+    the explicit look Ben asked for, and the card sends nothing (D10). A Cloud
+    receipt likewise opens for inspection. Other settled and delivering rows
+    stay inert.
     """
-    return row.answerable or row.lapsed
+    return row.answerable or row.lapsed or bool(row.receipt_label)
 
 
 def compact_headline(open_count: int, timed_out_count: int) -> str:
@@ -814,6 +830,7 @@ class AskBar(Widget):
         self._count = 0
         self._timed_out = 0
         self._head = ""
+        self._summary = ""
         self._expanded = False
         self._urgent = False
         self._urgent_count = 0
@@ -839,6 +856,7 @@ class AskBar(Widget):
         urgent: bool = False,
         urgent_count: int = 0,
         present: bool | None = None,
+        summary: str = "",
     ) -> None:
         """Repaint for the current queue.
 
@@ -861,6 +879,7 @@ class AskBar(Widget):
             count != self._count
             or timed_out != self._timed_out
             or head != self._head
+            or summary != self._summary
             or expanded != self._expanded
             or urgent != self._urgent
             or urgent_count != self._urgent_count
@@ -869,6 +888,7 @@ class AskBar(Widget):
         self._count = count
         self._timed_out = timed_out
         self._head = head
+        self._summary = summary
         self._expanded = expanded
         self._urgent = urgent
         self._urgent_count = urgent_count
@@ -956,11 +976,25 @@ class AskBar(Widget):
             headline = candidate
             if cell_len(f"{ASK_MARKER} {candidate}") <= avail:
                 break
+        if self._summary:
+            # An ellipsis can invert a warning when the negation comes last.
+            # Never splice a trust statement, even to keep a keyboard hint.
+            # The compact, neutral brand is not a receipt or a grant.
+            from local_operator.remote_compute.cloud_tiers import CLOUD_BRAND
+
+            headline = next(
+                (s for s in (self._summary, CLOUD_BRAND, "…") if cell_len(s) + 2 <= avail),
+                "",
+            )
         base = f"{ASK_MARKER} {headline}"
         # "view", not "answer", over a queue that owes nothing: a lapsed-only bar
         # opens a list of read-only rows (D10), and the verb must not promise an
         # answer box the list will not offer.
-        verb = "collapse" if self._expanded else ("answer" if self._count else "view")
+        verb = (
+            "collapse"
+            if self._expanded
+            else ("answer" if self._count and not self._summary else "view")
+        )
         tail = f" — {ask_toggle_display(self)} or click to {verb}"
         head_part = f" · {self._head}" if self._head else ""
         used = cell_len(base)
@@ -975,7 +1009,9 @@ class AskBar(Widget):
         else:
             head_part = ""
         if used + cell_len(head_part) + cell_len(tail) > avail:
-            tail = ""
+            tail = f" · {ask_toggle_display(self)}"
+            if used + cell_len(tail) > avail:
+                tail = ""
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append(ASK_MARKER, style=glyph_style)
         # Clipped at the reserve, never past it: the chevron is the only thing
@@ -1156,6 +1192,7 @@ class AskQueueList(Widget):
         Binding("k", "move(-1)", "Up", show=False),
         Binding("j", "move(1)", "Down", show=False),
         Binding("d", "decline", "Decline", show=False),
+        Binding("e", "edit_reply", show=False),
         Binding("x", "dismiss", "Dismiss", show=False),
         # `y` copies a handle, never a change: it is the key the file viewer and
         # the projects page already use for "take this" (design §5.3), and none
@@ -1242,6 +1279,7 @@ class AskQueueList(Widget):
         # ordered by status, not by what the user owes, and a list opened over a
         # timed-out row first put the cursor on the one row Enter cannot answer.
         self._index = next((i for i, row in enumerate(self._rows) if row.answerable), 0)
+        self._first_visible_line = 0
         self._now_ms = now_ms
         #: True for a list the open-by-default policy put up and the user has not yet
         #: engaged: the composer still holds the caret, so NONE of this list's keys
@@ -1547,6 +1585,17 @@ class AskQueueList(Widget):
             return False
         return True
 
+    def action_edit_reply(self) -> None:
+        row = self.current()
+        if (
+            row
+            and row.can_revise
+            and not self.choosing
+            and not self.passive
+            and row.ask_id not in self._in_flight
+        ):
+            self.post_message(self.Picked(row.ask_id))
+
     def action_pick(self) -> None:
         if self.choosing:
             self._choose_dismiss_reason()
@@ -1585,7 +1634,7 @@ class AskQueueList(Widget):
             # user was in the middle of putting away, which is irreversible.
             return
         row = self.current()
-        if row is not None and row.answerable and row.ask_id not in self._in_flight:
+        if row and row.can_decline and row.answerable and row.ask_id not in self._in_flight:
             self.post_message(self.Decline(row.ask_id))
 
     def action_dismiss(self) -> None:
@@ -1601,7 +1650,7 @@ class AskQueueList(Widget):
         if self.choosing:
             return
         row = self.current()
-        if row is None or row.ask_id in self._in_flight:
+        if row is None or not row.can_dismiss or row.ask_id in self._in_flight:
             return
         if row.lapsed:
             self.post_message(self.Dismiss(row.ask_id))
@@ -1715,6 +1764,23 @@ class AskQueueList(Widget):
                 owners.append(None)  # the key hints
         return owners
 
+    def _window(self, owners: list[tuple[str, int] | None]) -> slice:
+        """Keep the focused row and its controls inside the dock on small screens."""
+        if not self.is_attached or not any(row.display_id for row in self._rows):
+            return slice(None)
+        # Leave room for the composer, controls, bar, header and dock padding.
+        limit = max(2, self.screen.size.height - 16)
+        anchor = ("reason", self._dismiss_index) if self.choosing else ("row", self._index)
+        if len(owners) <= limit or anchor not in owners:
+            self._first_visible_line = 0
+            return slice(None)
+        # Do not recenter on hover. A pointer moving onto the last visible
+        # row must still hit that same row when its click arrives.
+        line = owners.index(anchor)
+        start = min(self._first_visible_line, len(owners) - limit, line)
+        self._first_visible_line = max(start, line - limit + 1)
+        return slice(self._first_visible_line, self._first_visible_line + limit)
+
     @staticmethod
     def _detail_line_count(row: AskRow, width: int) -> int:
         """How many painted lines ``row``'s detail block takes at ``width``."""
@@ -1727,6 +1793,7 @@ class AskQueueList(Widget):
         """The owned thing under a widget-relative y, or ``None``."""
         index = y - self._top_inset() - self.HEADER_ROWS
         owners = self._line_owners(max(1, int(self.content_size.width)))
+        owners = owners[self._window(owners)]
         if 0 <= index < len(owners):
             return owners[index]
         return None
@@ -1945,10 +2012,17 @@ class AskQueueList(Widget):
             live.add(COPY_HINT)
         if row is not None and row.ask_id not in self._in_flight:
             if row.answerable:
-                live |= {"enter answer", "d decline", "x dismiss"}
-            elif row.lapsed:
-                live |= {"enter view", "x dismiss"}
-        return tuple(hint for hint in self.HEADER_HINTS if hint in live)
+                live.add("enter view" if row.read_only else "enter answer")
+                if row.can_decline:
+                    live.add("d decline")
+            elif row.lapsed or row.receipt_label:
+                live.add("enter view")
+            if row.can_dismiss and (row.answerable or row.lapsed):
+                live.add("x dismiss")
+        hints = tuple(hint for hint in self.HEADER_HINTS if hint in live)
+        if row and row.can_revise and row.ask_id not in self._in_flight:
+            return (f"e {row.edit_label}", *hints)
+        return hints
 
     def header_atoms(self, width: int) -> list[HeaderAtom]:
         """The ONE-LINE header, as paintable atoms, at this width.
@@ -2053,7 +2127,7 @@ class AskQueueList(Widget):
             # copy hint give way first.
             current = self.current()
             if current is not None:
-                cue = f"{COLLAPSED_ID_CUE}{current.ask_id}"
+                cue = f"{COLLAPSED_ID_CUE}{current.display_id or current.ask_id}"
                 hints = (cue, *hints)
         # THE COPY HINT IS WEIGHED OUT of the clause's own bargain (§3): it is the
         # hint that gives way first, so it must not be what pushes the drawer's
@@ -2394,7 +2468,7 @@ class AskQueueList(Widget):
                 # `muted`, never `dim` and never bold: the panel's ground is
                 # `overlay`, where `dim` measures 3.43:1 dark / 2.72:1 light —
                 # under the 4.5 this surface owes a LEGIBLE field (design §3).
-                painted_id = _clip_cells(row.ask_id, ASK_ID_CELLS)
+                painted_id = _clip_cells(row.display_id or row.ask_id, ASK_ID_CELLS)
                 line.append(painted_id + " " * (ASK_ID_COLUMN - cell_len(painted_id)), style=muted)
             fixed = 4 + (ASK_ID_COLUMN if show_ids else 0) + cell_len(tail)
             question = _clip_cells(
@@ -2441,6 +2515,14 @@ class AskQueueList(Widget):
                 for line in self._chooser_lines(width, fg, muted, bold):
                     start_line()
                     text.append(line)
+        if self.is_attached and any(row.display_id for row in self._rows):
+            # The window is shared with hit testing, including wrapped context
+            # lines, so the first visible row need not be item zero.
+            owners = self._line_owners(width)
+            window = self._window(owners)
+            if window.start is not None:
+                lines = text.split("\n", allow_blank=True)
+                return Text("\n").join([lines[0], *list(lines)[1:][window]])
         return text
 
     def _chooser_lines(self, width: int, fg: Style, muted: Style, bold: Style) -> list[Text]:

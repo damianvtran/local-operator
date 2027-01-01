@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "ردّ غير موقّع · لا يُعدّ موافقة",
+  "tui.cloud_requests.card.deny_only": "الرفض فقط · لا يمكن الموافقة هنا",
+  "tui.cloud_requests.card.legacy": "إصدار قديم من المشغّل · للعرض فقط",
+  "tui.cloud_requests.card.original": "استخدم الجهاز الأصلي",
+  "tui.cloud_requests.card.paired": "يلزم جهاز مقترن",
+  "tui.cloud_requests.card.unavailable": "للعرض فقط · الإجراء غير متاح",
+  "tui.cloud_requests.card.edit": "تعديل الردّ · لا يُعدّ موافقة",
+  "tui.cloud_requests.queue.edit": "تعديل الردّ",
+  "tui.cloud_requests.queue.partial": "قائمة جزئية",
+  "tui.cloud_requests.queue.waiting": "قيد الانتظار: {count}",
+  "tui.cloud_requests.receipt.answered": "سُجّل الردّ · لا يُعدّ موافقة",
+  "tui.cloud_requests.receipt.delivering": "سُجّل الردّ · جارٍ الإرسال · لا يُعدّ موافقة",
+  "tui.cloud_requests.receipt.declined": "اختيارك: عدم الإجابة عن السؤال",
+  "tui.cloud_requests.receipt.unconfirmed": "غير مؤكّد · تحقّق من الطلب",
+  "tui.cloud_requests.receipt.stale": "تغيّر الطلب · راجعه من جديد"
+}

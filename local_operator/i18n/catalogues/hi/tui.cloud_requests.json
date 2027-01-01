@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "बिना हस्ताक्षर का जवाब · यह स्वीकृति नहीं है",
+  "tui.cloud_requests.card.deny_only": "सिर्फ़ अस्वीकार कर सकते हैं · यहाँ स्वीकृति नहीं दे सकते",
+  "tui.cloud_requests.card.legacy": "पुराना रनर · सिर्फ़ देख सकते हैं",
+  "tui.cloud_requests.card.original": "मूल डिवाइस का इस्तेमाल करें",
+  "tui.cloud_requests.card.paired": "पेयर किया गया डिवाइस चाहिए",
+  "tui.cloud_requests.card.unavailable": "सिर्फ़ देख सकते हैं · कार्रवाई उपलब्ध नहीं है",
+  "tui.cloud_requests.card.edit": "जवाब बदलें · यह स्वीकृति नहीं है",
+  "tui.cloud_requests.queue.edit": "जवाब बदलें",
+  "tui.cloud_requests.queue.partial": "अधूरी सूची",
+  "tui.cloud_requests.queue.waiting": "लंबित: {count}",
+  "tui.cloud_requests.receipt.answered": "जवाब दर्ज हुआ · यह स्वीकृति नहीं है",
+  "tui.cloud_requests.receipt.delivering": "जवाब दर्ज हुआ · भेजा जा रहा है · यह स्वीकृति नहीं है",
+  "tui.cloud_requests.receipt.declined": "आपने सवाल का जवाब देने से इनकार किया",
+  "tui.cloud_requests.receipt.unconfirmed": "पुष्टि नहीं हुई · अनुरोध जाँचें",
+  "tui.cloud_requests.receipt.stale": "अनुरोध बदल गया है · फिर से देखें"
+}

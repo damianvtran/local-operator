@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "Unsigned reply · not approval",
+  "tui.cloud_requests.card.deny_only": "Deny only · cannot approve here",
+  "tui.cloud_requests.card.legacy": "Older runner · view only",
+  "tui.cloud_requests.card.original": "Use the original device",
+  "tui.cloud_requests.card.paired": "Paired device required",
+  "tui.cloud_requests.card.unavailable": "View only · action unavailable",
+  "tui.cloud_requests.card.edit": "Edit reply · not approval",
+  "tui.cloud_requests.queue.edit": "Edit reply",
+  "tui.cloud_requests.queue.partial": "Partial list",
+  "tui.cloud_requests.queue.waiting": "Waiting: {count}",
+  "tui.cloud_requests.receipt.answered": "Answered · not approval",
+  "tui.cloud_requests.receipt.delivering": "Answered · delivering · not approval",
+  "tui.cloud_requests.receipt.declined": "Question declined",
+  "tui.cloud_requests.receipt.unconfirmed": "Not confirmed · check the request",
+  "tui.cloud_requests.receipt.stale": "Request changed · review it again"
+}

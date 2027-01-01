@@ -1243,6 +1243,7 @@ async def test_displayed_login_change_refreshes_fresh_gate_without_an_edit(
     headless_tui_env, monkeypatch, case
 ) -> None:
     from local_operator.hub_org import enrol
+    from local_operator.hub_sync import runner as runner_mod
 
     root = headless_tui_env
     stub = TeamHub()
@@ -1263,6 +1264,9 @@ async def test_displayed_login_change_refreshes_fresh_gate_without_an_edit(
             loop.call_soon_threadsafe(completed.set)
 
     monkeypatch.setattr(enrol, "sync_new_teams", observe)
+    # Run the first Team poll while signed out. Even a forced refresh returns
+    # the cached gate if either startup worker holds the membership lock.
+    monkeypatch.setattr(runner_mod, "STARTUP_JITTER_S", 0.0)
     async with serve(stub.app) as upstream:
         hub = upstream + "/v1"
         monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
@@ -1273,6 +1277,11 @@ async def test_displayed_login_change_refreshes_fresh_gate_without_an_edit(
                 base_url=desktop, headers={"Authorization": "Bearer " + token}
             ) as client,
         ):
+            boot = app.state.org_hub_boot_thread
+            assert boot is not None
+            await asyncio.to_thread(boot.join, 5)
+            assert not boot.is_alive()
+            await asyncio.wait_for(completed.wait(), 5)
             await client.get("/v1/auth/status")
             store = app.state.desktop_auth.store
             _login(store, "a")

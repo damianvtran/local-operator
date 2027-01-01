@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "서명 없는 답변 · 승인 아님",
+  "tui.cloud_requests.card.deny_only": "거부만 가능 · 여기서는 승인 불가",
+  "tui.cloud_requests.card.legacy": "이전 버전 러너 · 보기 전용",
+  "tui.cloud_requests.card.original": "원래 기기를 사용해 주세요",
+  "tui.cloud_requests.card.paired": "페어링된 기기 필요",
+  "tui.cloud_requests.card.unavailable": "보기 전용 · 작업 불가",
+  "tui.cloud_requests.card.edit": "답변 수정 · 승인 아님",
+  "tui.cloud_requests.queue.edit": "답변 수정",
+  "tui.cloud_requests.queue.partial": "목록 일부만 표시",
+  "tui.cloud_requests.queue.waiting": "대기 중: {count}건",
+  "tui.cloud_requests.receipt.answered": "답변 기록됨 · 승인 아님",
+  "tui.cloud_requests.receipt.delivering": "답변 기록됨 · 전달 중 · 승인 아님",
+  "tui.cloud_requests.receipt.declined": "질문에 대한 답변을 거절했어요",
+  "tui.cloud_requests.receipt.unconfirmed": "확인되지 않음 · 요청을 확인해 주세요",
+  "tui.cloud_requests.receipt.stale": "요청이 변경됐어요 · 다시 검토해 주세요"
+}

@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "locale": "pt",
+  "namespace": "tui.cloud_requests",
+  "history_sha256": "84ce4baddfc35ccfebc10fa2de892655a80422c9862e0e2ff3d4cde481087f2b",
+  "entries": [
+    {
+      "locale": "pt",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent i18n-auditor",
+        "session": "3f67e7369216",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent translation audit 3f67e7369216: 15/15. T-C1 fixed; UI-only T-C2 open: two read-only legacy requests show answer hint. Second independent audit separate.",
+      "target_sha256": "4c3ce68cd79c696e9a750ca2f8d11d1aacac03f257a4760906558f9a1280e7c8",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "a4a1960fe4481313d96ef1641b64d1ec861d19d7423164e9efe35b3a41c6068a",
+      "source": "local_operator/i18n/catalogues/en/tui.cloud_requests.json",
+      "target": "local_operator/i18n/catalogues/pt/tui.cloud_requests.json",
+      "context": "local_operator/i18n/catalogues/en/tui.cloud_requests.context.json",
+      "style_guide": "i18n/style-guides/pt.md",
+      "glossary": "i18n/glossary.md",
+      "base": "f15fb77b95efd3529b087bfe8e2b762861c2757a",
+      "scope": "Full TUI translation namespace, not release or widget sign-off",
+      "keys": [
+        "tui.cloud_requests.card.unsigned",
+        "tui.cloud_requests.card.deny_only",
+        "tui.cloud_requests.card.legacy",
+        "tui.cloud_requests.card.original",
+        "tui.cloud_requests.card.paired",
+        "tui.cloud_requests.card.unavailable",
+        "tui.cloud_requests.card.edit",
+        "tui.cloud_requests.queue.edit",
+        "tui.cloud_requests.queue.partial",
+        "tui.cloud_requests.queue.waiting",
+        "tui.cloud_requests.receipt.answered",
+        "tui.cloud_requests.receipt.delivering",
+        "tui.cloud_requests.receipt.declined",
+        "tui.cloud_requests.receipt.unconfirmed",
+        "tui.cloud_requests.receipt.stale"
+      ],
+      "semantic_review": "« sem assinatura » and « não é aprovação » preserve both limits. Brazilian você form; « enviando » is ongoing. The paired device is distinct from the original. Pendentes is a heading, not a quantity followed by a noun.",
+      "copy_findings": [],
+      "ui_findings": [
+        "T-C2"
+      ],
+      "runtime": {
+        "tests": 22,
+        "measurements": {
+          "tui.cloud_requests.card.unsigned": 41,
+          "tui.cloud_requests.card.deny_only": 46,
+          "tui.cloud_requests.card.legacy": 33,
+          "tui.cloud_requests.card.original": 26,
+          "tui.cloud_requests.card.paired": 32,
+          "tui.cloud_requests.card.unavailable": 35,
+          "tui.cloud_requests.card.edit": 33,
+          "tui.cloud_requests.queue.edit": 15,
+          "tui.cloud_requests.queue.partial": 13,
+          "tui.cloud_requests.queue.waiting": 16,
+          "tui.cloud_requests.receipt.answered": 37,
+          "tui.cloud_requests.receipt.delivering": 48,
+          "tui.cloud_requests.receipt.declined": 28,
+          "tui.cloud_requests.receipt.unconfirmed": 41,
+          "tui.cloud_requests.receipt.stale": 38
+        },
+        "header_count": 7,
+        "counters": [
+          "Pendentes: 0",
+          "Pendentes: 1",
+          "Pendentes: 2",
+          "Pendentes: 3",
+          "Pendentes: 11",
+          "Pendentes: 21",
+          "Pendentes: 101",
+          "Pendentes: 10000"
+        ],
+        "receipt_wraps": {
+          "tui.cloud_requests.receipt.answered": 2,
+          "tui.cloud_requests.receipt.delivering": 2,
+          "tui.cloud_requests.receipt.declined": 1,
+          "tui.cloud_requests.receipt.unconfirmed": 2,
+          "tui.cloud_requests.receipt.stale": 2
+        },
+        "rtl_source": false
+      }
+    },
+    {
+      "locale": "pt",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "target_sha256": "4c3ce68cd79c696e9a750ca2f8d11d1aacac03f257a4760906558f9a1280e7c8",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "a4a1960fe4481313d96ef1641b64d1ec861d19d7423164e9efe35b3a41c6068a",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent core i18n-auditor",
+        "session": "d85ea57547ca",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent catalogue audit by copy-reviewer d85ea57547ca; translator 967b36d4852d. 15 keys, count and trust reviewed. Widget fit tracked separately."
+    }
+  ]
+}

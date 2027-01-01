@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "locale": "ko",
+  "namespace": "tui.cloud_requests",
+  "history_sha256": "092301851d9edadbcf57fff6d97c4a82c2e2546c397ec525dfd9aa7bb4f2505a",
+  "entries": [
+    {
+      "locale": "ko",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent i18n-auditor",
+        "session": "3f67e7369216",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent translation audit 3f67e7369216: 15/15. T-C1 fixed; UI-only T-C2 open: two read-only legacy requests show answer hint. Second independent audit separate.",
+      "target_sha256": "fcca7dcded808dde970f0dd76ece1284d2e44675ea96f5f2e1952999e844d597",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "db588fc0c2dfa19ce19d4d4bb2d93b99a5f1ac3e0061bec995420489ea035336",
+      "source": "local_operator/i18n/catalogues/en/tui.cloud_requests.json",
+      "target": "local_operator/i18n/catalogues/ko/tui.cloud_requests.json",
+      "context": "local_operator/i18n/catalogues/en/tui.cloud_requests.context.json",
+      "style_guide": "i18n/style-guides/ko.md",
+      "glossary": "i18n/glossary.md",
+      "base": "f15fb77b95efd3529b087bfe8e2b762861c2757a",
+      "scope": "Full TUI translation namespace, not release or widget sign-off",
+      "keys": [
+        "tui.cloud_requests.card.unsigned",
+        "tui.cloud_requests.card.deny_only",
+        "tui.cloud_requests.card.legacy",
+        "tui.cloud_requests.card.original",
+        "tui.cloud_requests.card.paired",
+        "tui.cloud_requests.card.unavailable",
+        "tui.cloud_requests.card.edit",
+        "tui.cloud_requests.queue.edit",
+        "tui.cloud_requests.queue.partial",
+        "tui.cloud_requests.queue.waiting",
+        "tui.cloud_requests.receipt.answered",
+        "tui.cloud_requests.receipt.delivering",
+        "tui.cloud_requests.receipt.declined",
+        "tui.cloud_requests.receipt.unconfirmed",
+        "tui.cloud_requests.receipt.stale"
+      ],
+      "semantic_review": "« 서명 없는 답변 » and « 승인 아님 » are compact status phrases. « 전달 중 » does not promise delivery. « 답변 수정 » denotes editing, not approval. 건 attaches to the count, and full-sentence directives use polite Korean.",
+      "copy_findings": [],
+      "ui_findings": [
+        "T-C2"
+      ],
+      "runtime": {
+        "tests": 22,
+        "measurements": {
+          "tui.cloud_requests.card.unsigned": 26,
+          "tui.cloud_requests.card.deny_only": 32,
+          "tui.cloud_requests.card.legacy": 26,
+          "tui.cloud_requests.card.original": 25,
+          "tui.cloud_requests.card.paired": 18,
+          "tui.cloud_requests.card.unavailable": 21,
+          "tui.cloud_requests.card.edit": 21,
+          "tui.cloud_requests.queue.edit": 9,
+          "tui.cloud_requests.queue.partial": 16,
+          "tui.cloud_requests.queue.waiting": 16,
+          "tui.cloud_requests.receipt.answered": 23,
+          "tui.cloud_requests.receipt.delivering": 33,
+          "tui.cloud_requests.receipt.declined": 29,
+          "tui.cloud_requests.receipt.unconfirmed": 36,
+          "tui.cloud_requests.receipt.stale": 38
+        },
+        "header_count": 7,
+        "counters": [
+          "대기 중: 0건",
+          "대기 중: 1건",
+          "대기 중: 2건",
+          "대기 중: 3건",
+          "대기 중: 11건",
+          "대기 중: 21건",
+          "대기 중: 101건",
+          "대기 중: 10000건"
+        ],
+        "receipt_wraps": {
+          "tui.cloud_requests.receipt.answered": 1,
+          "tui.cloud_requests.receipt.delivering": 1,
+          "tui.cloud_requests.receipt.declined": 1,
+          "tui.cloud_requests.receipt.unconfirmed": 1,
+          "tui.cloud_requests.receipt.stale": 2
+        },
+        "rtl_source": false
+      }
+    },
+    {
+      "locale": "ko",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "target_sha256": "fcca7dcded808dde970f0dd76ece1284d2e44675ea96f5f2e1952999e844d597",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "db588fc0c2dfa19ce19d4d4bb2d93b99a5f1ac3e0061bec995420489ea035336",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent core i18n-auditor",
+        "session": "d85ea57547ca",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent catalogue audit by copy-reviewer d85ea57547ca; translator 967b36d4852d. 15 keys, count and trust reviewed. Widget fit tracked separately."
+    }
+  ]
+}

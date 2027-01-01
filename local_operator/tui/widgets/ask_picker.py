@@ -431,6 +431,7 @@ class _QuestionState:
     """
 
     selected: int = 0
+    explicitly_chosen: bool = False
     checked: set[int] = field(default_factory=set)
     typed: str = ""
     #: Whether ``ctrl+e`` has traded this question's one-line-per-row list for
@@ -688,6 +689,8 @@ class AskPickerScreen(Container):
         exit_hint: tuple[str, str] = ("esc", "skip"),
         caret: str = CARET_FOLLOW_DRAFT,
         initial_rows: Sequence[int | None] | None = None,
+        require_selection: bool = False,
+        persistent_title: bool = False,
     ) -> None:
         super().__init__(id=widget_id or f"ask-picker-{id(self):x}", classes="prompt-slot")
         if caret not in CARET_MODES:
@@ -720,6 +723,8 @@ class AskPickerScreen(Container):
         #: allow all), where a free-text row would offer to send prose to a
         #: gate that can only return a boolean.
         self._allow_free_text = allow_free_text
+        self._require_selection = require_selection
+        self._persistent_title = persistent_title
         #: The card's title row. Varies by host because the two surfaces are
         #: asking different kinds of question: ``ask`` wants a decision the
         #: agent cannot make, and the approval gate wants permission to act.
@@ -1173,6 +1178,14 @@ class AskPickerScreen(Container):
             # A lapsed ask takes no answer (D10); the footer already says so.
             return
         if not self.visible_rows:
+            self._rejected = True
+            self._repaint()
+            return
+        # Editing a stored reply must never accept the first recommended
+        # answer on an accidental Enter, including after a redraw or resize.
+        if self._require_selection and not (
+            self.state.explicitly_chosen or self.state.checked or self.state.typed
+        ):
             self._rejected = True
             self._repaint()
             return
@@ -2380,6 +2393,11 @@ class AskPickerScreen(Container):
         if position:
             remaining -= 1
         # The first line is already paid for above; the rest competes at step 5.
+        # Safety-bearing headers occupy one persistent line, ahead of extra
+        # question prose. No decorative rule when it would crowd out an action.
+        fixed_title = self._persistent_title and remaining > 0
+        if fixed_title:
+            remaining -= 1
         page = min(len(question), remaining + 1)
         # Reveal is a lossless review viewport, not a larger truncation cap.
         # Keep allocation unchanged (including answer/exit reservations), and
@@ -2399,8 +2417,8 @@ class AskPickerScreen(Container):
         # with the footer and the option row. Charging `len(kept)` here would
         # bill it twice and hand the rest of the plan a budget short by a row.
         remaining -= len(kept) - 1
-        show_title = remaining >= 2
-        if show_title:
+        show_title = fixed_title or remaining >= 2
+        if show_title and not fixed_title:
             remaining -= 2
         extra = max(0, min(self.row_count - 1, remaining))
         remaining -= extra
@@ -2670,7 +2688,9 @@ class AskPickerScreen(Container):
         return max(0, min(span, top)), thumb
 
     # -- internals -----------------------------------------------------------
-    def _move_to(self, index: int) -> None:
+    def _move_to(self, index: int, *, gesture: bool = True) -> None:
+        if gesture and self._require_selection:
+            self.state.explicitly_chosen = True
         self.state.selected = max(0, min(self.row_count - 1, index))
         # Any movement is a new state, so a refused Enter stops describing it.
         self._rejected = False
@@ -2682,7 +2702,9 @@ class AskPickerScreen(Container):
         layout = self._layout()
         lsbr = layout.line_start_by_row
         body = layout.body_line_budget
-        if not lsbr or body <= 0:
+        if len(lsbr) < 2 or body <= 0:
+            # A disclosure-only request has no row to scroll to; the line
+            # index contains just its sentinel, even on a tall terminal.
             self._repaint()
             return
         total = lsbr[-1]
@@ -2810,7 +2832,7 @@ class AskPickerScreen(Container):
         descriptions are affordable come from the screen (:meth:`_screen_size`).
         Two different sources, and this is the event that invalidates both.
         """
-        self._move_to(self.state.selected)
+        self._move_to(self.state.selected, gesture=False)
 
     def remeasure(self) -> None:
         """Re-run the layout against the CURRENT screen, from outside.
@@ -3113,10 +3135,10 @@ class AskPickerScreen(Container):
         if layout.show_title:
             newline(None)
             out.append_text(self._header(width, fg, muted))
-            newline(None)
-            # The raised card ground needs the raised hairline: `edge` is tuned
-            # against the app background and nearly vanishes on `overlay`.
-            out.append("─" * width, style=faint)
+            if not self._persistent_title:
+                newline(None)
+                # The raised card ground needs the raised hairline.
+                out.append("─" * width, style=faint)
         for line in layout.question:
             newline(None)
             out.append(line, style=fg)
@@ -3400,6 +3422,10 @@ class AskPickerScreen(Container):
         """
         header = Text(no_wrap=True, overflow="ellipsis")
         title = self._title
+        if self._persistent_title and cell_len(title) > width:
+            from local_operator.remote_compute.cloud_tiers import CLOUD_BRAND
+
+            title = CLOUD_BRAND if cell_len(CLOUD_BRAND) <= width else "…"
         counter = (
             f"Question {self._index + 1} of {len(self._questions)}"
             if len(self._questions) > 1
@@ -3475,6 +3501,8 @@ class AskPickerScreen(Container):
         occupy, they cost no width, and the ordinals still work for anyone who
         counts rows instead.
         """
+        if self._read_only and self._persistent_title:
+            return ""
         key = self.row_key(index)
         if key:
             return f"{key}."

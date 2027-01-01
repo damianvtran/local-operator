@@ -1,0 +1,500 @@
+"""Cloud-only, live-only request relay. No route invokes the general command API.
+
+The supervisor owns the run-token client and the in-process mobile daemon;
+the separate session owner alone can compare and settle its pending requests.
+An inherited, non-listening socket connects those two processes. In particular,
+neither mobile HTTP nor the same-uid runtime discovery key can send a commit
+acknowledgement. This channel carries no operator or signing capability.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import socket
+import time
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from local_operator.remote_compute import runner_request_wire as wire
+from local_operator.remote_compute.runner_request_wire import Refused
+
+
+def _utc_ns(value: Any) -> int:
+    # Go's UTC time.Time JSON uses RFC3339Nano. Parse the fractional part
+    # separately: rounding a boundary up could extend authorization.
+    if not isinstance(value, str) or not (
+        match := re.fullmatch(
+            r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(?:Z|\+00:00)", value, re.ASCII
+        )
+    ):
+        raise ValueError
+    seconds = int(datetime.fromisoformat(match[1] + "+00:00").timestamp())
+    return seconds * 1_000_000_000 + int((match[2] or "").ljust(9, "0"))
+
+
+@dataclass(frozen=True)
+class RequestSegment:
+    """Authenticated Step 2 evidence. The watchdog's legacy fallback is NOT authority."""
+
+    run_id: str
+    started_ns: int
+    server_ns: int
+    roll_ns: int
+
+    @classmethod
+    def from_bootstrap(
+        cls, bootstrap: Mapping[str, Any], *, started_ns: int | None, roll_lead: float
+    ) -> RequestSegment | None:
+        segment = bootstrap.get("segment_run_id")
+        if not isinstance(segment, str) or not re.fullmatch("[0-9a-f]{32}", segment):
+            return None
+        try:
+            server = _utc_ns(bootstrap.get("server_time"))
+            roll = _utc_ns(bootstrap.get("deadline_at")) - int(roll_lead * 1_000_000_000)
+        except (ValueError, OverflowError, OSError):
+            return None
+        if server <= 0 or roll <= server:
+            return None
+        return cls(
+            segment, started_ns if started_ns is not None else time.monotonic_ns(), server, roll
+        )
+
+    def cutoff(self, expires_at_ms: int | None = None) -> int:
+        # The earlier of the authenticated timeline and UTC. Neither wall
+        # clock rollback nor a slow boot may add time to any reservation.
+        end = (
+            self.roll_ns if expires_at_ms is None else min(self.roll_ns, expires_at_ms * 1_000_000)
+        )
+        return min(
+            self.started_ns + end - self.server_ns, time.monotonic_ns() + end - time.time_ns()
+        )
+
+
+class _Channel:
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.sock.setblocking(False)
+        self.lock = asyncio.Lock()
+
+    async def send(self, data: dict[str, Any]) -> None:
+        raw = wire.encode(data)
+        if len(raw) > wire.MAX_RESPONSE + 1024:
+            raise Refused("request_too_large")
+        await asyncio.get_running_loop().sock_sendall(self.sock, len(raw).to_bytes(4, "big") + raw)
+
+    async def _read(self, size: int) -> bytes:
+        result = bytearray()
+        while len(result) < size:
+            chunk = await asyncio.get_running_loop().sock_recv(self.sock, size - len(result))
+            if not chunk:
+                raise EOFError
+            result.extend(chunk)
+        return bytes(result)
+
+    async def read(self) -> dict[str, Any]:
+        size = int.from_bytes(await self._read(4), "big")
+        if size > wire.MAX_RESPONSE + 1024:
+            raise Refused("request_too_large")
+        return wire.decode(await self._read(size), size)
+
+
+async def receive_cutoff(sock: socket.socket) -> int:
+    """Read the supervisor's one-shot startup frame before advertising any offer."""
+    async with asyncio.timeout(wire.RPC_SECONDS):
+        frame = await _Channel(sock).read()
+    value = frame.get("segment_cutoff_ns")
+    if frame.keys() != {"segment_cutoff_ns"} or type(value) is not int:
+        raise Refused("relay_not_ready")
+    return value
+
+
+async def serve_owner(sock: socket.socket, live: Any) -> None:
+    """Run in the owning runtime. One outstanding reservation per connection.
+
+    The runtime recomputes the comparison itself and does not apply anything
+    until it receives the exact supervisor verdict on the same channel.
+    """
+    channel = _Channel(sock)
+
+    async def commit(compare: dict[str, Any]) -> int:
+        await channel.send({"commit": compare})
+        ack = await channel.read()
+        cutoff = ack.get("cutoff_ns")
+        if type(cutoff) is not int or ack != {
+            "committed": compare["lease_id"],
+            "cutoff_ns": cutoff,
+        }:
+            raise Refused("request_stale")
+        return cutoff
+
+    try:
+        while True:
+            operation = await channel.read()
+            try:
+                ident = operation.get("id")
+                if "challenge" in operation:
+                    result = live.challenge(ident, operation["challenge"])
+                elif "answer" in operation:
+                    result = await live.answer(ident, operation["answer"], commit)
+                else:
+                    live.refresh(force=True)
+                    if ident:
+                        result = live.detail(ident, operation.get("attempt_id"))
+                    else:
+                        result = live.page(operation.get("cursor"))
+                if len(wire.encode(result)) > wire.MAX_RESPONSE:
+                    raise Refused("request_too_large")
+                await channel.send({"result": result})
+            except Refused as exc:
+                await channel.send({"code": exc.code})
+            except (EOFError, ConnectionError):
+                break
+            except Exception:  # Never forward handler exceptions or raw input.
+                await channel.send({"code": "request_unconfirmed"})
+    except (EOFError, OSError, Refused):
+        pass
+    finally:
+        sock.close()
+        live.disconnect()
+
+
+class RunnerRequests:
+    """Supervisor-owned routing and the single-use admission backchannel."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        generation: int,
+        tunnel_version: int,
+        segment: RequestSegment | None,
+        gateway_cutoff: Callable[[], int],
+        hosts: frozenset[str],
+        target: Callable[[], str | None],
+        control: Any,
+    ) -> None:
+        self.session_id = session_id
+        self.generation = generation
+        self.tunnel_version = tunnel_version
+        self.segment = segment
+        self.gateway_cutoff = gateway_cutoff
+        self._stopping = False
+        self._exchanges: set[asyncio.Task[dict[str, Any]]] = set()
+        self.hosts = hosts
+        self.target = target
+        self.control = control
+        self._channels: dict[str, _Channel] = {}
+
+    @contextlib.contextmanager
+    def child(
+        self, env: dict[str, str], loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]
+    ) -> Iterator[tuple[int, ...]]:
+        """Pass only the child end, during direct Cloud runtime spawn (not standby)."""
+        sid = env["LOP_MOBILE_CHILD_RESUME"]
+        parent, child = socket.socketpair()
+        with child:
+            env[wire.REQUEST_FD] = str(child.fileno())
+            env["LOP_CLOUD_SESSION_ID"] = self.session_id
+            env["LOP_CLOUD_GENERATION"] = str(self.generation)
+            try:
+                # Private spawn preamble; neither environment nor session data
+                # can upgrade an old control plane to an actionable one.
+                startup = wire.encode(
+                    {"segment_cutoff_ns": self.segment.cutoff() if self.segment else 0}
+                )
+                parent.sendall(len(startup).to_bytes(4, "big") + startup)
+                yield (child.fileno(),)
+                loop.call_soon_threadsafe(self.attach, sid, parent, exited)
+            except BaseException:
+                parent.close()
+                raise
+            finally:
+                env.pop(wire.REQUEST_FD, None)
+
+    def attach(self, sid: str, parent: socket.socket, exited: asyncio.Future[int]) -> None:
+        if self._stopping or exited.done():
+            parent.close()
+            return
+        old = self._channels.get(sid)
+        if old:
+            old.sock.close()
+        channel = self._channels[sid] = _Channel(parent)
+
+        def close(_: Any) -> None:
+            if self._channels.get(sid) is channel:
+                del self._channels[sid]
+            parent.close()
+
+        exited.add_done_callback(close)
+
+    def close(self) -> None:
+        for channel in self._channels.values():
+            channel.sock.close()
+        self._channels.clear()
+
+    async def quiesce(self) -> None:
+        # Refuse new reservations immediately. A last positive acknowledgement
+        # already on the socket owns the fence through the owner's final reply.
+        self._stopping = True
+        if self._exchanges:
+            await asyncio.gather(
+                *(asyncio.shield(t) for t in self._exchanges), return_exceptions=True
+            )
+
+    def _check_live(self, sid: str, channel: _Channel | None) -> None:
+        if (
+            self._stopping
+            or not channel
+            or self.target() != sid
+            or self._channels.get(sid) is not channel
+        ):
+            raise Refused("session_not_running")
+        if channel.sock.fileno() < 0 or self.control is None:
+            raise Refused("relay_not_ready")
+
+    def _scope(self, sid: str, body: dict[str, Any]) -> None:
+        scope = body["admission"]["scope"]
+        # Only routing facts known at bootstrap are compared here. The lease
+        # owner independently checks *all* fields including login and interrupt.
+        if (
+            scope["daemon_session_id"] != sid
+            or scope["session_id"] != self.session_id
+            or scope["generation"] != self.generation
+            or scope["tunnel_version"] != self.tunnel_version
+            or not self.segment
+            or scope["segment_run_id"] != self.segment.run_id
+        ):
+            raise Refused("request_stale")
+
+    def _cutoff(self, admission: dict[str, Any]) -> int:
+        if self.segment is None:
+            raise Refused("request_stale")
+        cutoff = min(self.segment.cutoff(admission["expires_at_ms"]), self.gateway_cutoff())
+        if time.monotonic_ns() >= cutoff:
+            raise Refused("request_stale")
+        return cutoff
+
+    async def _commit(self, sid: str, channel: _Channel, compare: dict[str, Any]) -> None:
+        self._check_live(sid, channel)
+        wire.check_expiry(compare)
+        try:
+            status, reply, _ = await self.control.post(
+                "requests/commit", compare, timeout=wire.RPC_SECONDS
+            )
+        except Exception:
+            raise Refused("request_unconfirmed") from None
+        if status == 409:
+            raise Refused("request_stale")
+        if (
+            status != 200
+            or not isinstance(reply, dict)
+            or reply.get("ok") is not True
+            or reply
+            != {
+                "ok": True,
+                "lease_id": compare["lease_id"],
+                "attempt_id": compare["attempt_id"],
+                "expires_at_ms": compare["expires_at_ms"],
+            }
+            or type(reply.get("expires_at_ms")) is not int
+        ):
+            raise Refused("request_unconfirmed")
+        self._check_live(sid, channel)
+        wire.check_expiry(compare)
+
+    async def dispatch(
+        self, sid: str, operation: dict[str, Any], *, deadline: float | None = None
+    ) -> dict[str, Any]:
+        channel = self._channels.get(sid)
+        self._check_live(sid, channel)
+        assert channel is not None
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + wire.RPC_SECONDS
+        body = operation.get("answer") or operation.get("challenge")
+        cutoff = 0
+        if body is not None:
+            wire.validate(body, challenge="challenge" in operation)
+            self._scope(sid, body)
+            cutoff = self._cutoff(body["admission"])
+        # The HTTP waiter may disappear while the owner is awaiting our vote.
+        # Keep ONE bounded socket reader alive to finish the refusal/receipt;
+        # never queue a fresh gesture behind an unread frame or replay a POST.
+        abandoned = asyncio.Event()
+        task = asyncio.create_task(
+            self._exchange(sid, channel, operation, cutoff, deadline, abandoned)
+        )
+        self._exchanges.add(task)
+
+        def finished(done: asyncio.Task[dict[str, Any]]) -> None:
+            self._exchanges.discard(done)
+            if not done.cancelled():
+                done.exception()  # the HTTP waiter may already have timed out
+
+        task.add_done_callback(finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
+
+    async def _exchange(
+        self,
+        sid: str,
+        channel: _Channel,
+        operation: dict[str, Any],
+        cutoff: int,
+        deadline: float,
+        abandoned: asyncio.Event,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        body = operation.get("answer")
+        # A bounded cleanup tail is for draining frames ONLY. It cannot extend
+        # the HTTP budget, the callback or the time allowed for settlement.
+        async with asyncio.timeout_at(deadline + 1), channel.lock:
+            self._check_live(sid, channel)
+            if abandoned.is_set() or loop.time() >= deadline:
+                raise Refused("request_unconfirmed")
+            if cutoff and time.monotonic_ns() >= cutoff:
+                raise Refused("request_stale")
+            clean = False
+            try:
+                await channel.send(operation)
+                frame = await channel.read()
+                refusal = None
+                if "commit" in frame:
+                    try:
+                        if not body:
+                            raise Refused("request_stale")
+                        compare = wire.callback(operation["id"], body)
+                        if wire.encode(frame["commit"]) != wire.encode(compare):
+                            raise Refused("request_stale")
+                        if abandoned.is_set() or loop.time() >= deadline:
+                            raise Refused("request_unconfirmed")
+                        cutoff = min(cutoff, self._cutoff(compare))
+                        if time.monotonic_ns() >= cutoff:
+                            raise Refused("request_stale")
+                        async with asyncio.timeout_at(deadline):
+                            await self._commit(sid, channel, compare)
+                        if abandoned.is_set() or loop.time() >= deadline:
+                            raise Refused("request_unconfirmed")
+                        cutoff = min(
+                            cutoff,
+                            self._cutoff(compare),
+                            time.monotonic_ns() + int((deadline - loop.time()) * 1e9),
+                        )
+                        if time.monotonic_ns() >= cutoff:
+                            raise Refused("request_stale")
+                    except (Refused, TimeoutError) as exc:
+                        refusal = (
+                            exc if isinstance(exc, Refused) else Refused("request_unconfirmed")
+                        )
+                        await channel.send({"refused": True})
+                    else:
+                        # Linearization point: from here the authorization is
+                        # irrevocably on its way to the owner. Drain waits; a
+                        # lost result is UNKNOWN, never a stale refusal.
+                        await channel.send({"committed": compare["lease_id"], "cutoff_ns": cutoff})
+                    frame = await channel.read()
+                clean = True
+                if refusal:
+                    raise refusal
+                if "code" in frame:
+                    raise Refused(
+                        frame["code"] if frame["code"] in wire.ERRORS else "request_unconfirmed"
+                    )
+                result = frame.get("result")
+                if not isinstance(result, dict):
+                    raise Refused("request_unconfirmed")
+                # A settled receipt is authoritative even when drain has
+                # closed ingress during the trip back over the socket.
+                if body is None:
+                    self._check_live(sid, channel)
+                return result
+            finally:
+                if not clean:
+                    channel.sock.close()  # corrupt/partial protocol, not a slow callback
+
+
+def register_cloud_request_routes(routes: list[Any], daemon: Any, gate: Callable[..., Any]) -> None:
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    async def handle(request: Request) -> JSONResponse:
+        headers = {"Cache-Control": "no-store"}
+        denied = gate(request)
+        if denied is not None:
+            denied.headers.update(headers)
+            return denied
+        try:
+            deadline = asyncio.get_running_loop().time() + wire.RPC_SECONDS
+            async with asyncio.timeout_at(deadline):
+                runner = daemon.cloud_requests
+                if runner is None:
+                    raise Refused("relay_not_ready")
+                hosts, origins = request.headers.getlist("host"), request.headers.getlist("origin")
+                if (
+                    len(hosts) != 1
+                    or hosts[0] not in runner.hosts
+                    or origins != [f"https://{hosts[0]}"]
+                ):
+                    raise Refused("request_proof_invalid")
+                sid = request.path_params["daemon_id"]
+                ident = request.path_params.get("id")
+                if (
+                    not wire.DAEMON_ID.fullmatch(sid)
+                    or (ident is not None and not wire.SEGMENT.fullmatch(ident))
+                    or b"%" in request.scope.get("raw_path", b"")
+                ):
+                    raise Refused()
+                op: dict[str, Any] = {}
+                if ident:
+                    op["id"] = ident
+                if request.method == "POST":
+                    if request.url.query or request.headers.getlist("content-type") != [
+                        "application/json"
+                    ]:
+                        raise Refused()
+                    raw = bytearray()
+                    async for chunk in request.stream():
+                        if len(raw) + len(chunk) > wire.MAX_WRAPPED:
+                            raise Refused("request_too_large")
+                        raw.extend(chunk)
+                    body = wire.decode(bytes(raw), wire.MAX_WRAPPED)
+                    challenge = request.url.path.endswith("/challenge")
+                    wire.validate(body, challenge=challenge)
+                    op["challenge" if challenge else "answer"] = body
+                elif request.method == "GET":
+                    if request.scope.get("query_string"):
+                        param = "attempt_id" if ident else "cursor"
+                        key, sep, value = request.url.query.partition("=")
+                        if key != param or not sep or not wire.SEGMENT.fullmatch(value):
+                            raise Refused()
+                        op[key] = wire.attempt(value) if ident else value
+                else:
+                    raise Refused()
+                result = await runner.dispatch(sid, op, deadline=deadline)
+                if len(wire.encode(result)) > wire.MAX_RESPONSE:
+                    raise Refused("request_too_large")
+                return JSONResponse(result, headers=headers)
+        except Refused as exc:
+            code = exc.code
+        except (TimeoutError, EOFError, OSError):
+            code = "request_unconfirmed" if request.method == "POST" else "relay_not_ready"
+        status, state = wire.ERRORS[code]
+        return JSONResponse(
+            {"code": code, "status": state, "error": code, "msg": code},
+            status_code=status,
+            headers=headers,
+        )
+
+    base = "/api/cloud/sessions/{daemon_id:str}/requests"
+    for suffix in ("", "/{id:str}", "/{id:str}/challenge", "/{id:str}/answer"):
+        routes.append(
+            Route(base + suffix, handle, methods=["POST" if suffix.count("/") == 2 else "GET"])
+        )

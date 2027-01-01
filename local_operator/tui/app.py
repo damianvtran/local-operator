@@ -762,6 +762,7 @@ if TYPE_CHECKING:  # keeps the provider graph off the TUI's runtime import path
     from local_operator.providers.oauth.callback_server import LoginCallbacks
     from local_operator.remote_compute.cloud_speed import CloudSpeedPreview
     from local_operator.resume import SessionRow
+    from local_operator.server.utils.cloud_request_view import CloudRequestView
     from local_operator.session.peer_rows import RemotePark, UnansweredPeer
     from local_operator.session.store_failures import StoreFailure
     from local_operator.skills.discovery import Skill
@@ -1353,6 +1354,18 @@ def _frontend_apply_delay(last_cost_s: float) -> float:
         _FRONTEND_APPLY_CEILING_S,
         max(_FRONTEND_APPLY_FLOOR_S, last_cost_s / _FRONTEND_APPLY_MAX_SHARE - last_cost_s),
     )
+
+
+def _cloud_request_view(viewer: object) -> CloudRequestView | None:
+    # Only the Cloud facade owns these live bindings. Neither local sessions
+    # nor ordinary attached viewers implement this capability. Keep the server
+    # import off their repaint path; the row prefix alone never grants access.
+    ident = getattr(viewer, "session_id", None)
+    if not isinstance(ident, str) or not ident.startswith("cloud:"):
+        return None
+    from local_operator.server.utils.cloud_facade import CloudSessionFacade
+
+    return viewer.cloud_requests if isinstance(viewer, CloudSessionFacade) else None
 
 
 def _frontend_revision(session: Any) -> Any:
@@ -14134,7 +14147,7 @@ class OperatorApp(App[None]):
             # is an empty placeholder, and remembering it would erase the facts
             # this memo exists to keep.
             session_id = str(getattr(state, "session_id", "") or "")
-            if session_id:
+            if session_id and not session_id.startswith("cloud:"):
                 self._last_known_states[session_id] = state
         # An attached pane paints the owner's decision, not this viewer's
         # machine default. This is a projection only: the attached card path
@@ -14329,11 +14342,24 @@ class OperatorApp(App[None]):
         # settle or expire an ask. The read is `getattr`-guarded because a
         # reduced facade in the tests carries no `asks` field at all, which is
         # also the flag-off shape.
-        self._sync_ask_surface(
-            ask_rows(getattr(state, "asks", None)),
-            open_count=getattr(state, "asks_open", None),
-            truncated=bool(getattr(state, "asks_truncated", False)),
-        )
+        cloud = _cloud_request_view(session)
+        if cloud is not None:
+            from local_operator.tui.cloud_requests import terminal_rows
+
+            rows = terminal_rows(cloud)
+            self._sync_ask_surface(rows, open_count=cloud.waiting, truncated=cloud.partial)
+            # Collapse stashes the outgoing draft. Sweep AFTER the fold so a
+            # just-closed picker cannot leave old-account material behind.
+            live = {row.ask_id for row in rows}
+            for handle in tuple(self._ask_drafts):
+                if handle.startswith("cloud-") and handle not in live:
+                    self._ask_drafts.pop(handle, None)
+        else:
+            self._sync_ask_surface(
+                ask_rows(getattr(state, "asks", None)),
+                open_count=getattr(state, "asks_open", None),
+                truncated=bool(getattr(state, "asks_truncated", False)),
+            )
 
     def _on_watched_session_stopped(self, source: SessionInteraction | None = None) -> None:
         """A viewer's session was ended deliberately by whoever owns it.
@@ -30802,7 +30828,9 @@ class OperatorApp(App[None]):
             return
         outstanding = self._open_ask_rows()
         if ask_id is None:
-            if len(outstanding) == 1:
+            if len(outstanding) == 1 and not any(
+                row.can_revise or row.receipt_label for row in self._ask_rows
+            ):
                 self._mount_ask_card(outstanding[0], caret=CARET_KEEP if by_policy else CARET_TAKE)
             else:
                 self._mount_ask_list(passive=by_policy)
@@ -30810,6 +30838,9 @@ class OperatorApp(App[None]):
         target = ask_id
         row = next((item for item in self._ask_rows if item.ask_id == target), None)
         if row is None:  # pragma: no cover - the id came from this list
+            return
+        if row.can_revise:
+            self._mount_ask_list(highlight=target)
             return
         self._mount_ask_card(row)
 
@@ -30930,8 +30961,20 @@ class OperatorApp(App[None]):
         # by the chip's "N asks timed out" clause; they owe nothing, so they are
         # neither the head question nor counted as waiting.
         lapsed = [row for row in self._ask_rows if row.lapsed]
+        cloud = _cloud_request_view(self._queued_ask_session())
+        summary = ""
+        count = len(waiting)
+        if cloud is not None:
+            from local_operator.tui.cloud_requests import queue_summary
+
+            summary = queue_summary(cloud, self._ask_rows)
+            if cloud.partial and cloud.waiting is not None:
+                count = cloud.waiting
+            elif waiting and all(row.read_only for row in waiting):
+                count = 0  # visible, not a request this terminal can answer
         self._ask_bar.set_state(
-            count=len(waiting),
+            count=count,
+            summary=summary,
             head=self._ask_head_text(answerable),
             expanded=self._ask_mode,
             urgent=any(row.urgent for row in answerable),
@@ -30941,7 +30984,7 @@ class OperatorApp(App[None]):
             # describe). Counted over what the user still OWES, the same set
             # `count` is taken from.
             urgent_count=len([row for row in waiting if row.urgent]),
-            present=bool(answerable) or bool(lapsed),
+            present=bool(answerable or lapsed or summary),
             timed_out=len(lapsed),
         )
         self._sync_inline_reply_priority()
@@ -31161,6 +31204,17 @@ class OperatorApp(App[None]):
         from local_operator.harness.types import AskRowQuestion
 
         try:
+            if (
+                row.read_only
+                and row.display_id
+                and not any(q.get("options") for q in row.questions)
+            ):
+                # A non-interactive Cloud detail is not a one-option question.
+                # Keep it inspectable without synthesizing disabled choices.
+                return [
+                    AskRowQuestion.model_construct(id=q["id"], question=q["question"], options=[])
+                    for q in row.questions
+                ]
             return [AskRowQuestion.model_validate(dict(question)) for question in row.questions]
         except Exception:  # noqa: BLE001 - a malformed row must not break the dock
             return None
@@ -31773,16 +31827,18 @@ class OperatorApp(App[None]):
             allow_free_text=self._ask_card_allows_free_text(row),
             widget_id=f"ask-queue-card-{row.ask_id}",
             title=self._ask_card_title(row),
+            require_selection=row.can_revise,
+            persistent_title=bool(row.display_id),
             exit_hint=("esc", "collapse"),
             caret=caret,
         )
-        if row.lapsed:
+        if row.lapsed or row.read_only:
             # Enter or a click on a lapsed list row opens it READ-ONLY (#2481 UX
             # U1): the explicit look at the whole question and its options, with
             # nothing to send (D10).
             card.set_read_only()
         draft = self._ask_drafts.pop(row.ask_id, None)
-        if row.lapsed:
+        if row.lapsed or row.read_only:
             # A draft is half an answer; restoring it would paint text into a card
             # that will never send it (UX U6).
             draft = None
@@ -31823,7 +31879,7 @@ class OperatorApp(App[None]):
         security prompt costs a line at 80x24 (design D3) — the approval gate's
         own rule. Every other ask keeps the row.
         """
-        return not _is_site_ask_row(row)
+        return row.allow_free_text and not _is_site_ask_row(row)
 
     @staticmethod
     def _ask_card_title(row: AskRow) -> str:
@@ -31843,6 +31899,8 @@ class OperatorApp(App[None]):
         """
         from local_operator.tui.widgets.ask_queue import ASK_MARKER
 
+        if getattr(row, "card_title", ""):
+            return row.card_title
         if _is_site_ask_row(row):
             # A headless node's per-site browser approval: not another member's
             # request (the bridge copy below would say so), and the answer is
@@ -32002,7 +32060,8 @@ class OperatorApp(App[None]):
             except Exception:  # noqa: BLE001 - a dead transport is not a lost answer
                 logger.warning("could not deliver a queued decision", exc_info=True)
                 return {"ok": False, "error": "the decision could not be delivered"}
-        reader: Any = getattr(session, "respond_ask", None)
+        operation = "revise_ask" if row and row.can_revise else "respond_ask"
+        reader: Any = getattr(session, operation, None)
         if not callable(reader):
             return None
         try:
@@ -32127,6 +32186,7 @@ class OperatorApp(App[None]):
         the same slot: an ask op that worked used to say nothing at all.
         """
         if outcome.get("ok"):
+            notice = outcome.get("notice") or notice
             if notice:
                 self._ask_gesture_notice(notice)
             return
@@ -41762,6 +41822,15 @@ class OperatorApp(App[None]):
         dock has been told to re-arrange but has not finished, so the guard
         compares two stale numbers, agrees with itself, and returns.
         """
+        # An auto-width toast can fit both sizes, so it receives no Resize
+        # event of its own. Its OLD offset would still clip the right edge
+        # (including a final negation in a Cloud authorization receipt).
+        if force:
+            for toast in self.query(Toast):
+                # Textual also matches its own notification widget by the
+                # shared type name. Only our overlay owns a dock-relative fit.
+                if isinstance(toast, Toast) and toast.display:
+                    toast.refit()
         # THE GOAL CARD IS IN THIS LIST FOR THE SAME REASON as the three below it:
         # it is hosted in a ``width: auto`` container, so a terminal resize reaches
         # the screen and never the card. It was omitted, and its pre-layout fit —

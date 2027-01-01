@@ -70,7 +70,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict, cast
 
 from local_operator import buildwatch as _buildwatch
 from local_operator import loaded_tree as _loaded_tree
@@ -6938,6 +6938,12 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # not cover.
     _install_sighup_ignore(asyncio.get_running_loop())
 
+    # A private, ordinary-answer channel from the Cloud supervisor, never a
+    # grant or spawn capability. Drop inheritance before any child can launch.
+    cloud_fd = os.environ.pop("LOP_CLOUD_REQUEST_FD", None)
+    if cloud_fd is not None:
+        os.set_inheritable(int(cloud_fd), False)
+
     # The runtime's event loop receives admission, answer and interrupt frames
     # while frontend-state and transcript work share its GIL; the shorter
     # interactive slice keeps those control frames from queueing a full 5 ms
@@ -7032,7 +7038,16 @@ async def amain(operator_cap: bytes | None = None) -> int:
     except Exception:  # noqa: BLE001 — collector policy must never fail boot
         logger.debug("startup GC freeze unavailable", exc_info=True)
     try:
-        goal_wake_kwargs = {"goal_wake_due": int(raw_goal_wake_due)} if raw_goal_wake_due else {}
+        # Older spawn adapters do not accept absent optional features as kwargs.
+        class SpawnOptions(TypedDict, total=False):
+            goal_wake_due: int
+            cloud_owner: bool
+
+        options: SpawnOptions = {}
+        if raw_goal_wake_due:
+            options["goal_wake_due"] = int(raw_goal_wake_due)
+        if cloud_fd is not None:
+            options["cloud_owner"] = True
         handle: ServingSessionHandle = await spawn_owned_session(
             loop,
             cwd=cwd,
@@ -7042,8 +7057,27 @@ async def amain(operator_cap: bytes | None = None) -> int:
             birth_fast=birth_fast,
             resume=resume,
             model_selection_override=os.environ.get("LOP_MODEL_SELECTION_OVERRIDE") == "1",
-            **goal_wake_kwargs,
+            **options,
         )
+        if cloud_fd is not None:
+            import socket
+
+            from local_operator.remote_compute.runner_requests import receive_cutoff
+            from local_operator.session.runtime.cloud_requests import attach_owner
+
+            owner_sock = socket.socket(fileno=int(cloud_fd))
+            try:
+                cutoff = await receive_cutoff(owner_sock)
+                attach_owner(
+                    handle,
+                    owner_sock,
+                    os.environ["LOP_CLOUD_SESSION_ID"],
+                    int(os.environ["LOP_CLOUD_GENERATION"]),
+                    segment_cutoff_ns=cutoff,
+                )
+            except BaseException:
+                owner_sock.close()
+                raise
     except SessionLeaseHeldError as exc:
         # LOSING THE LEASE IS NOT AN ERROR. Under ``engage_runtime`` every
         # contender is allowed to spawn a candidate and the lease decides which

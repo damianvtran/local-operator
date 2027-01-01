@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "tui.cloud_requests",
+  "history_sha256": "98ddaa9c48f7eb62db0a5c19adef8de02e4f600bf25ef5f8a3643c4b9cd054ba",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent i18n-auditor",
+        "session": "3f67e7369216",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent translation audit 3f67e7369216: 15/15. T-C1 fixed; UI-only T-C2 open: two read-only legacy requests show answer hint. Second independent audit separate.",
+      "target_sha256": "2afc062da869a08ad8a7e62e04c759579b220b700a505f360b9640883a12bc2b",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5",
+      "source": "local_operator/i18n/catalogues/en/tui.cloud_requests.json",
+      "target": "local_operator/i18n/catalogues/hi/tui.cloud_requests.json",
+      "context": "local_operator/i18n/catalogues/en/tui.cloud_requests.context.json",
+      "style_guide": "i18n/style-guides/hi.md",
+      "glossary": "i18n/glossary.md",
+      "base": "f15fb77b95efd3529b087bfe8e2b762861c2757a",
+      "scope": "Full TUI translation namespace, not release or widget sign-off",
+      "keys": [
+        "tui.cloud_requests.card.unsigned",
+        "tui.cloud_requests.card.deny_only",
+        "tui.cloud_requests.card.legacy",
+        "tui.cloud_requests.card.original",
+        "tui.cloud_requests.card.paired",
+        "tui.cloud_requests.card.unavailable",
+        "tui.cloud_requests.card.edit",
+        "tui.cloud_requests.queue.edit",
+        "tui.cloud_requests.queue.partial",
+        "tui.cloud_requests.queue.waiting",
+        "tui.cloud_requests.receipt.answered",
+        "tui.cloud_requests.receipt.delivering",
+        "tui.cloud_requests.receipt.declined",
+        "tui.cloud_requests.receipt.unconfirmed",
+        "tui.cloud_requests.receipt.stale"
+      ],
+      "semantic_review": "« बिना हस्ताक्षर » and « यह स्वीकृति नहीं है » preserve trust. « मूल » differs from « पेयर किया गया »; « भेजा जा रहा है » remains in progress. « लंबित » reports outstanding requests with Latin digits.",
+      "copy_findings": [],
+      "ui_findings": [
+        "T-C2"
+      ],
+      "runtime": {
+        "tests": 22,
+        "measurements": {
+          "tui.cloud_requests.card.unsigned": 30,
+          "tui.cloud_requests.card.deny_only": 37,
+          "tui.cloud_requests.card.legacy": 22,
+          "tui.cloud_requests.card.original": 18,
+          "tui.cloud_requests.card.paired": 18,
+          "tui.cloud_requests.card.unavailable": 31,
+          "tui.cloud_requests.card.edit": 22,
+          "tui.cloud_requests.queue.edit": 7,
+          "tui.cloud_requests.queue.partial": 6,
+          "tui.cloud_requests.queue.waiting": 10,
+          "tui.cloud_requests.receipt.answered": 25,
+          "tui.cloud_requests.receipt.delivering": 37,
+          "tui.cloud_requests.receipt.declined": 26,
+          "tui.cloud_requests.receipt.unconfirmed": 19,
+          "tui.cloud_requests.receipt.stale": 23
+        },
+        "header_count": 7,
+        "counters": [
+          "लंबित: 0",
+          "लंबित: 1",
+          "लंबित: 2",
+          "लंबित: 3",
+          "लंबित: 11",
+          "लंबित: 21",
+          "लंबित: 101",
+          "लंबित: 10000"
+        ],
+        "receipt_wraps": {
+          "tui.cloud_requests.receipt.answered": 1,
+          "tui.cloud_requests.receipt.delivering": 2,
+          "tui.cloud_requests.receipt.declined": 1,
+          "tui.cloud_requests.receipt.unconfirmed": 1,
+          "tui.cloud_requests.receipt.stale": 1
+        },
+        "rtl_source": false
+      }
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "target_sha256": "2afc062da869a08ad8a7e62e04c759579b220b700a505f360b9640883a12bc2b",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent core i18n-auditor",
+        "session": "d85ea57547ca",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent catalogue audit by copy-reviewer d85ea57547ca; translator 967b36d4852d. 15 keys, count and trust reviewed. Widget fit tracked separately."
+    }
+  ]
+}

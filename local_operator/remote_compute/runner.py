@@ -81,7 +81,6 @@ ENV_RUN_TOKEN_FD = "LOP_RUN_TOKEN_FD"
 ENV_REEXECED = "LOP_RUNNER_REEXECED"
 ENV_SESSION_ID = "LOP_CLOUD_SESSION_ID"
 ENV_GENERATION = "LOP_CLOUD_GENERATION"
-ENV_SEGMENT_RUN_ID = "LOP_SEGMENT_RUN_ID"
 
 DEFAULT_CLOUD_SERVER_BASE_URL = "https://api.radienthq.com"
 MOBILE_LOOPBACK_HOST = "127.0.0.1"
@@ -519,6 +518,7 @@ def safe_extract_archive(
     *,
     run_token: str = "",
     allow_top_level_dirs: bool = True,
+    reserved_dirs: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Safe streaming tar extract into `dest_dir` with pre-extract byte token scan.
 
@@ -544,6 +544,11 @@ def safe_extract_archive(
             if not parts:
                 continue
             rel_key = "/".join(parts)
+            # The workspace and session archives are separate trust domains.
+            # An older or forged workspace must not install config, session
+            # records, grants or an ask log ahead of the history-only restore.
+            if any(rel_key == d or rel_key.startswith(d + "/") for d in reserved_dirs):
+                raise UnsafeSnapshotError("Workspace archive contains runtime state.")
             if rel_key in seen:
                 raise UnsafeSnapshotError("Archive contains duplicate member path.")
             seen.add(rel_key)
@@ -667,6 +672,28 @@ def download_verified(
         return actual
 
 
+_CLOUD_HISTORY = ".cloud-history-v1"
+
+
+def _history_path(relative: str, checkpoint: str, *, seed: bool = False) -> str:
+    """Preserve checkpoints without importing their executable sidecars.
+
+    Only the conversation log and referenced media are ordinary history. An
+    allowlist keeps a new permissions store from accidentally becoming a grant
+    on restore. Quarantine at *write* too, so an older reader cannot replay an
+    ask or consume approvals.json after rollback. Never mutate the live log.
+    """
+    if relative in {"transcript.jsonl", "transcript.jsonl.gz", "transcript.jsonl.zst"}:
+        return relative
+    if relative.startswith(("attachments/", _CLOUD_HISTORY + "/")):
+        return relative
+    # Keep the S4 seed's descriptive metadata and user files at their wire
+    # paths. They confer no authority; the receiver still quarantines sidecars.
+    if seed and (relative in {"title.json", "origin.json"} or relative.startswith("scratchpad/")):
+        return relative
+    return f"{_CLOUD_HISTORY}/{checkpoint}/{relative}.archive"
+
+
 def _add_tree_to_tar(
     tf: tarfile.TarFile,
     src_root: Path,
@@ -683,6 +710,9 @@ def _add_tree_to_tar(
     if not src_root.is_dir():
         raise UnsafeSnapshotError(f"Snapshot source directory missing ({src_root.name}).")
 
+    # Keep consecutive generations' history separate, even when both wrote
+    # the same sidecar. Re-archiving a restored history must remain lossless.
+    checkpoint = secrets.token_hex(16) if exclude_session_locks else ""
     for current, dirnames, filenames in os.walk(src_root, followlinks=False):
         base = Path(current)
         rel_dir = base.relative_to(src_root)
@@ -726,6 +756,8 @@ def _add_tree_to_tar(
                 raise UnsafeSnapshotError("Snapshot member exceeds size limit.")
             _scan_file_for_needles(fpath, forbidden_needles)
             rel_file = fname if str(rel_dir) == "." else str(rel_dir / fname)
+            if exclude_session_locks:
+                rel_file = _history_path(rel_file, checkpoint)
             arc_name = (
                 str(PurePosixPath(arc_prefix) / PurePosixPath(rel_file))
                 if arc_prefix
@@ -961,17 +993,31 @@ def restore_session_transcript_archive(
         staged_sess = children[0]
         if session_activity(staged_sess) is None:
             return False
+        from local_operator.remote_compute.cloud_authority_restore import (
+            restore_verdict,
+        )
+
+        # No protected settlement ledger or rebound grant provider in this
+        # deployment. Never infer either from the signed archive or roster.
+        verdict = restore_verdict()
+        if not verdict.history_read_only or verdict.grants or verdict.mode != "ask":
+            return False
         dest = Path(config_dir) / "sessions" / prior_daemon_session_id
+        if dest.exists() and (dest.is_symlink() or any(dest.iterdir())):
+            return False  # never merge a checkpoint into a live incarnation
         dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        checkpoint = secrets.token_hex(16)
         for cur, _dirs, files in os.walk(staged_sess):
-            rel = Path(cur).relative_to(staged_sess)
-            out_dir = dest / rel
-            out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             for fname in files:
                 src_f = Path(cur) / fname
                 if src_f.is_symlink() or not src_f.is_file():
                     continue
-                _shutil.copyfile(src_f, out_dir / fname)
+                target = dest / _history_path(src_f.relative_to(staged_sess).as_posix(), checkpoint)
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with src_f.open("rb") as source, target.open("xb") as output:
+                    _shutil.copyfileobj(source, output)
+        # Seeded transcript media belongs in the daemon's blob store. Only
+        # hoist it after the authority-bearing sidecars have been quarantined.
         _hoist_restored_attachments(dest)
         return session_activity(dest) is not None
 
@@ -1868,6 +1914,7 @@ class CloudRunnerSupervisor:
         self.relay_task: asyncio.Task[Any] | None = None
         self.gateway_port: int = DEFAULT_GATEWAY_PORT
         self.segment_deadline_unix: float = 0.0
+        self._bootstrap_started_ns: int | None = None
         self._ws_mtimes: dict[str, tuple[int, int]] = {}
         self.relay_connector: Any = None
         self.gateway: Any = None
@@ -2041,6 +2088,7 @@ class CloudRunnerSupervisor:
                             archive,
                             self.workspace_root,
                             run_token=self._run_token,
+                            reserved_dirs=self._workspace_config_excludes(),
                         )
                         manifest_ok = verify_file_manifest(
                             self.workspace_root,
@@ -2321,6 +2369,68 @@ class CloudRunnerSupervisor:
         if gp == self.mobile_port:
             raise RunnerBootError("gateway_port collides with mobile daemon port.")
         self.gateway_port = gp
+        if getattr(self._daemon, "cloud_requests", None) is None and hasattr(
+            self._daemon, "cloud_requests"
+        ):
+            from local_operator.remote_compute.runner_requests import (
+                RequestSegment,
+                RunnerRequests,
+            )
+
+            tunnel = connection["tunnel"]
+            segment = RequestSegment.from_bootstrap(
+                bootstrap,
+                started_ns=self._bootstrap_started_ns,
+                roll_lead=ROLL_DRAIN_BEFORE_DEADLINE_S,
+            )
+
+            session_id = bootstrap.get("cloud_session_id")
+            generation = bootstrap.get("active_generation")
+
+            def request_target() -> str | None:
+                # The successful ready CAS installs this same live-target
+                # predicate for team import. Never answer during drain/revoke.
+                owner = self._daemon.cloud_team_target and self._daemon.cloud_team_target()
+                if not owner or not self.gateway or self.gateway.revoked:
+                    return None
+                if (
+                    self.state.cloud_session_id != session_id
+                    or self.state.active_generation != generation
+                    or self.state.daemon_session_id != owner[0]
+                ):
+                    return None
+                return owner[0]
+
+            def gateway_cutoff() -> int:
+                # The gateway lease can expire earlier than the segment and can
+                # be shortened during a callback. Never lengthen a reservation.
+                until = getattr(self.gateway, "authorized_until", None)
+                if (
+                    not isinstance(until, (float, int))
+                    or isinstance(until, bool)
+                    or not 0 < until < float("inf")
+                ):
+                    return 0
+                end = int(until * 1_000_000_000)
+                if self.segment_deadline_unix:
+                    remaining = (
+                        self.segment_deadline_unix - ROLL_DRAIN_BEFORE_DEADLINE_S - time.time()
+                    )
+                    end = min(end, time.monotonic_ns() + int(remaining * 1_000_000_000))
+                return end
+
+            self._daemon.cloud_requests = RunnerRequests(
+                session_id=self.state.cloud_session_id,
+                generation=self.state.active_generation,
+                tunnel_version=tunnel["version"],
+                segment=segment,
+                gateway_cutoff=gateway_cutoff,
+                hosts=frozenset(
+                    h["hostname"] for h in tunnel.get("harnesses", ()) if h.get("enabled")
+                ),
+                target=request_target,
+                control=self.control,
+            )
         self._relay_connector_box: list[Any] = [self.state.relay_connector]
         st = self.state
 
@@ -2666,12 +2776,8 @@ class CloudRunnerSupervisor:
         self.state.begin_drain("revoked")
         if self.gateway is not None:
             self.gateway.revoked = True
-        rc = self.relay_connector
-        if rc is not None and hasattr(rc, "close"):
-            try:
-                asyncio.get_running_loop().create_task(rc.close())
-            except RuntimeError:
-                pass
+        # Keep the immediate ingress cutoff. Drain/cleanup owns connector
+        # teardown after any in-flight private receipt, never a detached task.
 
     # -- Probes wrapper ------------------------------------------------------
 
@@ -3662,14 +3768,12 @@ class CloudRunnerSupervisor:
     async def _perform_drain(self) -> int:
         """Drain to turn boundary, upload final snapshot pair, settle, exit (0 or 1)."""
         self.state.supervisor_stopping = True
+        if requests := getattr(self._daemon, "cloud_requests", None):
+            await requests.quiesce()
         if self.gateway is not None:
             self.gateway.revoked = True
 
-        if (
-            self.state.drain_kind == "revoked"
-            or self.state.terminal
-            and self._run_token_revoked_401
-        ):
+        if self.state.drain_kind == "revoked" or self.state.terminal:
             return 1
 
         dsid = self.state.daemon_session_id or None
@@ -3753,6 +3857,9 @@ class CloudRunnerSupervisor:
 
     async def _cleanup(self) -> None:
         self.state.supervisor_stopping = True
+        if requests := getattr(self._daemon, "cloud_requests", None):
+            await requests.quiesce()
+            requests.close()
         for server in self._uvicorn_servers:
             try:
                 server.should_exit = True
@@ -3809,7 +3916,6 @@ class CloudRunnerSupervisor:
     ) -> int:
         """Execute §3.2 steps 1–8 in strict order, then serve until drain."""
         t_total = time.monotonic()
-        self._run_token_revoked_401 = False
         # Steps 1: harden prctl BEFORE token load, then load token via fd + re-exec.
         apply_prctl_hardening()
         if token is not None:
@@ -3835,10 +3941,18 @@ class CloudRunnerSupervisor:
             )
 
         try:
+            # Bound elapsed server time conservatively from BEFORE the fetch:
+            # boot, probes, restores and clock steps must never extend a segment.
+            self._bootstrap_started_ns = time.monotonic_ns()
             # Step 2: fetch runner bootstrap & verify generation / port equality.
             t_phase = time.monotonic()
             if hasattr(self.control, "fetch_bootstrap"):
                 bootstrap = await self.control.fetch_bootstrap()
+                if (
+                    isinstance(self.control, RunnerControlClient)
+                    and self.control.bootstrap_started_ns is not None
+                ):
+                    self._bootstrap_started_ns = self.control.bootstrap_started_ns
             else:
                 st, body, _ = await self.control.post("bootstrap", {}, timeout=30.0)
                 if not (200 <= st < 300) or body is None:
@@ -4077,6 +4191,7 @@ class RunnerControlClient:
         self.runners_base = f"{self.origin}/v1/remote-compute/runners"
         self.model_base_url = f"{self.origin}/v1"
         self._run_token = run_token
+        self.bootstrap_started_ns: int | None = None
         self._client = client or httpx.AsyncClient()
         self._owns_client = client is None
 
@@ -4116,6 +4231,18 @@ class RunnerControlClient:
         if ra_header and ra_header.strip().isdigit():
             retry_after = float(min(int(ra_header.strip()), 7200))
         payload: dict[str, Any] | None = None
+        if 200 <= status < 300 and endpoint == "requests/commit":
+            # This receipt is one authorization to settle. Unlike bootstrap,
+            # never accept a nested envelope, duplicate keys or a clipped body.
+            from local_operator.remote_compute.runner_request_wire import (
+                MAX_COMMIT,
+                decode,
+            )
+
+            try:
+                return status, decode(resp.content, MAX_COMMIT), None
+            except ValueError:
+                return status, None, None
         if 200 <= status < 300:
             try:
                 raw = resp.json()
@@ -4133,6 +4260,9 @@ class RunnerControlClient:
         """Step 2: POST `/runners/bootstrap` with bounded transient retries."""
         last_status = 0
         for attempt in range(max_attempts):
+            # Pin the winning request, not time spent sleeping between retries:
+            # server_time is freshly sampled for each authenticated bootstrap.
+            self.bootstrap_started_ns = time.monotonic_ns()
             status, body, retry_after = await self.post("bootstrap", {}, timeout=30.0)
             last_status = status
             if 200 <= status < 300 and isinstance(body, dict):

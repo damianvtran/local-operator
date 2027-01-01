@@ -857,6 +857,8 @@ _AMBIENT_VARS = (
     "LOP_CLOUD_REPO_REF",
     "LOP_CLOUD_REPO_SHA",
     "LOP_CLOUD_REPO_URL",
+    # A Cloud supervisor's private answer socket must never select a test's session.
+    "LOP_CLOUD_REQUEST_FD",
     "LOP_CLOUD_SERVER_BASE_URL",
     "LOP_CLOUD_SESSION_ID",
     "LOP_CLOUD_WORKSPACE",

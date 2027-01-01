@@ -1,0 +1,51 @@
+{
+  "envelope": {
+    "payload": "eyJhdWQiOiJsb3AtY2xvdWQtcmVxdWVzdHMtdjEiLCJleHBpcmVzX2F0X21zIjoxNzk4NzUwODMwMDAwLCJpc3N1ZWRfYXRfbXMiOjE3OTg3NTA4MDAwMDAsIm5vbmNlIjoiYjkyYTczZGZhYzc0YjI3NDY2YTBmMThlZWUyYmE3NWQ1OThkMWUxN2ZjZmRlM2YyYWJmNjdhMmY3YTIyMjExNCIsInBvbGljeV9kaWdlc3QiOiI1ODViZThiYWY5MjY4MmMxNWRhNjdlOGMzMjhhNGViOGRkYzhlZWMyZjU1NTUzMTE1MzlhZGMzMWMxOGU0NThjIiwic2NvcGUiOnsiZGFlbW9uX3Nlc3Npb25faWQiOiJhYWFhYWFhYWFhYWEiLCJnZW5lcmF0aW9uIjozLCJpbnRlcnJ1cHRfZXBvY2giOjIsIm93bmVyX2JpbmRpbmciOiJvd25lcl9leGFtcGxlX3RlbmFudF9hY2NvdW50Iiwic2VnbWVudF9ydW5faWQiOiIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsInNlc3Npb25faWQiOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsInR1bm5lbF92ZXJzaW9uIjo0fSwic2lnbmVycyI6W3siYXNzdXJhbmNlIjoicHJlc2VuY2UiLCJrZXlfaWQiOiJhOTAxODQ1Mzg0ZjgyOTZkYjMwMDI0ODVkNjE0YmE0ZCIsIm5vdF9hZnRlcl9tcyI6MTc5ODc1NDQwMDAwMCwicm9sZSI6InJvb3QiLCJzY29wZXMiOlsiYXBwcm92ZV9vbmNlIiwibG9vc2VuX3Nlc3Npb24iXSwic3BraSI6IkJQSWk5UVo1RjdjX0Y3ek95V0t4X0xWa2pMNlVJMjQzcWpMam0xbGV0b3RaVmcyV2NyaTZ4dzJxaE9MaFhxVFJ6WUZ4ZEFnVTFseWRnVThWdGJSN1Y5cyJ9LHsiYXNzdXJhbmNlIjoiYXBwX2JvdW5kIiwia2V5X2lkIjoiMmRkMmU0MWFlNzc2MTJlNWQwYWMxNDlmMDA1YjY0NmIiLCJub3RfYWZ0ZXJfbXMiOjE3OTg3NTE0MDAwMDAsIm9wZXJhdG9yX2NlcnQiOiJiRzl3TFc5d1pYSmhkRzl5TFdSbGRtbGpaUzEyTVFCN0ltUmxkbWxqWlY5cFpDSTZJakprWkRKbE5ERmhaVGMzTmpFeVpUVmtNR0ZqTVRRNVpqQXdOV0kyTkRaaUlpd2lhWE56ZFdWa1gyRjBJam94TnprNE56VXdOemcxTENKc1lXSmxiQ0k2SWxONWJuUm9aWFJwWXlCd2FHOXVaU0lzSW01dmRGOWhablJsY2lJNk1UYzVPRGMxTVRRd01Dd2ljM0JyYVNJNklrSlBVMHRSZFRGdlpHRkhTVzAxYjNCeFEwOU5iMlJUWVRFdFIycEdiemRJZW0xRVZFbDNkV2gxT1dSVVoxOUJNRUV5YlhSdFdYbEJYMDB3TkZaQmRsQjZjVlY0YnpkUVVqRmxYMkl6V1VoTWRTMXBObXBWVVNJc0luWWlPakY5Lk1FVUNJRzRIUUw4aHNMRUJKaXpDQkV3UXA4WkdWc1JndGZBZGFTbTVMMERBQWNYa0FpRUFnYW9yTHpoZHh2aVZ3T2VIcWx2V2ZlcHg5NVRsTy0xZXlXZG9xQlM3UGdFIiwicm9sZSI6InBob25lIiwic2NvcGVzIjpbImFwcHJvdmVfb25jZSJdLCJzcGtpIjoiQk9TS1F1MW9kYUdJbTVvcHFDT01vZFNhMS1HakZvN0h6bURUSXd1aHU5ZFRnX0EwQTJtdG1ZeUFfTTA0VkF2UHpxVXhvN1BSMWVfYjNZSEx1LWk2alVRIn1dLCJ0cnVzdF9yZXZpc2lvbiI6IjkiLCJ2IjoxfQ",
+    "signature": "3jrtVH2KXg90XuZ9FcdgyfqNRYIBSB_B66HbwaYDOLxOmvbxf-fdAy8NDW09s51l1GFapkyDp7Udxu0AaaZFAw"
+  },
+  "issuer_public_key": "0M_LE4dpGWuXMWaIbP-suiflN2RS0vms3GScVRJXGCo",
+  "note": "Synthetic, isolated fixture only. No issuer or operator private material persisted.",
+  "now_ms": 1798750801000,
+  "roster": {
+    "aud": "lop-cloud-requests-v1",
+    "expires_at_ms": 1798750830000,
+    "issued_at_ms": 1798750800000,
+    "nonce": "b92a73dfac74b27466a0f18eee2ba75d598d1e17fcfde3f2abf67a2f7a222114",
+    "policy_digest": "585be8baf92682c15da67e8c328a4eb8ddc8eec2f5555311539adc31c18e458c",
+    "scope": {
+      "daemon_session_id": "aaaaaaaaaaaa",
+      "generation": 3,
+      "interrupt_epoch": 2,
+      "owner_binding": "owner_example_tenant_account",
+      "segment_run_id": "22222222222222222222222222222222",
+      "session_id": "11111111111111111111111111111111",
+      "tunnel_version": 4
+    },
+    "signers": [
+      {
+        "assurance": "presence",
+        "key_id": "a901845384f8296db3002485d614ba4d",
+        "not_after_ms": 1798754400000,
+        "role": "root",
+        "scopes": [
+          "approve_once",
+          "loosen_session"
+        ],
+        "spki": "BPIi9QZ5F7c_F7zOyWKx_LVkjL6UI243qjLjm1letotZVg2Wcri6xw2qhOLhXqTRzYFxdAgU1lydgU8VtbR7V9s"
+      },
+      {
+        "assurance": "app_bound",
+        "key_id": "2dd2e41ae77612e5d0ac149f005b646b",
+        "not_after_ms": 1798751400000,
+        "operator_cert": "bG9wLW9wZXJhdG9yLWRldmljZS12MQB7ImRldmljZV9pZCI6IjJkZDJlNDFhZTc3NjEyZTVkMGFjMTQ5ZjAwNWI2NDZiIiwiaXNzdWVkX2F0IjoxNzk4NzUwNzg1LCJsYWJlbCI6IlN5bnRoZXRpYyBwaG9uZSIsIm5vdF9hZnRlciI6MTc5ODc1MTQwMCwic3BraSI6IkJPU0tRdTFvZGFHSW01b3BxQ09Nb2RTYTEtR2pGbzdIem1EVEl3dWh1OWRUZ19BMEEybXRtWXlBX00wNFZBdlB6cVV4bzdQUjFlX2IzWUhMdS1pNmpVUSIsInYiOjF9.MEUCIG4HQL8hsLEBJizCBEwQp8ZGVsRgtfAdaSm5L0DAAcXkAiEAgaorLzhdxviVwOeHqlvWfepx95TlO-1eyWdoqBS7PgE",
+        "role": "phone",
+        "scopes": [
+          "approve_once"
+        ],
+        "spki": "BOSKQu1odaGIm5opqCOModSa1-GjFo7HzmDTIwuhu9dTg_A0A2mtmYyA_M04VAvPzqUxo7PR1e_b3YHLu-i6jUQ"
+      }
+    ],
+    "trust_revision": "9",
+    "v": 1
+  }
+}

@@ -26,6 +26,7 @@ reconnects for a fresh snapshot instead of applying an incomplete delta.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import datetime
 import enum
@@ -42,6 +43,7 @@ import httpx
 
 from local_operator.async_http import tls_options
 from local_operator.providers.auth_store import AuthStore
+from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.remote_compute.client import (
     RemoteComputeClient,
     _decoded,
@@ -654,6 +656,129 @@ class CloudComputeClient:
         if not response.content.strip():
             return {}
         return _decoded(response)
+
+    # -- requests_v1: no cookie jar, redirects, retries or generic commands --
+
+    async def _request_rpc(
+        self,
+        path: str,
+        *,
+        query: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        answer: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        # Construct the request directly, not via build_request: a long-lived
+        # viewer must not replay cookies set on a previous owner response.
+        content = None
+        if body is not None:
+            content = json.dumps(
+                body, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode()
+            if len(content) > wire.MAX_WRITE:
+                raise wire.refusal(413)
+        headers = {
+            **await self._headers(),
+            "Accept": "application/json",
+            "Cache-Control": "no-store",
+        }
+        if content is not None:
+            headers["Content-Type"] = "application/json"
+        request = httpx.Request(
+            "GET" if body is None else "POST",
+            self.api_url + CLOUD_BASE_PATH + path,
+            params=query,
+            content=content,
+            headers=headers,
+        )
+        self.check_login()
+        status = 0
+        data = bytearray()
+        try:
+            async with asyncio.timeout(15):
+                response = await self.client.send(
+                    request, stream=True, auth=None, follow_redirects=False
+                )
+                try:
+                    status = response.status_code
+                    limit = wire.MAX_READ if body is None and status == 200 else wire.MAX_ACK
+                    async for chunk in response.aiter_bytes():
+                        if len(data) + len(chunk) > limit:
+                            data.clear()
+                            break
+                        data.extend(chunk)
+                finally:
+                    await response.aclose()
+        except (httpx.HTTPError, TimeoutError):
+            status = 0
+        self.check_login()
+        if status == 401:
+            raise LoginRequired("radient_identity_changed")
+        payload = None
+        try:
+            payload = wire.decode(bytes(data))
+        except RemoteComputeError:
+            pass
+        if status in wire.REFUSALS:
+            raise wire.refusal(status, (payload or {}).get("code"))
+        if payload is None or status not in ((200, 202) if answer else (200,)):
+            raise wire.refusal(504 if answer else 502)
+        return status, payload
+
+    async def list_requests(self, sid: str, *, cursor: str | None = None) -> dict[str, Any]:
+        _, page = await self._request_rpc(
+            f"/sessions/{wire.segment(sid)}/requests", query={"cursor": cursor} if cursor else None
+        )
+        wire.check_page(page, sid)
+        return page
+
+    async def get_request(
+        self,
+        sid: str,
+        request_id: str,
+        *,
+        attempt_id: str | None = None,
+    ) -> dict[str, Any]:
+        if attempt_id is not None:
+            wire.check_attempt(attempt_id)
+        _, detail = await self._request_rpc(
+            f"/sessions/{wire.segment(sid)}/requests/{wire.segment(request_id)}",
+            query={"attempt_id": attempt_id} if attempt_id else None,
+        )
+        wire.check_page(detail, sid, request_id=request_id, attempt_id=attempt_id)
+        return detail
+
+    async def request_challenge(
+        self,
+        sid: str,
+        request_id: str,
+        body: dict[str, Any],
+        *,
+        offer: wire.Offer,
+    ) -> dict[str, Any]:
+        offer.check(body, challenge=True)
+        _, reply = await self._request_rpc(
+            f"/sessions/{wire.segment(sid)}/requests/{wire.segment(request_id)}/challenge",
+            body=body,
+        )
+        wire.check_challenge(reply, request_id, body, offer)
+        return reply
+
+    async def answer_request(
+        self,
+        sid: str,
+        request_id: str,
+        body: dict[str, Any],
+        *,
+        offer: wire.Offer,
+    ) -> dict[str, Any]:
+        offer.check(body, challenge=False)
+        status, reply = await self._request_rpc(
+            f"/sessions/{wire.segment(sid)}/requests/{wire.segment(request_id)}/answer",
+            body=body,
+            answer=True,
+        )
+        wire.check_receipt(reply, request_id, body["attempt_id"], body=body, status=status)
+        return reply
 
     # -- read paths ---------------------------------------------------------
 

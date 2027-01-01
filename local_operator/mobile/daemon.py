@@ -6445,6 +6445,7 @@ def _spawn_watched_runtime(
     argv: list[str],
     *,
     spare: standby.OnDemandStandby,
+    cloud_requests: Any = None,
     **kwargs: Any,
 ) -> Any:
     """Spawn a phone-started runtime disclaimed, and park ONE thread on its exit."""
@@ -6469,10 +6470,16 @@ def _spawn_watched_runtime(
 
     # Unlike a prompt continuation, explicit Start/Resume has no operator
     # handoff and uses detached stdio. Keep both facts identical on adoption.
-    process = spare.try_adopt(config_dir(), sys.executable, kwargs["env"], None, None)
     try:
-        if process is None:
-            process = spawn_disclaimed(argv, **kwargs)
+        if cloud_requests is not None:
+            # Only a direct spawn can inherit the private, ordinary-only
+            # request channel. A warm spare cannot adopt this descriptor.
+            with cloud_requests.child(kwargs["env"], loop, exited) as fds:
+                process = spawn_disclaimed(argv, pass_fds=fds, **kwargs)
+        else:
+            process = spare.try_adopt(config_dir(), sys.executable, kwargs["env"], None, None)
+            if process is None:
+                process = spawn_disclaimed(argv, **kwargs)
     except DeadBootstrapError as exc:
         # Legacy start/resume can forward the exception text to the phone.
         from local_operator.session.runtime.launch import RuntimeStartupError
@@ -6528,6 +6535,7 @@ class MobileDaemon:
         # Only the cloud supervisor supplies this capability, and only for its
         # ready, pinned session. A local daemon cannot opt in via request data.
         self.cloud_team_target: Callable[[], tuple[str, Path] | None] | None = None
+        self.cloud_requests: Any = None  # Injected only by the Cloud supervisor.
         # Phone location courier key custody: RAM ONLY, keyed by (pid, start_time)
         # so a recycled pid never inherits an older generation's key. Bounded by
         # ``courier_auth.MAX_COURIER_KEYS``. Never serialized, logged or on disk.
@@ -8969,6 +8977,7 @@ class MobileDaemon:
                 RUNTIME_MODULE,
             ],
             spare=self._standby,
+            cloud_requests=self.cloud_requests,
             executable=executable,
             env=env,
             # Detached stdio: the child speaks through its record and socket;
@@ -18337,6 +18346,12 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         )
         for route in routes
     ]
+    if cloud_runner:
+        from local_operator.remote_compute.runner_requests import (
+            register_cloud_request_routes,
+        )
+
+        register_cloud_request_routes(routes, daemon, gate)
     if _DIST_DIR.exists():
         # The mount is resolved at app build time: a rebuilt bundle needs
         # `lop mobile restart` to appear, which is the documented upgrade

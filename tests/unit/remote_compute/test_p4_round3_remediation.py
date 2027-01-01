@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -222,6 +223,20 @@ def _auth_exceptions() -> list[BaseException]:
     ]
 
 
+@pytest.fixture
+def _capture_gc_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A previous server test can leave both a live GC callback and a queue
+    # writing into a deleted test directory. cli.main() points root logging
+    # at the command's stderr. Keep these worker diagnostics in pytest's log
+    # instead, without filtering the command output or stopping collections.
+    logger = logging.getLogger("local_operator.gc_policy")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+
+
+@pytest.mark.usefixtures("_capture_gc_diagnostics")
 @pytest.mark.parametrize("session_id", ["cs-abc", "cloud:cs-abc"])
 @pytest.mark.parametrize("exc_index", [0, 1, 2, 3])
 def test_c12_cli_main_resume_401_prints_cli_login_copy(
@@ -326,6 +341,7 @@ def test_c12_real_subprocess_cli_main_resume_401(
     assert "Traceback" not in res.stderr
 
 
+@pytest.mark.usefixtures("_capture_gc_diagnostics")
 @pytest.mark.parametrize(
     ("response", "needle"),
     [
@@ -358,6 +374,7 @@ def test_c12_cli_main_resume_402_and_403_copy_unchanged(
         assert cap.err.count("Add credits") == 1
 
 
+@pytest.mark.usefixtures("_capture_gc_diagnostics")
 @pytest.mark.parametrize("exc_index", [0, 1])
 def test_c12_sessions_cloud_401_stderr_unchanged(
     monkeypatch: pytest.MonkeyPatch,
@@ -375,6 +392,28 @@ def test_c12_sessions_cloud_401_stderr_unchanged(
     assert cap.out == ""
     assert cap.err == SESSIONS_LIST_SIGN_IN_COPY + "\n"
     assert "Traceback" not in cap.err
+
+
+@pytest.mark.usefixtures("_capture_gc_diagnostics")
+def test_c12_gc_is_captured_but_unrelated_cli_warnings_still_reach_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def refuse(self: Any, **kw: Any) -> None:
+        logging.getLogger("local_operator.gc_policy").warning("worker diagnostic")
+        logging.getLogger(__name__).warning("command diagnostic")
+        raise LoginRequired("not signed in")
+
+    monkeypatch.setattr(cc, "has_radient_login", lambda: True)
+    monkeypatch.setattr(cc, "CloudComputeClient", _SteerFakeClient)
+    monkeypatch.setattr(_SteerFakeClient, "list_sessions", refuse)
+    monkeypatch.setattr(sys, "argv", ["lop", "sessions", "--cloud"])
+    rc = cli.main()
+    cap = capsys.readouterr()
+    assert rc == 1 and cap.out == ""
+    assert "worker diagnostic" in caplog.messages and "worker diagnostic" not in cap.err
+    assert "command diagnostic" in cap.err and cap.err.endswith(SESSIONS_LIST_SIGN_IN_COPY + "\n")
 
 
 def test_c13_cloud_resume_empty_bare_id_names_input_problem(

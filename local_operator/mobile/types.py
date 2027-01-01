@@ -1979,6 +1979,8 @@ class SessionProjection:
         data["subagents"] = [row.to_json() for row in self.subagents]
         data["pending"] = self.pending.to_json() if self.pending else None
         data["pending_count"] = self.pending_count
+        if self.requests_v1 is not None:
+            data["requests_v1"] = self.requests_v1
         # N2: absence is the capability proxy, so None fields are omitted.
         if self.asks is not None:
             data["asks"] = [row.to_json() for row in self.asks]
@@ -2031,6 +2033,10 @@ class SessionProjection:
         this is a property of THIS COPY, not of the projection.
         """
         self.activity_age_reference: tuple[float, float] | None = None
+        # A request page belongs to this live owner, not the durable session.
+        # Keep it out of legacy dataclass copies (even a null key changes the
+        # wire); only the explicit live encoder and decoder carry the page.
+        self.requests_v1: dict[str, Any] | None = None
         # The frame cap's re-cap memo — also deliberately NOT a field, for the
         # same ``asdict`` reason: it is a cache over this object's rows, not a
         # property of the projection, and a field would ship it down the wire.
@@ -2126,6 +2132,9 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
         if k in known and k not in ("transcript", "todos", "subagents", "pending", "asks")
     }
     projection = SessionProjection(**base)
+    requests = data.get("requests_v1")
+    if isinstance(requests, dict):
+        projection.requests_v1 = requests
     # The ask rows are rebuilt through the dataclass for the same rolling-upgrade
     # reason as every other nested shape: a NEW viewer reading an OLD payload
     # gets no key at all (``None``, i.e. absence — the capability proxy), and a
