@@ -1815,6 +1815,24 @@ def _capture_hot_session_ids(app: Any) -> tuple[str, ...]:
         return ()
 
 
+def _handoff_read_attach_outran_s(pool: Any) -> float:
+    """Best-effort remaining read-attach quiet window from the leaving pool.
+
+    Carried into the move marker so the successor's first open does not re-pay
+    the first-frame grace the leaving image already learned to skip. Any
+    failure or an older pool without the query reads as ``0.0`` (no carry):
+    a warm hint never blocks a move.
+    """
+    hint_of = getattr(pool, "prewarm_handoff_read_attach_outran_s", None)
+    if not callable(hint_of):
+        return 0.0
+    try:
+        return float(hint_of())
+    except Exception:  # noqa: BLE001 — a hint never blocks a move
+        logger.debug("[facade-prewarm] read-attach outran hint unavailable", exc_info=True)
+        return 0.0
+
+
 def capture_move_handoff(app: Any) -> Path | None:
     """Write this pool's hot set for the image about to replace this one.
 
@@ -1849,7 +1867,9 @@ def capture_move_handoff(app: Any) -> Path | None:
             write_prewarm_handoff,
         )
 
-        if not write_prewarm_handoff(config_dir, ids):
+        if not write_prewarm_handoff(
+            config_dir, ids, read_attach_outran_s=_handoff_read_attach_outran_s(pool)
+        ):
             logger.warning("[facade-prewarm] handoff not written: no valid session ids")
             return None
         return prewarm_handoff_path(config_dir)

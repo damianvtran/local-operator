@@ -148,6 +148,7 @@ from local_operator.server.utils.desktop_sessions import (
     TemporaryRefusal,
     consume_prewarm_handoff,
     facade_of,
+    handoff_read_attach_outran_s,
     listed_facade_head_ids,
     move_session,
     resolve_working_directory,
@@ -2020,7 +2021,9 @@ def arm_boot_handoff_prewarm(app: Any) -> tuple[str, ...]:
         if not handoff:
             return ()
         pool = pool_for(app)
-        seeded = pool.seed_prewarm_handoff(handoff)
+        seeded = pool.seed_prewarm_handoff(
+            handoff, read_attach_outran_s=handoff_read_attach_outran_s(config_dir)
+        )
         # WARNING so the desktop serve root (WARNING) records that the
         # arriving image DID consume the leaving image's handoff and how many
         # ids it queued; the per-id build and the pass summary follow as
@@ -2068,7 +2071,9 @@ async def arm_boot_listed_facade_prewarm(app: Any, *, carried: Sequence[str] | N
             handoff = consume_prewarm_handoff(config_dir)
             if handoff:
                 pool = pool_for(app)
-                seeded = pool.seed_prewarm_handoff(handoff)
+                seeded = pool.seed_prewarm_handoff(
+                    handoff, read_attach_outran_s=handoff_read_attach_outran_s(config_dir)
+                )
                 logger.warning(
                     "[facade-prewarm] handoff consumed: %d ids, seeded=%d, first=%s",
                     len(handoff),

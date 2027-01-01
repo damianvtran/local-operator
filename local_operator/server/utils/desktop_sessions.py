@@ -3119,6 +3119,7 @@ class DesktopSessionBridge:
         cwd_unconfirmed: bool = False,
         remote_row: SessionRow | None = None,
         draft: _Draft | None = None,
+        read_attach_outran_until: float = 0.0,
         executors: Any = None,
         attention_coordinator: AttentionCoordinator | None = None,
         on_computer_escalation: Callable[[dict[str, Any]], None] | None = None,
@@ -3337,8 +3338,15 @@ class DesktopSessionBridge:
         #: (``ADAPTIVE_ATTACH_GRACE_QUIET_S``), cleared by any landed attach
         #: (see :meth:`_read_attach_settled`). A busy owner that cannot answer
         #: inside the grace would otherwise make every open pay the full wait
-        #: for an attempt that never lands there.
-        self._read_attach_outran_until: float = 0.0
+        #: for an attempt that never lands there. Seeded from the leaving
+        #: image's carried quiet window at construction when a serve move
+        #: handed one off (``read_attach_outran_until``), inherited from the
+        #: pool's ``_carried_read_attach_outran_until``.
+        self._read_attach_outran_until: float = (
+            min(read_attach_outran_until, time.monotonic() + ADAPTIVE_ATTACH_GRACE_QUIET_S)
+            if remote_row is None and read_attach_outran_until > 0.0
+            else 0.0
+        )
         #: Pending read-attach grace waits for opens that carry an
         #: ``OpenFrameTiming`` (the ``/events`` first frame). ``acquire`` starts
         #: the bounded wait as its own task and the open's first ``snapshot``
@@ -14180,6 +14188,7 @@ def _written_from_marker(marker: dict[str, Any]) -> dict[str, Any]:
         "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
         "ids": list(ids),
         "count": len(ids),
+        "read_attach_outran_s": _clean_read_attach_outran_s(marker.get("read_attach_outran_s")),
     }
 
 
@@ -14276,6 +14285,36 @@ def _record_prewarm_handoff_warmed(
         logger.warning("[facade-prewarm] handoff warmed record not updated", exc_info=True)
 
 
+def _clean_read_attach_outran_s(value: Any) -> float:
+    """Clamp a carried read-attach out-run quiet window to a usable number, or 0.0.
+
+    The hint crosses an image boundary (a serve move's handoff record), so it
+    is untrusted input: non-numeric, boolean, non-finite and non-positive
+    values read as ``0.0`` (no carry — the pre-existing behaviour) and a
+    longer window than ``ADAPTIVE_ATTACH_GRACE_QUIET_S`` is clamped to it.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        return 0.0
+    return min(seconds, ADAPTIVE_ATTACH_GRACE_QUIET_S)
+
+
+def handoff_read_attach_outran_s(config_dir: Path) -> float:
+    """Remaining read-attach quiet window carried by the handoff just consumed.
+
+    Read AFTER :func:`consume_prewarm_handoff`: the record's ``written`` half
+    is rebuilt from the marker on consume, so a rejected or failed cycle cannot
+    leak an older image's hint. Missing, malformed or legacy payloads read as
+    ``0.0`` — the pre-existing behaviour (no carried arm). Never raises.
+    """
+    written = _read_prewarm_handoff_record(config_dir).get("written")
+    if not isinstance(written, dict):
+        return 0.0
+    return _clean_read_attach_outran_s(written.get("read_attach_outran_s"))
+
+
 def _clean_handoff_ids(session_ids: Sequence[str]) -> tuple[str, ...]:
     clean: list[str] = []
     seen: set[str] = set()
@@ -14289,8 +14328,21 @@ def _clean_handoff_ids(session_ids: Sequence[str]) -> tuple[str, ...]:
     return tuple(clean)
 
 
-def write_prewarm_handoff(config_dir: Path, session_ids: Sequence[str]) -> int:
+def write_prewarm_handoff(
+    config_dir: Path,
+    session_ids: Sequence[str],
+    *,
+    read_attach_outran_s: float = 0.0,
+) -> int:
     """Write the pre-move hot set for the image replacing this one; returns count.
+
+    ``read_attach_outran_s`` carries the leaving image's read-attach out-run
+    ledger across the move: the remaining adaptive quiet window
+    (``ADAPTIVE_ATTACH_GRACE_QUIET_S``) if its last local read attach outran
+    the first-frame grace, else ``0.0``. The successor arms
+    ``DesktopSessionBridge._read_attach_outran_until`` from it at consume, so
+    the first open of a moved image does not re-pay a grace the leaving image
+    already learned to skip. Clamped; unreadable values mean no carry.
 
     Staged (temp file in the same directory, 0600, ``os.replace``) so a reader
     sees the whole payload or none, like the serve record. ``pid`` is this
@@ -14302,12 +14354,14 @@ def write_prewarm_handoff(config_dir: Path, session_ids: Sequence[str]) -> int:
     if not clean:
         record_prewarm_handoff_skipped(config_dir, "no valid session ids")
         return 0
+    outran_s = _clean_read_attach_outran_s(read_attach_outran_s)
     directory = registry.ensure_run_dir(config_dir, SERVE_RUN_DIRNAME)
     target = directory / PREWARM_HANDOFF_FILENAME
     payload: dict[str, Any] = {
         "pid": os.getpid(),
         "written_at": time.time(),
         "ids": list(clean),
+        "read_attach_outran_s": outran_s,
     }
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".prewarm-handoff.", suffix=".tmp")
     try:
@@ -14331,6 +14385,7 @@ def write_prewarm_handoff(config_dir: Path, session_ids: Sequence[str]) -> int:
                 "pid": payload["pid"],
                 "ids": list(clean),
                 "count": len(clean),
+                "read_attach_outran_s": outran_s,
             },
             "consumed": None,
             "skipped": None,
@@ -14492,6 +14547,13 @@ class DesktopSessions:
         #: painted since. Every other carried id waits for that paint.
         self._handoff_served_gate = 0
         self._handoff_first_id: str | None = None
+        #: READ-ATTACH OUT-RUN CARRY (serve move, see :meth:`seed_prewarm_handoff`):
+        #: the leaving image's adaptive quiet-window deadline, handed over in
+        #: the prewarm handoff record. Every NEW local bridge inherits it until
+        #: it expires, so the first post-move open starts its read attach with
+        #: grace 0 instead of re-paying the grace the leaving image already
+        #: learned to skip (its ledger starts empty in the new image).
+        self._carried_read_attach_outran_until: float = 0.0
         #: BOOT HANDOFF WARM SETTLE SIGNAL (``await_handoff_warm_settled``):
         #: armed (False) by :meth:`seed_prewarm_handoff`, settled (True) the
         #: moment the prewarm pass reaches its first-paint gate or exits — the
@@ -18318,7 +18380,34 @@ class DesktopSessions:
             add(sid)
         return tuple(ordered)
 
-    def seed_prewarm_handoff(self, session_ids: Sequence[str]) -> int:
+    def prewarm_handoff_read_attach_outran_s(self) -> float:
+        """Remaining read-attach quiet window this image holds, for the successor.
+
+        The adaptive out-run ledger is per bridge (``_read_attach_outran_until``:
+        armed when a local read attach expires its grace, cleared by a landed
+        attach), so this is the longest still-armed window across this pool's
+        local bridges — ``0.0`` when none is armed (no recent out-run). Called
+        by the leaving image right before the move handoff is written, and
+        read-only/callable off the loop like :meth:`prewarm_handoff_ids`:
+        ``self.bridges.copy()`` snapshots the mapping before iterating so the
+        loop watchdog's thread cannot race the loop thread's mutation.
+        """
+        now = time.monotonic()
+        remaining = 0.0
+        for bridge in self.bridges.copy().values():
+            if bridge.remote_row is not None:
+                continue
+            until = bridge._read_attach_outran_until
+            if until > now:
+                remaining = max(remaining, until - now)
+        return _clean_read_attach_outran_s(remaining)
+
+    def seed_prewarm_handoff(
+        self,
+        session_ids: Sequence[str],
+        *,
+        read_attach_outran_s: float = 0.0,
+    ) -> int:
         """Arm the pre-move warm set FIRST and immediately (a serve move).
 
         Queued ahead of any sidebar head with NO settle delay: this is the
@@ -18357,6 +18446,20 @@ class DesktopSessions:
         clean = _clean_handoff_ids(session_ids)
         if not clean:
             return 0
+        # CARRY THE READ-ATTACH OUT-RUN LEDGER ACROSS THE MOVE: the leaving
+        # image's last local read attach outran its grace, so the owner is not
+        # expected to answer inside the first-frame grace after the move
+        # either. Its ledger is in the image that just left; without this the
+        # first open of every moved image pays the full grace (measured
+        # ``gate_wait_ms`` 81.0 = 50 ms grace + 31 ms wake on the first switch
+        # after a 0.136.27 move). New local bridges inherit the deadline via
+        # ``_carried_read_attach_outran_until``; absent/legacy hints arrive as
+        # 0.0 and change nothing.
+        carried_s = _clean_read_attach_outran_s(read_attach_outran_s)
+        if carried_s > 0.0:
+            self._carried_read_attach_outran_until = max(
+                self._carried_read_attach_outran_until, time.monotonic() + carried_s
+            )
         # ONLY THE FIRST CARRIED ID WARMS BEFORE THE CLIENT'S FIRST OPEN (see
         # :meth:`_await_first_interactive_open`): the rest of the carried set is
         # queued here but its builds wait for the first interactive open to have
@@ -19436,6 +19539,7 @@ class DesktopSessions:
                         draft.cwd,
                         retiring=self.retiring_probe,
                         draft=draft,
+                        read_attach_outran_until=self._carried_read_attach_outran_until,
                         executors=self._executors,
                         attention_coordinator=self.attention_coordinator,
                         on_computer_escalation=self._schedule_computer_escalation_announce,
@@ -19585,6 +19689,7 @@ class DesktopSessions:
                                 retiring=self.retiring_probe,
                                 cwd_unconfirmed=False,
                                 remote_row=located.remote_row,
+                                read_attach_outran_until=self._carried_read_attach_outran_until,
                                 executors=self._executors,
                                 attention_coordinator=self.attention_coordinator,
                                 on_computer_escalation=self._schedule_computer_escalation_announce,
