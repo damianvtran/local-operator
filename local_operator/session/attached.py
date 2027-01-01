@@ -352,11 +352,20 @@ NO_OWNER_MEMO_S = 2.0
 #: busy owner paid the full 2 s (4 s when two reads serialised on the bridge lock,
 #: and 17-20 s behind a control attach — measured with a SIGSTOPped runtime).
 #:
-#: 150 ms so p99 healthy local attaches (now ~10-30 ms without full-journal
-#: replay, ``ps`` forks, or serial cold withdrawals) land directly in Frame 1,
-#: while a wedged or SIGSTOPped owner still degrades to a cold frame well inside
-#: the operator's 300 ms open budget.
-READ_FIRST_FRAME_GRACE_S = 0.15
+#: 50 ms, not 150: the original rationale assumed p99 healthy local attaches
+#: land in 10-30 ms, but the live desktop log refutes it. Across 68 slow opens
+#: that ran the gate, 65 (96%) outran a 150 ms grace with ``attach_landed=0`` and
+#: only 3 landed (65.8 ms, 122.8 ms, and 28050.7 ms inside a loop stall). The
+#: un-landed path pays the grace in full on the first paint while the owner's
+#: own on-loop bind wait sits ahead of the off-loop fallback, so 150 ms bought
+#: almost nothing and cost every cold open 150 ms. At 50 ms a landed attach
+#: still arrives in Frame 1; one that misses lands behind the cold frame through
+#: the existing late-landing machinery (``_read_attach_settled`` ->
+#: ``frontend.replace``), and the adaptive out-run ledger already skips the wait
+#: for 45 s after a miss (``ADAPTIVE_ATTACH_GRACE_QUIET_S``). A wedged or
+#: SIGSTOPped owner still degrades to a cold frame well inside the operator's
+#: 300 ms open budget.
+READ_FIRST_FRAME_GRACE_S = 0.05
 
 #: The whole envelope a DESKTOP CONTROL call (``/warm``, ``/messages``, every
 #: control route) gives an EXISTING owner to welcome and sync before it is told

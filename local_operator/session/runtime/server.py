@@ -588,7 +588,26 @@ _MAX_LINE_BYTES = 1 << 20
 #: never reaches this grace and its bytes on the wire are unchanged. An owner
 #: busy inside a synchronous step of a turn is the case it exists for, and there
 #: the wait has no ceiling of its own — the parked hop is what measured 15.0 s.
+#:
+#: Kept for viewers whose bind product is NOT replaceable off-loop:
+#: ``window_requested`` viewers (the display window is captured on the session
+#: loop) and remote viewers (a relayed attach whose negotiated history needs
+#: the owner-loop capture). A local, window-less viewer uses
+#: ``_LOCAL_BIND_GRACE_S`` instead.
 _ONLOOP_BIND_GRACE_S = 0.1
+#: How long a LOCAL, WINDOW-LESS viewer (the desktop read path never asks for a
+#: display window) waits for the ON-LOOP bind before taking the off-loop one.
+#:
+#: The on-loop bind's only product the off-loop path cannot serve is the
+#: negotiated display window, and this viewer requested none: the off-loop bind
+#: is semantically equivalent (same store snapshot and subscription, with the
+#: refresh deferred as an ordinary +1 delta). Measured live: runtime.log shows
+#: 8 binds missing the 100 ms on-loop grace at 102-165 ms, while the desktop's
+#: 50 ms first-frame read grace (``READ_FIRST_FRAME_GRACE_S``) had already
+#: expired — so the viewer painted cold and the owner still paid a full 100 ms
+#: loop-bound wait before binding. 25 ms stays above a healthy owner's p50
+#: bind (4.7-5.0 ms) and hands off before the 50 ms first-frame budget ends.
+_LOCAL_BIND_GRACE_S = 0.025
 # A remote viewer cannot replay the origin's disk when an off-loop bind omits
 # history. Give the owner a bounded chance to capture its negotiated window,
 # comfortably below the attach client's 15s bound; timeout uses bind_failed's
@@ -3493,7 +3512,7 @@ class _ClientConn:
     #: late on-loop bind from relaying into a connection the off-loop fallback
     #: already bound (``_serve_frontend_sync``).
     #:
-    #: An attach that outlasts ``_ONLOOP_BIND_GRACE_S`` is served off-loop, but
+    #: An attach that outlasts its on-loop bind grace is served off-loop, but
     #: the on-loop bind it abandoned is SHIELDED and cannot be cancelled — it
     #: still lands in the store and still calls the relay. Without a stamp the
     #: same connection would see every delta twice, which is not a slow frame but
@@ -4019,7 +4038,7 @@ class RuntimeServer:
         #: question; 0 after a lifetime with no daemon client is the claim.
         self.projection_sinks_built: int = 0
         #: How many viewers this runtime attached by binding OFF the session's
-        #: loop because the on-loop bind missed ``_ONLOOP_BIND_GRACE_S``.
+        #: loop because the on-loop bind missed its bind grace.
         #: Observable for the same reason ``projection_sinks_built`` is: it is
         #: the term that says whether the grace is mistuned for a given host. A
         #: healthy owner answers in one digit of milliseconds, so a nonzero count
@@ -6077,7 +6096,9 @@ class RuntimeServer:
 
         return on_update
 
-    async def _bind_with_grace(self, bind_task: asyncio.Task[Any]) -> Any | None:
+    async def _bind_with_grace(
+        self, bind_task: asyncio.Task[Any], *, grace: float | None = None
+    ) -> Any | None:
         """The on-loop bind's subscription if it answers inside the grace, else ``None``."""
         # The on-loop bind's subscription if it answers inside the grace, else ``None``.
         # ``None`` means HAND OFF, never "failed": the caller binds off-loop
@@ -6093,8 +6114,12 @@ class RuntimeServer:
         # there would bind this connection twice and then release the landed one,
         # and it would mark a HEALTHY owner window-less — the display window being
         # the one thing the on-loop path carries that the off-loop one cannot.
+        # ``grace`` defaults to the window-requesting bound so direct callers
+        # (and the race tests) keep the documented behaviour; the serving path
+        # passes ``bind_grace`` chosen for this viewer.
+        grace_s = _ONLOOP_BIND_GRACE_S if grace is None else grace
         try:
-            return await asyncio.wait_for(asyncio.shield(bind_task), _ONLOOP_BIND_GRACE_S)
+            return await asyncio.wait_for(asyncio.shield(bind_task), grace_s)
         except TimeoutError:
             if bind_task.done() and not bind_task.cancelled():
                 return bind_task.result()
@@ -6125,7 +6150,9 @@ class RuntimeServer:
         # read and never dropped. As a task it has an owner: the failure drops the
         # connection and releases its subscription.
         # * **A busy local owner does not hold the bind.** The on-loop bind is given
-        # ``_ONLOOP_BIND_GRACE_S``; past it this task binds OFF-LOOP through
+        # the bind grace (``_LOCAL_BIND_GRACE_S`` for a local window-less
+        # viewer, ``_ONLOOP_BIND_GRACE_S`` for a window-requesting or remote
+        # one); past it this task binds OFF-LOOP through
         # ``subscribe_frontend_nowait`` and queues the sync without a display
         # window. What that buys is the whole point of the path — measured 15.0 s
         # of control attach against a blocked owner, for a bind whose register
@@ -6159,6 +6186,15 @@ class RuntimeServer:
 
             window_requested = bool(frame.get("display_window")) and (
                 "display-history-window-v1" in self._record.capabilities
+            )
+            # A local viewer that asked for no display window loses nothing by
+            # the off-loop bind (it captures no loop-owned transcript), so it is
+            # given the short local grace; a window-requesting or remote viewer
+            # keeps the 100 ms on-loop bound.
+            bind_grace = (
+                _ONLOOP_BIND_GRACE_S
+                if window_requested or conn.locality == "remote"
+                else _LOCAL_BIND_GRACE_S
             )
             # Negotiated exactly like ``display_window``: the viewer opts in by
             # declaring the flag, and an older viewer that cannot name it never
@@ -6221,7 +6257,7 @@ class RuntimeServer:
             # (``mobile/tui_handle._on_app``'s unbounded branch carries that
             # measurement: a viewer dialled into a busy terminal was welcomed and
             # then killed at 10.01 s with ``owner exited`` while the app was
-            # merely busy). Exceeding ``_ONLOOP_BIND_GRACE_S`` therefore changes
+            # merely busy). Exceeding the bind grace therefore changes
             # WHO binds, never whether: past the grace this task binds off-loop
             # and the abandoned hop is released as it lands (``bind_token``, then
             # ``_release_when_landed``). A healthy owner answers in 4.7-5.0 ms
@@ -6268,7 +6304,7 @@ class RuntimeServer:
             subscription: FrontendSubscription | None
             bind_started = time.perf_counter()
             try:
-                subscription = await self._bind_with_grace(bind_task)
+                subscription = await self._bind_with_grace(bind_task, grace=bind_grace)
             except asyncio.CancelledError:
                 self._release_when_landed(bind_task)
                 raise
@@ -6304,7 +6340,7 @@ class RuntimeServer:
                         "%.0f ms on-loop grace (%.1f ms) and this handle has no "
                         "off-loop bind — waiting it out",
                         self._record.session_id,
-                        _ONLOOP_BIND_GRACE_S * 1000.0,
+                        bind_grace * 1000.0,
                         waited_ms,
                     )
                     subscription = await asyncio.shield(bind_task)
@@ -6317,7 +6353,7 @@ class RuntimeServer:
                         "%.0f ms on-loop grace (%.1f ms) — binding off the session "
                         "loop",
                         self._record.session_id,
-                        _ONLOOP_BIND_GRACE_S * 1000.0,
+                        bind_grace * 1000.0,
                         waited_ms,
                     )
                     # RETIRE THE ABANDONED ATTEMPT BEFORE IT REGISTERS. The bump

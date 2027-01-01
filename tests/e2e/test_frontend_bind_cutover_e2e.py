@@ -193,10 +193,10 @@ async def test_native_fork_cutover_keeps_prompt_receipt_and_replay(
         return sub
 
     @functools.wraps(native_grace)
-    async def choose(server: Any, task: Any) -> Any:
+    async def choose(server: Any, task: Any, **kwargs: Any) -> Any:
         nonlocal taken
         if server is not runtime or not armed or taken:
-            return await native_grace(server, task)
+            return await native_grace(server, task, **kwargs)
         taken = True
         await registered.wait()
         session.set_conversation_name("Native cutover edge")
@@ -204,7 +204,7 @@ async def test_native_fork_cutover_keeps_prompt_receipt_and_replay(
         if handoff:
             return None
         release.set()
-        return await native_grace(server, task)
+        return await native_grace(server, task, **kwargs)
 
     @functools.wraps(native_relay)
     def relay(server: Any, conn: Any, data: Any, *args: Any) -> None:

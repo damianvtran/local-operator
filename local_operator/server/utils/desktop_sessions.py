@@ -413,9 +413,10 @@ REMOTE_READ_FIRST_FRAME_GRACE_S = READ_ATTACH_BUDGET_S
 #: How long a local read attach that OUTRAN its grace keeps suspending it.
 #:
 #: The wake-up race is a property of the owner runtime, not of one click: a
-#: busy owner cannot deliver ``frontend_sync`` inside its own 100 ms on-loop
-#: bound ("missed the 100 ms on-loop grace"), so every warm-local open paid the
-#: full ``READ_FIRST_FRAME_GRACE_S`` and none landed. When a read attach
+#: busy owner cannot deliver ``frontend_sync`` inside its own on-loop bind
+#: bound (25 ms for a local window-less viewer, ``_LOCAL_BIND_GRACE_S`` in
+#: ``session/runtime/server.py``), so a warm-local open paid the full
+#: ``READ_FIRST_FRAME_GRACE_S`` and did not land. When a read attach
 #: expires its grace, the bridge remembers that for this long and starts the
 #: single-flight attempt with grace 0 -- the late landing still publishes its
 #: ``frontend.replace`` (:meth:`DesktopSessionBridge._read_attach_settled`), so
@@ -4036,13 +4037,16 @@ class DesktopSessionBridge:
                         if self.remote_row is not None:
                             grace = REMOTE_READ_FIRST_FRAME_GRACE_S
                         elif time.monotonic() < self._read_attach_outran_until:
-                            # A recent local read attach outran its grace: the
-                            # busy owner is known not to answer inside it, so
-                            # start the single-flight attempt and paint now.
-                            # The late landing still publishes its
-                            # ``frontend.replace`` (``_read_attach_settled``).
+                            # The out-run ledger: a recent local read attach
+                            # outran its grace, so the busy owner is known not
+                            # to answer inside it — keep grace=0 for
+                            # ``ADAPTIVE_ATTACH_GRACE_QUIET_S`` (45 s), start the
+                            # single-flight attempt and paint now. The late
+                            # landing still publishes its ``frontend.replace``
+                            # (``_read_attach_settled``).
                             grace = 0.0
                         else:
+                            # The local default is 50 ms (READ_FIRST_FRAME_GRACE_S).
                             grace = READ_FIRST_FRAME_GRACE_S
                         # A COLD LOCAL FACADE WITH NO OWNER CLAIM MIRROR HAS
                         # NOTHING TO WAIT FOR. ``LocalOwner.locate`` answers

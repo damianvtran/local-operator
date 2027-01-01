@@ -59,8 +59,8 @@ async def test_busy_remote_owner_keeps_negotiated_history(
     entered, release, grace_elapsed = threading.Event(), threading.Event(), threading.Event()
     original_grace = runtime._bind_with_grace
 
-    async def observe_grace(task):
-        subscription = await original_grace(task)
+    async def observe_grace(task, **kwargs):
+        subscription = await original_grace(task, **kwargs)
         if subscription is None:
             grace_elapsed.set()
         return subscription
@@ -141,8 +141,8 @@ async def test_remote_history_wait_cleans_late_subscription(
     original_grace = runtime._bind_with_grace
     grace_elapsed = threading.Event()
 
-    async def observe_grace(task):
-        subscription = await original_grace(task)
+    async def observe_grace(task, **kwargs):
+        subscription = await original_grace(task, **kwargs)
         if subscription is None:
             grace_elapsed.set()
         return subscription
