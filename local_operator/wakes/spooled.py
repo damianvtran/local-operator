@@ -235,6 +235,11 @@ def read_spooled(config_dir: Path) -> dict[str, dict[str, Any]]:
     except OSError:
         return out
     for path in paths:
+        # Older writers stage .<session>.<nonce>.json. Treating that stem as
+        # a session takes the wrong lock and lets reconciliation unlink the
+        # stage before publication, refusing even a live turn's steer.
+        if path.name.startswith("."):
+            continue
         try:
             # Name the one failure this loop tolerates, so a genuine ValueError
             # raised later inside the read is not skipped as a stray file.
@@ -674,7 +679,9 @@ def _write(config_dir: Path, session_id: str, record: Mapping[str, Any]) -> bool
             encoding="utf-8",
             dir=str(path.parent),
             prefix=f".{session_id}.",
-            suffix=".json",
+            # Older supervisors glob *.json (including hidden files).
+            # Keep the stage outside their index until the atomic replace.
+            suffix=".tmp",
             delete=False,
         )
         with handle:

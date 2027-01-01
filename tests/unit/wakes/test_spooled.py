@@ -63,6 +63,32 @@ def _owner_row() -> dict[str, object]:
 # -- the store -----------------------------------------------------------------
 
 
+def test_reconciliation_cannot_consume_an_unpublished_obligation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Interleave the supervisor after fsync but before publication. An older
+    # supervisor enumerates *all* JSON, including dotted names, under a lock
+    # unrelated to the writer's if the stage looks like a session.
+    replace = spooled.os.replace
+    target = spooled.spooled_path(tmp_path, "streaming")
+    staged = []
+
+    def reconcile_before_replace(src: str, dst: Path) -> None:
+        if dst == target:
+            staged.append(Path(src))
+            _reconcile_spooled(tmp_path, spooled.read_spooled(tmp_path))
+        replace(src, dst)
+
+    monkeypatch.setattr(spooled.os, "replace", reconcile_before_replace)
+    assert spooled.note_spooled_turn(tmp_path, "streaming")
+    assert len(staged) == 1 and staged[0].suffix != ".json"
+    # Conversely, an older writer still stages dotted JSON during rollouts.
+    legacy = target.with_name(".streaming.random.json")
+    legacy.write_bytes(target.read_bytes())
+    assert set(spooled.read_spooled(tmp_path)) == {"streaming"}
+    assert not (target.parent / spooled.lock_name(legacy.stem)).exists()
+
+
 def test_a_spooled_turn_round_trips(tmp_path: Path) -> None:
     config_dir = tmp_path / "store"
     assert spooled.note_spooled_turn(config_dir, "sess-a", cwd="/tmp/work") is True
