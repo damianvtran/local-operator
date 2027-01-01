@@ -241,8 +241,8 @@ _WARM_IMPORTS: tuple[str, ...] = (
 )
 
 
-#: Process-wide latch set once :func:`warm_session_imports` (or standby child
-#: pre-warming) has imported :data:`_WARM_IMPORTS` and warmed the tokenizer.
+#: Process-wide latch for the common session warm, NOT SDK readiness. A
+#: publication-gated runtime warms the SDK separately in the wiring task.
 #: Lets adopted standby runtimes skip a redundant worker-thread warm hop in
 #: :func:`~local_operator.session.runtime.serving.spawn_owned_session`.
 _SESSION_IMPORTS_WARMED = False
@@ -254,12 +254,12 @@ def session_imports_warmed() -> bool:
 
 
 def mark_session_imports_warmed() -> None:
-    """Record that this process already warmed ``_WARM_IMPORTS`` and tokenizer."""
+    """Record that this process already ran the session warm and tokenizer pass."""
     global _SESSION_IMPORTS_WARMED
     _SESSION_IMPORTS_WARMED = True
 
 
-def warm_session_imports() -> None:
+def warm_session_imports(*, defer_mcp_sdk: bool = False) -> None:
     """Pay :func:`create_session`'s import cost, off whatever loop is running.
 
     ``create_session`` is a coroutine, but its body is one long SYNCHRONOUS
@@ -276,6 +276,11 @@ def warm_session_imports() -> None:
     16 ms worst case, against 699 ms for the unwarmed factory. The factory
     itself is unchanged: it still imports what it needs, and finds it cached.
 
+    Only a publication-gated runtime opts out of the optional SDK here. Its
+    wiring task already warms the SDK off-loop after the record is published;
+    awaiting it here would put that same import back in front of the record.
+    Keep our own MCP modules warm: configuration and routing are needed earlier.
+
     The TOKENIZER rides along, and not for the same reason as the modules
     above: it is not an import, so nothing else warms it, but its first use
     sits inside the first turn's critical path all the same (122 ms to build
@@ -291,6 +296,8 @@ def warm_session_imports() -> None:
     import importlib
 
     for name in _WARM_IMPORTS:
+        if defer_mcp_sdk and name == "mcp":
+            continue
         try:
             importlib.import_module(name)
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure

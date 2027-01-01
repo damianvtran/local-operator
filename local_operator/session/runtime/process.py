@@ -7023,7 +7023,7 @@ async def amain(operator_cap: bytes | None = None) -> int:
         from local_operator import session_factory as _session_factory
 
         if not _session_factory.session_imports_warmed():
-            await asyncio.to_thread(_session_factory.warm_session_imports)
+            await asyncio.to_thread(_session_factory.warm_session_imports, defer_mcp_sdk=True)
     except Exception:  # noqa: BLE001 — warm-up must never fail boot
         logger.debug("pre-freeze session import warm skipped", exc_info=True)
     # FREEZE THE BOOT HEAP BEFORE THE SESSION GRAPH EXISTS. This runtime's

@@ -16283,7 +16283,9 @@ async def spawn_owned_session(
             warm is not _session_factory._WARM_SESSION_IMPORTS_IMPL
             or not _session_factory.session_imports_warmed()
         ):
-            await asyncio.to_thread(warm)
+            # Match process.amain's pre-freeze warm when this is the first
+            # warm instead. The publication gate below owns the SDK import.
+            await asyncio.to_thread(warm, defer_mcp_sdk=True)
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("runtime session prewarm skipped", exc_info=True)
 

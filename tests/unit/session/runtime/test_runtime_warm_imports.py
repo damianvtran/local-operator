@@ -71,9 +71,11 @@ async def test_the_warm_runs_off_the_loop_thread_before_the_composition_root(
     loop_thread = threading.get_ident()
     order: list[str] = []
     warm_threads: list[int] = []
+    sdk_deferred: list[bool] = []
 
-    def warm_spy() -> None:
+    def warm_spy(*, defer_mcp_sdk: bool = False) -> None:
         warm_threads.append(threading.get_ident())
+        sdk_deferred.append(defer_mcp_sdk)
         order.append("warm")
 
     class ReachedTheFactory(RuntimeError):
@@ -104,6 +106,7 @@ async def test_the_warm_runs_off_the_loop_thread_before_the_composition_root(
         )
 
     assert warm_threads, "spawn_owned_session never warmed the composition root"
+    assert sdk_deferred == [True], "the fallback warm must not put the SDK before publication"
     assert warm_threads[0] != loop_thread, (
         "the composition root's imports ran ON the loop thread; the warm must go "
         "through asyncio.to_thread or the runtime child stalls for its whole duration"
@@ -130,7 +133,7 @@ async def test_a_raised_warm_does_not_fail_the_session_build(
     from local_operator import session_factory
     from local_operator.session.runtime import serving
 
-    def exploding_warm() -> None:
+    def exploding_warm(*, defer_mcp_sdk: bool = False) -> None:
         raise RuntimeError("prewarm exploded")
 
     class FactoryReported(RuntimeError):
@@ -152,6 +155,44 @@ async def test_a_raised_warm_does_not_fail_the_session_build(
             ),
             timeout=GUARD_S,
         )
+
+
+def test_only_gated_warms_leave_the_optional_sdk_to_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No SDK before publication; its absence must not cost the rest of either warm."""
+    import importlib
+
+    from local_operator import bytecode, session_factory
+    from local_operator.compaction import tokens
+
+    attempts: list[str] = []
+
+    def missing_sdk(name: str) -> None:
+        attempts.append(name)
+        if name == "mcp":
+            raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(session_factory, "_SESSION_IMPORTS_WARMED", False)
+    monkeypatch.setattr(importlib, "import_module", missing_sdk)
+    monkeypatch.setattr(tokens, "warm_tokenizer", lambda: attempts.append("tokenizer"))
+    monkeypatch.setattr(
+        bytecode, "warm_bytecode_cache_in_background", lambda: attempts.append("pyc")
+    )
+    session_factory.warm_session_imports(defer_mcp_sdk=True)
+    assert session_factory.session_imports_warmed()
+    assert "mcp" not in attempts
+    assert {"local_operator.mcp.manager", "tokenizer", "pyc"} <= set(attempts)
+
+    gated = set(attempts)
+    attempts.clear()
+    session_factory.warm_session_imports()
+    assert set(attempts) == gated | {"mcp"}
+
+    # A test worker may already have loaded the SDK. Force the real deferred
+    # warm to attempt it again, independently of the session warm latch.
+    monkeypatch.delitem(sys.modules, "mcp", raising=False)
+    attempts.clear()
+    session_factory._warm_mcp_wiring_imports()
+    assert "mcp" in attempts
 
 
 def test_the_warm_list_covers_the_registry_and_the_classification_seam() -> None:
