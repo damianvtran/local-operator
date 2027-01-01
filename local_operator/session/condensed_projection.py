@@ -2237,6 +2237,22 @@ def _normalize_intent_text(text: str) -> str | None:
     deterministic and its output is a short string, so a bounded cache turns the
     repeat into a dict hit without changing any result.
     """
+    # Fast path for already-clean printable ASCII intents (persisted segments
+    # were normalized on write): ``isascii() and isprintable()`` proves every
+    # character is in ``0x20..0x7e`` (no controls, tabs, newlines, Unicode
+    # whitespace, ``Cf`` format chars, or ellipsis), so checking boundaries and
+    # double-spaces matches ``_sanitize_intent_value`` + trailing punct strip.
+    if (
+        type(text) is str
+        and text
+        and len(text) <= SEGMENT_INTENT_MAX_CHARS
+        and text[0] != " "
+        and text[-1] not in " .:"
+        and "  " not in text
+        and text.isascii()
+        and text.isprintable()
+    ):
+        return text
     cleaned = _sanitize_intent_value(text)
     if not cleaned:
         return None
@@ -2269,13 +2285,44 @@ def _strip_trailing_intent_punct(text: str) -> str:
 
 def _dedupe_normalized_intents(raw_items: Iterable[Any]) -> tuple[str, ...]:
     """Normalize, case-insensitively deduplicate (keeping first order), and cap intents."""
+    if isinstance(raw_items, (list, tuple)):
+        count = len(raw_items)
+        if count == 0:
+            return ()
+        if count == 1:
+            item0 = raw_items[0]
+            if (
+                type(item0) is str
+                and item0
+                and len(item0) <= SEGMENT_INTENT_MAX_CHARS
+                and item0[0] != " "
+                and item0[-1] not in " .:"
+                and "  " not in item0
+                and item0.isascii()
+                and item0.isprintable()
+            ):
+                return (item0,)
+            norm = normalize_intent(item0)
+            return (norm,) if norm is not None else ()
     out: list[str] = []
     seen: set[str] = set()
     for item in raw_items:
-        norm = normalize_intent(item)
+        is_clean_ascii = (
+            type(item) is str
+            and bool(item)
+            and len(item) <= SEGMENT_INTENT_MAX_CHARS
+            and item[0] != " "
+            and item[-1] not in " .:"
+            and "  " not in item
+            and item.isascii()
+            and item.isprintable()
+        )
+        norm: str | None = item if is_clean_ascii else normalize_intent(item)
         if norm is None:
             continue
-        key = norm.casefold()
+        # For ASCII strings ``lower()`` and ``casefold()`` are identical, and
+        # ``lower()`` avoids the full Unicode casefold table lookup.
+        key = norm.lower() if is_clean_ascii else norm.casefold()
         if key in seen:
             continue
         seen.add(key)
@@ -4348,12 +4395,21 @@ class CondensedSegmentSummary:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CondensedSegmentSummary:
-        lk = raw.get("label_kind")
-        grp = raw.get("group")
-        intr = raw.get("internal")
-        raw_intents = raw.get("intents")
-        raw_non_cross_intents = raw.get("non_cross_session_intents")
-        raw_receipt_sender = raw.get("receipt_sender")
+        get = raw.get
+        first_seq = get("first_seq")
+        last_seq = get("last_seq")
+        quiet_close_id = get("quiet_close_id")
+        lk = get("label_kind")
+        worked_seconds = get("worked_seconds")
+        cross_worked = get("cross_session_worked_seconds")
+        raw_buckets = get("action_buckets")
+        grp = get("group")
+        intr = get("internal")
+        raw_media = get("media_seqs")
+        stamp_ts = get("stamp_ts")
+        raw_intents = get("intents")
+        raw_non_cross_intents = get("non_cross_session_intents")
+        raw_receipt_sender = get("receipt_sender")
         return cls(
             id=str(raw["id"]),
             run_key=str(raw["run_key"]),
@@ -4361,55 +4417,75 @@ class CondensedSegmentSummary:
             first_id=str(raw["first_id"]),
             span_start_id=str(raw["span_start_id"]),
             span_end_id=str(raw["span_end_id"]),
-            first_seq=int(raw["first_seq"]) if raw.get("first_seq") is not None else None,
-            last_seq=int(raw["last_seq"]) if raw.get("last_seq") is not None else None,
+            first_seq=int(first_seq) if first_seq is not None else None,
+            last_seq=int(last_seq) if last_seq is not None else None,
             first_ts=float(raw["first_ts"]),
             last_ts=float(raw["last_ts"]),
             row_count=int(raw["row_count"]),
             paintable_count=int(raw["paintable_count"]),
             saw_work=bool(raw["saw_work"]),
             is_step=bool(raw["is_step"]),
-            closes_quietly=bool(raw.get("closes_quietly", False)),
-            quiet_close_id=(
-                str(raw["quiet_close_id"]) if raw.get("quiet_close_id") is not None else None
-            ),
-            after_answer=bool(raw.get("after_answer", False)),
-            completed=bool(raw.get("completed", False)),
-            has_narration_rows=bool(raw.get("has_narration_rows", False)),
-            all_cross_session=bool(raw.get("all_cross_session", False)),
-            label_kind=dict(lk) if isinstance(lk, Mapping) else None,
-            action_count=int(raw["action_count"]),
-            failed_count=int(raw["failed_count"]),
-            worked_seconds=(
-                float(raw["worked_seconds"]) if raw.get("worked_seconds") is not None else None
-            ),
-            partial=bool(raw.get("partial", False)),
-            complete=bool(raw.get("complete", True)),
-            cross_session_action_count=int(raw.get("cross_session_action_count", 0)),
-            cross_session_worked_seconds=(
-                float(raw["cross_session_worked_seconds"])
-                if raw.get("cross_session_worked_seconds") is not None
+            closes_quietly=bool(get("closes_quietly", False)),
+            quiet_close_id=str(quiet_close_id) if quiet_close_id is not None else None,
+            after_answer=bool(get("after_answer", False)),
+            completed=bool(get("completed", False)),
+            has_narration_rows=bool(get("has_narration_rows", False)),
+            all_cross_session=bool(get("all_cross_session", False)),
+            label_kind=(
+                dict(lk)
+                if (lk is not None and (type(lk) is dict or isinstance(lk, Mapping)))
                 else None
             ),
-            action_buckets=tuple(
-                ActionBucket.from_dict(b)
-                for b in (raw.get("action_buckets") or ())
-                if isinstance(b, Mapping)
+            action_count=int(raw["action_count"]),
+            failed_count=int(raw["failed_count"]),
+            worked_seconds=float(worked_seconds) if worked_seconds is not None else None,
+            partial=bool(get("partial", False)),
+            complete=bool(get("complete", True)),
+            cross_session_action_count=int(get("cross_session_action_count", 0)),
+            cross_session_worked_seconds=float(cross_worked) if cross_worked is not None else None,
+            action_buckets=(
+                tuple(
+                    [
+                        ActionBucket(
+                            name=str(b.get("name") or ""),
+                            op=(
+                                str(b_op)
+                                if isinstance((b_op := b.get("op")), str) and b_op
+                                else None
+                            ),
+                            count=int(b.get("count") or 0),
+                        )
+                        for b in raw_buckets
+                        if type(b) is dict or isinstance(b, Mapping)
+                    ]
+                )
+                if raw_buckets
+                else ()
             ),
-            group=dict(grp) if isinstance(grp, Mapping) else None,
-            internal=dict(intr) if isinstance(intr, Mapping) else None,
-            media_seqs=tuple(int(s) for s in (raw.get("media_seqs") or ())),
-            media_count=int(raw.get("media_count", 0)),
-            stamp_ts=float(raw["stamp_ts"]) if raw.get("stamp_ts") is not None else None,
-            carries_turn_head=bool(raw.get("carries_turn_head", False)),
-            has_cross_session=bool(raw.get("has_cross_session", False)),
-            has_internal_origin=bool(raw.get("has_internal_origin", False)),
-            exits_receipt_context=bool(raw.get("exits_receipt_context", False)),
+            group=(
+                dict(grp)
+                if (grp is not None and (type(grp) is dict or isinstance(grp, Mapping)))
+                else None
+            ),
+            internal=(
+                dict(intr)
+                if (intr is not None and (type(intr) is dict or isinstance(intr, Mapping)))
+                else None
+            ),
+            media_seqs=tuple(map(int, raw_media)) if raw_media else (),
+            media_count=int(get("media_count", 0)),
+            stamp_ts=float(stamp_ts) if stamp_ts is not None else None,
+            carries_turn_head=bool(get("carries_turn_head", False)),
+            has_cross_session=bool(get("has_cross_session", False)),
+            has_internal_origin=bool(get("has_internal_origin", False)),
+            exits_receipt_context=bool(get("exits_receipt_context", False)),
             intents=(
-                _dedupe_normalized_intents(raw_intents) if isinstance(raw_intents, list) else ()
+                _dedupe_normalized_intents(raw_intents)
+                if raw_intents and isinstance(raw_intents, list)
+                else ()
             ),
             non_cross_session_intents=(
-                _dedupe_normalized_intents(raw_non_cross_intents)
+                (_dedupe_normalized_intents(raw_non_cross_intents) if raw_non_cross_intents else ())
                 if isinstance(raw_non_cross_intents, list)
                 else None
             ),
@@ -4418,7 +4494,7 @@ class CondensedSegmentSummary:
                 if isinstance(raw_receipt_sender, str)
                 else None
             ),
-            invocation_start=bool(raw.get("invocation_start", False)),
+            invocation_start=bool(get("invocation_start", False)),
         )
 
 
@@ -4472,7 +4548,7 @@ class CondensedRunSummary:
 
     @classmethod
     def from_payload(cls, raw: Any) -> CondensedRunSummary | None:
-        if not isinstance(raw, Mapping):
+        if type(raw) is not dict and not isinstance(raw, Mapping):
             return None
         try:
             return cls.from_dict(raw)
@@ -4481,36 +4557,48 @@ class CondensedRunSummary:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CondensedRunSummary:
-        raw_resp = raw.get("segments_by_response")
+        get = raw.get
+        closing_answer_id = get("closing_answer_id")
+        quiet_close_id = get("quiet_close_id")
+        raw_vis = get("visible_seqs_by_turn")
+        raw_narr = get("narration_seqs")
+        raw_cross = get("cross_session_visible_seqs")
+        raw_turn = get("segments_by_turn")
+        raw_resp = get("segments_by_response")
+        seg_from_dict = CondensedSegmentSummary.from_dict
         return cls(
             run_key=str(raw["run_key"]),
             first_seq=int(raw["first_seq"]),
             last_seq=int(raw["last_seq"]),
             first_id=str(raw["first_id"]),
             last_id=str(raw["last_id"]),
-            opening_user_id=str(raw.get("opening_user_id") or ""),
-            closing_answer_id=(
-                str(raw["closing_answer_id"]) if raw.get("closing_answer_id") is not None else None
-            ),
-            quiet_close_id=(
-                str(raw["quiet_close_id"]) if raw.get("quiet_close_id") is not None else None
-            ),
-            settled=bool(raw.get("settled", True)),
-            complete=bool(raw.get("complete", True)),
-            has_narration_rows=bool(raw.get("has_narration_rows", False)),
-            visible_seqs_by_turn=tuple(int(s) for s in (raw.get("visible_seqs_by_turn") or ())),
-            narration_seqs=tuple(int(s) for s in (raw.get("narration_seqs") or ())),
-            cross_session_visible_seqs=tuple(
-                int(s) for s in (raw.get("cross_session_visible_seqs") or ())
-            ),
-            segments_by_turn=tuple(
-                CondensedSegmentSummary.from_dict(s)
-                for s in (raw.get("segments_by_turn") or ())
-                if isinstance(s, Mapping)
+            opening_user_id=str(get("opening_user_id") or ""),
+            closing_answer_id=str(closing_answer_id) if closing_answer_id is not None else None,
+            quiet_close_id=str(quiet_close_id) if quiet_close_id is not None else None,
+            settled=bool(get("settled", True)),
+            complete=bool(get("complete", True)),
+            has_narration_rows=bool(get("has_narration_rows", False)),
+            visible_seqs_by_turn=tuple(map(int, raw_vis)) if raw_vis else (),
+            narration_seqs=tuple(map(int, raw_narr)) if raw_narr else (),
+            cross_session_visible_seqs=tuple(map(int, raw_cross)) if raw_cross else (),
+            segments_by_turn=(
+                tuple(
+                    [
+                        seg_from_dict(s)
+                        for s in raw_turn
+                        if type(s) is dict or isinstance(s, Mapping)
+                    ]
+                )
+                if raw_turn
+                else ()
             ),
             segments_by_response=(
                 tuple(
-                    CondensedSegmentSummary.from_dict(s) for s in raw_resp if isinstance(s, Mapping)
+                    [
+                        seg_from_dict(s)
+                        for s in raw_resp
+                        if type(s) is dict or isinstance(s, Mapping)
+                    ]
                 )
                 if isinstance(raw_resp, list)
                 else None

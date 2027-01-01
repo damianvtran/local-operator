@@ -1819,6 +1819,84 @@ class TranscriptEntry:
                 logger.warning("dropping malformed transcript line: %.120s", line)
             return None
 
+    @staticmethod
+    def from_json_bytes(raw: bytes, *, warn_malformed: bool = True) -> "TranscriptEntry | None":
+        """Fast-path UTF-8 byte parser via lazy ``pydantic_core.from_json``.
+
+        Parses valid UTF-8 JSON directly in Rust without an intermediate
+        ``str`` decode copy, falling back to
+        ``from_json(raw.decode("utf-8", errors="replace"))`` on ``ValueError``
+        so lossy UTF-8 bytes, lone surrogates, and malformed-line warnings
+        preserve exact parity with :meth:`from_json`.
+        """
+        from_json = _RUST_FROM_JSON
+        if from_json is None:
+            from_json = _get_rust_from_json()
+        parsed: Any = None
+        if from_json and from_json is not False:
+            try:
+                parsed = from_json(raw)
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            return TranscriptEntry.from_json(
+                raw.decode("utf-8", errors="replace"), warn_malformed=warn_malformed
+            )
+        try:
+            if type(parsed) is not dict:
+                raise TypeError("transcript line must be a JSON object")
+            pget = parsed.get
+            raw_id = parsed["id"]
+            raw_type = parsed["type"]
+            raw_ts = pget("ts", 0.0)
+            if "payload" not in parsed:
+                payload: dict[str, Any] = {}
+            else:
+                raw_payload = parsed["payload"]
+                # ``parsed`` is freshly decoded and never shared, so reuse its
+                # payload dict directly without an extra shallow copy.
+                payload = raw_payload if type(raw_payload) is dict else dict(raw_payload)
+            writer = pget("spend_session_id")
+            if type(writer) is str or isinstance(writer, str):
+                payload["spend_session_id"] = writer
+            raw_ver = pget("inline_ui_source_version")
+            raw_blocks = pget("inline_ui_source_blocks")
+            return TranscriptEntry(
+                id=raw_id if type(raw_id) is str else str(raw_id),
+                ts=raw_ts if type(raw_ts) is float else float(raw_ts),
+                type=raw_type if type(raw_type) is str else str(raw_type),
+                payload=payload,
+                inline_ui_source_version=(
+                    raw_ver if (type(raw_ver) is int and raw_ver > 0) else None
+                ),
+                inline_ui_source_blocks=(
+                    _read_inline_ui_blocks(raw_blocks) if raw_blocks is not None else ()
+                ),
+            )
+        except (KeyError, TypeError, ValueError):
+            if warn_malformed:
+                logger.warning(
+                    "dropping malformed transcript line: %.120s",
+                    raw.decode("utf-8", errors="replace"),
+                )
+            return None
+
+
+_RUST_FROM_JSON: Callable[[bytes | str], Any] | Literal[False] | None = None
+
+
+def _get_rust_from_json() -> Callable[[bytes | str], Any] | None:
+    """Lazily import ``pydantic_core.from_json`` without touching the CLI import graph."""
+    global _RUST_FROM_JSON
+    if _RUST_FROM_JSON is None:
+        try:
+            from pydantic_core import from_json as _pc_from_json
+
+            _RUST_FROM_JSON = _pc_from_json
+        except ImportError:
+            _RUST_FROM_JSON = False
+    return _RUST_FROM_JSON if _RUST_FROM_JSON is not False else None
+
 
 def _parse_inline_ui_version(value: object) -> int | None:
     # Preserve positive future versions across journal rewrites without

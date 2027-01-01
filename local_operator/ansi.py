@@ -118,6 +118,16 @@ def sanitize_prompt_line(text: str, limit: int = 500, *, keep_isolates: bool = F
     "every human-facing approval surface remembers to sanitise" is a rule that
     was already broken twice: the full-screen prompt and then the headless one.
     """
+    if not text:
+        return ""
+    # Pure printable ASCII (0x20..0x7e) contains no ESC, C0/C1 controls, tabs,
+    # newlines, non-ASCII Cf format chars, or directional isolates: both
+    # ``_CONTROL_RE`` and the Cf/isolate loops are exact no-ops, and space
+    # (0x20) is the only possible whitespace character.
+    if text.isascii() and text.isprintable():
+        if "  " not in text and text[0] != " " and text[-1] != " ":
+            return text[:limit]
+        return " ".join(text.split())[:limit]
     stripped = strip_control_sequences(text)
     # Cf (format) characters survive control-sequence stripping because they are
     # not control sequences: RLO/LRO reverse the rendered order of what follows,

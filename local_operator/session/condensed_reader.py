@@ -61,6 +61,7 @@ from local_operator.harness.rows import (
     visible_transcript_rows,
 )
 from local_operator.session import compression, index_read_model
+from local_operator.session import row_clip as _row_clip
 from local_operator.session import transcript_index as ti
 from local_operator.session.condensed_projection import (
     CondensedRunSummary,
@@ -580,7 +581,7 @@ def _pread_entries_by_seq(
                         raw = raw[:-1]
                     if raw.endswith(b"\r"):
                         raw = raw[:-1]
-                    entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                    entry = TranscriptEntry.from_json_bytes(raw)
                     if entry is None or entry.id != eid:
                         raise _CompanionMismatch(f"entry id mismatch at seq {seq}")
                     out[seq] = entry
@@ -601,34 +602,70 @@ _KNOWN_ENVELOPE_KEY_BYTES: Final[dict[str, int]] = {
 }
 
 
-def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> int:
-    """Measure a row exactly, encoding its potentially large payload only once.
+_KNOWN_TYPE_VALUE_BYTES: Final[dict[str, int]] = {
+    "message": 9,  # "message"
+    "custom": 8,  # "custom"
+    "compaction": 12,  # "compaction"
+}
 
-    The stripped row and its shallow copy share a read-only payload. Only that
-    object is safe to memoize by identity: the copy gains ``journal_seq`` and
-    even a later batch can stamp ``invocation_start``. Always size the current
-    envelope directly without allocating ``{**row, "payload": 0}`` or running
-    generic ``json.dumps`` on the envelope for every row. Clipping replaces the
-    payload, so it naturally gets a fresh measurement.
-    """
+_MISSING: Final[object] = object()
+
+
+def _cache_entry_wire_size(row: dict[str, Any], size: int, memo: StripMemo) -> None:
+    """Record a computed wire size on ``memo`` guarded by every envelope field."""
+    rget = row.get
+    jseq = rget("journal_seq", _MISSING)
+    inv = rget("invocation_start", _MISSING)
+    eid = rget("id", _MISSING)
+    ts = rget("ts", _MISSING)
+    etype = rget("type", _MISSING)
+    ts_src = rget("ts_source", _MISSING)
+    memo._entry_sizes[id(row)] = (
+        row,
+        len(row),
+        rget("payload", _MISSING),
+        rget("truncated", _MISSING),
+        (type(jseq), jseq),
+        (type(inv), inv),
+        (type(eid), eid),
+        (type(ts), ts),
+        (type(etype), etype),
+        (type(ts_src), ts_src),
+        size,
+    )
+
+
+def _measure_entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> tuple[int, bool]:
+    """Compute exact compact wire bytes of ``row`` and whether all keys are known."""
     payload = row.get("payload")
     if type(payload) is not dict:
-        return wire_size(row)
+        return wire_size(row), False
     payload_bytes = memo.wire_size(payload)
     # Compact JSON object: "{" + "}" + (n - 1) commas = len(row) + 1 bytes
     # since "payload" guarantees len(row) >= 1.
     total = len(row) + 1
+    all_known = True
     for key, val in row.items():
         if key == "payload":
             total += 10 + payload_bytes
             continue
         if type(key) is not str:
-            return wire_size({**row, "payload": 0}) - 1 + payload_bytes
+            return wire_size({**row, "payload": 0}) - 1 + payload_bytes, False
         key_bytes = _KNOWN_ENVELOPE_KEY_BYTES.get(key)
-        total += key_bytes if key_bytes is not None else wire_size(key) + 1
+        if key_bytes is not None:
+            total += key_bytes
+        else:
+            all_known = False
+            total += wire_size(key) + 1
         val_type = type(val)
         if val_type is str:
-            total += wire_size(val)
+            if key == "type":
+                tv = _KNOWN_TYPE_VALUE_BYTES.get(val)
+                total += tv if tv is not None else wire_size(val)
+            elif key == "id":
+                total += memo.id_wire_size(val)
+            else:
+                total += wire_size(val)
         elif val_type is int:
             total += len(str(val))
         elif val_type is bool:
@@ -639,7 +676,63 @@ def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> int:
             total += len(repr(val))
         else:
             total += wire_size(val)
+    return total, all_known
+
+
+def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo, *, cache: bool = True) -> int:
+    """Measure a row exactly, encoding its potentially large payload only once.
+
+    The stripped row and its shallow copy share a read-only payload. The full
+    entry size is also memoized on ``memo`` guarded by every known envelope
+    field (length, payload/truncated identity, ``journal_seq``,
+    ``invocation_start``, ``id``, ``ts``, ``type``, ``ts_source``), so mutating
+    any envelope key (e.g. stamping ``journal_seq`` or ``invocation_start`` in
+    ``_flatten``) automatically invalidates the cached measurement. Clipping
+    replaces the payload, so it naturally gets a fresh measurement.
+    """
+    is_dict = type(row) is dict
+    default_wire = _row_clip.wire_json is _row_clip._DEFAULT_WIRE_JSON
+    if is_dict and default_wire:
+        hit = memo._entry_sizes.get(id(row))
+        if hit is not None and hit[0] is row and hit[1] == len(row):
+            rget = row.get
+            jseq = rget("journal_seq", _MISSING)
+            inv = rget("invocation_start", _MISSING)
+            eid = rget("id", _MISSING)
+            ts = rget("ts", _MISSING)
+            etype = rget("type", _MISSING)
+            ts_src = rget("ts_source", _MISSING)
+            if (
+                hit[2] is rget("payload", _MISSING)
+                and hit[3] is rget("truncated", _MISSING)
+                and hit[4][0] is type(jseq)
+                and hit[4][1] == jseq
+                and hit[5][0] is type(inv)
+                and hit[5][1] == inv
+                and hit[6][0] is type(eid)
+                and hit[6][1] == eid
+                and hit[7][0] is type(ts)
+                and hit[7][1] == ts
+                and hit[8][0] is type(etype)
+                and hit[8][1] == etype
+                and hit[9][0] is type(ts_src)
+                and hit[9][1] == ts_src
+            ):
+                return hit[10]
+    total, all_known = _measure_entry_wire_size(row, memo)
+    if cache and all_known and is_dict and default_wire:
+        _cache_entry_wire_size(row, total, memo)
     return total
+
+
+def _memo_wire_entry_dict(entry: TranscriptEntry, memo: StripMemo) -> dict[str, Any]:
+    """Request-scoped read-only desktop wire dict for ``entry``."""
+    hit = memo._wire_entries.get(id(entry))
+    if hit is not None and hit[0] is entry:
+        return hit[1]
+    wire = _wire_entry_dict(entry)
+    memo._wire_entries[id(entry)] = (entry, wire)
+    return wire
 
 
 def _strip_and_clip_entries(
@@ -649,6 +742,7 @@ def _strip_and_clip_entries(
     journal_order: bool,
     clip_reason: Literal["open_frame_cap", "history_cap"] = "open_frame_cap",
     memo: StripMemo,
+    skip_attention_markers: bool = False,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]:
     """Convert raw entries to stripped, clipped desktop wire rows.
 
@@ -666,29 +760,36 @@ def _strip_and_clip_entries(
             seq_by_id[entry.id] = seq
         sort_seq_by_id[entry.id] = seq if seq is not None else idx
         raw_by_id[entry.id] = entry
-        wire_candidates.append(_wire_entry_dict(entry))
+        wire_candidates.append(_memo_wire_entry_dict(entry, memo))
 
     visible = visible_transcript_rows(wire_candidates)
     served: list[dict[str, Any]] = []
     surviving_raw: list[TranscriptEntry] = []
     surviving_seqs: list[int] = []
     pending_invocation_start = False
+    default_wire = _row_clip.wire_json is _row_clip._DEFAULT_WIRE_JSON
     for row in visible:
-        att = attention_started_info(row)
-        if att is not None:
-            opener, input_count = att
-            if opener == "job_result":
-                target = find_preceding_job_result_index(served, max_back=input_count)
-                if target is not None:
-                    served[target]["invocation_start"] = True
-                    pending_invocation_start = False
-                    continue
-            pending_invocation_start = True
-            continue
-        stripped = memo(row)
+        if not skip_attention_markers:
+            att = attention_started_info(row)
+            if att is not None:
+                opener, input_count = att
+                if opener == "job_result":
+                    target = find_preceding_job_result_index(served, max_back=input_count)
+                    if target is not None:
+                        served[target]["invocation_start"] = True
+                        pending_invocation_start = False
+                        continue
+                pending_invocation_start = True
+                continue
+        stripped = memo(row, already_visible=True)
         if stripped is None:
             continue
-        if _entry_wire_size(stripped, memo) > OPEN_FRAME_MAX_BYTES:
+        # ``stripped`` is copied immediately into ``out_row`` and not measured
+        # again, so measure directly and carry its computed size straight onto
+        # ``out_row`` without allocating a key-check generator.
+        stripped_size, all_known = _measure_entry_wire_size(stripped, memo)
+        carried_size: int | None = None
+        if stripped_size > OPEN_FRAME_MAX_BYTES:
             out_row = dict(
                 clip_row(
                     stripped,
@@ -700,10 +801,16 @@ def _strip_and_clip_entries(
             )
         else:
             out_row = dict(stripped)
+            if default_wire and all_known:
+                carried_size = stripped_size
         if pending_invocation_start:
             action = invocation_boundary_action(out_row)
             if action == "stamp":
+                had_inv = "invocation_start" in out_row
                 out_row["invocation_start"] = True
+                if carried_size is not None:
+                    # ,"invocation_start":true = 1 + 19 + 4 = 24 bytes
+                    carried_size = (carried_size + 24) if not had_inv else None
                 pending_invocation_start = False
             elif action == "clear":
                 pending_invocation_start = False
@@ -712,7 +819,18 @@ def _strip_and_clip_entries(
         if raw_match is None:
             continue
         if journal_order and eid in seq_by_id:
-            out_row["journal_seq"] = seq_by_id[eid]
+            jseq = seq_by_id[eid]
+            had_jseq = "journal_seq" in out_row
+            out_row["journal_seq"] = jseq
+            if carried_size is not None:
+                # ,"journal_seq":<digits> = 1 + 14 + len(str(jseq))
+                carried_size = (
+                    (carried_size + 15 + len(str(jseq)))
+                    if (not had_jseq and type(jseq) is int)
+                    else None
+                )
+        if carried_size is not None:
+            _cache_entry_wire_size(out_row, carried_size, memo)
         served.append(out_row)
         surviving_raw.append(raw_match)
         surviving_seqs.append(sort_seq_by_id.get(eid, len(surviving_seqs)))
@@ -834,14 +952,19 @@ def _bound_condensed_page(
     """
     req_ord = dict(requested_ordinals or {})
     items: list[_WirePageItem] = []
+    max_id_wire_len = 0
+    id_wire = memo.id_wire_size
 
     for row, raw, seq in zip(entries, raw_entries, entry_seqs, strict=True):
         eid = str(row["id"])
+        eid_wire = id_wire(eid)
+        if eid_wire > max_id_wire_len:
+            max_id_wire_len = eid_wire
         ord_seq = row.get("journal_seq") if include_ordinals else None
         ord_id = eid if isinstance(ord_seq, int) else None
         ord_bytes = 0
         if ord_id is not None and isinstance(ord_seq, int) and ord_id not in req_ord:
-            ord_bytes = wire_size(ord_id) + 1 + len(str(ord_seq)) + 1
+            ord_bytes = eid_wire + 1 + len(str(ord_seq)) + 1
         items.append(
             _WirePageItem(
                 kind="entry",
@@ -859,11 +982,14 @@ def _bound_condensed_page(
 
     for seg_first, seg_last, seg_dict in collapsed_with_seqs:
         sid_start = str(seg_dict["span_start_id"])
+        sid_wire = id_wire(sid_start)
+        if sid_wire > max_id_wire_len:
+            max_id_wire_len = sid_wire
         ord_seq = seg_dict.get("first_seq") if include_ordinals else None
         ord_id = sid_start if isinstance(ord_seq, int) else None
         ord_bytes = 0
         if ord_id is not None and isinstance(ord_seq, int) and ord_id not in req_ord:
-            ord_bytes = wire_size(ord_id) + 1 + len(str(ord_seq)) + 1
+            ord_bytes = sid_wire + 1 + len(str(ord_seq)) + 1
         items.append(
             _WirePageItem(
                 kind="segment",
@@ -891,7 +1017,6 @@ def _bound_condensed_page(
         )
 
     items.sort(key=lambda it: (it.seq, 0 if it.kind == "entry" else 1))
-    max_id_wire_len = max(wire_size(it.item_id) for it in items)
     base_bytes = _condensed_page_base_wire_bytes(
         condensed_state=condensed_state,
         journal_order=journal_order,
@@ -1839,7 +1964,7 @@ def _read_appended_suffix(
             seq += 1
             offset = end_off
             continue
-        entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+        entry = TranscriptEntry.from_json_bytes(raw)
         if entry is None:
             raise _CompanionMismatch("malformed line in appended suffix")
         row = ti._classify(seq, offset, end_off, raw[: ti._ROW_HEAD_BYTES], raw)
@@ -2008,7 +2133,7 @@ def _read_bounded_appended_suffix_page(
                             done = True
                             break
                         continue
-                    entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                    entry = TranscriptEntry.from_json_bytes(raw)
                     if entry is None:
                         raise _CompanionMismatch("malformed line in appended suffix")
                     if entry.type == "custom" and isinstance(entry.payload, Mapping):
@@ -2566,7 +2691,7 @@ def _load_and_strip_span_bounded(
     def _entry_wire_cost(row: Mapping[str, Any]) -> int:
         cost = _entry_wire_size(row, strip_memo) + 1
         if journal_order and isinstance(row.get("journal_seq"), int):
-            cost += wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
+            cost += strip_memo.id_wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
         return cost
 
     # Track ``attention_started`` markers seen across EVERY loaded batch so
@@ -2657,13 +2782,18 @@ def _load_and_strip_span_bounded(
             entry = batch_raw.get(s)
             if entry is None:
                 continue
-            att = attention_started_info(_wire_entry_dict(entry))
-            if att is not None:
-                att_starts_by_seq[s] = att
-                continue
+            wire_entry: dict[str, Any] | None = None
+            if entry.type == "custom":
+                wire_entry = _wire_entry_dict(entry)
+                att = attention_started_info(wire_entry)
+                if att is not None:
+                    att_starts_by_seq[s] = att
+                    continue
             if hide_cross_session:
+                if wire_entry is None:
+                    wire_entry = _wire_entry_dict(entry)
                 rec = durable_record_from_entry(
-                    _wire_entry_dict(entry),
+                    wire_entry,
                     seq=s,
                     supplements=supplements,
                     diff_bindings=diff_bindings,
@@ -2678,6 +2808,7 @@ def _load_and_strip_span_bounded(
             journal_order=journal_order,
             clip_reason="open_frame_cap",
             memo=strip_memo,
+            skip_attention_markers=True,
         )
         b_bytes = sum(_entry_wire_cost(row) for row in w_entries)
         return w_entries, r_entries, e_seqs, b_bytes
@@ -2834,6 +2965,7 @@ def _settled_run_tail_cost(
     journal_order: bool,
     strip_memo: StripMemo,
     budget: int | None = None,
+    raw_entry_cache: dict[int, TranscriptEntry] | None = None,
 ) -> tuple[int, CondensedRunSummary | None]:
     """Conservative wire cost of one settled run for the tail-budget short-circuit.
 
@@ -2879,19 +3011,20 @@ def _settled_run_tail_cost(
         # for ``next_before_id``. Trimming may only shorten that reserve when no
         # dropped (or kept) item id outgrows the 64-byte floor.
         max_id_wire = 0
+        id_wire = strip_memo.id_wire_size
         for s in vis_list:
             if s in appended_entries:
                 eid = str(appended_entries[s].id)
             else:
                 rng = node_ranges.get(s)
                 eid = str(rng[0]) if rng is not None else ""
-            max_id_wire = max(max_id_wire, wire_size(eid))
+            max_id_wire = max(max_id_wire, id_wire(eid))
             if max_id_wire > 64:
                 trim_enabled = False
                 break
         if trim_enabled:
             for seg in segs:
-                max_id_wire = max(max_id_wire, wire_size(str(seg.span_start_id)))
+                max_id_wire = max(max_id_wire, id_wire(str(seg.span_start_id)))
                 if max_id_wire > 64:
                     trim_enabled = False
                     break
@@ -2926,22 +3059,27 @@ def _settled_run_tail_cost(
                 )
             )
         ranges_to_pread: dict[int, tuple[str, int, int]] = {}
+        raw_by_seq: dict[int, TranscriptEntry] = {}
         for s in needed:
-            if s in appended_entries or s >= covered_rows:
+            if s in appended_entries:
+                raw_by_seq[s] = appended_entries[s]
+                continue
+            if raw_entry_cache is not None and s in raw_entry_cache:
+                raw_by_seq[s] = raw_entry_cache[s]
+                continue
+            if s >= covered_rows:
                 continue
             rng = node_ranges.get(s)
             if rng is None:
                 raise _CompanionMismatch(f"missing byte range for seq {s}")
             ranges_to_pread[s] = rng
-        raw_by_seq: dict[int, TranscriptEntry] = {
-            s: appended_entries[s] for s in needed if s in appended_entries
-        }
         if ranges_to_pread:
-            raw_by_seq.update(
-                _pread_entries_by_seq(
-                    journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
-                )
+            pread_now = _pread_entries_by_seq(
+                journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
             )
+            raw_by_seq.update(pread_now)
+            if raw_entry_cache is not None:
+                raw_entry_cache.update(pread_now)
         pairs: list[tuple[int | None, TranscriptEntry]] = [
             (s, raw_by_seq[s]) for s in sorted(entry_seqs) if s in raw_by_seq
         ]
@@ -3013,20 +3151,25 @@ def _materialize_deferred_tail_suffix(
     hide_cross_session: bool = False,
     has_more: bool = False,
     reproject_view_key: tuple[Any, ...] | None = None,
+    raw_entry_cache: dict[int, TranscriptEntry] | None = None,
+    costs_out: list[int] | None = None,
+    reprojected_out: list[bool] | None = None,
+    trimmed_out: list[bool] | None = None,
 ) -> tuple[list[CondensedRunSummary], bool] | None:
     """Keep only the newest deferred runs whose wire cost can reach the budget.
 
-    Decodes deferred runs newest-first and stops as soon as the lower-bound item
-    cost of the kept suffix reaches ``remaining_bytes`` (the page budget left
-    after the newest raw run): every older run is then guaranteed to be trimmed
-    by :func:`_bound_condensed_page`. The run whose items cross that budget is
-    also trimmed to its newest items on the same walk, so a giant settled run
-    behind a small unsettled tail is never pread, stripped or projected in full
-    for a page that keeps only its newest suffix. Returns ``(selected_runs_
-    ascending, skipped_older)`` where ``skipped_older`` is true when older runs
-    or older rows of the crossing run were skipped, or ``None`` when the deferred
-    rows are not all settled and the caller must take the ordinary eager
-    materialization.
+    Loads and decodes deferred runs newest-first one position at a time from the
+    witnessed handle and stops as soon as the lower-bound item cost of the kept
+    suffix reaches ``remaining_bytes`` (the page budget left after the newer
+    runs): every older run is then guaranteed to be trimmed by
+    :func:`_bound_condensed_page` and its BLOB is never even read from SQLite.
+    The run whose items cross that budget is also trimmed to its newest items on
+    the same walk, so a giant settled run behind a small tail is never pread,
+    stripped or projected in full for a page that keeps only its newest suffix.
+    Returns ``(selected_runs_ascending, skipped_older)`` where ``skipped_older``
+    is true when older runs or older rows of the crossing run were skipped, or
+    ``None`` when the deferred rows are not all settled and the caller must take
+    the ordinary eager materialization.
 
     Under ``hide_cross_session=True`` a deferred run carrying cross-session
     content must be its hide-cross re-projection before its cost is meaningful.
@@ -3035,20 +3178,25 @@ def _materialize_deferred_tail_suffix(
     materialization, which computes and memoizes it for the next open.
     """
     decoded: list[CondensedRunSummary] = []
+    decoded_costs: list[int] = []
+    decoded_reprojected: list[bool] = []
+    decoded_trimmed: list[bool] = []
     accumulated = 0
     trimmed_any = False
+    total_deferred = deferred.count
     try:
-        with index_read_model.deferred_run_range_reader(deferred) as fetch_ranges:
-            total_deferred = len(deferred.rows)
-            for rev_pos, (_pos, blob) in enumerate(reversed(deferred.rows)):
-                run = index_read_model.decode_deferred_run(blob)
+        with index_read_model.deferred_run_range_reader(deferred) as reader:
+            for rev_pos in range(total_deferred):
+                logical_idx = total_deferred - 1 - rev_pos
+                run = reader.load_run(logical_idx)
                 if not run.settled:
                     return None
+                was_reprojected = False
                 if hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
-                    # Deferred runs are older than the newest (raw) run, so they
-                    # are never the tail run; ``older_rows_exist`` follows the
-                    # eager Step-3 rule for their ascending position.
-                    logical_idx = total_deferred - 1 - rev_pos
+                    # Deferred runs are older than the runs already held in
+                    # ``runs``, so they are never the tail run;
+                    # ``older_rows_exist`` follows the eager Step-3 rule for
+                    # their ascending position.
                     cache_key = _reproject_run_cache_key(
                         reproject_view_key,
                         first_seq=run.first_seq,
@@ -3063,9 +3211,10 @@ def _materialize_deferred_tail_suffix(
                     if not hit or cached is None:
                         return None
                     run = cached
+                    was_reprojected = True
                 cost, trimmed = _settled_run_tail_cost(
                     run,
-                    fetch_ranges=fetch_ranges,
+                    fetch_ranges=reader,
                     journal=journal,
                     root=root,
                     sid=sid,
@@ -3083,12 +3232,17 @@ def _materialize_deferred_tail_suffix(
                     journal_order=journal_order,
                     strip_memo=strip_memo,
                     budget=max(1, remaining_bytes - accumulated),
+                    raw_entry_cache=raw_entry_cache,
                 )
                 accumulated += cost
+                was_trimmed = trimmed is not None
                 if trimmed is not None:
                     run = trimmed
                     trimmed_any = True
                 decoded.append(run)
+                decoded_costs.append(cost)
+                decoded_reprojected.append(was_reprojected)
+                decoded_trimmed.append(was_trimmed)
                 if accumulated >= remaining_bytes:
                     break
     except index_read_model.DeferredWitnessLost as exc:
@@ -3098,7 +3252,13 @@ def _materialize_deferred_tail_suffix(
     except Exception as exc:  # noqa: BLE001 — same route as an eager select error
         raise _DeferredSelectFailed(str(exc)) from exc
     selected = list(reversed(decoded))
-    return selected, trimmed_any or len(selected) < len(deferred.rows)
+    if costs_out is not None:
+        costs_out.extend(reversed(decoded_costs))
+    if reprojected_out is not None:
+        reprojected_out.extend(reversed(decoded_reprojected))
+    if trimmed_out is not None:
+        trimmed_out.extend(reversed(decoded_trimmed))
+    return selected, trimmed_any or len(selected) < total_deferred
 
 
 def _assemble_indexed_page(
@@ -3149,17 +3309,21 @@ def _assemble_indexed_page(
         (len(runs) - 1) if (active_raw_ranges is not None and runs) else None
     )
     # Deferred older runs (``condensed_window(defer_older_runs=True)``): ``runs``
-    # holds only the newest, unsettled run and the ``deferred_runs`` older ones are
-    # decoded only if Step 1 does not saturate the budget on the newest alone. Until
-    # then the newest run's LOGICAL index is ``deferred_runs`` (what the eager path
-    # calls it), and every index-sensitive decision below must use that.
+    # holds only the newest run (settled or unsettled, exact or append-prefix)
+    # and the ``deferred_runs`` older positions are fetched/decoded on demand
+    # only if the newer runs alone do not saturate ``max_wire_bytes``. Until
+    # then a run at physical index ``idx`` has LOGICAL index
+    # ``idx + deferred_runs`` (what the eager path calls it), and every
+    # index-sensitive decision below must use that.
     deferred = selection.deferred_older
     selection_window_valid = True
     if deferred is not None and (
-        around_id is not None or selection.is_prefix or len(runs) != 1 or runs[-1].settled
+        around_id is not None or len(runs) != 1 or (before_id is not None and runs[-1].settled)
     ):
-        # The selector only defers for an exact tail/before_id read of an unsettled
-        # newest run; anything else is materialized upfront (the eager shape).
+        # ``around_id`` and ``before_id`` on a settled newest run materialize
+        # upfront (the eager shape); plain tails (settled or unsettled, including
+        # active ``is_prefix=True`` sessions) and unsettled ``before_id`` keep
+        # older runs deferred.
         older_runs, older_ranges = _materialize_deferred(deferred)
         runs = older_runs + runs
         for k, v in older_ranges.items():
@@ -3167,7 +3331,25 @@ def _assemble_indexed_page(
         deferred = None
         if active_raw_ranges is not None and runs:
             raw_ranges_run_idx = len(runs) - 1
-    deferred_runs = len(deferred.rows) if deferred is not None else 0
+    deferred_runs = deferred.count if deferred is not None else 0
+
+    def _trim_window_with_deferred(
+        combined_runs: list[CondensedRunSummary],
+    ) -> tuple[list[CondensedRunSummary], int]:
+        """Cap ``deferred_runs + len(combined_runs)`` to ``limit_turns`` oldest-first."""
+        nonlocal deferred, deferred_runs, has_more
+        total_dropped = max(0, deferred_runs + len(combined_runs) - limit_turns)
+        if total_dropped <= 0:
+            return combined_runs, 0
+        has_more = True
+        drop_deferred = min(deferred_runs, total_dropped)
+        if deferred is not None and drop_deferred > 0:
+            deferred = deferred.trimmed_oldest(drop_deferred)
+            deferred_runs = deferred.count if deferred is not None else 0
+        drop_combined = total_dropped - drop_deferred
+        if drop_combined > 0:
+            combined_runs = combined_runs[drop_combined:]
+        return combined_runs, drop_combined
 
     # Append-prefix hybrid: when the live journal has grown past the companion's
     # coverage on the same inode (<= 8 MiB), read ONLY the appended suffix and
@@ -3360,6 +3542,10 @@ def _assemble_indexed_page(
                         has_more = True
                         combined = combined[-limit_turns:]
                     runs = combined
+                    # ``reuse_base.runs`` already carries the full older window,
+                    # so drop any companion-deferred placeholders.
+                    deferred = None
+                    deferred_runs = 0
                     active_raw_ranges = None
                     raw_ranges_run_idx = None
                 elif (
@@ -3427,10 +3613,7 @@ def _assemble_indexed_page(
                                 tail_at_eof=True,
                             )
                             combined = list(runs) + new_runs
-                            dropped = max(0, len(combined) - limit_turns)
-                            if dropped > 0:
-                                has_more = True
-                                combined = combined[dropped:]
+                            combined, dropped = _trim_window_with_deferred(combined)
                             runs = combined
                             if raw_ranges_run_idx is not None:
                                 shifted = raw_ranges_run_idx - dropped
@@ -3447,7 +3630,7 @@ def _assemble_indexed_page(
                         # Re-project the last companion run together with the appended suffix.
                         seed_entries: list[tuple[int, TranscriptEntry]] = []
                         prefix_runs = runs[:-1] if runs else []
-                        older_exists = has_more or bool(prefix_runs)
+                        older_exists = has_more or bool(prefix_runs) or deferred_runs > 0
                         if runs:
                             last_run = runs[-1]
                             last_ranges = _fetch_seq_range_from_store(
@@ -3515,9 +3698,18 @@ def _assemble_indexed_page(
                                     ):
                                         pre_expand_ids.add(seg_c.id)
                         else:
-                            if len(combined) > limit_turns:
-                                has_more = True
-                                combined = combined[-limit_turns:]
+                            if not combined and deferred is not None:
+                                # Re-projection produced zero runs, but older
+                                # deferred runs exist: materialize them so we
+                                # never return an empty page when eager kept
+                                # ``prefix_runs``.
+                                older_runs, older_ranges = _materialize_deferred(deferred)
+                                for k, v in older_ranges.items():
+                                    node_ranges.setdefault(k, v)
+                                deferred = None
+                                deferred_runs = 0
+                                combined = older_runs
+                            combined, _dropped_tail = _trim_window_with_deferred(combined)
                             runs = combined
 
     # Empty journal / zero paintable runs before cursor.
@@ -3587,6 +3779,11 @@ def _assemble_indexed_page(
     ] = {}
     start_run_idx = 0
     end_run_idx = len(runs) - 1
+    # Number of older deferred runs dropped when a strict suffix splice
+    # discards runs before ``runs[0]``. Added to ``idx + deferred_runs`` so
+    # ``older_rows_exist`` and budget-saturation checks keep the eager window's
+    # logical run index even after ``deferred`` is cleared.
+    logical_run_offset = 0
 
     # Publication-scoped memo view for hide-cross run re-projections: the
     # companion publication is immutable and content-addressed (signature +
@@ -3606,6 +3803,11 @@ def _assemble_indexed_page(
     trimmed_tail: dict[int, CondensedRunSummary] = {}
     tail_trim_cost: dict[int, int] = {}
     hide_cross_precomputed: dict[int, CondensedRunSummary | None] = {}
+    # Request-scoped cache of journal entries already pread during tail-cost
+    # checks so Step 3 reuses the same ``TranscriptEntry`` instances (and their
+    # ``StripMemo`` payload wire-size entries) instead of preading + decoding
+    # the same rows twice.
+    raw_entry_cache: dict[int, TranscriptEntry] = {}
 
     def _ranges_for_tail_cost(
         cost_runs: Sequence[CondensedRunSummary],
@@ -3677,6 +3879,7 @@ def _assemble_indexed_page(
             journal_order=journal_order,
             strip_memo=strip_memo,
             budget=max_wire_bytes,
+            raw_entry_cache=raw_entry_cache,
         )
         tail_trim_cost[run_idx] = cost
         return trimmed
@@ -3721,10 +3924,13 @@ def _assemble_indexed_page(
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
-            # ``idx + deferred_runs`` is the LOGICAL index (the eager path's): with
-            # deferred older runs the newest sits at physical 0 but older runs DO
-            # exist, so an exact budget hit must saturate here exactly as eager does.
-            if om_older or (raw_acc_bytes >= max_wire_bytes and idx + deferred_runs > 0):
+            # ``idx + deferred_runs + logical_run_offset`` is the LOGICAL index
+            # (the eager path's): with deferred or skipped older runs the newest
+            # sits at physical 0 but older runs DO exist, so an exact budget hit
+            # must saturate here exactly as eager does.
+            if om_older or (
+                raw_acc_bytes >= max_wire_bytes and idx + deferred_runs + logical_run_offset > 0
+            ):
                 # Saturated: older runs are never read. Physical indices stay valid
                 # from here on: everything below only touches ``start_run_idx..``
                 # (this raw run), and ``next_before_id`` comes from the surviving
@@ -3734,25 +3940,27 @@ def _assemble_indexed_page(
                 if e_sq:
                     lo_seq_cut = e_sq[0]
                 break
-            if deferred is not None:
-                # Not saturated: the eager path would now look at the older runs, so
-                # decode and fetch them (same publication, witnessed) and splice them
-                # in front. The newest run's Step-1 load is REUSED by shifting its
+            if deferred is not None and idx == 0:
+                # Not saturated after exhausting all raw runs in ``runs``: the
+                # eager path would now look at the older runs, so load/decode
+                # them (same publication, witnessed) and splice them in front.
+                # The newest run's Step-1 load is REUSED by shifting its
                 # physical index to the logical one; it is never loaded twice.
                 #
-                # A compact first-paint tail read (small wire budget, no cursor or
-                # anchor) walks the deferred runs newest-first and stops as soon as
-                # the kept suffix's wire cost already fills the budget: an older run
-                # then cannot enter the page, so decoding/preading/stripping it was
-                # pure waste (a 12-turn window can carry thousands of items to keep
-                # a few hundred KiB). Any other shape keeps the full eager
-                # materialization.
+                # A bounded tail read (under the full 4 MiB history ceiling, no
+                # cursor or anchor) walks the deferred runs newest-first one
+                # position at a time and stops as soon as the kept suffix's wire
+                # cost fills the remaining budget: older runs never have their
+                # SQL BLOBs read or decoded. Full-ceiling reads keep the single
+                # batch ``materialize_deferred_runs`` path.
                 tail_suffix: tuple[list[CondensedRunSummary], bool] | None = None
+                tail_suffix_costs: list[int] = []
+                tail_suffix_reprojected: list[bool] = []
+                tail_suffix_trimmed: list[bool] = []
                 if (
-                    max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                    max_wire_bytes < CONDENSED_HISTORY_MAX_WIRE_BYTES
                     and around_id is None
                     and cursor_seq is None
-                    and not selection.is_prefix
                     and not pre_expand_ids
                     and deferred.cursor_seq is None
                     and deferred.target_seq is None
@@ -3779,6 +3987,10 @@ def _assemble_indexed_page(
                         hide_cross_session=hide_cross_session,
                         has_more=has_more,
                         reproject_view_key=reproject_view_key,
+                        raw_entry_cache=raw_entry_cache,
+                        costs_out=tail_suffix_costs,
+                        reprojected_out=tail_suffix_reprojected,
+                        trimmed_out=tail_suffix_trimmed,
                     )
                 if tail_suffix is not None:
                     older_runs, skipped_older = tail_suffix
@@ -3797,8 +4009,25 @@ def _assemble_indexed_page(
                     for k, v in older_ranges.items():
                         node_ranges.setdefault(k, v)
                 n_older = len(older_runs)
+                if tail_suffix is not None and n_older < deferred_runs:
+                    logical_run_offset += deferred_runs - n_older
                 runs = older_runs + runs
                 preloaded_raw = {k + n_older: v for k, v in preloaded_raw.items()}
+                trimmed_tail = {k + n_older: v for k, v in trimmed_tail.items()}
+                tail_trim_cost = {k + n_older: v for k, v in tail_trim_cost.items()}
+                hide_cross_precomputed = {k + n_older: v for k, v in hide_cross_precomputed.items()}
+                if tail_suffix is not None:
+                    if len(tail_suffix_costs) == n_older:
+                        for i_cost, c_val in enumerate(tail_suffix_costs):
+                            tail_trim_cost[i_cost] = c_val
+                    if len(tail_suffix_reprojected) == n_older:
+                        for i_rep, is_rep in enumerate(tail_suffix_reprojected):
+                            if is_rep:
+                                hide_cross_precomputed[i_rep] = older_runs[i_rep]
+                    if len(tail_suffix_trimmed) == n_older:
+                        for i_trim, is_trim in enumerate(tail_suffix_trimmed):
+                            if is_trim:
+                                trimmed_tail[i_trim] = older_runs[i_trim]
                 run_modes = [
                     _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
                 ] + run_modes
@@ -3858,6 +4087,195 @@ def _assemble_indexed_page(
                     hi_seq_cut = e_sq[-1] if hi_seq_cut is None else min(hi_seq_cut, e_sq[-1])
                 end_run_idx = min(end_run_idx, idx)
 
+    # Deferred settlement check for settled newest runs (and multi-run
+    # append-prefix tails whose raw newest run stopped before saturating).
+    # Cost/trim ``runs`` newest-first BEFORE touching ``deferred``: if ``runs``
+    # alone fills ``max_wire_bytes``, ``deferred`` stays unread (zero older SQL
+    # BLOB reads, zero decodes). Otherwise materialize only the needed older
+    # suffix (or full deferred runs) and splice in front of ``runs`` before
+    # Step 2 so non-tail raw runs, hide-cross checks, and Step 3 run uniformly.
+    if deferred is not None and not batched_capped_older:
+        can_bound_runs = (
+            around_id is None
+            and cursor_seq is None
+            and target_seq is None
+            and not pre_expand_ids
+            and lo_seq_cut is None
+            and hi_seq_cut is None
+        )
+        acc_bytes = 0
+        saturated_on_runs = False
+        blocked_by_hide_cross = False
+        if can_bound_runs:
+            for idx_r in range(end_run_idx, start_run_idx - 1, -1):
+                is_raw_r, _mid_r, _hi_r = run_modes[idx_r]
+                if is_raw_r:
+                    preloaded = preloaded_raw.get(idx_r)
+                    if preloaded is not None:
+                        acc_bytes += sum(
+                            _entry_wire_size(row, strip_memo) + 1 for row in preloaded[0]
+                        )
+                    continue
+                run_r = runs[idx_r]
+                eval_run: CondensedRunSummary | None = run_r
+                if hide_cross_session and _run_needs_hide_cross_reprojection(run_r, display_mode):
+                    cache_key = _reproject_run_cache_key(
+                        reproject_view_key,
+                        first_seq=run_r.first_seq,
+                        last_seq=run_r.last_seq,
+                        settled=True,
+                        is_tail_run=(idx_r == len(runs) - 1 and tail_reaches_eof),
+                        older_rows_exist=has_more
+                        or (idx_r + deferred_runs + logical_run_offset) > 0,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                    )
+                    cache_hit, cached_reproj = _cached_hide_cross_reprojection(cache_key)
+                    if not cache_hit:
+                        blocked_by_hide_cross = True
+                        break
+                    hide_cross_precomputed[idx_r] = cached_reproj
+                    eval_run = cached_reproj
+                if eval_run is None:
+                    continue
+                cost_r, trimmed_r = _settled_run_tail_cost(
+                    eval_run,
+                    fetch_ranges=_ranges_for_tail_cost,
+                    journal=journal,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_index,
+                    covered_end=selection.covered_end,
+                    covered_rows=selection.covered_rows,
+                    live_inode=live_inode,
+                    live_size=live_size,
+                    appended_entries=appended_entries,
+                    node_ranges=node_ranges,
+                    display_mode=display_mode,
+                    session_id=session_id,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    journal_order=journal_order,
+                    strip_memo=strip_memo,
+                    budget=max(1, max_wire_bytes - acc_bytes),
+                    raw_entry_cache=raw_entry_cache,
+                )
+                tail_trim_cost[idx_r] = cost_r
+                dropped_item_in_run = False
+                if trimmed_r is not None:
+                    orig_segs = (
+                        eval_run.segments_by_response
+                        if (
+                            display_mode == "by-response"
+                            and eval_run.segments_by_response is not None
+                        )
+                        else eval_run.segments_by_turn
+                    )
+                    trim_segs = (
+                        trimmed_r.segments_by_response
+                        if (
+                            display_mode == "by-response"
+                            and trimmed_r.segments_by_response is not None
+                        )
+                        else trimmed_r.segments_by_turn
+                    )
+                    dropped_item_in_run = (
+                        len(trimmed_r.visible_seqs_by_turn) < len(eval_run.visible_seqs_by_turn)
+                        or len(trimmed_r.narration_seqs) < len(eval_run.narration_seqs)
+                        or len(trim_segs) < len(orig_segs)
+                    )
+                    if dropped_item_in_run:
+                        trimmed_tail[idx_r] = trimmed_r
+                        selection_window_valid = False
+                acc_bytes += cost_r
+                if acc_bytes >= max_wire_bytes and (not hide_cross_session or dropped_item_in_run):
+                    if idx_r + deferred_runs + logical_run_offset > start_run_idx:
+                        batched_capped_older = True
+                        start_run_idx = idx_r
+                    saturated_on_runs = True
+                    break
+
+        if not saturated_on_runs:
+            tail_suffix_s: tuple[list[CondensedRunSummary], bool] | None = None
+            tail_suffix_s_costs: list[int] = []
+            tail_suffix_s_reprojected: list[bool] = []
+            tail_suffix_s_trimmed: list[bool] = []
+            if (
+                can_bound_runs
+                and not blocked_by_hide_cross
+                and max_wire_bytes < CONDENSED_HISTORY_MAX_WIRE_BYTES
+                and deferred.cursor_seq is None
+                and deferred.target_seq is None
+            ):
+                tail_suffix_s = _materialize_deferred_tail_suffix(
+                    deferred,
+                    remaining_bytes=max(1, max_wire_bytes - acc_bytes),
+                    journal=journal,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_index,
+                    covered_end=selection.covered_end,
+                    covered_rows=selection.covered_rows,
+                    live_inode=live_inode,
+                    live_size=live_size,
+                    appended_entries=appended_entries,
+                    node_ranges=node_ranges,
+                    display_mode=display_mode,
+                    session_id=session_id,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    journal_order=journal_order,
+                    strip_memo=strip_memo,
+                    hide_cross_session=hide_cross_session,
+                    has_more=has_more,
+                    reproject_view_key=reproject_view_key,
+                    raw_entry_cache=raw_entry_cache,
+                    costs_out=tail_suffix_s_costs,
+                    reprojected_out=tail_suffix_s_reprojected,
+                    trimmed_out=tail_suffix_s_trimmed,
+                )
+            if tail_suffix_s is not None:
+                older_runs_s, skipped_older_s = tail_suffix_s
+                if skipped_older_s:
+                    batched_capped_older = True
+                    selection_window_valid = False
+                elif hide_cross_session:
+                    selection_window_valid = False
+            else:
+                older_runs_s, older_ranges_s = _materialize_deferred(deferred)
+                if len(older_runs_s) != deferred_runs:
+                    raise _DeferredSelectFailed("deferred run count mismatch")
+                for k, v in older_ranges_s.items():
+                    node_ranges.setdefault(k, v)
+            n_older_s = len(older_runs_s)
+            if tail_suffix_s is not None and n_older_s < deferred_runs:
+                logical_run_offset += deferred_runs - n_older_s
+            runs = older_runs_s + runs
+            preloaded_raw = {k + n_older_s: v for k, v in preloaded_raw.items()}
+            trimmed_tail = {k + n_older_s: v for k, v in trimmed_tail.items()}
+            tail_trim_cost = {k + n_older_s: v for k, v in tail_trim_cost.items()}
+            hide_cross_precomputed = {k + n_older_s: v for k, v in hide_cross_precomputed.items()}
+            if tail_suffix_s is not None:
+                if len(tail_suffix_s_costs) == n_older_s:
+                    for i_cost, c_val in enumerate(tail_suffix_s_costs):
+                        tail_trim_cost[i_cost] = c_val
+                if len(tail_suffix_s_reprojected) == n_older_s:
+                    for i_rep, is_rep in enumerate(tail_suffix_s_reprojected):
+                        if is_rep:
+                            hide_cross_precomputed[i_rep] = older_runs_s[i_rep]
+                if len(tail_suffix_s_trimmed) == n_older_s:
+                    for i_trim, is_trim in enumerate(tail_suffix_s_trimmed):
+                        if is_trim:
+                            trimmed_tail[i_trim] = older_runs_s[i_trim]
+            run_modes = [
+                _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs_s)
+            ] + run_modes
+            if raw_ranges_run_idx is not None:
+                raw_ranges_run_idx += n_older_s
+            end_run_idx = len(runs) - 1
+            deferred = None
+            deferred_runs = 0
+
     # Handle any non-tail raw run not reached by the tail loop above.
     for idx in range(start_run_idx, end_run_idx + 1):
         is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
@@ -3912,6 +4330,12 @@ def _assemble_indexed_page(
             mid_cut_run_idx = idx
             for s in range(run.first_seq, cursor_seq):
                 extra_full_run_seqs.add(s)
+        elif idx in hide_cross_precomputed:
+            # Already resolved from ``_HIDE_CROSS_REPROJECT_CACHE`` (including
+            # any strict deferred tail-suffix splice): never re-lookup or
+            # overwrite a trimmed summary with its untrimmed cached run.
+            hide_cross_reproj_indices.add(idx)
+            continue
         elif hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
             hide_cross_reproj_indices.add(idx)
             cache_key = _reproject_run_cache_key(
@@ -3920,7 +4344,7 @@ def _assemble_indexed_page(
                 last_seq=run.last_seq,
                 settled=True,
                 is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
-                older_rows_exist=has_more or idx > 0,
+                older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                 supplements=supplements,
                 diff_bindings=diff_bindings,
             )
@@ -4003,7 +4427,7 @@ def _assemble_indexed_page(
     # makes over the full run, so the page stays byte-identical while the work
     # drops from O(run) to O(tail window).
     tail_idx = len(runs) - 1
-    if _tail_trim_eligible(tail_idx):
+    if _tail_trim_eligible(tail_idx) and tail_idx not in tail_trim_cost:
         _tail_is_raw, _tail_mid, _tail_hi = run_modes[tail_idx]
         if not _tail_is_raw:
             tail_base: CondensedRunSummary | None
@@ -4115,6 +4539,7 @@ def _assemble_indexed_page(
                         journal_order=journal_order,
                         strip_memo=strip_memo,
                         budget=max(1, max_wire_bytes - bound_acc),
+                        raw_entry_cache=raw_entry_cache,
                     )
                     if trimmed is not None:
                         trimmed_tail[idx] = trimmed
@@ -4123,7 +4548,7 @@ def _assemble_indexed_page(
                 _add_settled_run_seqs(run_obj, idx)
                 bound_acc += cost
                 if bound_acc >= max_wire_bytes:
-                    if idx > start_run_idx:
+                    if idx + deferred_runs + logical_run_offset > start_run_idx:
                         # Older runs cannot reach the page: never load their
                         # seqs and never project them in Step 3.
                         batched_capped_older = True
@@ -4159,15 +4584,21 @@ def _assemble_indexed_page(
         node_ranges.update(fetched)
 
     ranges_to_pread: dict[int, tuple[str, int, int]] = {}
+    raw_by_seq: dict[int, TranscriptEntry] = dict(appended_entries)
     for s in seqs_to_load:
-        if s in appended_entries or s >= selection.covered_rows:
+        if s in raw_by_seq:
+            continue
+        cached_entry = raw_entry_cache.get(s)
+        if cached_entry is not None:
+            raw_by_seq[s] = cached_entry
+            continue
+        if s >= selection.covered_rows:
             continue
         rng = node_ranges.get(s)
         if rng is None:
             raise _CompanionMismatch(f"missing byte range for seq {s}")
         ranges_to_pread[s] = rng
 
-    raw_by_seq: dict[int, TranscriptEntry] = dict(appended_entries)
     if ranges_to_pread:
         raw_by_seq.update(
             _pread_entries_by_seq(
@@ -4196,7 +4627,7 @@ def _assemble_indexed_page(
                     cut_entries,
                     settled=True,
                     is_tail_run=False,
-                    older_rows_exist=has_more or idx > 0,
+                    older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                     supplements=supplements,
                     diff_bindings=diff_bindings,
                     cache_view=reproject_view_key,
@@ -4210,7 +4641,7 @@ def _assemble_indexed_page(
                     ),
                     settled=True,
                     is_tail_run=False,
-                    older_rows_exist=has_more or idx > 0,
+                    older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                 )
             if reproj is None:
                 continue
@@ -4228,7 +4659,7 @@ def _assemble_indexed_page(
                     full_entries,
                     settled=True,
                     is_tail_run=(idx == len(runs) - 1 and tail_reaches_eof),
-                    older_rows_exist=has_more or idx > 0,
+                    older_rows_exist=has_more or (idx + deferred_runs + logical_run_offset) > 0,
                     supplements=supplements,
                     diff_bindings=diff_bindings,
                     cache_view=reproject_view_key,
@@ -4414,7 +4845,7 @@ def _assemble_indexed_page(
 
     if append_base_out is not None:
         append_out: CondensedAppendBase | None = None
-        if before_id is None and around_id is None and selection_window_valid:
+        if before_id is None and around_id is None and selection_window_valid and deferred is None:
             append_out = _append_base_for_page(
                 journal,
                 runs=runs,
@@ -5445,7 +5876,7 @@ def read_condensed_tail_streaming(
                             wall_budget_hit = True
                             break
                         continue
-                    entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                    entry = TranscriptEntry.from_json_bytes(raw)
                     if entry is None:
                         if raw_len > 65536 and time.monotonic() >= deadline:
                             hit_budget = True
