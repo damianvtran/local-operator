@@ -1514,10 +1514,125 @@ def test_traces_truncated_display_never_prints_a_skipping_cursor() -> None:
     assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
     assert "Display limited." in text
     assert f"cursor={long_cursor}" not in text
-    match = re.search(r"limit=(\d+) \(same cursor, if any\)", text)
+    match = re.search(r"Display limit hit: re-run the same filters with limit=(\d+)", text)
     assert match is not None and 0 < int(match.group(1)) < 25
     assert f"Showing {match.group(1)} of 25 rows." in text
-    assert text.splitlines()[-1].startswith("Rows omitted by the display limit:")
+    assert text.splitlines()[-1].startswith("Display limit hit: re-run the same filters with")
+    assert "to read the next page." not in text
+
+
+def test_traces_display_limited_text_in_fields_does_not_drop_the_cursor() -> None:
+    from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+
+    cursor = "eyJmcm9tIjoiMjAyNi0xMi0wMiJ9.AAAAAAAAAAAAAAAAAAAAAA"
+    # Truncation is detected structurally, never by matching rendered prose:
+    # an org or member label that reads like the display-limit notice must not
+    # suppress the continuation cursor of a page that renders whole.
+    org_text = guard_tool._format_traces(
+        "Acme Corp (Display limited. archive)",
+        {"traces": [_trace_row(i) for i in range(3)], "next_cursor": cursor},
+    )
+    lines = org_text.splitlines()
+    assert not any(
+        line.startswith("Display limited. Some rows or detail omitted.") for line in lines
+    )
+    assert not any(line.startswith("Display limit hit:") for line in lines)
+    assert len(org_text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
+    assert _rendered_ids(org_text) == [0, 1, 2]
+    assert lines[-1].endswith(f"cursor={cursor} to read the next page.")
+
+    member_rows = [{**_trace_row(i), "member_name": "Display limited."} for i in range(6)]
+    member_text = guard_tool._format_traces(
+        "Acme", {"traces": member_rows, "next_cursor": cursor}, requested_limit=50
+    )
+    assert len(member_text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
+    assert _rendered_ids(member_text) == list(range(6))
+    assert "Display limit hit:" not in member_text
+    assert f"Note: native guard returns up to {guard_tool._TRACES_PAGE_LIMIT}" in member_text
+    assert member_text.splitlines()[-1].endswith(f"cursor={cursor} to read the next page.")
+
+
+def _multibyte_max_cap_trace(i: int) -> dict[str, Any]:
+    """A max-cap row with multibyte text: wider than any ASCII worst-case row."""
+
+    wide = "界"
+    return {
+        **_max_cap_trace(),
+        "team_label": wide * 64,
+        "member_name": wide * 64,
+        "member_email": wide * 80,
+        "outcome": wide * 24,
+        "effort": wide * 16,
+        "billing_mode": wide * 24,
+        "total_ms": 5000 + i,
+        "cache_break_breakdown": {
+            wide * 48: 999999999999,
+            wide * 47 + "a": 999999999998,
+            wide * 46 + "bc": 999999999997,
+            wide * 45 + "def": 999999999996,
+        },
+    }
+
+
+def test_traces_multibyte_wide_page_is_lossless_via_smaller_page_recovery(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+
+    total = guard_tool._TRACES_PAGE_LIMIT
+    fake = _PagingTracesClient([_multibyte_max_cap_trace(i) for i in range(total)])
+    _team(monkeypatch, "admin")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _root: fake)
+
+    seen: list[int] = []
+    cursor: str | None = None
+    limit: int | None = None
+    recoveries = 0
+    calls = 0
+    while calls < 30:
+        args: dict[str, Any] = {
+            "action": "traces",
+            "from_day": "2027-01-01",
+            "to_day": "2027-01-01",
+        }
+        if limit is not None:
+            args["limit"] = limit
+        if cursor is not None:
+            args["cursor"] = cursor
+        result = _run(args)
+        assert not result.is_error
+        text = _text(result)
+        calls += 1
+        assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
+        recovery = re.search(
+            r"Display limit hit: re-run the same filters with limit=(\d+) \(same cursor, if any\)",
+            text,
+        )
+        if recovery is not None:
+            # The display omitted rows: no cursor is printed, the message names
+            # the exact rows shown, and the same cursor is retried with that
+            # smaller page (the truncated display's rows are superseded).
+            recoveries += 1
+            assert "to read the next page." not in text
+            assert "Note: native guard returns up to" not in text
+            assert text.splitlines()[-1].startswith("Display limit hit: re-run the same filters")
+            new_limit = int(recovery.group(1))
+            assert 0 < new_limit < total
+            assert len(_rendered_ids(text)) == new_limit
+            limit = new_limit
+            continue
+        page_ids = _rendered_ids(text)
+        assert len(page_ids) == fake.page_sizes[-1]
+        seen.extend(page_ids)
+        match = re.search(r"cursor=(\S+) to read the next page\.", text)
+        if match is None:
+            break
+        cursor = match.group(1)
+        limit = None
+    assert recoveries > 0
+    assert seen == list(range(total))
+    assert len(set(seen)) == total
 
 
 def test_diagnostics_and_traces_forward_the_cursor_to_the_client(

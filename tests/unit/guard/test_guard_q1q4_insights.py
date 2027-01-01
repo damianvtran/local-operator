@@ -1620,9 +1620,7 @@ def test_guard_trace_retries_fit_whole_rows_within_byte_budget(team: str) -> Non
     assert "retries=3" in row
     # A page at the page limit renders every row whole, retries included, even
     # with a multibyte team label — the server pages by the limit it receives.
-    text = guard_tool._format_traces(
-        "AB", {"traces": [retried] * guard_tool._TRACES_PAGE_LIMIT}
-    )
+    text = guard_tool._format_traces("AB", {"traces": [retried] * guard_tool._TRACES_PAGE_LIMIT})
     assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS and truncate_output(text) == text
     assert "Display limited." not in text and "Showing" not in text
     assert text.splitlines()[2:] == [row] * guard_tool._TRACES_PAGE_LIMIT
@@ -1636,9 +1634,7 @@ def test_guard_trace_retries_fit_whole_rows_within_byte_budget(team: str) -> Non
     shown = shown_idx
     assert 0 < shown < 25 and rows[:shown] == [row] * shown
     assert rows[shown] == f"Showing {shown} of 25 rows."
-    assert rows[-1].startswith(
-        "Rows omitted by the display limit: re-run the same filters with limit="
-    )
+    assert rows[-1].startswith("Display limit hit: re-run the same filters with limit=")
     assert f"limit={shown} (same cursor, if any)" in rows[-1]
 
 

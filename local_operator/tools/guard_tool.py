@@ -128,10 +128,13 @@ _MAX_TRACES_LIMIT = 50
 # ``next_cursor`` past every row of that page. The native tool renders the whole
 # page into TOOL_OUTPUT_LIMIT_CHARS (8192 bytes), so asking for more rows than a
 # page can render would let the display cap silently drop rows that the cursor
-# then skips. Six is the largest page whose worst-case rendered rows (max-length
-# label/filter fields, four cache-break entries, split costs, a 512-char cursor
-# footer and the page-size note) still fit the output cap whole; see
-# ``test_traces_page_limit_renders_whole_worst_case_page``.
+# then skips. Six is the largest page whose ASCII worst-case rendered rows
+# (max-length label/filter fields, four cache-break entries, split costs, a
+# 512-char cursor footer and the page-size note) still fit the output cap whole
+# (~800 B headroom); wider multibyte pages stay lossless through the smaller-page
+# recovery hint in ``_format_traces``. The trade-off of the worst-case guarantee
+# is page count (a 30-row window takes five pages instead of one), never data.
+# See ``test_traces_page_limit_renders_whole_worst_case_page``.
 _TRACES_PAGE_LIMIT = 6
 # Stands in for a server ``next_cursor`` outside the signed cursor grammar, so a
 # paged read still reports more rows without echoing an unparseable value (S-1).
@@ -2501,6 +2504,9 @@ class _InsightRows:
         self.rows = rows
         self.supplied = supplied
         self.shown: list[str] = []
+        # Set by ``_format_insight_view`` only when it took the display-limited
+        # branch, so callers can tell truncation from prose that merely looks like it.
+        self.truncated = False
 
     def render(self, rows: list[str]) -> list[str]:
         lines = [self.heading, *rows]
@@ -2555,6 +2561,9 @@ def _format_insight_view(
     # Reserve every heading and zero-row notice (including empty/partial
     # scans) before optional detail. Only fixed labels and counts go here.
     sections = [events, *breakdowns] if events else list(breakdowns)
+    # Structural truncation signal: only this branch drops supplied rows.
+    for section in sections:
+        section.truncated = True
     reserved = sum(len(line) + 1 for section in sections for line in section.render([]))
     health_omitted = "Health: omitted by the display limit."
     if health:
@@ -3603,29 +3612,31 @@ def _format_traces(
         heading = f"Traces ({len(traces)}):"
         section = _InsightRows(heading, rows, len(traces))
         text = _format_insight_view({}, lead, section, footer=footer)
-        if "Display limited." in text:
+        if section.truncated and len(section.shown) < len(rows):
             # Belt and braces: an adversarially wide (multibyte) page can still
             # overflow the byte cap even at the page limit. The server cursor
             # points past every row it returned, so printing it would skip the
             # rows the display omitted. Ask for a smaller page instead: the
             # server pages by the limit it receives, so the same cursor with
-            # limit=<shown> returns exactly the rows that fit.
+            # limit=<shown> returns exactly the rows that fit. The note about the
+            # normal page size is dropped with the cursor it refers to.
             shown = len(section.shown)
-            for _ in range(3):
+            for _ in range(10):
                 recovery = (
-                    "Rows omitted by the display limit: re-run the same filters with "
-                    f"limit={shown} (same cursor, if any) to read every row without skipping."
+                    f"Display limit hit: re-run the same filters with limit={shown} "
+                    "(same cursor, if any) to read every row without skipping."
                     if shown
                     else (
-                        "Rows omitted by the display limit: narrow from_day/to_day or "
-                        "other filters, request a smaller limit, or review Guard in Console."
+                        "Display limit hit: narrow from_day/to_day or other filters, "
+                        "request a smaller limit, or review Guard in Console."
                     )
                 )
                 section = _InsightRows(heading, rows, len(traces))
-                text = _format_insight_view({}, lead, section, footer=[*notes, recovery])
-                if len(section.shown) == shown:
+                text = _format_insight_view({}, lead, section, footer=[recovery])
+                displayed = len(rows) if not section.truncated else len(section.shown)
+                if displayed == shown:
                     break
-                shown = len(section.shown)
+                shown = displayed
         return text
     return "\n".join([*lead, "Traces: none in this window.", *footer])
 
@@ -4106,9 +4117,7 @@ def _execute(
         # a larger requested limit stays accepted and only shrinks the page, so
         # the printed cursor always lines up with the rows shown.
         effective_limit = (
-            _TRACES_PAGE_LIMIT
-            if params.limit is None
-            else min(params.limit, _TRACES_PAGE_LIMIT)
+            _TRACES_PAGE_LIMIT if params.limit is None else min(params.limit, _TRACES_PAGE_LIMIT)
         )
         return _call_insights_api(
             tool_call_id,
