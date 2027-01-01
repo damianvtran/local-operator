@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 
 from local_operator.server import interaction_timing
@@ -524,6 +525,18 @@ async def test_a_condensed_open_records_every_history_sub_stage(
         assert fields[name] >= 0.0, (name, fields[name])
     assert fields["preheader_ms"] >= 0.0
     assert fields["history_ms"] >= 0.0
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _isolate_interaction_writer() -> AsyncIterator[None]:
+    # The process-wide writer retains the first log directory until shutdown.
+    # Release any previous app's sink before redirecting it, and always drain
+    # our own, even when an assertion fails before the ASGI shutdown below.
+    await interaction_timing.flush()
+    try:
+        yield
+    finally:
+        await interaction_timing.flush()
 
 
 def _events_app(tmp_path: Path) -> FastAPI:
