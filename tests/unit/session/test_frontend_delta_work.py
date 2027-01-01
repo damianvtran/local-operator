@@ -216,10 +216,12 @@ def test_attached_scalar_callback_preserves_unrelated_collection_facades(tmp_pat
         patch.object(viewer.mcp_manager, "replace", wraps=viewer.mcp_manager.replace) as mcp,
     ):
         viewer._on_frontend_update(delta(activity_phase="responding").model_dump(mode="json"))
+        viewer._flush_frontend_applies()
         for spy in (jobs, comms, wakes, mcp):
             spy.assert_not_called()
         update = FrontendUpdate(epoch="owner", sequence=2, changes={"jobs": []})
         viewer._on_frontend_update(update.model_dump(mode="json"))
+        viewer._flush_frontend_applies()
         jobs.assert_called_once()
         comms.assert_called_once()
         wakes.assert_not_called()
