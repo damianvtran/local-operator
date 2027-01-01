@@ -46,8 +46,9 @@ WHAT "VERIFIED" MEANS (all must hold, see :meth:`AppAttestVerifier.verify`):
    on (:data:`REQUIRED_FUSES`). Without this a NEW main executable next to an
    OLD same-team framework would pass step 2.
 5. TOCTOU guard for step 4: the bundle must be UNCHANGED since the static
-   check that vouched for it. Every entry under ``Contents`` (``os.walk``,
-   symlinks not followed, any unreadable directory a refusal) is walked:
+   check that vouched for it. Every entry under ``Contents`` (iterative
+   ``os.scandir``, symlinks not followed, any unreadable directory a refusal)
+   is walked:
    on a cache miss the newest ``ctime`` is read before and after the static
    check, and any difference refuses with ``modified-after-launch``; on a
    cache hit it is compared with the baseline stored alongside the cached
@@ -118,7 +119,6 @@ import ctypes.util
 import hashlib
 import json
 import logging
-import mmap
 import os
 import socket
 import stat
@@ -318,21 +318,89 @@ def peer_audit_token(sock: socket.socket) -> bytes:
     return sock.getsockopt(sol_local, local_peertoken, 32)
 
 
-def fuse_wires(path: str) -> list[bytes]:
-    """Every fuse wire in a (possibly universal) framework binary."""
+#: Chunk size for streaming ``fuse_wires`` reads (2 MiB). Large enough to keep
+#: syscall overhead negligible across the ~200 MB Electron Framework binary
+#: while keeping each in-memory ``find()`` GIL slice sub-millisecond and
+#: releasing the GIL on every ``readinto`` call (unlike ``mmap.find()``, which
+#: holds the GIL across the entire file scan and any VM page faults).
+_FUSE_CHUNK_BYTES = 2 * 1024 * 1024
+#: Maximum bytes that can belong to a single fuse record: sentinel + version
+#: byte + length byte + up to 255 wire bytes (``length`` is a single uint8).
+_FUSE_MAX_RECORD_BYTES = len(FUSE_SENTINEL) + 2 + 255
+
+
+def fuse_wires(path: str, *, _chunk_size: int = _FUSE_CHUNK_BYTES) -> list[bytes]:
+    """Every fuse wire in a (possibly universal) framework binary.
+
+    Streams the binary in fixed chunks into one reusable ``bytearray`` via
+    ``readinto`` so every I/O read releases the GIL instead of pinning the
+    interpreter inside CPython's GIL-held ``mmap.find()``. Preserves exact
+    boundary overlap so any sentinel, header, or wire payload spanning a chunk
+    boundary — including back-to-back or nested sentinels — produces the exact
+    same wire list as a whole-file scan.
+    """
+    if _chunk_size <= 0:
+        raise ValueError("chunk size must be positive")
+    sentinel = FUSE_SENTINEL
+    sentinel_len = len(sentinel)
+    overlap = sentinel_len - 1
     wires: list[bytes] = []
-    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        at = mm.find(FUSE_SENTINEL)
-        while at != -1:
-            head = at + len(FUSE_SENTINEL)
-            version, length = mm[head], mm[head + 1]
-            if version != 1:
-                # An unknown wire version could reorder fuses; refuse rather
-                # than read positions under the wrong layout.
-                wires.append(b"")
-            else:
-                wires.append(bytes(mm[head + 2 : head + 2 + length]))
-            at = mm.find(FUSE_SENTINEL, head)
+    # Reserve room for the longest deferred carry (< _FUSE_MAX_RECORD_BYTES)
+    # plus one full chunk read so the buffer never resizes or churns the heap.
+    buf = bytearray(_FUSE_MAX_RECORD_BYTES + _chunk_size)
+    valid = 0
+    with open(path, "rb") as fh, memoryview(buf) as mv:
+        while True:
+            read_n = fh.readinto(mv[valid : valid + _chunk_size])
+            eof = not read_n
+            if read_n:
+                valid += read_n
+            pos = 0
+            deferred = False
+            while True:
+                at = buf.find(sentinel, pos, valid)
+                if at == -1:
+                    break
+                head = at + sentinel_len
+                if head + 2 > valid:
+                    if not eof:
+                        rem = valid - at
+                        if at:
+                            buf[:rem] = buf[at:valid]
+                        valid = rem
+                        deferred = True
+                        break
+                    # Truncated header at EOF: refuse this slice rather than
+                    # skipping it (fuses_hardened rejects an empty wire).
+                    wires.append(b"")
+                    pos = head
+                    continue
+                version, length = buf[head], buf[head + 1]
+                if version != 1:
+                    # An unknown wire version could reorder fuses; refuse rather
+                    # than read positions under the wrong layout.
+                    wires.append(b"")
+                else:
+                    wire_end = head + 2 + length
+                    if wire_end > valid and not eof:
+                        rem = valid - at
+                        if at:
+                            buf[:rem] = buf[at:valid]
+                        valid = rem
+                        deferred = True
+                        break
+                    wires.append(bytes(mv[head + 2 : min(valid, wire_end)]))
+                # Resume immediately after the sentinel (not after the wire) so
+                # a duplicate or nested sentinel inside a wire is never missed.
+                pos = head
+            if eof:
+                break
+            if not deferred:
+                keep = max(pos, valid - overlap)
+                rem = valid - keep
+                if rem and keep:
+                    buf[:rem] = buf[keep:valid]
+                valid = rem
     return wires
 
 
@@ -362,10 +430,6 @@ def parse_procargs2(buf: bytes) -> str:
     return os.fsdecode(buf[4:end])
 
 
-def _raise(exc: OSError) -> None:
-    raise exc
-
-
 def newest_ctime(bundle: Path) -> float:
     """The newest ``ctime`` of ``Contents`` and every entry beneath it.
 
@@ -373,17 +437,23 @@ def newest_ctime(bundle: Path) -> float:
     (``com.apple.macl`` from TCC, LaunchServices' last-used date), which bump
     its ctime with no code change, and the root itself cannot be swapped under
     a running process (the main executable is resolved by vnode, so a renamed
-    bundle moves with it). ``lstat`` throughout and ``followlinks=False``: a
-    symlink's own ctime is what a swap changes. ``os.walk`` swallows listing
-    errors by default; ``_raise`` makes an unreadable directory a refusal.
+    bundle moves with it). ``lstat`` / ``follow_symlinks=False`` throughout: a
+    symlink's own ctime is what a swap changes, and symlinked directories are
+    never descended. Iterative ``os.scandir`` avoids ``os.walk``'s path joins
+    and duplicate per-entry ``lstat`` calls while propagating every ``OSError``
+    (unreadable directory, missing entry) directly as a fail-closed refusal.
     """
     root = bundle / "Contents"
     newest = os.lstat(root).st_ctime
-    for parent, dirs, files in os.walk(root, onerror=_raise, followlinks=False):
-        for name in (*dirs, *files):
-            ctime = os.lstat(os.path.join(parent, name)).st_ctime
-            if ctime > newest:
-                newest = ctime
+    stack: list[str] = [os.fspath(root)]
+    while stack:
+        with os.scandir(stack.pop()) as entries:
+            for entry in entries:
+                ctime = entry.stat(follow_symlinks=False).st_ctime
+                if ctime > newest:
+                    newest = ctime
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
     return newest
 
 

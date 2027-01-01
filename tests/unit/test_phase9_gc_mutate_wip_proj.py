@@ -129,6 +129,7 @@ def test_slow_gc_callback_logs_pid_counts_frozen_only_when_slow(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(gc_policy.GC_HISTOGRAM_ENV, "1")
     assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
 
     # The stop callback must NEVER call gc.get_objects(): it ran with the GIL
@@ -176,6 +177,7 @@ def test_slow_gc_callback_requests_histogram_without_walking_or_starting_threads
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(gc_policy.GC_HISTOGRAM_ENV, "1")
     assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
 
     class _FakeWakeup:
@@ -283,6 +285,7 @@ def test_histogram_worker_walks_heap_off_callback_for_slow_pause(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(gc_policy.GC_HISTOGRAM_ENV, "1")
     assert (
         gc_policy.tune_serve_gc(
             slow_pause_ms=250.0,

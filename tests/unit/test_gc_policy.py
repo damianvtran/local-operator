@@ -274,13 +274,61 @@ def test_slow_gc_stop_callback_uses_cheap_counters_never_get_objects(
     assert "tracked=" not in message
 
 
-def test_a_multi_second_pause_spawns_the_heap_histogram_off_the_callback(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("env_value", [None, "", "0", "false", "no", "off", " FALSE "])
+def test_heap_histogram_is_disabled_by_default_and_never_calls_get_objects(
+    env_value: str | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """By default, slow GC pauses log the O(1) warning without spawning or walking."""
+    import logging
+
+    if env_value is None:
+        monkeypatch.delenv(gc_policy.GC_HISTOGRAM_ENV, raising=False)
+    else:
+        monkeypatch.setenv(gc_policy.GC_HISTOGRAM_ENV, env_value)
+    assert gc_policy.gc_histogram_enabled() is False
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
+    assert gc_policy._histogram_enabled is False
+    assert gc_policy._histogram_worker_thread is None
+
+    get_objects_calls = 0
+
+    def forbidden_get_objects(*args: object, **kwargs: object) -> list[object]:
+        nonlocal get_objects_calls
+        get_objects_calls += 1
+        raise AssertionError("gc.get_objects() must not run when GC histogram is disabled")
+
+    monkeypatch.setattr(gc_policy.gc, "get_objects", forbidden_get_objects)
+    ticks = iter([1_000_000_000, 2_500_000_000])  # 1 500 ms Gen-2 pause
+    monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._slow_gc_callback("start", {"generation": 2})
+        gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 5, "uncollectable": 0})
+    assert gc_policy.wait_for_heap_histogram(timeout=1.0) is True
+    assert get_objects_calls == 0
+    assert gc_policy._histogram_request is None
+    assert gc_policy._histogram_worker_thread is None
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any("slow GC pause:" in msg and "elapsed=1500.0ms" in msg for msg in messages)
+    assert not any("slow GC heap histogram" in msg for msg in messages)
+
+
+@pytest.mark.parametrize("env_value", ["1", "true", "yes", "on", " 1 "])
+def test_a_multi_second_pause_spawns_the_heap_histogram_when_opted_in(
+    env_value: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import logging
     import threading
 
+    monkeypatch.setenv(gc_policy.GC_HISTOGRAM_ENV, env_value)
+    assert gc_policy.gc_histogram_enabled() is True
     assert gc_policy.tune_serve_gc(slow_pause_ms=250.0, histogram_ms=1_000.0) is True
+    assert gc_policy._histogram_enabled is True
+    assert gc_policy._histogram_worker_thread is not None
+    assert gc_policy._histogram_worker_thread.is_alive()
     done = threading.Event()
     requested: list[tuple[float, object, int]] = []
     walked: list[tuple[float, object, int]] = []
@@ -309,6 +357,16 @@ def test_a_multi_second_pause_spawns_the_heap_histogram_off_the_callback(
     assert walked[0][0] < 0
     assert walked[0][0] == pytest.approx(-requested[0][0])
     assert walked[0][2] != main_ident, "the histogram walk ran inline in the GC stop callback"
+
+
+def test_tune_serve_gc_force_disable_stops_histogram_worker() -> None:
+    assert gc_policy.tune_serve_gc(histogram_enabled=True) is True
+    worker = gc_policy._histogram_worker_thread
+    assert worker is not None and worker.is_alive()
+    assert gc_policy.tune_serve_gc(force=True, histogram_enabled=False) is True
+    assert gc_policy._histogram_enabled is False
+    assert gc_policy._histogram_worker_thread is None
+    assert not worker.is_alive()
 
 
 def test_heap_histogram_logs_tracked_count_and_top_types(

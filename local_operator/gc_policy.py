@@ -78,12 +78,21 @@ RUNTIME_GC_THRESHOLDS: tuple[int, int, int] = (4_000, 20, 150)
 #: milliseconds so future heap regressions surface with ground-truth telemetry.
 SLOW_GC_PAUSE_MS: float = 250.0
 
+#: Environment variable that opts into the post-GC ``gc.get_objects()`` heap
+#: histogram worker. Off by default: ``gc.get_objects()`` materializes every
+#: tracked object (~1.1-1.2 M objects on a live ``lop serve`` heap) into one
+#: Python ``list`` in C without releasing the GIL, causing an extra 155-714 ms
+#: uninterruptible GIL aftershock right after a slow Gen-2 pause as backlogged
+#: requests arrive. Export ``LOCAL_OPERATOR_GC_HISTOGRAM=1`` (any value outside
+#: empty / ``0`` / ``false`` / ``no`` / ``off``) when actively diagnosing heap
+#: growth; the zero-cost ``slow GC pause:`` warning always stays on.
+GC_HISTOGRAM_ENV: str = "LOCAL_OPERATOR_GC_HISTOGRAM"
+_HISTOGRAM_FALSY: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
+
 #: A pause at or above this many milliseconds ALSO requests a heap histogram
-#: from the persistent histogram worker thread (``Counter(map(type, ...))``
-#: over ``gc.get_objects()``) and never inline in the GC stop callback, which
-#: holds the GIL right after the stall: the list build is O(heap) (1.5-2 M
-#: objects on the live serve heap) and made the pause longer than the pause it
-#: was logging.
+#: from the persistent histogram worker thread when
+#: :data:`GC_HISTOGRAM_ENV` opts in (``Counter(map(type, ...))`` over
+#: ``gc.get_objects()``) and never inline in the GC stop callback.
 SLOW_GC_HISTOGRAM_MS: float = 1_000.0
 
 #: Minimum seconds between heap-histogram walks per process. The walk is
@@ -127,6 +136,10 @@ _histogram_ms: float = SLOW_GC_HISTOGRAM_MS
 #: :data:`SLOW_GC_HISTOGRAM_COOLDOWN_S` / :data:`SLOW_GC_HISTOGRAM_SAMPLE_MAX`).
 _histogram_cooldown_s: float = SLOW_GC_HISTOGRAM_COOLDOWN_S
 _histogram_sample_max: int = SLOW_GC_HISTOGRAM_SAMPLE_MAX
+#: Whether post-GC ``gc.get_objects()`` histograms are enabled for this
+#: process (off by default; opted in via :data:`GC_HISTOGRAM_ENV` or
+#: ``tune_serve_gc(histogram_enabled=True)``).
+_histogram_enabled: bool = False
 #: Stack of ``time.perf_counter_ns()`` start stamps pushed on ``"start"`` and
 #: popped on ``"stop"`` by :func:`_slow_gc_callback`.
 _gc_starts: list[int] = []
@@ -153,6 +166,15 @@ _file_handler: logging.Handler | None = None
 #: The daemon-thread listener that owns the rotating file sink, and the sink itself.
 _file_listener: QueueListener | None = None
 _file_sink: logging.Handler | None = None
+
+
+def gc_histogram_enabled() -> bool:
+    """Whether :data:`GC_HISTOGRAM_ENV` opts into post-GC heap histograms.
+
+    Read from the environment on every call (never cached at import) so tests
+    and launchers that mutate ``os.environ`` after import take effect cleanly.
+    """
+    return os.environ.get(GC_HISTOGRAM_ENV, "").strip().lower() not in _HISTOGRAM_FALSY
 
 
 def gc_log_path(pid: int | None = None) -> Path:
@@ -201,7 +223,7 @@ def _slow_gc_callback(phase: str, info: dict[str, int]) -> None:
                     counts[2],
                     gc.get_freeze_count(),
                 )
-                if elapsed_ms >= _histogram_ms:
+                if _histogram_enabled and elapsed_ms >= _histogram_ms:
                     _request_heap_histogram(elapsed_ms, generation, tid)
     except Exception:  # noqa: BLE001 — a GC callback must never raise into CPython GC
         return
@@ -212,11 +234,14 @@ def _request_heap_histogram(elapsed_ms: float, generation: object, tid: int) -> 
 
     Runs on the GC stop callback, which holds the GIL right after the stall, so
     it only stores the request tuple and sets an ``Event`` (microseconds).
+    No-op unless :data:`_histogram_enabled` is true.
     Starting a thread here measured ~28 ms at a 1.5 M-object heap: ``Thread.start()``
     waits for the new thread's first GIL slice, which ``gc.get_objects()`` then
     holds for its whole O(heap) list build.
     """
     global _histogram_request
+    if not _histogram_enabled:
+        return
     _histogram_request = (elapsed_ms, generation, tid)
     wakeup = _histogram_wakeup
     if wakeup is not None:
@@ -280,6 +305,31 @@ def _ensure_histogram_worker() -> None:
     _histogram_worker_thread = thread
     _histogram_worker_pid = pid
     thread.start()
+
+
+def _stop_histogram_worker() -> None:
+    """Shut down and clear the persistent histogram worker, if any."""
+    global _histogram_request, _histogram_last_walk
+    global _histogram_wakeup, _histogram_shutdown
+    global _histogram_worker_thread, _histogram_worker_pid
+    shutdown = _histogram_shutdown
+    wakeup = _histogram_wakeup
+    worker = _histogram_worker_thread
+    if shutdown is not None and wakeup is not None:
+        shutdown.set()
+        wakeup.set()
+        if worker is not None:
+            try:
+                worker.join(timeout=2.0)
+            except Exception:  # noqa: BLE001 — teardown must never raise
+                pass
+    _histogram_wakeup = None
+    _histogram_shutdown = None
+    _histogram_worker_thread = None
+    _histogram_worker_pid = None
+    _histogram_request = None
+    _histogram_last_walk = None
+    _histogram_active.clear()
 
 
 def _histogram_worker(wakeup: threading.Event, shutdown: threading.Event) -> None:
@@ -411,6 +461,7 @@ def tune_serve_gc(
     histogram_ms: float = SLOW_GC_HISTOGRAM_MS,
     histogram_cooldown_s: float = SLOW_GC_HISTOGRAM_COOLDOWN_S,
     histogram_sample_max: int = SLOW_GC_HISTOGRAM_SAMPLE_MAX,
+    histogram_enabled: bool | None = None,
     thresholds: tuple[int, int, int] | None = None,
 ) -> bool:
     """Raise Gen-0/Gen-1/Gen-2 GC thresholds and install the slow-GC pause logger.
@@ -425,12 +476,16 @@ def tune_serve_gc(
         histogram_ms: pause floor for the off-callback heap histogram.
         histogram_cooldown_s: minimum seconds between histogram walks.
         histogram_sample_max: ceiling on objects counted per histogram walk.
+        histogram_enabled: opt in/out of the post-GC ``gc.get_objects()`` heap
+            histogram worker; ``None`` (default) follows
+            :func:`gc_histogram_enabled` (``LOCAL_OPERATOR_GC_HISTOGRAM``, off
+            by default).
         thresholds: optional ``(gen0, gen1, gen2)`` floor; defaults to
             :data:`SERVE_GC_THRESHOLDS`. Session runtimes pass
             :data:`RUNTIME_GC_THRESHOLDS`.
     """
     global _tuned_pid, _original_thresholds, _slow_pause_ms, _histogram_ms
-    global _histogram_cooldown_s, _histogram_sample_max
+    global _histogram_cooldown_s, _histogram_sample_max, _histogram_enabled
     pid = os.getpid()
     if not force and _tuned_pid == pid:
         return False
@@ -451,15 +506,23 @@ def tune_serve_gc(
         _histogram_ms = float(histogram_ms)
         _histogram_cooldown_s = float(histogram_cooldown_s)
         _histogram_sample_max = int(histogram_sample_max)
+        enable_histogram = (
+            gc_histogram_enabled() if histogram_enabled is None else bool(histogram_enabled)
+        )
+        _histogram_enabled = enable_histogram
         if _slow_gc_callback not in gc.callbacks:
             gc.callbacks.append(_slow_gc_callback)
         _attach_file_handler()
-        _ensure_histogram_worker()
+        if enable_histogram:
+            _ensure_histogram_worker()
+        else:
+            _stop_histogram_worker()
         _tuned_pid = pid
         logger.debug(
-            "serve GC tuned: thresholds=%s slow_pause_ms=%.1f",
+            "serve GC tuned: thresholds=%s slow_pause_ms=%.1f histogram=%s",
             gc.get_threshold(),
             _slow_pause_ms,
+            "on" if _histogram_enabled else "off",
         )
         return True
     except Exception:  # noqa: BLE001 — tuning must never fail process startup
@@ -513,10 +576,7 @@ def freeze_startup_heap(
 def reset_for_tests() -> None:
     """Forget per-process guards, remove the GC callback, and restore thresholds."""
     global _frozen_pid, _tuned_pid, _original_thresholds, _slow_pause_ms, _histogram_ms
-    global _histogram_cooldown_s, _histogram_sample_max
-    global _histogram_request, _histogram_last_walk
-    global _histogram_wakeup, _histogram_shutdown
-    global _histogram_worker_thread, _histogram_worker_pid
+    global _histogram_cooldown_s, _histogram_sample_max, _histogram_enabled
     global _file_handler, _file_listener, _file_sink
     _frozen_pid = None
     _tuned_pid = None
@@ -524,24 +584,8 @@ def reset_for_tests() -> None:
     _histogram_ms = SLOW_GC_HISTOGRAM_MS
     _histogram_cooldown_s = SLOW_GC_HISTOGRAM_COOLDOWN_S
     _histogram_sample_max = SLOW_GC_HISTOGRAM_SAMPLE_MAX
-    shutdown = _histogram_shutdown
-    wakeup = _histogram_wakeup
-    worker = _histogram_worker_thread
-    if shutdown is not None and wakeup is not None:
-        shutdown.set()
-        wakeup.set()
-        if worker is not None:
-            try:
-                worker.join(timeout=2.0)
-            except Exception:  # noqa: BLE001 — teardown must never raise
-                pass
-    _histogram_wakeup = None
-    _histogram_shutdown = None
-    _histogram_worker_thread = None
-    _histogram_worker_pid = None
-    _histogram_request = None
-    _histogram_last_walk = None
-    _histogram_active.clear()
+    _histogram_enabled = False
+    _stop_histogram_worker()
     _gc_starts.clear()
     if _file_handler is not None:
         logger.removeHandler(_file_handler)

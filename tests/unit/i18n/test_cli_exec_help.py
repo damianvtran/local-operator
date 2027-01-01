@@ -331,6 +331,7 @@ def test_without_slow_gc_telemetry_joins_inflight_histogram_thread(monkeypatch):
 
     gc_policy.reset_for_tests()
     try:
+        monkeypatch.setenv(gc_policy.GC_HISTOGRAM_ENV, "1")
         gc_policy.tune_serve_gc(force=True, histogram_ms=1_000.0)
         monkeypatch.setattr(gc_policy, "_log_heap_histogram", _slow_walk)
         gc_policy._request_heap_histogram(1_200.0, 2, 1)

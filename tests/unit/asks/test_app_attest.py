@@ -22,6 +22,7 @@ import base64
 import hashlib
 import json
 import logging
+import mmap
 import os
 import shutil
 import subprocess
@@ -705,12 +706,205 @@ def test_fuse_wire_policy(wires: list[bytes], hardened: bool) -> None:
     assert app_attest.fuses_hardened(wires) is hardened
 
 
+def _mmap_fuse_wires(path: str) -> list[bytes]:
+    """Reference whole-file ``mmap`` parser used to pin byte-for-byte parity."""
+    wires: list[bytes] = []
+    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        at = mm.find(FUSE_SENTINEL)
+        while at != -1:
+            head = at + len(FUSE_SENTINEL)
+            version, length = mm[head], mm[head + 1]
+            if version != 1:
+                wires.append(b"")
+            else:
+                wires.append(bytes(mm[head + 2 : head + 2 + length]))
+            at = mm.find(FUSE_SENTINEL, head)
+    return wires
+
+
+def _walk_newest_ctime(bundle: Path) -> float:
+    """Reference ``os.walk`` + ``os.lstat`` walker used to pin R1-M1 parity."""
+    root = bundle / "Contents"
+    newest = os.lstat(root).st_ctime
+
+    def _raise(exc: OSError) -> None:
+        raise exc
+
+    for parent, dirs, files in os.walk(root, onerror=_raise, followlinks=False):
+        for name in (*dirs, *files):
+            ctime = os.lstat(os.path.join(parent, name)).st_ctime
+            if ctime > newest:
+                newest = ctime
+    return newest
+
+
 def test_fuse_wires_reads_every_slice(tmp_path: Path) -> None:
     blob = tmp_path / "fw"
     blob.write_bytes(
         b"x" * 10 + FUSE_SENTINEL + b"\x01\x09010011011" + b"y" * 5 + FUSE_SENTINEL + b"\x02\x03abc"
     )
     assert app_attest.fuse_wires(str(blob)) == [b"010011011", b""]
+
+
+def test_fuse_wires_chunk_boundaries_and_mmap_parity(tmp_path: Path) -> None:
+    """Chunked ``fuse_wires`` matches whole-file ``mmap`` across every 2 MiB seam."""
+    chunk = app_attest._FUSE_CHUNK_BYTES
+    slen = len(FUSE_SENTINEL)
+    good = FUSE_SENTINEL + b"\x01\x09010011011"
+    bad_ver = FUSE_SENTINEL + b"\x02\x03abc"
+    cases: dict[str, bytes] = {
+        # Sentinel starts right on the 2 MiB boundary.
+        "at_boundary": b"\x00" * chunk + good + b"\x00" * 64,
+        # Sentinel ends right on the 2 MiB boundary; header starts in chunk 2.
+        "header_at_boundary": b"\x00" * (chunk - slen) + good + b"\x00" * 64,
+        # Sentinel split across the 2 MiB seam at 1, 16, and 31 bytes before boundary.
+        "sentinel_split_1": b"\x00" * (chunk - 1) + good + b"\x00" * 64,
+        "sentinel_split_16": b"\x00" * (chunk - 16) + good + b"\x00" * 64,
+        "sentinel_split_31": b"\x00" * (chunk - 31) + good + b"\x00" * 64,
+        # Version byte in chunk 1, length byte in chunk 2.
+        "header_split": b"\x00" * (chunk - slen - 1) + good + b"\x00" * 64,
+        # Wire payload split across the 2 MiB seam.
+        "wire_split": b"\x00" * (chunk - slen - 5) + good + b"\x00" * 64,
+        # Unknown version split across the 2 MiB seam (must refuse).
+        "unknown_version_split": b"\x00" * (chunk - slen - 1) + bad_ver + b"\x00" * 64,
+        # Duplicate sentinels in the same chunk and across different chunks.
+        "dup_same_and_cross_chunks": (
+            b"\x00" * 128
+            + good
+            + b"\x00" * 128
+            + FUSE_SENTINEL
+            + b"\x01\x06010011"
+            + b"\x00" * (chunk - 10)
+            + good
+        ),
+        # Back-to-back sentinels straddling the boundary + nested sentinel inside a
+        # declared wire payload spanning the boundary.
+        "nested_sentinel_across_boundary": (
+            b"\x00" * (chunk - slen - 4)
+            + FUSE_SENTINEL
+            + bytes([1, len(good)])
+            + good
+            + b"\x00" * 32
+        ),
+        # Truncated wire payload at EOF (4 of 9 bytes, and 0 of 9 bytes).
+        "truncated_payload_4": b"\x00" * (chunk - 10) + FUSE_SENTINEL + b"\x01\x090100",
+        "truncated_payload_0": b"\x00" * (chunk - 10) + FUSE_SENTINEL + b"\x01\x09",
+        # Zero sentinels in a multi-chunk file (zero-match refusal).
+        "no_sentinel": b"\x00" * (chunk + 1024),
+    }
+    blob = tmp_path / "fw_boundary"
+    for name, payload in cases.items():
+        blob.write_bytes(payload)
+        got = app_attest.fuse_wires(str(blob))
+        want = _mmap_fuse_wires(str(blob))
+        assert got == want, f"{name}: got={got!r} want={want!r}"
+        assert app_attest.fuses_hardened(got) is app_attest.fuses_hardened(want), name
+    # Sanity-check refusals on truncated / unknown / empty-match payloads.
+    for refusal_case in (
+        "unknown_version_split",
+        "truncated_payload_4",
+        "truncated_payload_0",
+        "no_sentinel",
+    ):
+        blob.write_bytes(cases[refusal_case])
+        assert app_attest.fuses_hardened(app_attest.fuse_wires(str(blob))) is False, refusal_case
+
+
+def test_fuse_wires_edge_cases_empty_missing_and_truncated_header(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    assert app_attest.fuse_wires(str(empty)) == []
+    assert app_attest.fuses_hardened(app_attest.fuse_wires(str(empty))) is False
+
+    with pytest.raises(FileNotFoundError):
+        app_attest.fuse_wires(str(tmp_path / "does-not-exist"))
+
+    with pytest.raises(ValueError):
+        app_attest.fuse_wires(str(empty), _chunk_size=0)
+
+    # A sentinel at EOF missing its 2-byte header must emit an empty wire so a
+    # valid first slice cannot pass fuses_hardened (fail closed).
+    good = FUSE_SENTINEL + b"\x01\x09010011011"
+    for suffix in (FUSE_SENTINEL, FUSE_SENTINEL + b"\x01"):
+        trunc = tmp_path / f"trunc_{len(suffix)}"
+        trunc.write_bytes(good + b"z" * 8 + suffix)
+        wires = app_attest.fuse_wires(str(trunc))
+        assert wires == [b"010011011", b""]
+        assert app_attest.fuses_hardened(wires) is False
+
+
+def test_fuse_wires_parity_across_tiny_chunk_sizes(tmp_path: Path) -> None:
+    """Exercise multi-chunk defers (record > chunk size) against ``mmap`` parity."""
+    good = FUSE_SENTINEL + b"\x01\x09010011011"
+    payload = (
+        b"A" * 13
+        + good
+        + b"B" * 3
+        + FUSE_SENTINEL
+        + bytes([1, len(good)])
+        + good
+        + FUSE_SENTINEL
+        + b"\x02\x04xxxx"
+        + b"C" * 5
+        + FUSE_SENTINEL
+        + b"\x01\x090100"
+    )
+    blob = tmp_path / "tiny_chunks"
+    blob.write_bytes(payload)
+    want = _mmap_fuse_wires(str(blob))
+    for chunk_size in (1, 7, 31, 32, 33, 64, 256):
+        assert app_attest.fuse_wires(str(blob), _chunk_size=chunk_size) == want, chunk_size
+
+
+def test_fuse_wires_releases_gil_for_concurrent_python_thread(tmp_path: Path) -> None:
+    """A concurrent Python thread must make forward progress during ``fuse_wires``."""
+    chunk = app_attest._FUSE_CHUNK_BYTES
+    # 16 chunks (32 MiB) so multiple readinto syscalls release the GIL.
+    blob = tmp_path / "gil_fw"
+    with open(blob, "wb") as fh:
+        zeros = b"\x00" * chunk
+        for _ in range(16):
+            fh.write(zeros)
+        fh.write(FUSE_SENTINEL + b"\x01\x09010011011")
+
+    ready = threading.Event()
+    stop = threading.Event()
+    ticks = 0
+
+    def _ticker() -> None:
+        nonlocal ticks
+        ready.set()
+        while not stop.is_set():
+            ticks += 1
+            time.sleep(0)
+
+    thread = threading.Thread(target=_ticker, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(timeout=5.0)
+        before = ticks
+        wires = app_attest.fuse_wires(str(blob))
+        after = ticks
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+
+    assert wires == [b"010011011"]
+    assert after > before, "concurrent Python thread got zero GIL slices during fuse_wires"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="installed app bundle is macOS-only")
+def test_fuse_wires_and_newest_ctime_match_reference_on_installed_app() -> None:
+    """Real-app parity check on ``/Applications/Local Operator.app`` when installed."""
+    bundle = Path("/Applications/Local Operator.app")
+    fw = bundle / _FRAMEWORK_REL
+    if not fw.is_file():
+        pytest.skip("installed /Applications/Local Operator.app not present")
+    got_wires = app_attest.fuse_wires(str(fw))
+    want_wires = _mmap_fuse_wires(str(fw))
+    assert got_wires == want_wires
+    assert app_attest.fuses_hardened(got_wires) is app_attest.fuses_hardened(want_wires)
+    assert app_attest.newest_ctime(bundle) == _walk_newest_ctime(bundle)
 
 
 _HELPER = "Contents/Frameworks/X Helper (Renderer).app/Contents/MacOS/X Helper (Renderer)"
@@ -730,10 +924,13 @@ _FRAMEWORK_REL = "Contents/Frameworks/Electron Framework.framework/Versions/A/El
 def test_newest_ctime_walks_the_whole_contents_tree(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     before = app_attest.newest_ctime(bundle)
+    assert before == _walk_newest_ctime(bundle)
     time.sleep(0.02)
     # A nested file no fixed list named, written in place: the walk sees it.
     (bundle / _HELPER).write_bytes(b"attacker")
-    assert app_attest.newest_ctime(bundle) > before
+    after = app_attest.newest_ctime(bundle)
+    assert after > before
+    assert after == _walk_newest_ctime(bundle)
     # The bundle ROOT is excluded (TCC/LaunchServices xattrs bump it).
     settled = app_attest.newest_ctime(bundle)
     time.sleep(0.02)
@@ -741,6 +938,47 @@ def test_newest_ctime_walks_the_whole_contents_tree(tmp_path: Path) -> None:
     assert app_attest.newest_ctime(bundle) == settled
     assert app_attest.bundle_of(_EXE) == Path("/Applications/Local Operator.app")
     assert app_attest.bundle_of("/Applications/X.app/Contents/Resources/python3") is None
+
+
+def test_newest_ctime_matches_os_walk_with_symlinks_and_errors(tmp_path: Path) -> None:
+    """``os.scandir`` traversal never follows symlinks, counts symlink ctime, and fails closed."""
+    bundle = _bundle(tmp_path)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "external.bin"
+    outside_file.write_bytes(b"outside")
+
+    # Symlinks inside Contents: to an external file, to an external directory,
+    # cyclic back to Contents, and broken.
+    (bundle / "Contents/link_file").symlink_to(outside_file)
+    (bundle / "Contents/link_dir").symlink_to(outside_dir)
+    (bundle / "Contents/cycle").symlink_to(bundle / "Contents")
+    (bundle / "Contents/broken").symlink_to(tmp_path / "nonexistent-target")
+    baseline = app_attest.newest_ctime(bundle)
+    assert baseline == _walk_newest_ctime(bundle)
+
+    # Mutating a target outside the bundle must NOT affect newest_ctime (never followed).
+    time.sleep(0.02)
+    outside_file.write_bytes(b"updated outside")
+    (outside_dir / "brand_new").write_bytes(b"new outside file")
+    assert app_attest.newest_ctime(bundle) == baseline
+    assert app_attest.newest_ctime(bundle) == _walk_newest_ctime(bundle)
+
+    # Creating or replacing a symlink inside Contents bumps its own lstat ctime.
+    time.sleep(0.02)
+    (bundle / "Contents/fresh_link").symlink_to(bundle / "Contents/Info.plist")
+    bumped = app_attest.newest_ctime(bundle)
+    assert bumped > baseline
+    assert bumped == _walk_newest_ctime(bundle)
+
+    # Missing Contents or non-directory Contents raises OSError (fail closed).
+    with pytest.raises(FileNotFoundError):
+        app_attest.newest_ctime(tmp_path / "Missing.app")
+    not_a_dir = tmp_path / "Bad.app"
+    not_a_dir.mkdir()
+    (not_a_dir / "Contents").write_bytes(b"file-not-dir")
+    with pytest.raises(NotADirectoryError):
+        app_attest.newest_ctime(not_a_dir)
 
 
 # -- the table ---------------------------------------------------------------
