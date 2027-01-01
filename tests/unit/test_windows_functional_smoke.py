@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import errno
 import json
 import os
 import re
@@ -24,7 +25,8 @@ import threading
 import time
 import uuid
 import venv
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ import pytest
 import local_operator
 from local_operator import disk_pressure, scratchpad
 from local_operator.guardrails import classify, evidence, provenance
+from local_operator.harness.rows import is_harness_notice_text
 from local_operator.harness.types import ToolContext
 from local_operator.secrets.keys import load_master_key
 from local_operator.secrets.store import SecretStore
@@ -589,20 +592,21 @@ def _opcap_tool_delta(call_id: str, name: str, arguments: dict[str, Any]) -> dic
 
 
 def _opcap_last_user_text(body: dict[str, Any]) -> str:
-    messages: list[Any] = list(body.get("messages") or ())
-    for message in reversed(messages):
+    # An open Ask crossing a minute re-anchors its [session-state] AFTER the
+    # typed answer. Peel off only trailing notices: a tool result or assistant
+    # reply ends this input, even if another notice follows it.
+    for message in reversed(body.get("messages") or ()):
         if not isinstance(message, dict) or message.get("role") != "user":
-            continue
+            break
         content = message.get("content")
-        if isinstance(content, str):
-            return content
         if isinstance(content, list):
-            parts: list[str] = []
-            for block in content:
-                if isinstance(block, dict):
-                    parts.append(str(block.get("text") or ""))
-            return "".join(parts)
-        return ""
+            content = "".join(
+                str(block.get("text") or "") for block in content if isinstance(block, dict)
+            )
+        if not isinstance(content, str):
+            break
+        if not is_harness_notice_text(content):
+            return content
     return ""
 
 
@@ -675,13 +679,10 @@ class _OpcapProvider:
         self.expect_text = text
 
     def reply(self, body: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        messages = body.get("messages") or []
-        last = messages[-1] if messages else {}
-        last_role = str(last.get("role") or "")
-        last_text = _opcap_last_user_text(body)
         if _opcap_is_title_call(body):
             return {"role": "assistant", "content": "<title>Windows opcap</title>"}, "stop"
-        if last_role == "user":
+        last_text = _opcap_last_user_text(body)
+        if last_text:
             for marker, (qid, question) in _OPCAP_ASKS.items():
                 if marker in last_text:
                     arguments = {
@@ -709,6 +710,85 @@ class _OpcapProvider:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
+
+
+def test_opcap_chat_answer_before_a_new_minute_reminder() -> None:
+    answer = {"role": "user", "content": "Yes ship it"}
+    reminder = {
+        "role": "user",
+        "content": [{"type": "text", "text": "[session-state]\n## Open asks\n<open-asks>"}],
+    }
+    with closing(_OpcapProvider()) as provider:
+        provider.arm_withdraw("a-chat", "win_chat", answer["content"])
+        delta, finish = provider.reply({"messages": [answer, reminder]})
+        assert finish == "tool_calls"
+        call = delta["tool_calls"][0]["function"]
+        assert call["name"] == "ask_withdraw"
+        assert json.loads(call["arguments"]) == {
+            "ask_id": "a-chat",
+            "reason": "answered_in_chat",
+            "answers": {"win_chat": ["Yes ship it"]},
+        }
+        for role in ("assistant", "tool", "user"):
+            newer = {"role": role, "content": "not the answer"}
+            _, finish = provider.reply({"messages": [answer, newer, reminder]})
+            assert finish == "stop", role
+
+
+async def _opcap_read_record(
+    read: Callable[[], str], *, windows: bool = sys.platform == "win32"
+) -> str:
+    # A heartbeat replaces the live record. Windows CRT opens can report a
+    # sharing violation as plain EACCES without a winerror. Match the network
+    # store's two brief waits; a persistent lock must still fail the leak check.
+    for delay in (0.025, 0.05):
+        try:
+            return read()
+        except PermissionError as exc:
+            code = getattr(exc, "winerror", None)
+            if not windows or exc.errno != errno.EACCES or code not in (None, 32, 33):
+                raise
+            await asyncio.sleep(delay)
+    return read()
+
+
+@pytest.mark.asyncio
+async def test_opcap_record_requires_real_bytes_after_a_sharing_violation(tmp_path: Path) -> None:
+    path = tmp_path / "record.json"
+    path.write_text('{"pid": 123}', encoding="utf-8")
+    attempts = 0
+
+    def read() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError(errno.EACCES, "locked")
+        return path.read_text(encoding="utf-8")
+
+    assert await _opcap_read_record(read, windows=True) == '{"pid": 123}'
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "windows,code,expected", [(True, 32, 3), (True, 33, 3), (True, 5, 1), (False, None, 1)]
+)
+async def test_opcap_record_never_hides_read_failure(
+    windows: bool, code: int | None, expected: int
+) -> None:
+    failure = PermissionError(errno.EACCES, "cannot open")
+    if code is not None:
+        setattr(failure, "winerror", code)
+    attempts = 0
+
+    def read() -> str:
+        nonlocal attempts
+        attempts += 1
+        raise failure
+
+    with pytest.raises(PermissionError) as caught:
+        await _opcap_read_record(read, windows=windows)
+    assert caught.value is failure and attempts == expected
 
 
 def _opcap_tail(path: Path, limit: int = 4000) -> str:
@@ -1392,8 +1472,10 @@ async def test_local_desktop_answers_carry_the_operator_capability_proof(
         # (i) NEGATIVE: after the runtime exits its record is gone and unreachable,
         # so a stale record can never carry a proof or accept a desktop answer.
         capture_path = getattr(child, "lop_capture_path", None)
-        record_file = config / "run" / "mobile" / f"{record.pid}.json"
-        record_text = record_file.read_text(encoding="utf-8") if record_file.exists() else ""
+        record_file = registry.record_path(record.pid, config)
+        record_text = await _opcap_read_record(lambda: record_file.read_text(encoding="utf-8"))
+        published = json.loads(record_text)
+        assert (published["pid"], published["session_id"]) == (record.pid, _OPCAP_SESSION)
         await client.request_stop()
         await client.detach()
         client.close()
