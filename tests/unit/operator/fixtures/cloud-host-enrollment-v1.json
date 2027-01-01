@@ -1,0 +1,36 @@
+{
+  "account_public_key": "eWxe1dCoVwmcxHN5fK3a89bNFvWI5eMpKP4k5vXFS7Y",
+  "code": "c6de5dc7ef7258e5334f9ac852ba90b5",
+  "note": "Historical synthetic subset of agent-server/docs/remote-compute-cloud/cloud-enrollment-v1.json. No live identities; code is a deterministic test vector only.",
+  "now_ms": 1798750800500,
+  "owner_proof": "_b450d_54oPnawKwoNoSKTO3uz0XsUmT8IqfbxejgtXz73EUuFPqOwnwFtKGvO4Z31xvt4ukkFUofaYvFGD9Cg",
+  "possession": "3046022100972a4c270d9f510fcdf941f4ea5c270222cb1c0fdc2f496f2990dc751a2065e8022100aa3fcf17082700a95da90e5f4bebfc9fb42e9cb1ec8fdaf38227e04e37ac89f4",
+  "transaction": {
+    "aud": "lop-cloud-requests-v1",
+    "challenge": "16620348aad8c97766b6270f4c81b150d1f29e301242421c492e06e39a8004d1",
+    "expires_at_ms": 1798750830000,
+    "issued_at_ms": 1798750800000,
+    "login_digest": "495ce82f62fc812dcfaf4057386a7568d31cbfbd93f29da71c433e64d7fcce50",
+    "plan": {
+      "account_id": "synthetic-owner",
+      "action": "enroll",
+      "code_hash": "34e3e58f3f7f12bd78ce0f0b3cc0ba556c3690a1de5d33a0ea3a379e8bababf6",
+      "key_id": "0b89396bae24660154608d1c3becb3b9",
+      "policy_digest": "f0b955da26c93d508fe17ceea491db7a5384dc7ae0b9639633866ea0d00d1169",
+      "signer": {
+        "assurance": "presence",
+        "key_id": "0b89396bae24660154608d1c3becb3b9",
+        "not_after_ms": 1798754400000,
+        "role": "root",
+        "scopes": [
+          "approve_once"
+        ],
+        "spki": "BHN-UA-82n2CTfpAPIXJt9bKDXeEZt0vGbAs2o4dataggEM4xcludYy2xyb-pfPi_cCKMeJsvwnwi3M-gtx6Rog"
+      },
+      "tenant_id": "synthetic-tenant"
+    },
+    "previous_root": "",
+    "revision": 0
+  },
+  "transaction_sha256": "da1832941dc74d74b3b6c89e73c245f7afc2fc250275efd6f78620a93a23a4e5"
+}

@@ -15,10 +15,10 @@ from typing import Any
 import pytest
 
 from local_operator.network import projection, relay, store
-from local_operator.session import cwd_move
+from local_operator.session import creation, cwd_move
 from local_operator.session.runtime import launch, registry
 from tests.e2e.harness import NO_NOTIFY_ENV
-from tests.e2e.test_cwd_move_e2e import _reap, _seed
+from tests.e2e.test_cwd_move_e2e import BOOT_COMMIT_TIMEOUT_S, _reap, _seed, _wait_until
 from tests.unit.network.conftest import root  # noqa: F401
 from tests.unit.network.test_relay_e2e import devices  # noqa: F401
 from tests.unit.network.test_session_plane import (  # noqa: F401
@@ -43,7 +43,7 @@ def test_remote_engage_preserves_cwd_intent_through_the_real_mesh(
     host_b, port_b = _listen(server_b)
     _dial_to(server_a, record, host_b, port_b)
     sid = "cafe3275ee05"
-    _seed(server_b.root, sid)
+    session_dir = _seed(server_b.root, sid)
     source, destination, third = (tmp_path / name for name in ("source", "destination", "third"))
     for path in (source, destination, third):
         path.mkdir()
@@ -104,13 +104,22 @@ def test_remote_engage_preserves_cwd_intent_through_the_real_mesh(
                 ), reply
                 detail = reply["detail"]
             records = [r for r, _ in registry.scan(server_b.root) if r.session_id == sid]
-            settled = cwd_move.read_move_intent(server_b.root, sid)
             # Cold restarts with cwd omitted (#5473) resume in the newest
             # durable cwd recorded by attempt 0 rather than falling back to
             # HOME, while still never reviving a superseded move destination.
             assert records and records[0].cwd == expected, records
             if choice != "omitted":
                 assert records[0].cwd != str(destination.resolve()), records
+            if attempt == 0:
+                # WarmErrand returns at discovery, before boot necessarily records
+                # cwd.json. Don't kill the first owner mid-write: the second
+                # engage tests resuming a recorded cwd, not crash recovery.
+                _wait_until(
+                    lambda: creation.read_session_cwd(session_dir) == expected or None,
+                    timeout=BOOT_COMMIT_TIMEOUT_S,
+                    what="the first owner's durable cwd before cold restart",
+                )
+            settled = cwd_move.read_move_intent(server_b.root, sid)
             assert settled is not None
             assert settled.stage == ("committed" if choice == "omitted" else "superseded")
             print(
