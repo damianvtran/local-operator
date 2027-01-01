@@ -179,6 +179,7 @@ async def _make_rig(
     monkeypatch: pytest.MonkeyPatch,
     *,
     scenario: str,
+    anchor: Any = None,
 ) -> AsyncIterator[_Rig]:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -191,7 +192,7 @@ async def _make_rig(
     # process-local _OPERATOR_CAPS, so daemon's operator_cap_for(pid) is None).
     # Scenario B: daemon-spawned runtime with no operator_cap at all.
     op_cap = os.urandom(32) if scenario == "A" else None
-    live = await _serve(tmp_path, operator_cap=op_cap, operator_anchor=None)
+    live = await _serve(tmp_path, operator_cap=op_cap, operator_anchor=anchor)
     rig = _Rig()
     rig.cfg = config_dir()
     rig.live = live
@@ -837,6 +838,85 @@ async def test_cancel_honesty_matrix_over_http_and_helpers(
             {"ok": True, "status": "ignored", "reason": "unverified_caller"}
         )
         assert bad_s == 403 and bad_b["ok"] is False and bad_b["status"] != "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_paired_phone_signed_location_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from local_operator.operator import devices
+    from local_operator.operator.verify import key_id_for, location_signed_message
+    from tests.unit.session.runtime.test_approval_authority_seam import (
+        _install_operator_key,
+        _issue_device_certificate,
+        _new_device_key,
+    )
+    from tests.unit.session.runtime.test_location_authority_and_chain import _digest_for
+
+    anchor = _install_operator_key(tmp_path)
+    key, point = await _new_device_key()
+    cert = _issue_device_certificate(tmp_path, point, label="test phone")
+    async with _make_rig(tmp_path, monkeypatch, scenario="A", anchor=anchor) as rig:
+        client = rig.client
+        assert client is not None
+        sid = rig.live.record.session_id
+        url = f"/api/sessions/{sid}"
+        headers = rig.headers(rig.dev_a, rig.key_a)
+        req = rig.open_prompt()
+        body = rig.provide_body(req)
+        body.pop("session_id")
+
+        async def signed_fix() -> dict[str, Any]:
+            challenge = await client.post(
+                f"{url}/operator/challenge",
+                headers=headers,
+                json={"action": "location", "request_id": req.request_id},
+            )
+            assert challenge.status_code == 200
+            message = location_signed_message(
+                session_id=sid,
+                request_id=req.request_id,
+                challenge=challenge.json()["challenge"],
+                location_digest=_digest_for(body),
+            )
+            return {
+                "op": "location_provide",
+                **body,
+                "operator_key_id": anchor.key_id,
+                "operator_cert": cert,
+                "operator_sig": key.sign(message, ec.ECDSA(hashes.SHA256())).hex(),
+            }
+
+        # Neither a valid custody proof nor a valid device signature alone may
+        # turn a tampered or foreign signed HTTP delivery into a successful fix.
+        signed = await signed_fix()
+        route = f"{url}/command"
+        partial = {k: v for k, v in signed.items() if k != "operator_sig"}
+        assert (await client.post(route, headers=headers, json=partial)).status_code == 422
+        foreign = {**signed, "session_id": "other"}
+        assert (await client.post(route, headers=headers, json=foreign)).status_code == 400
+        assert (await client.post(route, json=signed)).status_code == 403
+        bad = await client.post(route, headers=headers, json={**signed, "lat": 1.0})
+        assert bad.status_code == 403, bad.text
+        # The failed digest spent its challenge: the original cannot be replayed.
+        assert (await client.post(route, headers=headers, json=signed)).status_code == 403
+        assert not req.settled
+        wrong = await client.post(
+            route, headers=rig.headers(rig.dev_b, rig.key_b), json=await signed_fix()
+        )
+        assert wrong.status_code == 403 and wrong.json()["code"] == "target_mismatch"
+        assert not req.settled
+        good = await client.post(route, headers=headers, json=await signed_fix())
+        assert good.status_code == 200, good.text
+        assert good.json()["detail"] == "accepted" and good.json()["ok"] is True
+        assert req.state == "completed"
+
+        devices.record_revocation(tmp_path, key_id_for(point))
+        revoked = await client.post(route, headers=headers, json=signed)
+        assert revoked.status_code == 403 and revoked.json()["code"] == "operator_device_revoked"
 
 
 @pytest.mark.asyncio

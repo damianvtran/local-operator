@@ -11312,7 +11312,9 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             return err
         return await proxy_maps_staticmap(_p_cd(), body)
 
-    async def api_location_provide_http(request: Request) -> Response:
+    async def api_location_provide_http(
+        request: Request, *, command_session_id: str | None = None
+    ) -> Response:
         denied = gate(request)
         if denied is not None:
             return denied
@@ -11329,8 +11331,25 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         body, err = await _loc_json_body(request)
         if err is not None:
             return err
+        # Only /command carries a device proof. Keep its envelope out of the
+        # strict fix schema and forward it intact to the challenge's runtime.
+        proof: dict[str, Any] = {}
+        if command_session_id is not None and isinstance(body, dict):
+            from local_operator.mobile.types import validate_signature_fields
+
+            proof = {k: body.pop(k) for k in _SIGNATURE_FIELDS if k in body}
+            if proof:
+                if not all(proof.get(k) for k in _SIGNATURE_FIELDS):
+                    return JSONResponse({"error": "invalid_fields"}, status_code=422)
+                try:
+                    validate_signature_fields(proof)
+                except ValueError:
+                    return JSONResponse({"error": "invalid_fields"}, status_code=422)
+                refused = _device_refusal(proof["operator_cert"])
+                if refused is not None:
+                    return refused
         clean, verr = validate_fix_submission_body(
-            body, path_session_id=None, default_source="ios_corelocation"
+            body, path_session_id=command_session_id, default_source="ios_corelocation"
         )
         if verr is not None:
             return verr
@@ -11347,19 +11366,20 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
         from local_operator.session.session import find_live_session
 
-        sess = find_live_session(sid)
+        # The in-process shortcut has no connection-bound challenge verifier.
+        sess = None if proof else find_live_session(sid)
         if sess is not None:
             out = await sess.submit_location_fix(
                 dict(clean), auth_device_id=dev, transport_verified=True
             )
-            return fix_result_response(out)
+            return fix_result_response(out, command=command_session_id is not None)
 
         entry = _entry_for_session(daemon, sid)
         if entry is None:
             return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
         try:
             reply = await _request_location_with_retry(
-                daemon, entry, "location_provide", **clean, relay_auth_device_id=dev
+                daemon, entry, "location_provide", **clean, **proof, relay_auth_device_id=dev
             )
         except KeyError:
             return JSONResponse(
@@ -11396,7 +11416,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 {"ok": False, "error": "location_unavailable", "code": "location_unavailable"},
                 status_code=503,
             )
-        return fix_result_response(reply)
+        return fix_result_response(reply, command=command_session_id is not None)
 
     async def api_location_cancel_http(request: Request) -> Response:
         denied = gate(request)
@@ -13718,7 +13738,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 },
             )
             if cmd_op == "location_provide":
-                return await api_location_provide_http(sub_req)
+                return await api_location_provide_http(sub_req, command_session_id=session_id)
             return await api_location_cancel_http(sub_req)
         _hdr_tok = _COMMAND_HTTP_HEADERS.set(request.headers)
         try:

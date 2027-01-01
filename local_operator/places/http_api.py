@@ -603,7 +603,7 @@ def validate_cancel_body(
     )
 
 
-def fix_result_response(out: Any) -> JSONResponse:
+def fix_result_response(out: Any, *, command: bool = False) -> JSONResponse:
     """Map broker/Session submit result dict to exact P6 §15.6 HTTP response."""
     if isinstance(out, dict) and out.get("ok") is True:
         body: dict[str, Any] = {
@@ -611,6 +611,9 @@ def fix_result_response(out: Any) -> JSONResponse:
             "status": "accepted",
             "request_id": str(out.get("request_id") or ""),
         }
+        if command:
+            # The command client validates an ACK, not the direct HTTP receipt.
+            body["detail"] = "accepted"
         if "consumed" in out:
             body["consumed"] = out["consumed"]
         return JSONResponse(body, status_code=200)
