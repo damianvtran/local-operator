@@ -525,28 +525,50 @@ def test_uvicorn_configs_set_bounded_timeout_graceful_shutdown(
     """``cli.py``, ``mobile/service.py``, and ``browser_bridge/daemon.py`` bound shutdown."""
     import uvicorn
 
-    # 1. cli.py direct listener path
+    from local_operator.server import registry as serve_registry
+    from local_operator.server.app import app as asgi_app
+
+    # Snapshot module-level singleton ``app.state`` and reload-announce env var
+    # before calling ``cli.serve_command`` so no announcement or dup listener FD
+    # leaks into later tests in the same pytest worker.
+    state = asgi_app.state
+    saved_state = {key: state[key] for key in state}
+    saved_announce_env = os.environ.get(serve_registry.SERVE_ANNOUNCE_ENV)
     captured_direct: dict[str, Any] = {}
+    try:
+        # 1. cli.py direct listener path
+        def fake_run(server: Any, sockets: list[socket.socket] | None = None) -> None:
+            captured_direct["server"] = server
+            captured_direct["config"] = server.config
+            captured_direct["sockets"] = sockets
 
-    def fake_run(server: Any, sockets: list[socket.socket] | None = None) -> None:
-        captured_direct["server"] = server
-        captured_direct["config"] = server.config
-        captured_direct["sockets"] = sockets
+        monkeypatch.setattr(uvicorn.Server, "run", fake_run)
+        assert cli.serve_command("127.0.0.1", 0, False) == 0
+        assert (
+            captured_direct["config"].timeout_graceful_shutdown
+            == cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S
+        )
+        assert 0 < cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S <= 5
 
-    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
-    assert cli.serve_command("127.0.0.1", 0, False) == 0
-    for sock in captured_direct["sockets"]:
-        sock.close()
-    assert (
-        captured_direct["config"].timeout_graceful_shutdown == cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S
-    )
-    assert 0 < cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S <= 5
-
-    # 2. cli.py --reload fallback path
-    captured_reload: dict[str, Any] = {}
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured_reload.update(kw, app=app))
-    assert cli.serve_command("127.0.0.1", 0, True) == 0
-    assert captured_reload["timeout_graceful_shutdown"] == cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S
+        # 2. cli.py --reload fallback path
+        captured_reload: dict[str, Any] = {}
+        monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured_reload.update(kw, app=app))
+        assert cli.serve_command("127.0.0.1", 0, True) == 0
+        assert captured_reload["timeout_graceful_shutdown"] == cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S
+    finally:
+        for sock in captured_direct.get("sockets") or ():
+            sock.close()
+        owner = getattr(state, "listener_owner", None)
+        if owner is not None and owner is not saved_state.get("listener_owner"):
+            owner.close_master()
+        for key in list(state):
+            del state[key]
+        for key, value in saved_state.items():
+            state[key] = value
+        if saved_announce_env is None:
+            os.environ.pop(serve_registry.SERVE_ANNOUNCE_ENV, None)
+        else:
+            os.environ[serve_registry.SERVE_ANNOUNCE_ENV] = saved_announce_env
 
     # 3. mobile/service.py constant + shutdown hook wrapper
     assert 0 < mobile_service.MOBILE_GRACEFUL_SHUTDOWN_TIMEOUT_S <= 5
