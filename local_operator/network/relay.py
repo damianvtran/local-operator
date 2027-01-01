@@ -4940,6 +4940,11 @@ def apply_device_rotation(
 # ---------------------------------------------------------------------------
 
 
+#: Path-free fixed refusal sentence for a transient authority-store lock (M1).
+#: Never interpolate ``str(exc)`` here: OS errors embed absolute local file paths.
+_STORE_BUSY_SENTENCE = "this device's network record is temporarily busy; retry shortly"
+
+
 class StoreView(NetworkState):
     """The authoriser's world: the store, read per question rather than cached.
 
@@ -4954,13 +4959,25 @@ class StoreView(NetworkState):
         self._sessions = sessions or (lambda: set())
 
     def network(self, network_id: str) -> NetworkRecord | None:
+        """Fresh record from disk, ``None`` ONLY when absent (never on a lock).
+
+        Non-absent ``OSError`` after store retries propagates so authority
+        callers (``Authorizer`` via ``_network_for``, ``_refusal_reason``) fail
+        closed with a transient ``busy`` refusal instead of mislabelling a lock
+        as ``not_a_member`` or serving last-known-good (B1/M1).
+        """
         try:
             return store.load(network_id, self._root)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return None
 
     def raw_network(self, network_id: str) -> dict[str, Any] | None:
-        """The record as stored, undecoded (:func:`store.load_raw`); ``None`` if unreadable."""
+        """Fresh stored JSON (:func:`store.load_raw`); ``None`` when unreadable.
+
+        ``load_raw`` raises non-absent ``OSError`` after retries (never last-good),
+        caught here so ``_raw_view_grant`` returns False and ``_egress_admitted``
+        refuses without pinning ``_view_admission`` under a new stat signature (B2).
+        """
         try:
             return store.load_raw(network_id, self._root)
         except OSError:
@@ -6051,8 +6068,21 @@ class PeerLink:
         narrows a member's authority must take effect on an already-open link the
         moment the record changes — the same reason revocation is evaluated against
         the current member list rather than a cached one.
+
+        On a transient store ``OSError`` (a Windows sharing/AV lock surviving
+        store retries) return EMPTY role capabilities rather than letting raw
+        ``OSError`` escape ``link.context`` and ``PeerLink.__init__`` onto threads
+        that do not treat ``OSError`` as a refusal (``_answer_source_availability``,
+        ``_stream_pump``, ``register_link``). Empty role caps are strictly
+        fail-closed: downstream ``Authorizer.check`` still runs its own fresh
+        ``_network_for``/``_check_epoch`` lookup FIRST, which raises audited
+        ``Refusal("busy")`` on the lock (or enforces real member capabilities once
+        the lock clears), so empty role caps can never grant access.
         """
-        record = self.server.store_view.network(self.network_id)
+        try:
+            record = self.server.store_view.network(self.network_id)
+        except store.NetworkStoreBusyError:
+            return set()
         if record is None:
             return set()
         member = record.member(self.device_id)
@@ -6563,12 +6593,24 @@ class ServerPolicy(ListenerPolicy):
         self._server = server
         self._network_id = network_id
         self._record: NetworkRecord | None = None
+        # Authority read (B1): load FRESH record and secrets, never last-known-good.
+        # Reading load_secrets directly keeps non-absent OSError distinct from
+        # missing-secret MeshRefusal so a lock cannot be mistaken for "no secret".
         try:
             self._record = store.load(network_id, server.root)
-            self._state = store.require_secrets(network_id, server.root)
+            self._state = store.load_secrets(network_id, server.root)
         except (FileNotFoundError, MeshRefusal):
+            # Genuinely absent record/secrets (ENOENT): keep network_known False.
             self._record = None
             self._state = SecretState(network_id=network_id, epoch=0)
+        except store.NetworkStoreBusyError:
+            # Lock surviving bounded retries: NEVER pair stale last-good trust/
+            # epoch with fresh secrets (or admit on cached trust='active'). Refuse
+            # the handshake with a fixed path-free MeshRefusal (M1); callers in
+            # _run_inbound_handshake and _send_removal_notice both catch MeshRefusal.
+            self._record = None
+            self._state = SecretState(network_id=network_id, epoch=0)
+            raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
 
     @property
     def current_epoch(self) -> int:
@@ -9466,7 +9508,12 @@ class RelayServer:
                         # redeemable by exactly the device it was bound away from.
                         store.save(joined, self.root)
                         raise
-                    joined_secrets = store.require_secrets(network_id, self.root)
+                    try:
+                        joined_secrets = store.require_secrets(network_id, self.root)
+                    except store.NetworkStoreBusyError:
+                        # Local secrets lock during join: audited handshake
+                        # refusal busy, not socket-failure io or path text.
+                        raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
                     handshake.credential = invite_credential_for(
                         joined, joined_secrets.secret, invite_id
                     )
@@ -9609,7 +9656,14 @@ class RelayServer:
         if self._refusal_reason(network_id):
             _close_quietly(sock)
             return
-        record = store.load(network_id, self.root) if network_id else None
+        try:
+            record = store.load(network_id, self.root) if network_id else None
+        except store.NetworkStoreBusyError:
+            # Record locked at welcome build (outside the handshake try above):
+            # never admit a link we could not read authority from, and never let
+            # OSError escape this post-try block into the listener thread.
+            _close_quietly(sock)
+            return
         welcome = handshake.welcome_frame(
             phase=result.phase,
             epoch=result.epoch,
@@ -9699,6 +9753,7 @@ class RelayServer:
             "invite_wrong_inviter": "wrong_device",
             "invite_invalid": "policy",
             "self_link": "policy",
+            "busy": "busy",
         }.get(refusal.code, "policy")
         if verified and declared_device:
             actor = declared_device
@@ -9780,11 +9835,15 @@ class RelayServer:
         AN ABSENT RECORD IS NOT ``untrusted``: a network this device does not know has
         no trust to read, and the handshake refuses those at the challenge. Treating a
         missing file as a compromise would turn a store read into a link nobody can
-        explain.
+        explain. An UNREADABLE record (lock surviving retries) returns ``"busy"``:
+        never admitted on an unverified trust read and never ``untrusted``.
         """
         if self._stop.is_set():
             return "stopping"
-        record = self.store_view.network(network_id)
+        try:
+            record = self.store_view.network(network_id)
+        except store.NetworkStoreBusyError:
+            return "busy"
         if record is not None and record.trust != "active":
             return "untrusted"
         return ""
@@ -10268,6 +10327,11 @@ class RelayServer:
             granted = self.authorizer.check(link.context, frame)
         except Refusal as refusal:
             return wire.refusal_frame(req, refusal.sentence)
+        except store.NetworkStoreBusyError:
+            # ``link.context`` resolves role capabilities from the store before
+            # ``Authorizer.check`` runs. A lock surviving retries must NEVER reach
+            # ``PeerLink._read_loop`` (which closes live links on ``OSError``).
+            return wire.refusal_frame(req, _STORE_BUSY_SENTENCE)
         # DISPATCH ON THE OP THAT ARRIVED, not on what the authoriser resolved it
         # TO. For every op but a carrier those are the same string; for
         # ``net_forward`` they are not — the chokepoint deliberately resolves the
@@ -10332,7 +10396,14 @@ class RelayServer:
         """
         req = frame.get("req")
         try:
-            result = handler(link, frame)
+            try:
+                result = handler(link, frame)
+            except store.NetworkStoreBusyError:
+                # Handlers reading records/secrets via store.load / StoreView may
+                # hit a lock past retries: convert to a clean busy MeshRefusal so
+                # the refusal is audited as busy (in CAUSES), never leaks local
+                # paths through the generic Exception branch, and keeps link up.
+                raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
         except MeshRefusal as refusal:
             # THE CODE CROSSES THIS BOUNDARY, and it did not used to. ``refusal_frame``
             # sent the sentence alone, so a client that branched on the inner code (the
@@ -16583,7 +16654,12 @@ class RelayServer:
                     pool_member=pool_join,
                 )
                 store.save(record, self.root)
-            state = store.require_secrets(result.network_id, self.root)
+            try:
+                state = store.require_secrets(result.network_id, self.root)
+            except store.NetworkStoreBusyError:
+                # Pairing refusal code 'pairing_busy' is retryable (never burns the
+                # invite) and audited with cause='busy' in CAUSES. Never send str(exc).
+                raise MeshRefusal("pairing_busy", _STORE_BUSY_SENTENCE) from None
             frame = pair_result_frame(
                 # The joiner's correlation id, echoed so it can match this answer
                 # to its own request. It is read off an UNTRUSTED frame, so a
@@ -17039,8 +17115,21 @@ class RelayServer:
         ``link.peer_addr`` report.
         """
         budget = self.settings.handshake_timeout_s if timeout_s is None else float(timeout_s)
-        record = store.load(network_id, self.root)
-        state = store.require_secrets(network_id, self.root)
+        # Authority record/secrets read before dialling. Local MeshRefusal codes
+        # (secrets_missing, no_network_secret) keep origin/main's propagation.
+        # NetworkStoreBusyError (local read lock past retries) NEVER escapes and
+        # NEVER returns bare 'busy' (resume renders bare 'busy' as 'the link was
+        # refused', blaming the peer!). 'connect_failed:OSError' is in probe's
+        # open connect_failed:* family and glosses without blaming the peer.
+        try:
+            record = store.load(network_id, self.root)
+            state = store.require_secrets(network_id, self.root)
+        except (MeshRefusal, FileNotFoundError):
+            raise
+        except store.NetworkStoreBusyError:
+            if connected is not None:
+                _close_quietly(connected)
+            return None, "connect_failed:OSError"
         if mode != "join":
             expected_device = _current_member_id(record, expected_device)
         # THE CARRIER IS TYPED AS THE SOCKET IT STANDS IN FOR. A ``host:port``
@@ -17969,7 +18058,12 @@ class RelayServer:
         resolved = self._require_network(str(frame.get("network") or ""))
         binding_keep = store.binding_invite_ids(self.root)
         with store.mutate(resolved.network_id, self.root) as record:
-            state = store.require_secrets(record.network_id, self.root)
+            try:
+                state = store.require_secrets(record.network_id, self.root)
+            except store.NetworkStoreBusyError:
+                # Only secrets-lock OSError -> clean busy refusal. Other OSErrors
+                # (e.g. persistence writes) keep existing recovery codes.
+                raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
             minted: MintedInvite = mint_invite(
                 record,
                 state.secret,
@@ -18115,7 +18209,10 @@ class RelayServer:
         # triggers are one read-modify-write of the member table, so they read
         # inside the lock (see ``_op_leave`` for why that ordering is load-bearing).
         resolved = self._require_network(str(frame.get("network") or ""))
-        state = store.require_secrets(resolved.network_id, self.root)
+        try:
+            state = store.require_secrets(resolved.network_id, self.root)
+        except store.NetworkStoreBusyError:
+            raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
         device_id = str(frame.get("device_id") or "")
         # ONE UNIT OF DECISION (review round 3 QA observation): a removal the
         # rotation lock will refuse must not run its ending exchange first —
@@ -18847,7 +18944,10 @@ class RelayServer:
         # the secret, so the read is inside the lock. The broadcast that follows it
         # stays outside, because a socket send is not part of the record's state.
         resolved = self._require_network(str(frame.get("network") or ""))
-        state = store.require_secrets(resolved.network_id, self.root)
+        try:
+            state = store.require_secrets(resolved.network_id, self.root)
+        except store.NetworkStoreBusyError:
+            raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
         # THE STATE AND THE TABLE ARE SET IN ONE CRITICAL SECTION, and the section
         # has to span the WHOLE ``mutate``: ``set_trust`` writes the record's file
         # when the body calls ``save``, and an admission reads that trust back out of
