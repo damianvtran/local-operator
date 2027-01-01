@@ -956,6 +956,100 @@ def _hoist_restored_attachments(session_dir: Path) -> int:
     return hoisted
 
 
+def _has_seed_marker(session_config: Mapping[str, Any]) -> bool:
+    seed = session_config.get("seed")
+    return isinstance(seed, Mapping) and "session_only_snapshot_id" in seed
+
+
+def _is_session_only_seed(
+    bootstrap: Mapping[str, Any],
+    session_config: Mapping[str, Any],
+    latest: Mapping[str, Any],
+) -> bool:
+    """The authenticated control plane, never an archive, identifies the original copy."""
+    seed = session_config.get("seed")
+    if not isinstance(seed, Mapping):
+        return False
+    # Seed metadata outlives the first snapshot. Even generation one can have
+    # a subsequent partial checkpoint, so require the exact marked UUID and
+    # explicit null workspace pair. Reject legacy aliases and extra manifests.
+    from local_operator.remote_compute.session_seed import COPY_TRIGGERS
+
+    marker = seed.get("session_only_snapshot_id")
+    if not isinstance(marker, str) or len(marker) != 36:
+        return False
+    try:
+        parsed = uuid.UUID(marker)
+    except ValueError:
+        return False
+    generation = bootstrap.get("active_generation")
+    prior = session_config.get("prior_daemon_session_id")
+    sha = latest.get("session_sha256")
+    expected = {
+        "workspace_snapshot_id": None,
+        "workspace_sha256": None,
+        "session_snapshot_id": marker,
+        "session_sha256": sha,
+    }
+    return (
+        type(generation) is int
+        and generation == 1
+        and is_hex_session_id(prior)
+        and seed.get("source_daemon_session_id") == prior
+        and seed.get("copy_trigger") in COPY_TRIGGERS
+        and parsed.version == 4
+        and str(parsed) == marker
+        and isinstance(sha, str)
+        and re.fullmatch(r"[0-9a-f]{64}", sha) is not None
+        and latest == expected
+    )
+
+
+def _project_seed_history(source: Path, output: Path) -> bool:
+    """Project a laptop journal into passive history before a daemon can see it.
+
+    A transcript is also a runtime store: Session reads e.g. wake schedules,
+    monitors and route changes directly from custom records on construction.
+    Quarantining sidecars or skipping index rebuilds alone is not sufficient.
+    The seed writer materializes a plain journal before packing the copy set.
+    """
+    from local_operator.session import compression
+    from local_operator.session.transcript import (
+        CUSTOM_KIND_MESSAGE,
+        ENTRY_COMPACTION,
+        ENTRY_MESSAGE,
+        ENTRY_PRUNE,
+        TranscriptEntry,
+        _entry_to_message,
+    )
+
+    if compression.archive_path(source) is not None:
+        return False  # no shadow journal alongside the projected copy
+    has_history = False
+    with (
+        compression.plain_path(source).open(encoding="utf-8") as journal,
+        output.open("x", encoding="utf-8") as history,
+    ):
+        for line in journal:
+            entry = TranscriptEntry.from_json(line, warn_malformed=False)
+            if entry is None:
+                return False
+            if entry.type == ENTRY_MESSAGE:
+                if entry.payload.get("kind", CUSTOM_KIND_MESSAGE) != CUSTOM_KIND_MESSAGE:
+                    continue
+                # Use the journal's decoder without hydrating media or logging
+                # an archive-provided ID. A valid envelope alone isn't history.
+                check = TranscriptEntry("seed", entry.ts, entry.type, entry.payload)
+                if _entry_to_message(check) is None:
+                    return False
+                entry.payload.pop("producer_command_id", None)
+                has_history = True
+            elif entry.type not in (ENTRY_COMPACTION, ENTRY_PRUNE):
+                continue
+            history.write(entry.to_json() + "\n")
+    return has_history
+
+
 def restore_session_transcript_archive(
     archive_path: Path | str,
     config_dir: Path | str,
@@ -963,6 +1057,7 @@ def restore_session_transcript_archive(
     *,
     run_token: str,
     scratch_dir: Path | str | None = None,
+    session_only_seed: bool = False,
 ) -> bool:
     """Restore a prior daemon transcript non-destructively into `sessions/<prior_id>`.
 
@@ -1005,6 +1100,9 @@ def restore_session_transcript_archive(
         dest = Path(config_dir) / "sessions" / prior_daemon_session_id
         if dest.exists() and (dest.is_symlink() or any(dest.iterdir())):
             return False  # never merge a checkpoint into a live incarnation
+        projected = Path(staging) / "history.jsonl"
+        if session_only_seed and not _project_seed_history(staged_sess, projected):
+            return False
         dest.mkdir(parents=True, exist_ok=True, mode=0o700)
         checkpoint = secrets.token_hex(16)
         for cur, _dirs, files in os.walk(staged_sess):
@@ -1012,7 +1110,10 @@ def restore_session_transcript_archive(
                 src_f = Path(cur) / fname
                 if src_f.is_symlink() or not src_f.is_file():
                     continue
-                target = dest / _history_path(src_f.relative_to(staged_sess).as_posix(), checkpoint)
+                relative = src_f.relative_to(staged_sess).as_posix()
+                if session_only_seed and relative == "transcript.jsonl":
+                    src_f = projected
+                target = dest / _history_path(relative, checkpoint)
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with src_f.open("rb") as source, target.open("xb") as output:
                     _shutil.copyfileobj(source, output)
@@ -2017,6 +2118,7 @@ class CloudRunnerSupervisor:
         snapshot_id: str | None,
         sha256: str | None,
         dest_override: Path | None = None,
+        require_seed_identity: bool = False,
     ) -> Path | None:
         """Fetch presigned GET URL and verify sha256; None on any failure."""
         body: dict[str, Any] = {"op": "get", "kind": kind}
@@ -2025,6 +2127,14 @@ class CloudRunnerSupervisor:
         status, payload = await self._snapshot_url(body)
         if not (200 <= status < 300):
             logger.warning("snapshot-url GET refused for %s (HTTP %s)", kind, status)
+            return None
+        # GET selects the latest snapshot at URL issuance, not necessarily
+        # the object named in the earlier authenticated bootstrap.
+        if require_seed_identity and (
+            not isinstance(payload, dict)
+            or payload.get("kind") != "session"
+            or payload.get("snapshot_id") != snapshot_id
+        ):
             return None
         url = self._presigned_url_from(payload)
         if not url or (kind == "workspace" and not sha256):
@@ -2099,14 +2209,23 @@ class CloudRunnerSupervisor:
                         logger.warning("workspace snapshot extract refused: %s", type(exc).__name__)
                         workspace_restored = False
 
+        # A contradictory marker must not fall through to paired checkpoint
+        # semantics. A legacy bootstrap without one follows the existing path.
+        marked = _has_seed_marker(session_config)
+        session_only_seed = (
+            marked
+            and _is_session_only_seed(bootstrap, session_config, latest)
+            and not any(extract_repo_spec(bootstrap, self._env))
+        )
         transcript_restored = False
-        if prior_id and sess_id and sess_sha:
+        if prior_id and sess_id and sess_sha and (not marked or session_only_seed):
             with _tf.TemporaryDirectory(prefix="ss-dl-", dir=str(scratch)) as dl_tmp:
                 archive = await self._download_snapshot_archive(
                     kind="session",
                     snapshot_id=str(sess_id),
                     sha256=str(sess_sha),
                     dest_override=Path(dl_tmp) / "session.tar.zst",
+                    require_seed_identity=session_only_seed,
                 )
                 if archive is not None:
                     try:
@@ -2117,12 +2236,13 @@ class CloudRunnerSupervisor:
                             prior_id,
                             run_token=self._run_token,
                             scratch_dir=Path(dl_tmp) / "restore",
+                            session_only_seed=session_only_seed,
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("session snapshot restore refused: %s", type(exc).__name__)
                         transcript_restored = False
 
-        if prior_id and workspace_restored and transcript_restored:
+        if prior_id and transcript_restored and (workspace_restored or session_only_seed):
             restore_state = "restored"
         elif prior_id:
             restore_state = "history_only"
@@ -2176,6 +2296,10 @@ class CloudRunnerSupervisor:
             return
         seed_raw = session_config.get("seed")
         seed: Mapping[str, Any] = seed_raw if isinstance(seed_raw, Mapping) else {}
+        if _has_seed_marker(session_config):
+            # This copy grants history only. Neither rebuild scheduled work
+            # from the journal nor install the laptop's carried index rows.
+            return
         prior = session_config.get("prior_daemon_session_id") or seed.get(
             "source_daemon_session_id"
         )
@@ -4447,6 +4571,7 @@ async def create_or_resume_daemon_session(
     headers = loopback_headers(mobile_password, port=loopback_port)
 
     if restore_state == "restored" and isinstance(prior_id, str) and is_hex_session_id(prior_id):
+        marked = _has_seed_marker(session_config)
         try:
             resp = await loopback.post(
                 "/api/sessions/resume",
@@ -4457,13 +4582,19 @@ async def create_or_resume_daemon_session(
             if 200 <= resp.status_code < 300:
                 data = resp.json()
                 if isinstance(data, dict) and data.get("ok") is True:
-                    sid = data.get("session_id") or prior_id
-                    if is_hex_session_id(sid):
+                    sid = data.get("session_id")
+                    if not marked and not sid:
+                        sid = prior_id
+                    if is_hex_session_id(sid) and (not marked or sid == prior_id):
                         return str(sid), True
             # 404 / transcript absent (or non-2xx resume refusal): clean fallback
             # below with `resume-fallback` request-id kind.
         except (httpx.HTTPError, ValueError):
             pass
+        if marked:
+            # An ambiguous resume may already have spawned the original owner.
+            # Never start a second, empty conversation and report it restored.
+            raise RunnerBootError("Seed resume did not acknowledge the original session.")
 
     kind = "resume-fallback" if (isinstance(prior_id, str) and prior_id) else "start"
     body = build_start_body(

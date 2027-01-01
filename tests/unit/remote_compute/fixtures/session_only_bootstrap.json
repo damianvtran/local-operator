@@ -1,0 +1,23 @@
+{
+  "active_generation": 1,
+  "session_config": {
+    "cwd": "/workspace",
+    "model_id": "anthropic/claude-3-haiku",
+    "provider": "radient",
+    "prior_daemon_session_id": "aaaaaaaaaaaa",
+    "seed": {
+      "source_daemon_session_id": "aaaaaaaaaaaa",
+      "copy_trigger": "user_requested",
+      "wakes": [{"id": "inert"}],
+      "monitors": [{"id": "inert"}],
+      "session_only_snapshot_id": "747e2530-b87a-4b34-9267-e739f10a87c3"
+    }
+  },
+  "latest_snapshot": {
+    "workspace_snapshot_id": null,
+    "session_snapshot_id": "747e2530-b87a-4b34-9267-e739f10a87c3",
+    "workspace_sha256": null,
+    "session_sha256": "45c19799d5891035999063b063b5a9f2588fb1d0d630fe38282a0d84323c61fb"
+  },
+  "queued_commands": []
+}
