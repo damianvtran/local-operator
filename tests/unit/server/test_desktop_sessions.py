@@ -3437,6 +3437,97 @@ async def test_the_conversations_own_selection_outranks_the_one_it_was_born_on(d
 
 
 @pytest.mark.asyncio
+async def test_a_journal_selection_is_answered_without_loading_the_catalogue(
+    draft_api, monkeypatch
+) -> None:
+    """The journal check runs BEFORE the provider catalogue.
+
+    ``offered_model_ids`` pays a lazy ``model.discovery`` import (~114 ms on the
+    first open after a serve move) and the journal scan is a memoised read, so
+    when the journal already owns a selection the catalogue must never be asked —
+    the answer is ``None`` either way. The catalogue is patched to raise so any
+    call is a failure, not a silent cost.
+    """
+    import local_operator.model.discovery as discovery
+    from local_operator.session.model_selection import SELECTED_MODEL_CUSTOM_TYPE
+
+    client, root = draft_api
+    ConfigManager(config_dir=root).update_config(CONFIGURED)
+    created = await client.post(
+        "/v1/desktop/sessions",
+        json={"request_id": str(uuid.uuid4()), "cwd": str(root), "model": draft_model()},
+    )
+    session_id = created.json()["result"]["session_id"]
+    await Transcript(root / "sessions" / session_id).append_custom(
+        SELECTED_MODEL_CUSTOM_TYPE,
+        {"version": 2, "selector": "deepseek/deepseek-flash", "effort": "low"},
+    )
+
+    def _boom(provider: str) -> set[str] | None:
+        raise AssertionError("offered_model_ids must not be consulted when the journal owns it")
+
+    monkeypatch.setattr(discovery, "offered_model_ids", _boom)
+    assert module.draft_birth_selection(root, session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_provider_answers_without_reading_the_journal(
+    draft_api, monkeypatch
+) -> None:
+    """A vanished provider still returns ``None`` before any journal read."""
+    import local_operator.session.model_selection as model_selection
+
+    client, root = draft_api
+    ConfigManager(config_dir=root).update_config(CONFIGURED)
+    session_id = await DesktopSessions(root).create(str(root))
+    marker = root / "sessions" / session_id / "desktop.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cwd": str(root),
+                "model": draft_model("vanished-provider", "claude-opus-5", "high"),
+            }
+        )
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("read_model_selection must not be consulted for an unknown provider")
+
+    monkeypatch.setattr(model_selection, "read_model_selection", _boom)
+    assert module.draft_birth_selection(root, session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_marker_without_a_journal_selection_still_resolves_the_birth_spec(
+    draft_api,
+) -> None:
+    """The moved journal check changes nothing on the seeding path.
+
+    A marker that names a served model and a session with no journal selection
+    still resolves into the birth spec — the reorder only skips the catalogue
+    when the journal is authoritative, it never skips the seed.
+    """
+    client, root = draft_api
+    ConfigManager(config_dir=root).update_config(CONFIGURED)
+    session_id = await DesktopSessions(root).create(str(root), model=draft_model())
+    marker = root / "sessions" / session_id / "desktop.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cwd": str(root),
+                "model": draft_model("deepseek", "deepseek-flash", "high"),
+            }
+        )
+    )
+
+    birth = module.draft_birth_selection(root, session_id)
+    assert birth is not None
+    assert (birth.provider, birth.model_id) == ("deepseek", "deepseek-flash")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stored",
     [
