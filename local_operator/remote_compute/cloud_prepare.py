@@ -1,4 +1,4 @@
-"""Explicit, owner-bound CLI approval and first prompt for a paid cloud draft.
+"""Explicit, owner-bound CLI and desktop approval and first prompt for a paid cloud draft.
 
 Nothing is saved locally. The approval and first-send codes carry the operation
 UUID plus a checksum, not a bearer or authority. The API must still enforce the
@@ -22,7 +22,7 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TypeGuard
+from typing import TypedDict, TypeGuard
 
 from local_operator.i18n.format import format_duration
 from local_operator.i18n.keys import cli_cloud_prepare as copy
@@ -72,7 +72,7 @@ def _failure(exc: Exception, otherwise: Msg) -> int:
     return _refuse(otherwise)
 
 
-def _uuid(value: object) -> TypeGuard[str]:
+def valid_prepare_id(value: object) -> TypeGuard[str]:
     if not isinstance(value, str) or len(value) != 36:
         return False
     try:
@@ -82,7 +82,13 @@ def _uuid(value: object) -> TypeGuard[str]:
         return False
 
 
-def _model(value: object) -> str | None:
+def valid_prepare_generation(value: str) -> bool:
+    # The API uses a positive int64; carry it inside the receipt rather than
+    # risking a round-trip through a JavaScript number above 2**53.
+    return re.fullmatch("[1-9][0-9]{0,18}", value) is not None and int(value) < 2**63
+
+
+def prepare_model(value: object) -> str | None:
     if not isinstance(value, str) or not value.isascii() or not value.isprintable():
         return None
     model = radient_model_id(value)
@@ -103,7 +109,7 @@ def _disclose(message: Msg) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
-def _receipt(prefix: str, *binding: object) -> str:
+def prepare_receipt(prefix: str, *binding: object) -> str:
     # Account/origin changes are especially dangerous: the UUID is unique only
     # within the server's owner namespace. Include both in every retry code.
     encoded = json.dumps([prefix, *binding], separators=(",", ":"), sort_keys=True).encode()
@@ -111,7 +117,7 @@ def _receipt(prefix: str, *binding: object) -> str:
 
 
 @dataclass(frozen=True)
-class _Quote:
+class PrepareQuote:
     mode: str
     model: str
     rate: str
@@ -119,7 +125,7 @@ class _Quote:
     policy: dict[str, int]
 
     @classmethod
-    def read(cls, capacity: CloudCapacity, mode: str, model: str) -> _Quote | None:
+    def read(cls, capacity: CloudCapacity, mode: str, model: str) -> PrepareQuote | None:
         # The listing decoder is deliberately tolerant (e.g. bool("false")).
         # Never use its defaults or the rounded display_price for payment.
         raw = capacity.raw
@@ -156,6 +162,32 @@ class _Quote:
             return None
         return cls(mode, model, rate, idle, {k: policy[k] for k in _POLICY})
 
+    async def reserve(
+        self, client: CloudComputeClient, request: str
+    ) -> tuple[str, str, int] | None:
+        """Only call after accepting this exact offer. An incomplete reply is ambiguous."""
+        result = await client.prepare(
+            compute_mode=self.mode,
+            model=self.model,
+            client_request_id=request,
+            accepted_price=self.rate,
+        )
+        sid = result.get("session_id")
+        state = result.get("status")
+        generation = result.get("active_generation")
+        if (
+            not isinstance(sid, str)
+            or not re.fullmatch("[0-9a-f]{32}", sid)
+            or state not in _LIVE
+            or result.get("compute_mode") != self.mode
+            or result.get("model") != self.model
+            or result.get("is_prewarm_draft") is not True
+            or type(generation) is not int
+            or not 0 < generation < 2**63
+        ):
+            return None
+        return sid, state, generation
+
     def disclose(self) -> None:
         locale = active_locale()
         # Keep the server's exact decimal: the regular display formatter rounds
@@ -173,6 +205,59 @@ class _Quote:
             copy.quote_wake(),
         ):
             _disclose(line)
+
+
+async def prepare_offer(
+    client: CloudComputeClient, mode: str, model: str
+) -> tuple[PrepareQuote | None, bool]:
+    """Read-only: neither a local model entry nor the rounded tier display is evidence."""
+    capacity, offered = await asyncio.gather(client.capacity(), client.offers_text_model(model))
+    return PrepareQuote.read(capacity, mode, model), offered
+
+
+class PreparedAck(TypedDict):
+    accepted: bool
+    queued: bool
+    status: str
+    command_id: str
+
+
+async def send_prepared(
+    client: CloudComputeClient,
+    *,
+    sid: str,
+    request: str,
+    generation: int,
+    mode: str,
+    model: str,
+    text: str,
+) -> PreparedAck | None:
+    # Never publish the prepare UUID as the command's request ID. Derive a
+    # distinct stable ID independent of the text so changed-text retries conflict.
+    first_id = str(uuid.uuid5(uuid.UUID(request), sid))
+    result = await client.steer(
+        sid,
+        text,
+        request_id=first_id,
+        prepared={
+            "version": 1,
+            "client_request_id": request,
+            "active_generation": generation,
+            "compute_mode": mode,
+            "model": model,
+        },
+    )
+    state = result.get("status")
+    command_id = result.get("command_id")
+    if (
+        result.get("accepted") is not True
+        or type(result.get("queued")) is not bool
+        or not isinstance(state, str)
+        or state not in CLOUD_SESSION_STATUSES
+        or not valid_prepare_id(command_id)
+    ):
+        return None
+    return {"accepted": True, "queued": result["queued"], "status": state, "command_id": command_id}
 
 
 @dataclass
@@ -203,22 +288,21 @@ def _confirm() -> bool:
 async def _prepare(
     client: CloudComputeClient, owner: str, args: argparse.Namespace, attempt: _Attempt
 ) -> int:
-    model = _model(args.model)
+    model = prepare_model(args.model)
     if not model or args.hosting not in (None, "radient"):
         return _refuse(copy.error_model(), 2)
     request = args.accept.split(".", 1)[0] if args.accept is not None else str(uuid.uuid4())
-    if not _uuid(request):
+    if not valid_prepare_id(request):
         return _refuse(copy.error_approval(), 2)
     try:
-        capacity, offered = await asyncio.gather(client.capacity(), client.offers_text_model(model))
-        quote = _Quote.read(capacity, args.mode, model)
+        quote, offered = await prepare_offer(client, args.mode, model)
     except Exception as exc:
         return _failure(exc, copy.error_quote())
     if not quote:
         return _refuse(copy.error_quote())
     if not offered:
         return _refuse(copy.error_model())
-    code = _receipt(
+    code = prepare_receipt(
         request, client.api_url, owner, args.mode, model, quote.rate, quote.idle, quote.policy
     )
     quote.disclose()
@@ -237,34 +321,20 @@ async def _prepare(
             return _refuse(copy.quote_declined())
     attempt.dispatched = True
     try:
-        result = await client.prepare(
-            compute_mode=quote.mode,
-            model=model,
-            client_request_id=request,
-            accepted_price=quote.rate,
-        )
+        result = await quote.reserve(client, request)
     except Exception as exc:
         return _failure(exc, copy.error_uncertain())
-    sid = result.get("session_id")
-    state = result.get("status")
-    generation = result.get("active_generation")
-    if (
-        not isinstance(sid, str)
-        or not re.fullmatch("[0-9a-f]{32}", sid)
-        or state not in _LIVE
-        or result.get("compute_mode") != quote.mode
-        or result.get("model") != model
-        or result.get("is_prewarm_draft") is not True
-        or type(generation) is not int
-        or not 0 < generation < 2**63
-    ):
+    if result is None:
         return _refuse(copy.error_uncertain())
+    sid, state, generation = result
     # Carry the original binding, not a reference to mutable session details.
     # A GET before steer would race adoption, delay first delivery and prevent
     # recovering an accepted command after the session goes to sleep. The model
     # is encoded solely to keep arbitrary catalogue IDs out of shell syntax.
     encoded = base64.urlsafe_b64encode(model.encode()).decode()
-    receipt = _receipt(f"{request}.{generation}.{quote.mode}.{encoded}", client.api_url, owner, sid)
+    receipt = prepare_receipt(
+        f"{request}.{generation}.{quote.mode}.{encoded}", client.api_url, owner, sid
+    )
     session = f"cloud:{sid}"
     print(_t(copy.result_draft(session=session, state=state, mode=quote.mode, model=model)))
     # A truncated first line must not be a runnable, wake-capable command.
@@ -285,12 +355,11 @@ async def _send(
         model = base64.b64decode(encoded, altchars=b"-_", validate=True).decode("ascii")
         if (
             not re.fullmatch("[0-9a-f]{32}", sid)
-            or not _uuid(request)
-            or not re.fullmatch("[1-9][0-9]{0,18}", generation)
-            or int(generation) >= 2**63
+            or not valid_prepare_id(request)
+            or not valid_prepare_generation(generation)
             or mode not in MODE_TO_POOL
-            or _model(model) != model
-            or (args.model is not None and _model(args.model) != model)
+            or prepare_model(model) != model
+            or (args.model is not None and prepare_model(args.model) != model)
             or args.hosting not in (None, "radient")
             or not text
             or not text.strip()
@@ -299,40 +368,34 @@ async def _send(
             return _refuse(copy.error_input(), 2)
     except ValueError:
         return _refuse(copy.error_input(), 2)
-    if _receipt(prefix, client.api_url, owner, sid) != args.prepared:
+    if prepare_receipt(prefix, client.api_url, owner, sid) != args.prepared:
         return _refuse(copy.error_unavailable())
-    # Never publish the prepare UUID as the command's request ID. Derive a
-    # distinct stable ID independent of the text so changed-text retries conflict.
-    first_id = str(uuid.uuid5(uuid.UUID(request), sid))
     attempt.dispatched = True
     try:
-        result = await client.steer(
-            sid,
-            text,
-            request_id=first_id,
-            prepared={
-                "version": 1,
-                "client_request_id": request,
-                "active_generation": int(generation),
-                "compute_mode": mode,
-                "model": model,
-            },
+        result = await send_prepared(
+            client,
+            sid=sid,
+            request=request,
+            generation=int(generation),
+            mode=mode,
+            model=model,
+            text=text,
         )
     except Exception as exc:
         return _failure(exc, copy.error_uncertain())
-    state = result.get("status")
-    command_id = result.get("command_id")
-    if (
-        result.get("accepted") is not True
-        or type(result.get("queued")) is not bool
-        or not isinstance(state, str)
-        or state not in CLOUD_SESSION_STATUSES
-        or not _uuid(command_id)
-    ):
+    if result is None:
         return _refuse(copy.error_uncertain())
     ack = copy.result_queued if result["queued"] else copy.result_accepted
     print(
-        _t(ack(session=f"cloud:{sid}", state=state, mode=mode, model=model, command_id=command_id))
+        _t(
+            ack(
+                session=f"cloud:{sid}",
+                state=result["status"],
+                mode=mode,
+                model=model,
+                command_id=result["command_id"],
+            )
+        )
     )
     return 0
 

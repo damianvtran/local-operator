@@ -18,6 +18,8 @@ REFUSALS. Shaped `{"error": {"code", "message", "refusal_key", "remedy_key",
 "retry_after"?}}` mirroring `desktop_remote_compute.py`'s refusal contract, with
 `refusal_key`/`remedy_key` giving the locked `ui.chat.cloud_session.*` i18n keys
 and `message` carrying only locked safe copy — never raw server error prose.
+The versioned paid draft endpoints return only a fixed error code; an ambiguous
+write must not inherit the generic retry advice for an ordinary session.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections.abc import Mapping
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal
@@ -32,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from anyio import CancelScope, to_thread
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.remote_compute.cloud_tiers import (
@@ -497,6 +500,200 @@ async def prepare_cloud_session(body: PrepareCloudSessionBody) -> JSONResponse:
         return await _with_client(_do, expected=login)
     except (RemoteComputeError, LoginRequired) as exc:
         return _refusal(exc, operation="create")
+
+
+# Never extend the legacy prepare/steer bodies for a paid operation. Older cores
+# silently discard extra fields, which would lose the price or allow a paid wake.
+_PREPARE = "/v1/desktop/cloud-prepare/v1"
+
+
+class PrepareSelection(BaseModel, strict=True, extra="forbid"):
+    # The account currently displayed by the renderer, never a credential or
+    # a selector: a stale account view must not quote a newly selected login.
+    account_id: str = Field(min_length=1, max_length=128)
+    compute_mode: Literal["fast", "cheap"]
+    model: str = Field(min_length=1, max_length=200)
+
+
+class PaidQuote(PrepareSelection):
+    version: int = Field(ge=1, le=1)
+    price_usd_per_hour: str
+    idle_timeout_seconds: int
+    prepare_policy: dict[str, int]
+    approval: str
+
+
+class ReserveDraft(BaseModel, strict=True, extra="forbid"):
+    quote: PaidQuote
+    confirmed: bool
+
+
+class PreparedDraft(PrepareSelection):
+    version: int = Field(ge=1, le=1)
+    session_id: str = Field(pattern="^[0-9a-f]{32}$")
+    status: Literal["provisioning", "running"]
+    receipt: str
+
+
+class SendPrepared(BaseModel, strict=True, extra="forbid"):
+    draft: PreparedDraft
+    text: str
+
+
+@router.get(_PREPARE)
+async def cloud_prepare_version() -> JSONResponse:
+    # Pure support probe: it must work without a login or reaching the hub.
+    return _ok({"version": 1})
+
+
+@router.post(_PREPARE + "/quote")
+async def quote_cloud_draft(request: Request) -> JSONResponse:
+    return await _paid_prepare(request, PrepareSelection)
+
+
+@router.post(_PREPARE + "/reserve")
+async def reserve_cloud_draft(request: Request) -> JSONResponse:
+    return await _paid_prepare(request, ReserveDraft)
+
+
+@router.post(_PREPARE + "/send")
+async def send_cloud_draft(request: Request) -> JSONResponse:
+    return await _paid_prepare(request, SendPrepared)
+
+
+def _prepare_error(status: int) -> JSONResponse:
+    code = {
+        400: "invalid_request",
+        401: "login_required",
+        402: "payment_required",
+        403: "forbidden",
+        409: "prepare_conflict",
+        429: "rate_limited",
+    }.get(status, "prepare_unconfirmed")
+    return _ok({"error": {"code": code}}, status_code=status)
+
+
+async def _paid_prepare(
+    request: Request, schema: type[PrepareSelection | ReserveDraft | SendPrepared]
+) -> JSONResponse:
+    from local_operator.remote_compute import cloud_prepare as paid
+
+    # Decode before Pydantic: duplicate keys (notably confirmed and price) are
+    # ambiguous, and neither a rejected prompt nor a receipt belongs in a 422.
+    if request.query_params or (
+        request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        != "application/json"
+    ):
+        return _prepare_error(400)
+    try:
+        body = schema.model_validate(wire.decode(await request.body()))
+    except (RemoteComputeError, ValidationError):
+        return _prepare_error(400)
+
+    def receipt(prefix: str, fields: dict[str, Any]) -> str:
+        # As in the CLI, this checksum is not a bearer. Bind retries to the
+        # exact login incarnation as well as account and environment, without
+        # persisting drafts, prompts or a map of in-flight renderer requests.
+        return paid.prepare_receipt(
+            prefix,
+            _PREPARE,
+            login.api_url,
+            login.owner,
+            login.credential_id,
+            login.incarnation,
+            fields,
+        )
+
+    async def exchange(client: CloudComputeClient) -> JSONResponse:
+        if isinstance(body, SendPrepared):
+            draft = body.draft
+            prefix = draft.receipt.rpartition(".")[0]
+            rid, _, generation = prefix.partition(".")
+            if (
+                not paid.valid_prepare_id(rid)
+                or not paid.valid_prepare_generation(generation)
+                or draft.receipt != receipt(prefix, draft.model_dump(exclude={"receipt"}))
+            ):
+                return _prepare_error(409)
+            # No lookup before steer: only the atomic upstream check can fence
+            # expiry/adoption and still recover a lost ACK after the VM sleeps.
+            ack = await paid.send_prepared(
+                client,
+                sid=draft.session_id,
+                request=rid,
+                generation=int(generation),
+                mode=draft.compute_mode,
+                model=draft.model,
+                text=body.text,
+            )
+            if ack is None:
+                return _prepare_error(502)
+            return _ok({"version": 1, "session_id": draft.session_id, **ack})
+
+        if isinstance(body, ReserveDraft):
+            selection = body.quote
+            rid = selection.approval.partition(".")[0]
+            if not body.confirmed:
+                return _prepare_error(400)
+            if not paid.valid_prepare_id(rid) or selection.approval != receipt(
+                rid, selection.model_dump(exclude={"approval"})
+            ):
+                return _prepare_error(409)
+        else:
+            selection = body
+            rid = str(uuid.uuid4())
+        if paid.prepare_model(selection.model) != selection.model:
+            return _prepare_error(400)
+        offer, offered = await paid.prepare_offer(client, selection.compute_mode, selection.model)
+        if not offer or not offered:
+            return _prepare_error(409)
+        fields = {
+            "version": 1,
+            "account_id": login.owner,
+            "compute_mode": offer.mode,
+            "model": offer.model,
+            "price_usd_per_hour": offer.rate,
+            "idle_timeout_seconds": offer.idle,
+            "prepare_policy": offer.policy,
+        }
+        if not isinstance(body, ReserveDraft):
+            return _ok({**fields, "approval": receipt(rid, fields)})
+        if fields != body.quote.model_dump(exclude={"approval"}):
+            return _prepare_error(409)
+        result = await offer.reserve(client, rid)
+        if result is None:
+            return _prepare_error(502)
+        sid, status, generation_id = result
+        await _require_login_offloop(login)
+        cloud_listing_cache().observe(login, [sid])
+        reserved = {
+            "version": 1,
+            "account_id": login.owner,
+            "compute_mode": offer.mode,
+            "model": offer.model,
+            "session_id": sid,
+            "status": status,
+        }
+        return _ok(
+            {**reserved, "receipt": receipt(f"{rid}.{generation_id}", reserved)}, status_code=202
+        )
+
+    try:
+        login = await _require_login_offloop()
+        expected = (
+            body.draft
+            if isinstance(body, SendPrepared)
+            else (body.quote if isinstance(body, ReserveDraft) else body)
+        )
+        if login.owner != expected.account_id:
+            return _prepare_error(409)
+        return await _with_client(exchange, expected=login)
+    except LoginRequired:
+        return _prepare_error(401)
+    except RemoteComputeError as exc:
+        return _prepare_error(exc.status if exc.status in (400, 401, 402, 403, 409, 429) else 502)
+    except Exception:  # A malformed reply or lost ACK is never permission to try an ordinary Send.
+        return _prepare_error(502)
 
 
 @router.get("/v1/desktop/cloud-sessions/{session_id}")
