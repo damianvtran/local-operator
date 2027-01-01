@@ -669,6 +669,7 @@ def test_first_run_tui_runs_a_tool_then_ask_parks_the_next_call(
     headless_tui_env: Path, tmp_path: Path
 ) -> None:
     from local_operator.config import ConfigManager
+    from local_operator.session.runtime import journal, registry
 
     root = headless_tui_env
     home = tmp_path / "home"
@@ -710,21 +711,46 @@ def test_first_run_tui_runs_a_tool_then_ask_parks_the_next_call(
             assert results[0].get("provider_payload", {}).get("details", {}).get("exit_code") == 0
             print("Fresh TUI: input [bash:0] reached the live owner; bash exit_code=0")
 
-            # A receipt and sidecar alone do not prove the attached owner (or
-            # its viewer) respected the switch. Exercise the very next call.
+            def turn() -> journal.TurnJournalRow | None:
+                row = registry.read_turn_journal(transcript.parent)
+                return journal.TurnJournalRow.from_json(row)
+
+            # A tool result is NOT a turn boundary. The mock still owes a second
+            # model step; submitting while the viewer is streaming sends a steer
+            # instead of the fresh prompt this test is meant to exercise.
+            first = turn()
+            while (first is None or first.open) and time.monotonic() < deadline:
+                terminal.pump(0.2)
+                first = turn()
+            assert first is not None and first.pid == runtime_pid, terminal.tail()
+            assert not first.open and first.end_cause == "completed", first
+
+            # Persistence precedes the owner's reply. Wait for the attached TUI
+            # to paint that reply too, then require a new, still-open turn with
+            # both the waiting line and the actionable card, not just a spinner.
+            receipt_start = len(terminal.output)
             terminal.write(b"/approvals ask\r")
             override = transcript.with_name("approvals.json")
-            while not override.is_file() and time.monotonic() < deadline:
+            receipt = b"tool approvals: ask"
+            while (
+                not override.is_file() or receipt not in terminal.output[receipt_start:]
+            ) and time.monotonic() < deadline:
                 terminal.pump(0.2)
             assert override.is_file(), terminal.tail()
             assert json.loads(override.read_text(encoding="utf-8"))["override"] == "ask"
+            assert receipt in terminal.output[receipt_start:], terminal.tail()
             frame_start = len(terminal.output)
             terminal.write(b"[bash:0]\r")
-            marker = b"waiting for approval"
-            while marker not in terminal.output[frame_start:] and time.monotonic() < deadline:
+            markers = (b"waiting for approval", b"Allow bash?", b"Deny")
+            missing = list(markers)
+            while missing and time.monotonic() < deadline:
                 terminal.pump(0.2)
                 assert bash_results() == results, "the second tool ran after /approvals ask"
-            assert marker in terminal.output[frame_start:], terminal.tail()
+                missing = [m for m in missing if terminal.output.find(m, frame_start) < 0]
+            second = turn()
+            assert not missing, f"missing {missing!r}; turn={second!r}; pty tail: {terminal.tail()}"
+            assert second is not None and second.pid == runtime_pid, second
+            assert second.turn_seq == first.turn_seq + 1 and second.open, second
             assert bash_results() == results
             print("Live /approvals ask: sidecar says ask; next call parked; no second bash result")
     finally:
