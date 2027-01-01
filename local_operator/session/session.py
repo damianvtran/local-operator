@@ -2110,6 +2110,12 @@ _APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
 )
 
 
+# A Cloud resume constructs a lease candidate before the daemon has proved
+# its identity. Scope the schedule hold to that one constructor (including
+# its worker-thread preparation), not an inherited configuration setting.
+_defer_schedules_for: ContextVar[str | None] = ContextVar("defer_schedules_for", default=None)
+
+
 def _team_restore_copy(
     refusal: TeamIdentityRefused, observation: TeamRestoreRefusal | None = None
 ) -> Msg | None:
@@ -6910,6 +6916,10 @@ def _verified_chat_answer_surface(
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
+    # Local index-only hosts can use the facade without running __init__.
+    # A Cloud candidate overrides this before constructing either scheduler.
+    _schedules_deferred: bool = False
+
     def __init__(
         self,
         model: ModelSpec,
@@ -7234,6 +7244,7 @@ class Session:
                 exc_info=True,
             )
         self._session_id = session_id or transcript.directory.name
+        self._schedules_deferred = _defer_schedules_for.get() == self._session_id
         # The delegating session as ``origin.json`` records it, read ONCE here.
         # A child resumed by id has no live parent handle (``_parent_session_id``
         # is ``""``), yet it is still a child: the divergence judge and
@@ -9973,7 +9984,8 @@ class Session:
         self._resume_catchup_entries: list[MissedWakeOccurrence] = []
         self._resume_catchup_live_skips: dict[str, int] = {}
         self._resume_catchup_prepared_ms: int = 0
-        self._load_wake_schedules()
+        if not self._schedules_deferred:
+            self._load_wake_schedules()
         # Rebuild this session's wake-index entry from the transcript on EVERY
         # open. The index (``local_operator.wakes.store``) is a derived file
         # that a supervisor and the picker read without opening the session;
@@ -9983,7 +9995,8 @@ class Session:
         # snapshot only because ``load()`` has already re-armed overdue rows,
         # so what lands on disk is the post-load truth.
         if goal_wake_due is None:
-            self._rebuild_wake_index_entry()
+            if not self._schedules_deferred:
+                self._rebuild_wake_index_entry()
         else:
             from local_operator.session.runtime.launch import RuntimeStartupError
             from local_operator.wakes.goals import permits_wake
@@ -10001,8 +10014,9 @@ class Session:
         # deferred to a background worker thread in ``async_init`` so opening a
         # new session does not scan every sibling monitor file synchronously.
         self._monitor_store_pruned = False
-        self._load_monitor_schedules()
-        self._rebuild_monitor_index_entry(prune=False)
+        if not self._schedules_deferred:
+            self._load_monitor_schedules()
+            self._rebuild_monitor_index_entry(prune=False)
         # The conversation's title is restored from the SAME transcript the
         # history came from, and for the same reason: a resumed session is the
         # same conversation, so the band and the terminal tab must name it the
@@ -12552,6 +12566,13 @@ class Session:
         from local_operator.music.jobs import recover as recover_music_jobs
 
         await recover_music_jobs(self._build_tool_context())
+        if not self._schedules_deferred:
+            self._arm_resume_catchup()
+        # A body left pending by the previous runtime (restart, crash) has no
+        # arrival coming to arm its turn: offer it once at bind (D-F2).
+        self._rearm_pending_body_followup()
+
+    def _arm_resume_catchup(self) -> None:
         if self._resume_catchup_text is not None and not self._resume_catchup_sent:
             # A catch-up still pending after the pump: the re-armed fire lands
             # at (or microseconds before) the grace deadline, and a COLD
@@ -12564,9 +12585,6 @@ class Session:
             loop = asyncio.get_running_loop()
             delay_s = max(0.0, (self._resume_grace_ends_ms - int(time.time() * 1000)) / 1000.0)
             loop.call_later(delay_s + 0.05, self._handle_missed_wakes)
-        # A body left pending by the previous runtime (restart, crash) has no
-        # arrival coming to arm its turn: offer it once at bind (D-F2).
-        self._rearm_pending_body_followup()
 
     # -- runtime role (SessionProtocol) --------------------------------------
     # This class IS the runtime: it holds the harness loop, the lease and the
@@ -16464,6 +16482,10 @@ class Session:
         twice, survives this process, and folds a repeating wake's missed
         occurrences into the one fire that follows the hold.
         """
+        # Both pumps and the missed-wake fold consult this gate. A restored
+        # candidate can still lose its private channel during async init.
+        if self._schedules_deferred:
+            return True
         try:
             held = _held_arrival(self)
         except Exception:  # noqa: BLE001 — an unreadable registry is still a hold
@@ -60283,6 +60305,52 @@ class Session:
 
     # -- wakes -------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def activate_deferred_schedules(self) -> Iterator[None]:
+        """Hold both schedulers and their indexes through the private activation reply."""
+        if (
+            not self._schedules_deferred
+            or self._disposed
+            or self._wake.schedules
+            or self._monitors.monitors
+        ):
+            raise RuntimeError("No pristine pending schedule restore")
+        # Local recovery can skip a corrupt row. Cloud must not activate half
+        # a checkpoint: check both latest snapshots before either load arms.
+        for kind, field, model in (
+            (WAKE_SCHEDULES_CUSTOM_TYPE, "schedules", WakeSchedule),
+            (MONITOR_SCHEDULES_CUSTOM_TYPE, "monitors", MonitorSpec),
+        ):
+            entry = self._transcript.latest_custom_entry(kind)
+            if entry is None:
+                continue
+            details = entry.payload.get("details")
+            rows = details.get(field) if isinstance(details, dict) else None
+            if not isinstance(rows, list):
+                raise ValueError("Invalid checkpoint schedule collection")
+            try:
+                ids = {model.model_validate(row).id for row in rows}
+            except Exception:
+                raise ValueError("Invalid checkpoint schedule row") from None
+            if not all(ids) or len(ids) != len(rows):
+                raise ValueError("Ambiguous checkpoint schedule identity")
+
+        # This candidate owns no earlier work. On a load error, cancellation,
+        # failed init or lost reply, discard only its new timers. Defer writes
+        # instead of deleting or trying to reconstruct an existing index.
+        with contextlib.ExitStack() as rollback:
+            rollback.callback(self._wake.dispose)
+            rollback.callback(self._monitors.dispose)
+            self._load_wake_schedules()
+            self._load_monitor_schedules()
+            self._prepare_missed_wake_catchup()
+            yield
+            rollback.pop_all()
+        self._schedules_deferred = False
+        self._rebuild_wake_index_entry()
+        self._rebuild_monitor_index_entry(prune=False)
+        self._arm_resume_catchup()
+
     def _load_wake_schedules(self) -> None:
         # AIDA'S DUTY IS RESOLVED FIRST, before every early return below, and
         # that placement is load-bearing rather than stylistic: a session with
@@ -62074,6 +62142,8 @@ class Session:
         supervisor and the picker read it without a harness — is NOT
         enforced by this; ``tests/unit/test_import_graph.py`` is what pins
         that direction."""
+        if self._schedules_deferred:
+            return
         try:
             from local_operator.paths import config_dir
             from local_operator.wakes import store as wake_store
@@ -62211,6 +62281,8 @@ class Session:
         The failure flag feeds §11.4's arm guard: while the index cannot be
         written, creating a monitor is refused rather than silently lost.
         """
+        if self._schedules_deferred:
+            return
         try:
             from local_operator.monitors import store as monitor_store
             from local_operator.paths import config_dir

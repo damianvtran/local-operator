@@ -165,6 +165,10 @@ _SCHEDULES_READERS: dict[str, dict[str, str]] = {
             "locked write, which a filtered snapshot could not do)"
         ),
         "_rebuild_wake_index_entry": "full-list writer (the index the supervisor reads)",
+        "activate_deferred_schedules": (
+            "a Cloud restore precondition: even a hidden or held wake means the owner "
+            "already has work that loading the checkpoint would replace; renders nothing"
+        ),
         "arm_ask_wake": "full-list writer (the ask deadline row)",
         "cancel_pending_patience": "full-list writer (patience's cancel)",
         "_release_held_wakes": (

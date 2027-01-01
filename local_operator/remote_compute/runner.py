@@ -52,11 +52,15 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 import httpx
 
 from local_operator.tunnels.errors import RequestFailed
+
+if TYPE_CHECKING:
+    from local_operator.harness.types import AgentMessage
+    from local_operator.session.attachments import AttachmentStore
 
 logger = logging.getLogger("local_operator.remote_compute.runner")
 
@@ -134,6 +138,10 @@ _PRESIGN_ALLOWED_GET_HOSTS_NOTE = "S3 presigned URLs never receive Radient beare
 
 class RunnerBootError(ValueError):
     """A fixed-literal boot failure (never carries server body or token text)."""
+
+
+class _IncompleteCheckpoint(RunnerBootError):
+    """The service refused a mixed pair before issuing a bootstrap."""
 
 
 class UnsafeSnapshotError(RuntimeError):
@@ -956,6 +964,41 @@ def _hoist_restored_attachments(session_dir: Path) -> int:
     return hoisted
 
 
+def _fresh_bootstrap(bootstrap: Mapping[str, Any]) -> bool:
+    """No history to lose. A missing prior alone does not establish a new session."""
+    config = bootstrap.get("session_config")
+    latest = bootstrap.get("latest_snapshot")
+    return (
+        isinstance(config, Mapping)
+        and config.get("prior_daemon_session_id") is None
+        and "seed" not in config
+        and isinstance(latest, Mapping)
+        and latest
+        == {
+            "workspace_snapshot_id": None,
+            "workspace_sha256": None,
+            "session_snapshot_id": None,
+            "session_sha256": None,
+        }
+        and bootstrap.get("last_mirror_cursor") in (None, "", 0)
+    )
+
+
+def _snapshot_binding(snapshot_id: Any, sha: Any) -> bool:
+    if not isinstance(snapshot_id, str) or len(snapshot_id) != 36:
+        return False
+    try:
+        parsed = uuid.UUID(snapshot_id)
+    except ValueError:
+        return False
+    return (
+        parsed.version == 4
+        and str(parsed) == snapshot_id
+        and isinstance(sha, str)
+        and re.fullmatch(r"[0-9a-f]{64}", sha) is not None
+    )
+
+
 def _has_seed_marker(session_config: Mapping[str, Any]) -> bool:
     seed = session_config.get("seed")
     return isinstance(seed, Mapping) and "session_only_snapshot_id" in seed
@@ -976,12 +1019,6 @@ def _is_session_only_seed(
     from local_operator.remote_compute.session_seed import COPY_TRIGGERS
 
     marker = seed.get("session_only_snapshot_id")
-    if not isinstance(marker, str) or len(marker) != 36:
-        return False
-    try:
-        parsed = uuid.UUID(marker)
-    except ValueError:
-        return False
     generation = bootstrap.get("active_generation")
     prior = session_config.get("prior_daemon_session_id")
     sha = latest.get("session_sha256")
@@ -996,11 +1033,9 @@ def _is_session_only_seed(
         and generation == 1
         and is_hex_session_id(prior)
         and seed.get("source_daemon_session_id") == prior
-        and seed.get("copy_trigger") in COPY_TRIGGERS
-        and parsed.version == 4
-        and str(parsed) == marker
-        and isinstance(sha, str)
-        and re.fullmatch(r"[0-9a-f]{64}", sha) is not None
+        and isinstance(seed.get("copy_trigger"), str)
+        and seed["copy_trigger"] in COPY_TRIGGERS
+        and _snapshot_binding(marker, sha)
         and latest == expected
     )
 
@@ -1015,6 +1050,7 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     """
     from local_operator.harness.rows import is_harness_injection
     from local_operator.session import compression
+    from local_operator.session.attachments import AttachmentStore
     from local_operator.session.transcript import (
         CUSTOM_KIND_MESSAGE,
         ENTRY_COMPACTION,
@@ -1034,6 +1070,8 @@ def _project_seed_history(source: Path, output: Path) -> bool:
     forward: set[str] = set()
     user_ids: set[str] = set()
     has_history = False
+    needs_replay = False
+    attachments = AttachmentStore(source / "attachments")
     with (
         compression.plain_path(source).open(encoding="utf-8") as journal,
         output.open("x", encoding="utf-8") as history,
@@ -1049,10 +1087,11 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                     cuts[entry.id] = None
                     pending.append(entry.id)
                     continue
-                # Use the journal's decoder without hydrating media or logging
-                # an archive-provided ID. A valid envelope alone isn't history.
+                # Decode without logging an archive-provided ID. Only resolve
+                # staged media while still looking for the first usable row.
                 check = TranscriptEntry("seed", entry.ts, entry.type, entry.payload)
-                if _entry_to_message(check) is None:
+                message = _entry_to_message(check, None if has_history else attachments)
+                if message is None:
                     return False
                 entry.payload.pop("producer_command_id", None)
                 if entry.payload.get("role") == "user":
@@ -1060,8 +1099,9 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                 for skipped in pending:
                     cuts[skipped] = entry.id
                 pending.clear()
-                has_history = True
+                has_history = has_history or _has_message_content(message)
             elif entry.type == ENTRY_COMPACTION:
+                needs_replay = True
                 anchor = entry.payload.get("first_kept_entry_id")
                 if anchor is not None:
                     if not isinstance(anchor, str):
@@ -1093,12 +1133,128 @@ def _project_seed_history(source: Path, output: Path) -> bool:
                     if len(kept) != len(turns):
                         entry.payload["preserved_user_turns"] = kept
                         entry.payload["preserved_turns_shed"] = shed + len(turns) - len(kept)
-            elif entry.type != ENTRY_PRUNE:
+            elif entry.type == ENTRY_PRUNE:
+                # A replacement can also erase the only usable message.
+                needs_replay = True
+            else:
                 continue
             cuts[entry.id] = entry.id
             history.write(entry.to_json() + "\n")
     # An unresolved cut would make normal replay resurrect the entire prefix.
-    return has_history and all(cuts.get(anchor) == anchor for anchor in forward)
+    return all(cuts.get(anchor) == anchor for anchor in forward) and (
+        _has_replay_context(output.parent, attachments) if needs_replay else has_history
+    )
+
+
+def _has_message_content(row: AgentMessage) -> bool:
+    """The streaming and post-cut paths must agree on a role-only row."""
+    from local_operator.harness.types import AttachmentContent, Message, TextContent
+
+    if not isinstance(row, Message):
+        return False
+    if any(call.id.strip() and call.name.strip() for call in row.tool_calls):
+        return True
+    for block in row.content:
+        if isinstance(block, TextContent):
+            if block.text.strip():
+                return True
+        elif isinstance(block, AttachmentContent):
+            if (block.attachment or block.source_url or "").strip():
+                return True
+        elif block.data.strip():  # Missing image/audio bytes replay as an empty block.
+            return True
+    return False
+
+
+def _has_replay_context(directory: Path, attachments: AttachmentStore | None = None) -> bool:
+    """Test the effective replay, not the existence of pre-cut audit rows."""
+    from local_operator.harness.types import Message
+    from local_operator.session.transcript import Transcript
+
+    transcript = Transcript(directory, read_only=True)
+    if attachments is not None:
+        # The staged archive hasn't been hoisted into the daemon store yet.
+        transcript._attachments = attachments
+    for row in transcript.build_llm_history():
+        if isinstance(row, Message):
+            if _has_message_content(row):
+                return True
+        elif row.custom_type == "compaction_summary":
+            summary = row.details.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                return True
+            # Rendering an empty summary still emits wrapper tags. Require
+            # actual replay blocks, not a truthy marker or archive envelope.
+            preserved = row.details.get("preserve_data")
+            if isinstance(preserved, dict) and preserved.get("snapcompact"):
+                from local_operator.compaction.snapcompact import (
+                    Archive,
+                    history_blocks,
+                )
+
+                archive = Archive.model_validate(preserved["snapcompact"])
+                if any(
+                    block.get("text", "").strip() or block.get("frames")
+                    for block in history_blocks(archive)
+                ):
+                    return True
+    return False
+
+
+def _checkpoint_has_history(session_dir: Path) -> bool:
+    """An archive with a timestamp is not necessarily a replayable journal.
+
+    Normal replay skips damaged rows. At a recovery boundary silently losing
+    a message or compaction cut could instead deliver work into a blank or
+    stale conversation. Validate without rewriting current Cloud schedules.
+    """
+    from local_operator.session import compression
+    from local_operator.session.attachments import AttachmentStore
+    from local_operator.session.transcript import (
+        CUSTOM_KIND_MESSAGE,
+        ENTRY_COMPACTION,
+        ENTRY_MESSAGE,
+        ENTRY_PRUNE,
+        TranscriptEntry,
+        _entry_to_message,
+    )
+
+    # A second physical journal could be selected on the next open. Never
+    # authorize a different shadow history from the one we validated.
+    names = ("transcript.jsonl", *compression.ARCHIVE_FILENAMES)
+    if sum((session_dir / name).is_file() for name in names) != 1:
+        return False
+    journal, _ = compression._open_reader(session_dir)
+    seen: set[str] = set()
+    anchors: set[str] = set()
+    has_history = False
+    needs_replay = False
+    attachments = AttachmentStore(session_dir / "attachments")
+    with journal:
+        while line := journal.readline():
+            entry = TranscriptEntry.from_json(line.decode("utf-8"), warn_malformed=False)
+            if entry is None or not entry.id or entry.id in seen:
+                return False
+            seen.add(entry.id)
+            if entry.type == ENTRY_MESSAGE:
+                check = TranscriptEntry("checkpoint", entry.ts, entry.type, entry.payload)
+                message = _entry_to_message(check, None if has_history else attachments)
+                if message is None:
+                    return False
+                if entry.payload.get("kind", CUSTOM_KIND_MESSAGE) == CUSTOM_KIND_MESSAGE:
+                    has_history = has_history or _has_message_content(message)
+            elif entry.type == ENTRY_COMPACTION:
+                needs_replay = True
+                anchor = entry.payload.get("first_kept_entry_id")
+                if anchor is not None:
+                    if not isinstance(anchor, str):
+                        return False
+                    anchors.add(anchor)
+            elif entry.type == ENTRY_PRUNE:
+                needs_replay = True
+    return anchors <= seen and (
+        _has_replay_context(session_dir, attachments) if needs_replay else has_history
+    )
 
 
 def restore_session_transcript_archive(
@@ -1109,16 +1265,20 @@ def restore_session_transcript_archive(
     run_token: str,
     scratch_dir: Path | str | None = None,
     session_only_seed: bool = False,
+    require_replayable: bool = False,
 ) -> bool:
     """Restore a prior daemon transcript non-destructively into `sessions/<prior_id>`.
 
     Extracts and verifies into an isolated `TemporaryDirectory` first; only after
     validation copies regular files into the destination session directory (never
     rmtree/unlink/replace on sessions/, so existing local state is untouched).
+    Archival recovery can preserve even an unreadable log; a runner that will
+    issue a command must instead require replayable history before publication.
     """
     import shutil as _shutil
     import tempfile as _tf
 
+    from local_operator.session import compression
     from local_operator.session.retention import session_activity
 
     if not is_hex_session_id(prior_daemon_session_id):
@@ -1151,8 +1311,11 @@ def restore_session_transcript_archive(
         dest = Path(config_dir) / "sessions" / prior_daemon_session_id
         if dest.exists() and (dest.is_symlink() or any(dest.iterdir())):
             return False  # never merge a checkpoint into a live incarnation
-        projected = Path(staging) / "history.jsonl"
-        if session_only_seed and not _project_seed_history(staged_sess, projected):
+        projected = compression.plain_path(Path(staging))
+        if session_only_seed:
+            if not _project_seed_history(staged_sess, projected):
+                return False
+        elif require_replayable and not _checkpoint_has_history(staged_sess):
             return False
         dest.mkdir(parents=True, exist_ok=True, mode=0o700)
         checkpoint = secrets.token_hex(16)
@@ -1162,7 +1325,7 @@ def restore_session_transcript_archive(
                 if src_f.is_symlink() or not src_f.is_file():
                     continue
                 relative = src_f.relative_to(staged_sess).as_posix()
-                if session_only_seed and relative == "transcript.jsonl":
+                if session_only_seed and src_f == compression.plain_path(staged_sess):
                     src_f = projected
                 target = dest / _history_path(relative, checkpoint)
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2110,7 +2273,7 @@ class CloudRunnerSupervisor:
         if not isinstance(bootstrap, Mapping):
             raise RunnerBootError("Bootstrap payload is not an object.")
         gen = bootstrap.get("active_generation")
-        if isinstance(gen, bool) or not isinstance(gen, int) or gen != int(expected_generation):
+        if type(gen) is not int or gen < 1 or gen != int(expected_generation):
             raise RunnerBootError("Bootstrap active_generation does not match task generation.")
         connection = bootstrap.get("connection")
         tunnel = connection.get("tunnel") if isinstance(connection, Mapping) else None
@@ -2169,26 +2332,25 @@ class CloudRunnerSupervisor:
         snapshot_id: str | None,
         sha256: str | None,
         dest_override: Path | None = None,
-        require_seed_identity: bool = False,
     ) -> Path | None:
         """Fetch presigned GET URL and verify sha256; None on any failure."""
-        body: dict[str, Any] = {"op": "get", "kind": kind}
-        if snapshot_id:
-            body["snapshot_id"] = snapshot_id
+        if not snapshot_id or not sha256:
+            return None
+        body = {"op": "get", "kind": kind, "snapshot_id": snapshot_id}
         status, payload = await self._snapshot_url(body)
         if not (200 <= status < 300):
             logger.warning("snapshot-url GET refused for %s (HTTP %s)", kind, status)
             return None
         # GET selects the latest snapshot at URL issuance, not necessarily
         # the object named in the earlier authenticated bootstrap.
-        if require_seed_identity and (
+        if (
             not isinstance(payload, dict)
-            or payload.get("kind") != "session"
+            or payload.get("kind") != kind
             or payload.get("snapshot_id") != snapshot_id
         ):
             return None
         url = self._presigned_url_from(payload)
-        if not url or (kind == "workspace" and not sha256):
+        if not url:
             return None
         scratch = self.workspace_root / "tmp" / "snapshots"
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2204,13 +2366,13 @@ class CloudRunnerSupervisor:
                 timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
                 follow_redirects=False,
             ) as dl_client:
-                download_verified(dl_client, url, dest, expected_sha256=sha256 if sha256 else None)
+                download_verified(dl_client, url, dest, expected_sha256=sha256)
             return True
 
         try:
             await asyncio.to_thread(_get)
             return dest
-        except Exception as exc:  # noqa: BLE001 — degrade to history_only/fresh, never crash boot
+        except Exception as exc:  # noqa: BLE001 — never log a presigned URL
             logger.warning("snapshot download/verify failed for %s: %s", kind, type(exc).__name__)
             return None
 
@@ -2218,27 +2380,55 @@ class CloudRunnerSupervisor:
         """Restore workspace + prior session transcript snapshots into isolated temp dirs."""
         import tempfile as _tf
 
-        session_config = bootstrap.get("session_config")
-        session_config = session_config if isinstance(session_config, Mapping) else {}
-        prior_raw = session_config.get("prior_daemon_session_id")
-        prior_id = prior_raw if isinstance(prior_raw, str) and prior_raw else ""
-        latest = bootstrap.get("latest_snapshot")
-        latest = latest if isinstance(latest, Mapping) else {}
+        if _fresh_bootstrap(bootstrap):
+            self.state.restore_state = "fresh"
+            return self.state.restore_state
 
-        ws_id = latest.get("workspace_snapshot_id") or latest.get("snapshot_id")
-        ws_sha = latest.get("workspace_sha256") or latest.get("sha256")
+        # Any recovery evidence makes this a restore-only boot. Never collapse a
+        # malformed prior, partial manifest or refused GET into a fresh start.
+        self.state.restore_state = "history_only"
+        session_config = bootstrap.get("session_config")
+        latest = bootstrap.get("latest_snapshot")
+        if not isinstance(session_config, Mapping) or not isinstance(latest, Mapping):
+            return self.state.restore_state
+        prior_id = session_config.get("prior_daemon_session_id")
+        if not isinstance(prior_id, str) or not is_hex_session_id(prior_id):
+            return self.state.restore_state
+        if "seed" in session_config and not isinstance(session_config["seed"], Mapping):
+            return self.state.restore_state
+        if latest.keys() - {
+            "workspace_snapshot_id",
+            "workspace_sha256",
+            "session_snapshot_id",
+            "session_sha256",
+            "file_manifest",
+            "manifest",
+        }:
+            return self.state.restore_state
+        ws_id = latest.get("workspace_snapshot_id")
+        ws_sha = latest.get("workspace_sha256")
         sess_id = latest.get("session_snapshot_id")
         sess_sha = latest.get("session_sha256")
+        if not _snapshot_binding(sess_id, sess_sha):
+            return self.state.restore_state
+        marked = _has_seed_marker(session_config)
+        session_only_seed = (
+            marked
+            and _is_session_only_seed(bootstrap, session_config, latest)
+            and not any(extract_repo_spec(bootstrap, self._env))
+        )
+        if marked and not session_only_seed:
+            return self.state.restore_state
         scratch = self.workspace_root / "tmp" / "snapshots"
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         workspace_restored = False
-        if ws_id:
+        if _snapshot_binding(ws_id, ws_sha):
             with _tf.TemporaryDirectory(prefix="ws-dl-", dir=str(scratch)) as dl_tmp:
                 archive = await self._download_snapshot_archive(
                     kind="workspace",
-                    snapshot_id=str(ws_id) if ws_id else None,
-                    sha256=str(ws_sha) if isinstance(ws_sha, str) else None,
+                    snapshot_id=ws_id,
+                    sha256=ws_sha,
                     dest_override=Path(dl_tmp) / "workspace.tar.zst",
                 )
                 if archive is not None:
@@ -2251,32 +2441,24 @@ class CloudRunnerSupervisor:
                             run_token=self._run_token,
                             reserved_dirs=self._workspace_config_excludes(),
                         )
-                        manifest_ok = verify_file_manifest(
-                            self.workspace_root,
-                            latest.get("file_manifest") or latest.get("manifest"),
+                        workspace_restored = all(
+                            isinstance(latest[key], list)
+                            and verify_file_manifest(self.workspace_root, latest[key])
+                            for key in ("file_manifest", "manifest")
+                            if key in latest
                         )
-                        workspace_restored = bool(manifest_ok)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("workspace snapshot extract refused: %s", type(exc).__name__)
                         workspace_restored = False
 
-        # A contradictory marker must not fall through to paired checkpoint
-        # semantics. Only the authenticated original may resume without a workspace.
-        marked = _has_seed_marker(session_config)
-        session_only_seed = (
-            marked
-            and _is_session_only_seed(bootstrap, session_config, latest)
-            and not any(extract_repo_spec(bootstrap, self._env))
-        )
         transcript_restored = False
-        if prior_id and sess_id and sess_sha and (not marked or session_only_seed):
+        if workspace_restored or session_only_seed or "seed" in session_config:
             with _tf.TemporaryDirectory(prefix="ss-dl-", dir=str(scratch)) as dl_tmp:
                 archive = await self._download_snapshot_archive(
                     kind="session",
-                    snapshot_id=str(sess_id),
-                    sha256=str(sess_sha),
+                    snapshot_id=sess_id,
+                    sha256=sess_sha,
                     dest_override=Path(dl_tmp) / "session.tar.zst",
-                    require_seed_identity=session_only_seed,
                 )
                 if archive is not None:
                     try:
@@ -2294,19 +2476,15 @@ class CloudRunnerSupervisor:
                             run_token=self._run_token,
                             scratch_dir=Path(dl_tmp) / "restore",
                             session_only_seed=passive_copy,
+                            require_replayable=True,
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("session snapshot restore refused: %s", type(exc).__name__)
                         transcript_restored = False
 
-        if prior_id and transcript_restored and (workspace_restored or session_only_seed):
-            restore_state = "restored"
-        elif prior_id:
-            restore_state = "history_only"
-        else:
-            restore_state = "fresh"
-        self.state.restore_state = restore_state
-        return restore_state
+        if transcript_restored and (workspace_restored or session_only_seed):
+            self.state.restore_state = "restored"
+        return self.state.restore_state
 
     # -- Step 4c: definitions profile + seeded session indexes ----------------
 
@@ -2559,6 +2737,11 @@ class CloudRunnerSupervisor:
                 ),
                 target=request_target,
                 control=self.control,
+                pending_restore=(
+                    bootstrap["session_config"]["prior_daemon_session_id"]
+                    if self.state.restore_state == "restored"
+                    else None
+                ),
             )
         self._relay_connector_box: list[Any] = [self.state.relay_connector]
         st = self.state
@@ -2721,7 +2904,7 @@ class CloudRunnerSupervisor:
             sc_copy = dict(session_config)
             sc_copy["cwd"] = str(self.repo_cwd)
             bs_for_start["session_config"] = sc_copy
-        daemon_session_id, resumed = await create_or_resume_daemon_session(
+        daemon_session_id, resumed, pid = await create_or_resume_daemon_session(
             loopback,
             bootstrap=bs_for_start,
             mobile_password=self._mobile_password,
@@ -2729,8 +2912,19 @@ class CloudRunnerSupervisor:
             default_cwd=default_cwd,
             loopback_port=self.mobile_port,
         )
+        if resumed:
+            # /resume only acknowledges spawn. Join the exact owner before
+            # publishing schedules, opening ingress or delivering a prompt.
+            if self._daemon is not None:
+                from local_operator.mobile.daemon import PROMPT_WAKE_DEADLINE_S
+
+                async with asyncio.timeout(PROMPT_WAKE_DEADLINE_S):
+                    await self._daemon.cloud_requests.confirm_restore(daemon_session_id, pid)
+            self._apply_seed_indexes(bootstrap)
         self.state.daemon_session_id = daemon_session_id
         self.state.session_status = "starting" if resumed else "running"
+        if resumed and self.gateway is not None:
+            await self._step7_start_relay(bootstrap)
 
         queued = bootstrap.get("queued_commands")
         commands = list(queued) if isinstance(queued, list) else []
@@ -2740,7 +2934,7 @@ class CloudRunnerSupervisor:
                 continue
             cid = str(cmd.get("command_id") or "")
             text = str(cmd.get("text") or "")
-            if not cid or not text:
+            if not cid or not text or cid in self.state.delivered_all:
                 continue
             ok = await dispatch_daemon_prompt_command(
                 loopback,
@@ -2748,8 +2942,11 @@ class CloudRunnerSupervisor:
                 command_id=cid,
                 text=text,
                 mobile_password=self._mobile_password,
+                retry_window_s=0.0 if resumed else 30.0,
                 loopback_port=self.mobile_port,
             )
+            if resumed and not ok:
+                raise RunnerBootError("Restored owner did not acknowledge the queued command.")
             if ok:
                 self.state.delivered_pending_ack.add(cid)
                 self.state.delivered_all.add(cid)
@@ -2781,6 +2978,9 @@ class CloudRunnerSupervisor:
         if not relay_ok:
             raise RunnerBootError("Relay connector did not reach connected state.")
 
+        if resumed and self._daemon is not None:
+            if not self._daemon.cloud_requests.owns(daemon_session_id, pid):
+                raise RunnerBootError("Restored owner exited before ready.")
         gateway = self.gateway
         if (
             gateway is not None
@@ -2819,6 +3019,26 @@ class CloudRunnerSupervisor:
                 else (daemon_session_id, self.config_dir)
             )
         return daemon_session_id
+
+    async def _refuse_restore(self) -> None:
+        """One generation-bound refusal. Neither a lost reply nor `settled` is proof."""
+        self._revoke_now()
+        try:
+            # Bound the whole exchange, not just the HTTP client's read timeout.
+            # Only the service can reconcile a lost request with provider state.
+            async with asyncio.timeout(25.0):
+                status = await self._post_sync(
+                    {
+                        "status": "error",
+                        "cloud_session_id": self.state.cloud_session_id,
+                        "active_generation": self.state.active_generation,
+                        "error_code": "runner_error",
+                    }
+                )
+        except Exception:  # noqa: BLE001 — never echo response or exception text
+            status = 0
+        if not 200 <= status < 300:
+            logger.warning("Restore refusal not acknowledged (HTTP %s)", status)
 
     async def _post_sync(self, body: dict[str, Any]) -> int:
         """POST `/sync` filtered to exact `CloudRunnerSyncRequest` wire keys and types."""
@@ -4069,6 +4289,7 @@ class CloudRunnerSupervisor:
                 cloud_server_base_url=self.origin, run_token=run_token
             )
 
+        restoring = False
         try:
             # Bound elapsed server time conservatively from BEFORE the fetch:
             # boot, probes, restores and clock steps must never extend a segment.
@@ -4127,18 +4348,19 @@ class CloudRunnerSupervisor:
             logger.info("runner step 3 isolation probes passed")
             t_phase = _log_phase("step3_probes", t_phase)
 
-            # Step 4: restore workspace and session transcript snapshots.
-            await self._step4_restore_snapshots(bootstrap)
+            # Step 4: refuse prior-state failures before there is any daemon,
+            # external ingress, lease material, or executable schedule index.
+            restoring = not _fresh_bootstrap(bootstrap)
+            if await self._step4_restore_snapshots(bootstrap) == "history_only":
+                raise RunnerBootError("Prior session could not be restored.")
             t_phase = _log_phase("step4_restore", t_phase)
 
             # Step 4b: clone requested repo after restore, before daemon start / queued prompts.
             await self._prepare_repo_workspace(bootstrap)
             t_phase = _log_phase("step4b_repo", t_phase)
 
-            # Step 4c: definitions profile -> mcp.json (references only) and the
-            # paired checkpoint's wake/monitor indexes (design §4.8/§4.9).
+            # Step 4c: definitions profile -> mcp.json (references only).
             self._apply_definitions_profile(bootstrap)
-            self._apply_seed_indexes(bootstrap)
             t_phase = _log_phase("step4c_profile", t_phase)
 
             # Step 5: in-process loopback mobile/daemon uvicorn + config + model env.
@@ -4149,9 +4371,11 @@ class CloudRunnerSupervisor:
             await self._step6_start_gateway(bootstrap)
             t_phase = _log_phase("step6_gateway", t_phase)
 
-            # Step 7: RelayConnector with run-token refresh callback.
-            await self._step7_start_relay(bootstrap)
-            t_phase = _log_phase("step7_relay", t_phase)
+            # Step 7: preserve relay/daemon startup overlap for fresh boots.
+            # A recovery connects only after the exact owner acknowledges.
+            if not restoring:
+                await self._step7_start_relay(bootstrap)
+                t_phase = _log_phase("step7_relay", t_phase)
 
             # Step 7b: credential leases. Fetched after the daemon is up and
             # BEFORE the session starts/drains queued commands so the first
@@ -4191,6 +4415,18 @@ class CloudRunnerSupervisor:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — fail closed before/at serving
+            if isinstance(exc, _IncompleteCheckpoint):
+                # No manifest is returned on this authenticated conflict. Use
+                # only the task's own binding; /sync independently checks both
+                # against its principal. Never borrow IDs from an error body.
+                sid = self._env.get(ENV_SESSION_ID)
+                generation = self._env.get(ENV_GENERATION, "")
+                if sid and re.fullmatch(r"[1-9][0-9]{0,18}", generation):
+                    self.state.cloud_session_id = sid
+                    self.state.active_generation = int(generation)
+                    await self._refuse_restore()
+            elif restoring and self.state.session_status != "running":
+                await self._refuse_restore()
             # Log exception class and safe own-literal only; never bodies/tokens.
             msg = (
                 str(exc)
@@ -4360,6 +4596,13 @@ class RunnerControlClient:
         if ra_header and ra_header.strip().isdigit():
             retry_after = float(min(int(ra_header.strip()), 7200))
         payload: dict[str, Any] | None = None
+        if status == 409 and endpoint == "bootstrap":
+            try:
+                conflict = resp.json()
+            except (ValueError, RecursionError):
+                conflict = None
+            if isinstance(conflict, dict) and conflict.get("code") == "snapshot_incomplete":
+                raise _IncompleteCheckpoint("Cloud checkpoint is incomplete.")
         if 200 <= status < 300 and endpoint == "requests/commit":
             # This receipt is one authorization to settle. Unlike bootstrap,
             # never accept a nested envelope, duplicate keys or a clipped body.
@@ -4561,10 +4804,10 @@ async def create_or_resume_daemon_session(
     default_cwd: str = "/workspace",
     resume_timeout_s: float = 30.0,
     loopback_port: int = MOBILE_LOOPBACK_PORT,
-) -> tuple[str, bool]:
-    """Step 8 decision tree: resume prior transcript if restored, else start.
+) -> tuple[str, bool, int | None]:
+    """Step 8: only a positively fresh boot may create a daemon session.
 
-    Returns `(daemon_session_id, used_resume)`. `daemon_session_id` is validated
+    Returns `(daemon_session_id, used_resume, pid)`. `daemon_session_id` is validated
     to be 12 lowercase hex characters.
     """
     session_config = bootstrap.get("session_config")
@@ -4575,8 +4818,7 @@ async def create_or_resume_daemon_session(
     prior_id = session_config.get("prior_daemon_session_id")
     headers = loopback_headers(mobile_password, port=loopback_port)
 
-    if restore_state == "restored" and isinstance(prior_id, str) and is_hex_session_id(prior_id):
-        marked = _has_seed_marker(session_config)
+    if restore_state == "restored" and is_hex_session_id(prior_id):
         try:
             resp = await loopback.post(
                 "/api/sessions/resume",
@@ -4584,29 +4826,37 @@ async def create_or_resume_daemon_session(
                 headers=dict(headers),
                 timeout=resume_timeout_s,
             )
-            if 200 <= resp.status_code < 300:
-                data = resp.json()
-                if isinstance(data, dict) and data.get("ok") is True:
-                    sid = data.get("session_id")
-                    if not marked and not sid:
-                        sid = prior_id
-                    if is_hex_session_id(sid) and (not marked or sid == prior_id):
-                        return str(sid), True
-            # 404 / transcript absent (or non-2xx resume refusal): clean fallback
-            # below with `resume-fallback` request-id kind.
+            if resp.status_code == 200:
+                from local_operator.remote_compute.runner_request_wire import (
+                    MAX_INPUT,
+                    decode,
+                )
+
+                # Do not let a duplicate key turn a contradictory owner receipt
+                # into a match via the JSON decoder's last-write-wins behavior.
+                data = decode(resp.content, MAX_INPUT)
+                if (
+                    data.get("ok") is True
+                    and data.get("session_id") == prior_id
+                    and data.get("starting") is True
+                    and type(data.get("pid")) is int
+                    and data["pid"] > 0
+                    and "error" not in data
+                ):
+                    return str(prior_id), True, data["pid"]
         except (httpx.HTTPError, ValueError):
             pass
-        if marked:
-            # An ambiguous resume may already have spawned the original owner.
-            # Never start a second, empty conversation and report it restored.
-            raise RunnerBootError("Seed resume did not acknowledge the original session.")
+        # An ambiguous reply can already have spawned a child. Do not retry
+        # or send its command to an unverified owner, even for a paired restore.
+        raise RunnerBootError("Resume did not acknowledge the original session.")
 
-    kind = "resume-fallback" if (isinstance(prior_id, str) and prior_id) else "start"
+    if restore_state != "fresh" or not _fresh_bootstrap(bootstrap):
+        raise RunnerBootError("Prior session could not be restored.")
     body = build_start_body(
         session_config=session_config,
         cloud_session_id=cloud_session_id,
         generation=generation,
-        kind=kind,
+        kind="start",
         default_cwd=default_cwd,
     )
     resp = await loopback.post(
@@ -4631,7 +4881,7 @@ async def create_or_resume_daemon_session(
         listed = await wait_for_session_listed(loopback, daemon_session_id, headers, timeout_s=30.0)
         if not listed:
             raise RunnerBootError("Local session did not appear in /api/sessions within 30s.")
-    return daemon_session_id, False
+    return daemon_session_id, False, data.get("pid")
 
 
 async def dispatch_daemon_prompt_command(

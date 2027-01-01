@@ -7046,28 +7046,42 @@ async def amain(operator_cap: bytes | None = None) -> int:
         options: SpawnOptions = {}
         if raw_goal_wake_due:
             options["goal_wake_due"] = int(raw_goal_wake_due)
-        if cloud_fd is not None:
-            options["cloud_owner"] = True
-        handle: ServingSessionHandle = await spawn_owned_session(
-            loop,
-            cwd=cwd,
-            provider=provider,
-            model_id=model_id,
-            birth_effort=birth_effort,
-            birth_fast=birth_fast,
-            resume=resume,
-            model_selection_override=os.environ.get("LOP_MODEL_SELECTION_OVERRIDE") == "1",
-            **options,
-        )
-        if cloud_fd is not None:
-            import socket
+        owner_sock = None
+        cutoff = 0
+        schedule_hold = None
+        try:
+            if cloud_fd is not None:
+                import socket
 
-            from local_operator.remote_compute.runner_requests import receive_cutoff
-            from local_operator.session.runtime.cloud_requests import attach_owner
+                from local_operator.remote_compute.runner_requests import receive_cutoff
 
-            owner_sock = socket.socket(fileno=int(cloud_fd))
-            try:
+                # A restored owner is only a candidate until the supervisor sees
+                # /resume acknowledge this ID. Read the private spawn preamble
+                # before even constructing the session: it can load scheduled work.
+                options["cloud_owner"] = True
+                owner_sock = socket.socket(fileno=int(cloud_fd))
                 cutoff = await receive_cutoff(owner_sock)
+                restore = os.environ.pop("LOP_CLOUD_RESTORE", None)
+                if restore is not None:
+                    from local_operator.session.session import _defer_schedules_for
+
+                    if not resume or resume != restore:
+                        raise RuntimeError("Mismatched Cloud restore target")
+                    schedule_hold = _defer_schedules_for.set(resume)
+            handle: ServingSessionHandle = await spawn_owned_session(
+                loop,
+                cwd=cwd,
+                provider=provider,
+                model_id=model_id,
+                birth_effort=birth_effort,
+                birth_fast=birth_fast,
+                resume=resume,
+                model_selection_override=os.environ.get("LOP_MODEL_SELECTION_OVERRIDE") == "1",
+                **options,
+            )
+            if owner_sock is not None:
+                from local_operator.session.runtime.cloud_requests import attach_owner
+
                 attach_owner(
                     handle,
                     owner_sock,
@@ -7075,9 +7089,13 @@ async def amain(operator_cap: bytes | None = None) -> int:
                     int(os.environ["LOP_CLOUD_GENERATION"]),
                     segment_cutoff_ns=cutoff,
                 )
-            except BaseException:
+        except BaseException:
+            if owner_sock is not None:
                 owner_sock.close()
-                raise
+            raise
+        finally:
+            if schedule_hold is not None:
+                schedule_hold.var.reset(schedule_hold)
     except SessionLeaseHeldError as exc:
         # LOSING THE LEASE IS NOT AN ERROR. Under ``engage_runtime`` every
         # contender is allowed to spawn a candidate and the lease decides which
@@ -7193,8 +7211,11 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # ``async_init`` is idempotent and degrades to ``ensure_future`` for
     # background work, so a host that also calls it later changes nothing.
     session = getattr(handle, "_session", None)
+    # A restored Cloud candidate initializes only on the private owner's
+    # activation, after the daemon's handshake. Waiting here would deadlock
+    # the very record publication the daemon needs to prove readiness.
     init = getattr(session, "async_init", None)
-    if callable(init):
+    if schedule_hold is None and callable(init):
         try:
             result = init()
             if inspect.isawaitable(result):

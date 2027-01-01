@@ -9015,8 +9015,6 @@ class MobileDaemon:
 
         readiness = asyncio.create_task(ready())
         started = time.monotonic()
-        if on_spawned is not None:
-            on_spawned(process.pid)
         # Resolved here, at call time, not as a ``= SESSION_START_TIMEOUT_S``
         # default: a default binds the constant's value when the method is
         # defined, so the module constant would stop being the single knob for
@@ -9024,6 +9022,14 @@ class MobileDaemon:
         if ready_timeout_s is None:
             ready_timeout_s = SESSION_START_TIMEOUT_S
         try:
+            if self.cloud_requests is not None:
+                # Bind the private FD before /resume returns the early PID.
+                # Re-entering spawn_session to wait could start another child.
+                self.cloud_requests.bind_start(
+                    session_id, process.pid, exited, asyncio.current_task()
+                )
+            if on_spawned is not None:
+                on_spawned(process.pid)
             async with asyncio.timeout(ready_timeout_s):
                 done, _ = await asyncio.wait(
                     {readiness, exited}, return_when=asyncio.FIRST_COMPLETED
@@ -9093,8 +9099,9 @@ class MobileDaemon:
             raise
         finally:
             readiness.cancel()
-            exited.cancel()
-            await asyncio.gather(readiness, exited, return_exceptions=True)
+            # The reaper, not completion of this startup race, owns `exited`.
+            # It also closes the Cloud request socket on actual child exit.
+            await asyncio.gather(readiness, return_exceptions=True)
 
     # -- slash command catalogue ----------------------------------------------------
 
@@ -14172,6 +14179,16 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             answer: Any = None
             detail: Any = None
             outcome: Any = None
+            # A generic cold continuation does not inherit the Cloud request
+            # FD or Ask-mode boundary. Never substitute it for a lost owner,
+            # even if discovery already found a different live incarnation.
+            if cloud_runner and op in ("prompt", "steer"):
+                if (
+                    entry is None
+                    or daemon.cloud_requests is None
+                    or not daemon.cloud_requests.owns(session_id, entry.record.pid)
+                ):
+                    raise KeyError(session_id)
             _cold_r, answer, detail, outcome = await _local_command_cold_paths(
                 accept_waking=accept_waking,
                 answer=answer,
