@@ -1140,9 +1140,9 @@ async def test_a_paint_hold_pauses_lazy_route_hydration_between_chunks(
         await asyncio.wait_for(hold_taken.wait(), 5.0)
         await asyncio.sleep(0.1)
         assert routers[0].hydrated, "the first chunk never ran"
-        assert not routers[1].hydrated and not routers[2].hydrated, (
-            "hydration kept importing behind a live paint hold"
-        )
+        assert (
+            not routers[1].hydrated and not routers[2].hydrated
+        ), "hydration kept importing behind a live paint hold"
         assert not task.done()
         release_box[0]()
         await asyncio.wait_for(task, 5.0)
@@ -1199,8 +1199,7 @@ async def test_the_lifespan_defers_route_hydration_while_a_handoff_warm_is_carri
         return ("abcabc000001",)
 
     probes = [
-        LazyRouter(probe_modules(f"life{i}", _PROBE_ROUTER % {"who": f"l{i}"}))
-        for i in range(2)
+        LazyRouter(probe_modules(f"life{i}", _PROBE_ROUTER % {"who": f"l{i}"})) for i in range(2)
     ]
     calls: list[tuple[Any, str]] = []
 
@@ -1219,8 +1218,8 @@ async def test_the_lifespan_defers_route_hydration_while_a_handoff_warm_is_carri
                 if len(calls) == len(probes):
                     break
                 await asyncio.sleep(0.01)
-            assert [router for router, _ in calls] == probes, (
-                "deferred hydration never ran after the handoff settled"
-            )
+            assert [
+                router for router, _ in calls
+            ] == probes, "deferred hydration never ran after the handoff settled"
             assert all(thread.startswith("lop-io-bg") for _, thread in calls), calls
     settle.set()

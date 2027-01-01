@@ -317,7 +317,9 @@ async def _first_request_dispatch_warm(
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
         try:
-            from local_operator.server.utils.first_request_warm import warm_threadpool_backend
+            from local_operator.server.utils.first_request_warm import (
+                warm_threadpool_backend,
+            )
 
             warm_threadpool_backend()
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
