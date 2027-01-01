@@ -81,7 +81,6 @@ ENV_RUN_TOKEN_FD = "LOP_RUN_TOKEN_FD"
 ENV_REEXECED = "LOP_RUNNER_REEXECED"
 ENV_SESSION_ID = "LOP_CLOUD_SESSION_ID"
 ENV_GENERATION = "LOP_CLOUD_GENERATION"
-ENV_SEGMENT_RUN_ID = "LOP_SEGMENT_RUN_ID"
 
 DEFAULT_CLOUD_SERVER_BASE_URL = "https://api.radienthq.com"
 MOBILE_LOOPBACK_HOST = "127.0.0.1"
@@ -676,7 +675,7 @@ def download_verified(
 _CLOUD_HISTORY = ".cloud-history-v1"
 
 
-def _history_path(relative: str, checkpoint: str) -> str:
+def _history_path(relative: str, checkpoint: str, *, seed: bool = False) -> str:
     """Preserve checkpoints without importing their executable sidecars.
 
     Only the conversation log and referenced media are ordinary history. An
@@ -687,6 +686,10 @@ def _history_path(relative: str, checkpoint: str) -> str:
     if relative in {"transcript.jsonl", "transcript.jsonl.gz", "transcript.jsonl.zst"}:
         return relative
     if relative.startswith(("attachments/", _CLOUD_HISTORY + "/")):
+        return relative
+    # Keep the S4 seed's descriptive metadata and user files at their wire
+    # paths. They confer no authority; the receiver still quarantines sidecars.
+    if seed and (relative in {"title.json", "origin.json"} or relative.startswith("scratchpad/")):
         return relative
     return f"{_CLOUD_HISTORY}/{checkpoint}/{relative}.archive"
 
@@ -1911,6 +1914,7 @@ class CloudRunnerSupervisor:
         self.relay_task: asyncio.Task[Any] | None = None
         self.gateway_port: int = DEFAULT_GATEWAY_PORT
         self.segment_deadline_unix: float = 0.0
+        self._bootstrap_started_ns: int | None = None
         self._ws_mtimes: dict[str, tuple[int, int]] = {}
         self.relay_connector: Any = None
         self.gateway: Any = None
@@ -2368,21 +2372,59 @@ class CloudRunnerSupervisor:
         if getattr(self._daemon, "cloud_requests", None) is None and hasattr(
             self._daemon, "cloud_requests"
         ):
-            from local_operator.remote_compute.runner_requests import RunnerRequests
+            from local_operator.remote_compute.runner_requests import (
+                RequestSegment,
+                RunnerRequests,
+            )
 
             tunnel = connection["tunnel"]
+            segment = RequestSegment.from_bootstrap(
+                bootstrap,
+                started_ns=self._bootstrap_started_ns,
+                roll_lead=ROLL_DRAIN_BEFORE_DEADLINE_S,
+            )
+
+            session_id = bootstrap.get("cloud_session_id")
+            generation = bootstrap.get("active_generation")
 
             def request_target() -> str | None:
                 # The successful ready CAS installs this same live-target
                 # predicate for team import. Never answer during drain/revoke.
                 owner = self._daemon.cloud_team_target and self._daemon.cloud_team_target()
-                return owner[0] if owner and self.gateway and not self.gateway.revoked else None
+                if not owner or not self.gateway or self.gateway.revoked:
+                    return None
+                if (
+                    self.state.cloud_session_id != session_id
+                    or self.state.active_generation != generation
+                    or self.state.daemon_session_id != owner[0]
+                ):
+                    return None
+                return owner[0]
+
+            def gateway_cutoff() -> int:
+                # The gateway lease can expire earlier than the segment and can
+                # be shortened during a callback. Never lengthen a reservation.
+                until = getattr(self.gateway, "authorized_until", None)
+                if (
+                    not isinstance(until, (float, int))
+                    or isinstance(until, bool)
+                    or not 0 < until < float("inf")
+                ):
+                    return 0
+                end = int(until * 1_000_000_000)
+                if self.segment_deadline_unix:
+                    remaining = (
+                        self.segment_deadline_unix - ROLL_DRAIN_BEFORE_DEADLINE_S - time.time()
+                    )
+                    end = min(end, time.monotonic_ns() + int(remaining * 1_000_000_000))
+                return end
 
             self._daemon.cloud_requests = RunnerRequests(
                 session_id=self.state.cloud_session_id,
                 generation=self.state.active_generation,
                 tunnel_version=tunnel["version"],
-                segment_run_id=str(self._env.get(ENV_SEGMENT_RUN_ID) or ""),
+                segment=segment,
+                gateway_cutoff=gateway_cutoff,
                 hosts=frozenset(
                     h["hostname"] for h in tunnel.get("harnesses", ()) if h.get("enabled")
                 ),
@@ -2734,12 +2776,8 @@ class CloudRunnerSupervisor:
         self.state.begin_drain("revoked")
         if self.gateway is not None:
             self.gateway.revoked = True
-        rc = self.relay_connector
-        if rc is not None and hasattr(rc, "close"):
-            try:
-                asyncio.get_running_loop().create_task(rc.close())
-            except RuntimeError:
-                pass
+        # Keep the immediate ingress cutoff. Drain/cleanup owns connector
+        # teardown after any in-flight private receipt, never a detached task.
 
     # -- Probes wrapper ------------------------------------------------------
 
@@ -3730,14 +3768,12 @@ class CloudRunnerSupervisor:
     async def _perform_drain(self) -> int:
         """Drain to turn boundary, upload final snapshot pair, settle, exit (0 or 1)."""
         self.state.supervisor_stopping = True
+        if requests := getattr(self._daemon, "cloud_requests", None):
+            await requests.quiesce()
         if self.gateway is not None:
             self.gateway.revoked = True
 
-        if (
-            self.state.drain_kind == "revoked"
-            or self.state.terminal
-            and self._run_token_revoked_401
-        ):
+        if self.state.drain_kind == "revoked" or self.state.terminal:
             return 1
 
         dsid = self.state.daemon_session_id or None
@@ -3822,6 +3858,7 @@ class CloudRunnerSupervisor:
     async def _cleanup(self) -> None:
         self.state.supervisor_stopping = True
         if requests := getattr(self._daemon, "cloud_requests", None):
+            await requests.quiesce()
             requests.close()
         for server in self._uvicorn_servers:
             try:
@@ -3879,7 +3916,6 @@ class CloudRunnerSupervisor:
     ) -> int:
         """Execute §3.2 steps 1–8 in strict order, then serve until drain."""
         t_total = time.monotonic()
-        self._run_token_revoked_401 = False
         # Steps 1: harden prctl BEFORE token load, then load token via fd + re-exec.
         apply_prctl_hardening()
         if token is not None:
@@ -3905,10 +3941,18 @@ class CloudRunnerSupervisor:
             )
 
         try:
+            # Bound elapsed server time conservatively from BEFORE the fetch:
+            # boot, probes, restores and clock steps must never extend a segment.
+            self._bootstrap_started_ns = time.monotonic_ns()
             # Step 2: fetch runner bootstrap & verify generation / port equality.
             t_phase = time.monotonic()
             if hasattr(self.control, "fetch_bootstrap"):
                 bootstrap = await self.control.fetch_bootstrap()
+                if (
+                    isinstance(self.control, RunnerControlClient)
+                    and self.control.bootstrap_started_ns is not None
+                ):
+                    self._bootstrap_started_ns = self.control.bootstrap_started_ns
             else:
                 st, body, _ = await self.control.post("bootstrap", {}, timeout=30.0)
                 if not (200 <= st < 300) or body is None:
@@ -4147,6 +4191,7 @@ class RunnerControlClient:
         self.runners_base = f"{self.origin}/v1/remote-compute/runners"
         self.model_base_url = f"{self.origin}/v1"
         self._run_token = run_token
+        self.bootstrap_started_ns: int | None = None
         self._client = client or httpx.AsyncClient()
         self._owns_client = client is None
 
@@ -4215,6 +4260,9 @@ class RunnerControlClient:
         """Step 2: POST `/runners/bootstrap` with bounded transient retries."""
         last_status = 0
         for attempt in range(max_attempts):
+            # Pin the winning request, not time spent sleeping between retries:
+            # server_time is freshly sampled for each authenticated bootstrap.
+            self.bootstrap_started_ns = time.monotonic_ns()
             status, body, retry_after = await self.post("bootstrap", {}, timeout=30.0)
             last_status = status
             if 200 <= status < 300 and isinstance(body, dict):

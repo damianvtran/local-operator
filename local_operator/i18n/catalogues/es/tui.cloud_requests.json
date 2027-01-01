@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "Respuesta sin firma · no es una aprobación",
+  "tui.cloud_requests.card.deny_only": "Solo rechazo · aquí no se puede aprobar",
+  "tui.cloud_requests.card.legacy": "Ejecutor antiguo · solo lectura",
+  "tui.cloud_requests.card.original": "Usa el dispositivo original",
+  "tui.cloud_requests.card.paired": "Se necesita un dispositivo emparejado",
+  "tui.cloud_requests.card.unavailable": "Solo lectura · acción no disponible",
+  "tui.cloud_requests.card.edit": "Editar respuesta · no es una aprobación",
+  "tui.cloud_requests.queue.edit": "Editar respuesta",
+  "tui.cloud_requests.queue.partial": "Lista parcial",
+  "tui.cloud_requests.queue.waiting": "Pendientes: {count}",
+  "tui.cloud_requests.receipt.answered": "Respuesta registrada · no es una aprobación",
+  "tui.cloud_requests.receipt.delivering": "Respondido · enviando · no es una aprobación",
+  "tui.cloud_requests.receipt.declined": "Has decidido no responder",
+  "tui.cloud_requests.receipt.unconfirmed": "Sin confirmar · revisa la solicitud",
+  "tui.cloud_requests.receipt.stale": "La solicitud cambió · revísala de nuevo"
+}

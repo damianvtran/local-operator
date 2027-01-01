@@ -4,7 +4,7 @@ A cloud session can be seeded from a session that lives on this laptop: the
 same copy set the mesh's session mobility carries (``network.sync``'s member
 manifest — transcript, title, attachment, origin, turn-journal, inbox, asks,
 goal, boot-prompt, scratchpad and the attachment blobs the transcript
-references) is packed into a session snapshot, uploaded to a server-minted S3
+references) is packed as history, never as live asks or grants, and uploaded to a server-minted S3
 key, and confirmed. The seed request asks the control plane to create a NEW
 cloud session whose ``prior_daemon_session_id`` is this laptop session; the
 runner's ``_step4_restore_snapshots`` path restores that snapshot into
@@ -145,11 +145,16 @@ def copy_set_basenames(root: Path, session_id: str) -> list[str]:
     server's plain-basename rule; bounded to 128 entries.
     """
     from local_operator.network import sync
+    from local_operator.remote_compute.runner import _history_path
 
     directory = sync.session_dir(Path(root), session_id)
     names: list[str] = []
     try:
-        names.extend(str(name) for name in sync.copy_set(Path(root), session_id))
+        # Report the archive's actual root names, not an active ask journal.
+        names.extend(
+            _history_path(str(name), "seed", seed=True).partition("/")[0]
+            for name in sync.copy_set(Path(root), session_id)
+        )
         names.extend(str(name) for name in sync.content_trees(directory))
         if sync.referenced_attachments_in(directory):
             names.append("attachments")
@@ -212,6 +217,7 @@ def build_session_seed_archive(
         UnsafeSnapshotError,
         _compress_tar_to_archive,
         _forbidden_patterns,
+        _history_path,
         _sha256_file,
         is_hex_session_id,
     )
@@ -263,7 +269,14 @@ def build_session_seed_archive(
                 stat = path.stat()
                 if stat.st_size > max_bytes:
                     raise UnsafeSnapshotError("Session snapshot exceeds max size.")
-                archive.add(path, arcname=f"{session_id}/{name}", recursive=False)
+                # The mesh's authenticated move and this untrusted Cloud copy
+                # have different restore policies. Even a pre-quarantine reader
+                # must not see live ask/authority files in a newly written seed.
+                # Unlike a rolling snapshot, the mesh manifest never includes
+                # prior quarantine trees. A stable namespace avoids changing
+                # the payload hash on a retry with an identical laptop log.
+                member = _history_path(name, "seed", seed=True)
+                archive.add(path, arcname=f"{session_id}/{member}", recursive=False)
         _compress_tar_to_archive(raw_path, arc_path)
     if arc_path.stat().st_size > max_bytes:
         with open(arc_path, "wb"):

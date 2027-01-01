@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "回复未签名 · 不代表批准",
+  "tui.cloud_requests.card.deny_only": "只能拒绝 · 此处无法批准",
+  "tui.cloud_requests.card.legacy": "旧版运行器 · 仅供查看",
+  "tui.cloud_requests.card.original": "请使用原来的设备",
+  "tui.cloud_requests.card.paired": "需要已配对的设备",
+  "tui.cloud_requests.card.unavailable": "仅供查看 · 无法操作",
+  "tui.cloud_requests.card.edit": "编辑回复 · 不代表批准",
+  "tui.cloud_requests.queue.edit": "编辑回复",
+  "tui.cloud_requests.queue.partial": "仅显示部分请求",
+  "tui.cloud_requests.queue.waiting": "待处理：{count}",
+  "tui.cloud_requests.receipt.answered": "已记录回复 · 不代表批准",
+  "tui.cloud_requests.receipt.delivering": "已记录回复 · 正在发送 · 不代表批准",
+  "tui.cloud_requests.receipt.declined": "已拒绝回答问题",
+  "tui.cloud_requests.receipt.unconfirmed": "尚未确认 · 请查看请求",
+  "tui.cloud_requests.receipt.stale": "请求已更改 · 请重新查看"
+}

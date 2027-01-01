@@ -1233,14 +1233,22 @@ class CloudSessionFacade:
         self._check_login()
         return self.cloud_requests.store.subscribe(handler)
 
-    async def refresh_requests(self) -> None:
+    async def refresh_requests(
+        self, first: dict[str, Any] | None = None, *, expected_version: int | None = None
+    ) -> None:
         """One no-wake read per attach/gap, not a poll per card or a wake."""
         version = self.cloud_requests.version
+        if expected_version is not None and version != expected_version:
+            return
         try:
             client = self._get_client()
             if not hasattr(client, "list_requests"):
                 return
-            page = await self._checked(client.list_requests(self.cloud_session_id))
+            page = (
+                first
+                if first is not None
+                else await self._checked(client.list_requests(self.cloud_session_id))
+            )
             seen: set[str] = set()
             while cursor := page.get("next_cursor"):
                 if cursor in seen or version != self.cloud_requests.version:
@@ -1268,9 +1276,16 @@ class CloudSessionFacade:
             # describes pending work, and it is always read-only.
             return
 
-    def _refresh_requests_soon(self) -> None:
-        if self._request_read is None or self._request_read.done():
-            self._request_read = asyncio.create_task(self.refresh_requests())
+    def _refresh_requests_soon(self, first: dict[str, Any] | None = None) -> None:
+        # An SSE prefix supersedes a concurrent initial GET. Coalescing it
+        # with that now-fenced read would strand the cursor forever.
+        if self._request_read is not None and not self._request_read.done():
+            if first is None:
+                return
+            self._request_read.cancel()
+        self._request_read = asyncio.create_task(
+            self.refresh_requests(first, expected_version=self.cloud_requests.version)
+        )
 
     async def _answer_card(self, handle: str, action: str, data: dict[str, Any]) -> dict[str, Any]:
         from local_operator.tui.cloud_requests import request_outcome
@@ -1896,7 +1911,7 @@ class CloudSessionFacade:
                     raise wire.refusal(502)
                 self.cloud_requests.apply(page)
                 if page.get("next_cursor"):
-                    self._refresh_requests_soon()
+                    self._refresh_requests_soon(page)
             elif raw_kind in ("projection", "projection_delta", "snapshot"):
                 projection = data.get("projection", data)
                 if isinstance(projection, dict):

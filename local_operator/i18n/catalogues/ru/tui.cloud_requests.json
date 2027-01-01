@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "Ответ без подписи · не означает одобрения",
+  "tui.cloud_requests.card.deny_only": "Только отказ · одобрить здесь нельзя",
+  "tui.cloud_requests.card.legacy": "Старый раннер · только просмотр",
+  "tui.cloud_requests.card.original": "Используйте исходное устройство",
+  "tui.cloud_requests.card.paired": "Нужно сопряжённое устройство",
+  "tui.cloud_requests.card.unavailable": "Только просмотр · действие недоступно",
+  "tui.cloud_requests.card.edit": "Изменить ответ · это не одобрение",
+  "tui.cloud_requests.queue.edit": "Изменить ответ",
+  "tui.cloud_requests.queue.partial": "Неполный список",
+  "tui.cloud_requests.queue.waiting": "В ожидании: {count}",
+  "tui.cloud_requests.receipt.answered": "Ответ записан · это не одобрение",
+  "tui.cloud_requests.receipt.delivering": "Ответ записан · идёт отправка · это не одобрение",
+  "tui.cloud_requests.receipt.declined": "Вы отказались отвечать на вопрос",
+  "tui.cloud_requests.receipt.unconfirmed": "Не подтверждено · проверьте запрос",
+  "tui.cloud_requests.receipt.stale": "Запрос изменился · просмотрите его ещё раз"
+}

@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "Trả lời không có chữ ký · không phải phê duyệt",
+  "tui.cloud_requests.card.deny_only": "Chỉ có thể từ chối · không thể phê duyệt ở đây",
+  "tui.cloud_requests.card.legacy": "Runner phiên bản cũ · chỉ xem",
+  "tui.cloud_requests.card.original": "Dùng thiết bị ban đầu",
+  "tui.cloud_requests.card.paired": "Cần thiết bị đã ghép nối",
+  "tui.cloud_requests.card.unavailable": "Chỉ xem · không thể thao tác",
+  "tui.cloud_requests.card.edit": "Sửa câu trả lời · không phải phê duyệt",
+  "tui.cloud_requests.queue.edit": "Sửa câu trả lời",
+  "tui.cloud_requests.queue.partial": "Danh sách chưa đầy đủ",
+  "tui.cloud_requests.queue.waiting": "Đang chờ: {count}",
+  "tui.cloud_requests.receipt.answered": "Đã trả lời · không phải phê duyệt",
+  "tui.cloud_requests.receipt.delivering": "Đã trả lời · đang gửi · không phải phê duyệt",
+  "tui.cloud_requests.receipt.declined": "Đã từ chối trả lời câu hỏi",
+  "tui.cloud_requests.receipt.unconfirmed": "Chưa xác nhận · kiểm tra yêu cầu",
+  "tui.cloud_requests.receipt.stale": "Yêu cầu đã thay đổi · xem lại yêu cầu"
+}

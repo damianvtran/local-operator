@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "Відповідь без підпису · це не схвалення",
+  "tui.cloud_requests.card.deny_only": "Можна лише відхилити · тут не можна схвалити",
+  "tui.cloud_requests.card.legacy": "Стара версія виконавця · лише перегляд",
+  "tui.cloud_requests.card.original": "Скористайтеся початковим пристроєм",
+  "tui.cloud_requests.card.paired": "Потрібен спарений пристрій",
+  "tui.cloud_requests.card.unavailable": "Лише перегляд · дія недоступна",
+  "tui.cloud_requests.card.edit": "Змінити відповідь · це не схвалення",
+  "tui.cloud_requests.queue.edit": "Змінити відповідь",
+  "tui.cloud_requests.queue.partial": "Неповний список",
+  "tui.cloud_requests.queue.waiting": "Очікують: {count}",
+  "tui.cloud_requests.receipt.answered": "Відповідь записано · це не схвалення",
+  "tui.cloud_requests.receipt.delivering": "Відповідь записано · надсилання · це не схвалення",
+  "tui.cloud_requests.receipt.declined": "Відмовилися відповідати на запитання",
+  "tui.cloud_requests.receipt.unconfirmed": "Не підтверджено · перевірте запит",
+  "tui.cloud_requests.receipt.stale": "Запит змінився · перегляньте його ще раз"
+}

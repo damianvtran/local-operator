@@ -11,12 +11,67 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import socket
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from local_operator.remote_compute import runner_request_wire as wire
 from local_operator.remote_compute.runner_request_wire import Refused
+
+
+def _utc_ns(value: Any) -> int:
+    # Go's UTC time.Time JSON uses RFC3339Nano. Parse the fractional part
+    # separately: rounding a boundary up could extend authorization.
+    if not isinstance(value, str) or not (
+        match := re.fullmatch(
+            r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(?:Z|\+00:00)", value, re.ASCII
+        )
+    ):
+        raise ValueError
+    seconds = int(datetime.fromisoformat(match[1] + "+00:00").timestamp())
+    return seconds * 1_000_000_000 + int((match[2] or "").ljust(9, "0"))
+
+
+@dataclass(frozen=True)
+class RequestSegment:
+    """Authenticated Step 2 evidence. The watchdog's legacy fallback is NOT authority."""
+
+    run_id: str
+    started_ns: int
+    server_ns: int
+    roll_ns: int
+
+    @classmethod
+    def from_bootstrap(
+        cls, bootstrap: Mapping[str, Any], *, started_ns: int | None, roll_lead: float
+    ) -> RequestSegment | None:
+        segment = bootstrap.get("segment_run_id")
+        if not isinstance(segment, str) or not re.fullmatch("[0-9a-f]{32}", segment):
+            return None
+        try:
+            server = _utc_ns(bootstrap.get("server_time"))
+            roll = _utc_ns(bootstrap.get("deadline_at")) - int(roll_lead * 1_000_000_000)
+        except (ValueError, OverflowError, OSError):
+            return None
+        if server <= 0 or roll <= server:
+            return None
+        return cls(
+            segment, started_ns if started_ns is not None else time.monotonic_ns(), server, roll
+        )
+
+    def cutoff(self, expires_at_ms: int | None = None) -> int:
+        # The earlier of the authenticated timeline and UTC. Neither wall
+        # clock rollback nor a slow boot may add time to any reservation.
+        end = (
+            self.roll_ns if expires_at_ms is None else min(self.roll_ns, expires_at_ms * 1_000_000)
+        )
+        return min(
+            self.started_ns + end - self.server_ns, time.monotonic_ns() + end - time.time_ns()
+        )
 
 
 class _Channel:
@@ -47,6 +102,16 @@ class _Channel:
         return wire.decode(await self._read(size), size)
 
 
+async def receive_cutoff(sock: socket.socket) -> int:
+    """Read the supervisor's one-shot startup frame before advertising any offer."""
+    async with asyncio.timeout(wire.RPC_SECONDS):
+        frame = await _Channel(sock).read()
+    value = frame.get("segment_cutoff_ns")
+    if frame.keys() != {"segment_cutoff_ns"} or type(value) is not int:
+        raise Refused("relay_not_ready")
+    return value
+
+
 async def serve_owner(sock: socket.socket, live: Any) -> None:
     """Run in the owning runtime. One outstanding reservation per connection.
 
@@ -55,11 +120,16 @@ async def serve_owner(sock: socket.socket, live: Any) -> None:
     """
     channel = _Channel(sock)
 
-    async def commit(compare: dict[str, Any]) -> None:
+    async def commit(compare: dict[str, Any]) -> int:
         await channel.send({"commit": compare})
         ack = await channel.read()
-        if ack != {"committed": compare["lease_id"]}:
+        cutoff = ack.get("cutoff_ns")
+        if type(cutoff) is not int or ack != {
+            "committed": compare["lease_id"],
+            "cutoff_ns": cutoff,
+        }:
             raise Refused("request_stale")
+        return cutoff
 
     try:
         while True:
@@ -101,7 +171,8 @@ class RunnerRequests:
         session_id: str,
         generation: int,
         tunnel_version: int,
-        segment_run_id: str,
+        segment: RequestSegment | None,
+        gateway_cutoff: Callable[[], int],
         hosts: frozenset[str],
         target: Callable[[], str | None],
         control: Any,
@@ -109,7 +180,10 @@ class RunnerRequests:
         self.session_id = session_id
         self.generation = generation
         self.tunnel_version = tunnel_version
-        self.segment_run_id = segment_run_id
+        self.segment = segment
+        self.gateway_cutoff = gateway_cutoff
+        self._stopping = False
+        self._exchanges: set[asyncio.Task[dict[str, Any]]] = set()
         self.hosts = hosts
         self.target = target
         self.control = control
@@ -127,6 +201,12 @@ class RunnerRequests:
             env["LOP_CLOUD_SESSION_ID"] = self.session_id
             env["LOP_CLOUD_GENERATION"] = str(self.generation)
             try:
+                # Private spawn preamble; neither environment nor session data
+                # can upgrade an old control plane to an actionable one.
+                startup = wire.encode(
+                    {"segment_cutoff_ns": self.segment.cutoff() if self.segment else 0}
+                )
+                parent.sendall(len(startup).to_bytes(4, "big") + startup)
                 yield (child.fileno(),)
                 loop.call_soon_threadsafe(self.attach, sid, parent, exited)
             except BaseException:
@@ -136,6 +216,9 @@ class RunnerRequests:
                 env.pop(wire.REQUEST_FD, None)
 
     def attach(self, sid: str, parent: socket.socket, exited: asyncio.Future[int]) -> None:
+        if self._stopping or exited.done():
+            parent.close()
+            return
         old = self._channels.get(sid)
         if old:
             old.sock.close()
@@ -153,8 +236,22 @@ class RunnerRequests:
             channel.sock.close()
         self._channels.clear()
 
+    async def quiesce(self) -> None:
+        # Refuse new reservations immediately. A last positive acknowledgement
+        # already on the socket owns the fence through the owner's final reply.
+        self._stopping = True
+        if self._exchanges:
+            await asyncio.gather(
+                *(asyncio.shield(t) for t in self._exchanges), return_exceptions=True
+            )
+
     def _check_live(self, sid: str, channel: _Channel | None) -> None:
-        if not channel or self.target() != sid or self._channels.get(sid) is not channel:
+        if (
+            self._stopping
+            or not channel
+            or self.target() != sid
+            or self._channels.get(sid) is not channel
+        ):
             raise Refused("session_not_running")
         if channel.sock.fileno() < 0 or self.control is None:
             raise Refused("relay_not_ready")
@@ -168,9 +265,18 @@ class RunnerRequests:
             or scope["session_id"] != self.session_id
             or scope["generation"] != self.generation
             or scope["tunnel_version"] != self.tunnel_version
-            or (self.segment_run_id and scope["segment_run_id"] != self.segment_run_id)
+            or not self.segment
+            or scope["segment_run_id"] != self.segment.run_id
         ):
             raise Refused("request_stale")
+
+    def _cutoff(self, admission: dict[str, Any]) -> int:
+        if self.segment is None:
+            raise Refused("request_stale")
+        cutoff = min(self.segment.cutoff(admission["expires_at_ms"]), self.gateway_cutoff())
+        if time.monotonic_ns() >= cutoff:
+            raise Refused("request_stale")
+        return cutoff
 
     async def _commit(self, sid: str, channel: _Channel, compare: dict[str, Any]) -> None:
         self._check_live(sid, channel)
@@ -200,21 +306,61 @@ class RunnerRequests:
         self._check_live(sid, channel)
         wire.check_expiry(compare)
 
-    async def dispatch(self, sid: str, operation: dict[str, Any]) -> dict[str, Any]:
+    async def dispatch(
+        self, sid: str, operation: dict[str, Any], *, deadline: float | None = None
+    ) -> dict[str, Any]:
         channel = self._channels.get(sid)
         self._check_live(sid, channel)
         assert channel is not None
-        compare = None
-        if challenge := operation.get("challenge"):
-            wire.validate(challenge, challenge=True)
-            self._scope(sid, challenge)
-        if body := operation.get("answer"):
-            wire.validate(body)
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + wire.RPC_SECONDS
+        body = operation.get("answer") or operation.get("challenge")
+        cutoff = 0
+        if body is not None:
+            wire.validate(body, challenge="challenge" in operation)
             self._scope(sid, body)
-            # Do not commit (or even hash input) before the live owner has
-            # independently classified it as an ordinary, non-secret gesture.
-        async with channel.lock:
+            cutoff = self._cutoff(body["admission"])
+        # The HTTP waiter may disappear while the owner is awaiting our vote.
+        # Keep ONE bounded socket reader alive to finish the refusal/receipt;
+        # never queue a fresh gesture behind an unread frame or replay a POST.
+        abandoned = asyncio.Event()
+        task = asyncio.create_task(
+            self._exchange(sid, channel, operation, cutoff, deadline, abandoned)
+        )
+        self._exchanges.add(task)
+
+        def finished(done: asyncio.Task[dict[str, Any]]) -> None:
+            self._exchanges.discard(done)
+            if not done.cancelled():
+                done.exception()  # the HTTP waiter may already have timed out
+
+        task.add_done_callback(finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
+
+    async def _exchange(
+        self,
+        sid: str,
+        channel: _Channel,
+        operation: dict[str, Any],
+        cutoff: int,
+        deadline: float,
+        abandoned: asyncio.Event,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        body = operation.get("answer")
+        # A bounded cleanup tail is for draining frames ONLY. It cannot extend
+        # the HTTP budget, the callback or the time allowed for settlement.
+        async with asyncio.timeout_at(deadline + 1), channel.lock:
             self._check_live(sid, channel)
+            if abandoned.is_set() or loop.time() >= deadline:
+                raise Refused("request_unconfirmed")
+            if cutoff and time.monotonic_ns() >= cutoff:
+                raise Refused("request_stale")
             clean = False
             try:
                 await channel.send(operation)
@@ -227,11 +373,32 @@ class RunnerRequests:
                         compare = wire.callback(operation["id"], body)
                         if wire.encode(frame["commit"]) != wire.encode(compare):
                             raise Refused("request_stale")
-                        await self._commit(sid, channel, compare)
-                        await channel.send({"committed": compare["lease_id"]})
-                    except Refused as exc:
-                        refusal = exc
+                        if abandoned.is_set() or loop.time() >= deadline:
+                            raise Refused("request_unconfirmed")
+                        cutoff = min(cutoff, self._cutoff(compare))
+                        if time.monotonic_ns() >= cutoff:
+                            raise Refused("request_stale")
+                        async with asyncio.timeout_at(deadline):
+                            await self._commit(sid, channel, compare)
+                        if abandoned.is_set() or loop.time() >= deadline:
+                            raise Refused("request_unconfirmed")
+                        cutoff = min(
+                            cutoff,
+                            self._cutoff(compare),
+                            time.monotonic_ns() + int((deadline - loop.time()) * 1e9),
+                        )
+                        if time.monotonic_ns() >= cutoff:
+                            raise Refused("request_stale")
+                    except (Refused, TimeoutError) as exc:
+                        refusal = (
+                            exc if isinstance(exc, Refused) else Refused("request_unconfirmed")
+                        )
                         await channel.send({"refused": True})
+                    else:
+                        # Linearization point: from here the authorization is
+                        # irrevocably on its way to the owner. Drain waits; a
+                        # lost result is UNKNOWN, never a stale refusal.
+                        await channel.send({"committed": compare["lease_id"], "cutoff_ns": cutoff})
                     frame = await channel.read()
                 clean = True
                 if refusal:
@@ -243,12 +410,14 @@ class RunnerRequests:
                 result = frame.get("result")
                 if not isinstance(result, dict):
                     raise Refused("request_unconfirmed")
-                self._check_live(sid, channel)
+                # A settled receipt is authoritative even when drain has
+                # closed ingress during the trip back over the socket.
+                if body is None:
+                    self._check_live(sid, channel)
                 return result
             finally:
-                # A partial stream must never be interpreted as the next gesture.
                 if not clean:
-                    channel.sock.close()
+                    channel.sock.close()  # corrupt/partial protocol, not a slow callback
 
 
 def register_cloud_request_routes(routes: list[Any], daemon: Any, gate: Callable[..., Any]) -> None:
@@ -263,7 +432,8 @@ def register_cloud_request_routes(routes: list[Any], daemon: Any, gate: Callable
             denied.headers.update(headers)
             return denied
         try:
-            async with asyncio.timeout(wire.RPC_SECONDS):
+            deadline = asyncio.get_running_loop().time() + wire.RPC_SECONDS
+            async with asyncio.timeout_at(deadline):
                 runner = daemon.cloud_requests
                 if runner is None:
                     raise Refused("relay_not_ready")
@@ -308,7 +478,7 @@ def register_cloud_request_routes(routes: list[Any], daemon: Any, gate: Callable
                         op[key] = wire.attempt(value) if ident else value
                 else:
                     raise Refused()
-                result = await runner.dispatch(sid, op)
+                result = await runner.dispatch(sid, op, deadline=deadline)
                 if len(wire.encode(result)) > wire.MAX_RESPONSE:
                     raise Refused("request_too_large")
                 return JSONResponse(result, headers=headers)

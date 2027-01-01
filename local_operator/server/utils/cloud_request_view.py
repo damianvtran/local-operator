@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from local_operator.asks.store import parse_mirror_request_id
 from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.session.frontend_state import (
     FrontendSessionState,
@@ -17,6 +18,7 @@ from local_operator.session.frontend_state import (
 class Card:
     item: dict[str, Any]
     offer: wire.Offer
+    context_only: bool = False
     # A local, widget-safe address that changes with the displayed binding. An
     # old picker, including one mounted before a reconnect, cannot target its
     # replacement just because both runtime asks are called a-1234.
@@ -42,6 +44,9 @@ class CloudRequestView:
         self.epoch = uuid.uuid4().hex
         self.version = 0
         self.cards: dict[str, Card] = {}
+        self.availability = "legacy"
+        self.waiting: int | None = None
+        self.partial = False
         self.revision: tuple[int, str, str | None] | None = None
         self.store = FrontendStateStore(self._state())
 
@@ -55,6 +60,8 @@ class CloudRequestView:
 
     def clear(self) -> None:
         self.cards.clear()
+        self.waiting = None
+        self.partial = False
         self.revision = None
         self.version += 1
         self.store.replace_and_notify(self._state())
@@ -80,7 +87,9 @@ class CloudRequestView:
         if not page["complete"]:
             # Absence from a prefix does not remove a sibling. A subsequent
             # complete read will replace these stale, non-actionable rows.
-            cards.update({k: Card(v.item, wire.Offer(())) for k, v in self.cards.items()})
+            cards.update(
+                {k: Card(v.item, wire.Offer(()), context_only=True) for k, v in self.cards.items()}
+            )
         for item in page["items"]:
             key = item["id"]
             offer = wire.offer_for(page, item)
@@ -95,14 +104,21 @@ class CloudRequestView:
                 cards[key] = previous
             else:
                 cards[key] = Card(item, offer)
-        if self.revision == revision and cards == self.cards:
+        if (
+            self.revision == revision
+            and cards == self.cards
+            and self.partial == (not page["complete"])
+            and self.availability == page["availability"]
+            and self.store.state_reference().pending_gates_total == page["pending_count"]
+            and self.store.state_reference().asks_open == page["asks_open"]
+        ):
             return
         gates = [
             c.item["gate"]
             for c in cards.values()
-            if "gate" in c.item and c.item["state"] == "pending"
+            if not c.context_only and "gate" in c.item and c.item["state"] == "pending"
         ]
-        asks = [c.item["ask"] for c in cards.values() if "ask" in c.item]
+        asks = [c.item["ask"] for c in cards.values() if not c.context_only and "ask" in c.item]
         self.version += 1
         state = self._state(
             pending_gate=gates[0] if gates else None,
@@ -114,6 +130,18 @@ class CloudRequestView:
             asks_truncated=not page["complete"],
         )
         self.cards, self.revision = cards, revision
+        self.availability = page["availability"]
+        self._publish(state)
+
+    def _publish(self, state: FrontendSessionState) -> None:
+        pending, asks = state.pending_gates_total, state.asks_open
+        self.waiting = pending + asks if pending is not None and asks is not None else None
+        self.partial = bool(
+            state.pending_gates_truncated
+            or state.asks_truncated
+            or (pending or 0) > len(state.pending_gates or [])
+            or (asks or 0) > sum(q.status == "open" for q in state.asks or [])
+        )
         self.store.replace_and_notify(state)
 
     def legacy(self, projection: dict[str, Any]) -> None:
@@ -127,27 +155,55 @@ class CloudRequestView:
             "asks_open",
             "ask_proof",
             "pending_count",
+            "pending_gates_total",
+            "pending_gates_truncated",
+            "asks_truncated",
             "location_prompt",
         }:
             return
         current = self.store.state
         asks = projection.get("asks", current.asks)
+        # A sparse legacy frame can explicitly clear one family without
+        # replacing the other. Preserve settled rows as history, never debt.
+        if projection.get("asks_open") == 0:
+            asks = [
+                q
+                for q in asks or ()
+                if (q.get("status", "open") if isinstance(q, dict) else q.status) != "open"
+            ]
         gates = projection.get("pending_gates")
         if not isinstance(gates, list):
             front = projection.get("pending", projection.get("pending_gate"))
             if not projection.keys() & {"pending", "pending_gate"}:
                 gates = current.pending_gates or []
-            elif isinstance(front, dict) and not (front.get("kind") == "ask" and asks is not None):
-                gates = [front]
             else:
-                gates = []
+                gates = [front] if isinstance(front, dict) else []
+        if asks is not None:
+            gates = [
+                g
+                for g in gates
+                if not (
+                    (g.get("kind") if isinstance(g, dict) else g.kind) == "ask"
+                    and parse_mirror_request_id(
+                        str(g.get("request_id", "") if isinstance(g, dict) else g.request_id)
+                    )
+                    is not None
+                )
+            ]
+        replace_gates = projection.keys() & {"pending", "pending_gate", "pending_gates"}
+        count = projection.get(
+            "pending_gates_total",
+            projection.get(
+                "pending_count", len(gates) if replace_gates else current.pending_gates_total
+            ),
+        )
+        if count == 0:
+            gates = []
         self.version += 1
         state = self._state(
             pending_gate=gates[0] if gates else None,
             pending_gates=gates,
-            pending_gates_total=projection.get(
-                "pending_gates_total", projection.get("pending_count", len(gates))
-            ),
+            pending_gates_total=count,
             pending_gates_truncated=projection.get(
                 "pending_gates_truncated", current.pending_gates_truncated
             ),
@@ -185,4 +241,4 @@ class CloudRequestView:
             )
         if [c.item for c in self.cards.values()] != items:
             self.cards = {item["id"]: Card(item, wire.Offer(())) for item in items}
-        self.store.replace_and_notify(state)
+        self._publish(state)

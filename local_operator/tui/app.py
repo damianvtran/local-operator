@@ -14334,7 +14334,7 @@ class OperatorApp(App[None]):
             from local_operator.tui.cloud_requests import terminal_rows
 
             rows = terminal_rows(cloud)
-            self._sync_ask_surface(rows, truncated=bool(state.asks_truncated))
+            self._sync_ask_surface(rows, open_count=cloud.waiting, truncated=cloud.partial)
             # Collapse stashes the outgoing draft. Sweep AFTER the fold so a
             # just-closed picker cannot leave old-account material behind.
             live = {row.ask_id for row in rows}
@@ -30815,7 +30815,7 @@ class OperatorApp(App[None]):
             return
         outstanding = self._open_ask_rows()
         if ask_id is None:
-            if len(outstanding) == 1:
+            if len(outstanding) == 1 and not any(row.can_revise for row in self._ask_rows):
                 self._mount_ask_card(outstanding[0], caret=CARET_KEEP if by_policy else CARET_TAKE)
             else:
                 self._mount_ask_list(passive=by_policy)
@@ -30823,6 +30823,9 @@ class OperatorApp(App[None]):
         target = ask_id
         row = next((item for item in self._ask_rows if item.ask_id == target), None)
         if row is None:  # pragma: no cover - the id came from this list
+            return
+        if row.can_revise:
+            self._mount_ask_list(highlight=target)
             return
         self._mount_ask_card(row)
 
@@ -30943,8 +30946,20 @@ class OperatorApp(App[None]):
         # by the chip's "N asks timed out" clause; they owe nothing, so they are
         # neither the head question nor counted as waiting.
         lapsed = [row for row in self._ask_rows if row.lapsed]
+        cloud = getattr(self._queued_ask_session(), "cloud_requests", None)
+        summary = ""
+        count = len(waiting)
+        if cloud is not None:
+            from local_operator.tui.cloud_requests import queue_summary
+
+            summary = queue_summary(cloud, self._ask_rows)
+            if cloud.partial and cloud.waiting is not None:
+                count = cloud.waiting
+            elif waiting and all(row.read_only for row in waiting):
+                count = 0  # visible, not a request this terminal can answer
         self._ask_bar.set_state(
-            count=len(waiting),
+            count=count,
+            summary=summary,
             head=self._ask_head_text(answerable),
             expanded=self._ask_mode,
             urgent=any(row.urgent for row in answerable),
@@ -30954,7 +30969,7 @@ class OperatorApp(App[None]):
             # describe). Counted over what the user still OWES, the same set
             # `count` is taken from.
             urgent_count=len([row for row in waiting if row.urgent]),
-            present=bool(answerable) or bool(lapsed),
+            present=bool(answerable or lapsed or summary),
             timed_out=len(lapsed),
         )
         self._sync_inline_reply_priority()
@@ -31174,6 +31189,14 @@ class OperatorApp(App[None]):
         from local_operator.harness.types import AskRowQuestion
 
         try:
+            if row.read_only and row.display_id and not any(
+                q.get("options") for q in row.questions
+            ):
+                # A non-interactive Cloud detail is not a one-option question.
+                # Keep it inspectable without synthesizing disabled choices.
+                return [AskRowQuestion.model_construct(
+                    id=q["id"], question=q["question"], options=[]
+                ) for q in row.questions]
             return [AskRowQuestion.model_validate(dict(question)) for question in row.questions]
         except Exception:  # noqa: BLE001 - a malformed row must not break the dock
             return None
@@ -31786,6 +31809,8 @@ class OperatorApp(App[None]):
             allow_free_text=self._ask_card_allows_free_text(row),
             widget_id=f"ask-queue-card-{row.ask_id}",
             title=self._ask_card_title(row),
+            require_selection=row.can_revise,
+            persistent_title=bool(row.display_id),
             exit_hint=("esc", "collapse"),
             caret=caret,
         )
@@ -32017,7 +32042,8 @@ class OperatorApp(App[None]):
             except Exception:  # noqa: BLE001 - a dead transport is not a lost answer
                 logger.warning("could not deliver a queued decision", exc_info=True)
                 return {"ok": False, "error": "the decision could not be delivered"}
-        reader: Any = getattr(session, "respond_ask", None)
+        operation = "revise_ask" if row and row.can_revise else "respond_ask"
+        reader: Any = getattr(session, operation, None)
         if not callable(reader):
             return None
         try:
@@ -41778,6 +41804,13 @@ class OperatorApp(App[None]):
         dock has been told to re-arrange but has not finished, so the guard
         compares two stale numbers, agrees with itself, and returns.
         """
+        # An auto-width toast can fit both sizes, so it receives no Resize
+        # event of its own. Its OLD offset would still clip the right edge
+        # (including a final negation in a Cloud authorization receipt).
+        if force:
+            for toast in self.query(Toast):
+                if toast.display:
+                    toast.refit()
         # THE GOAL CARD IS IN THIS LIST FOR THE SAME REASON as the three below it:
         # it is hosted in a ``width: auto`` container, so a terminal resize reaches
         # the screen and never the card. It was omitted, and its pre-layout fit —

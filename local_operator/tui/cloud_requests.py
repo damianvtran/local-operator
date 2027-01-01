@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 from local_operator.i18n.keys import (
     relay_asks,
-    tui_library,
+    tui_cloud_requests as labels,
     tui_small,
-    wire_tool_rows_bridge,
 )
 from local_operator.i18n.text import tr
 from local_operator.remote_compute.cloud_tiers import (
@@ -23,6 +22,7 @@ if TYPE_CHECKING:
 
 _asks = tr("relay.asks")
 _small = tr("tui.small")
+_cloud = tr("tui.cloud_requests")
 
 
 def _choices() -> list[dict[str, str]]:
@@ -37,18 +37,14 @@ def _choices() -> list[dict[str, str]]:
 def terminal_rows(view: CloudRequestView) -> list[AskRow]:
     """Keep the canonical asks and gate counts separate; combine only for display."""
     rows = []
-    for card in view.cards.values():
+    for number, card in enumerate(view.cards.values(), 1):
         item, handle = card.item, card.handle
         kind = item["kind"]
         actions = {a for a, p in card.offer.actions if p == "none"}
         revising = "ask_revise" in actions
         gate = item.get("gate") or {}
         row = dict(item.get("ask") or {})
-        heading = CLOUD_BRAND
         if kind == "ask" and row:
-            if revising:
-                heading += " · " + tr("tui.library")(tui_library.hint_edit())
-                row["status"] = "open"
             # No command execution or Bridge/site decision through ordinary
             # text input. Keep full options, recommendations and descriptions.
             row["questions"] = [
@@ -70,24 +66,15 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
         else:
             if item["state"] != "pending":
                 continue
-            if kind == "approval":
-                heading += " · " + _asks(relay_asks.pending_kind_approval())
             title = gate.get("title") or (item.get("typed") or {}).get("operation") or kind
-            question = "\n".join(
+            question = " · ".join(
                 str(x) for x in (title, gate.get("bridge_notice"), gate.get("detail")) if x
             )
             options = gate.get("options") if kind == "blocking_ask" else None
             if not options or len(options) < 2:
                 if kind == "blocking_ask":
                     actions.clear()
-                options = (
-                    _choices()
-                    if "deny" in actions
-                    else [
-                        {"label": _asks(relay_asks.arrival_close())},
-                        {"label": _small(tui_small.settings_view_read_only_pane())},
-                    ]
-                )
+                options = _choices() if "deny" in actions else []
             row = {
                 "status": "open",
                 "urgent": True,
@@ -101,10 +88,25 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
                 ],
             }
         readonly = not actions.intersection(("ask_respond", "ask_revise", "ask_answer", "deny"))
+        if card.context_only:
+            row["status"] = "unavailable"
         if readonly:
-            heading += " · " + _small(tui_small.settings_view_read_only_pane())
-        elif kind != "approval":
-            heading += " · " + _asks(relay_asks.card_approval_notice_short())
+            reason = item.get("reason")
+            if view.availability == "legacy" or reason == "upgrade_required":
+                label = labels.card_legacy()
+            elif reason == "requires_original_device":
+                label = labels.card_original()
+            elif reason == "requires_paired_device":
+                label = labels.card_paired()
+            else:
+                label = labels.card_unavailable()
+        elif kind == "approval":
+            label = labels.card_deny_only()
+        elif revising:
+            label = labels.card_edit()
+        else:
+            label = labels.card_unsigned()
+        heading = _cloud(label)
         # Runtime ids can collide across children; only the local, per-cut
         # handle goes into widget IDs, drafts and callbacks, never a binding.
         row["ask_id"] = handle
@@ -112,6 +114,10 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
             replace(
                 ask_rows([row])[0],
                 card_title=heading,
+                display_id=f"#{number}",
+                urgent=not readonly and bool(row.get("urgent")),
+                can_revise=revising,
+                edit_label=_cloud(labels.queue_edit()) if revising else "",
                 read_only=readonly,
                 can_decline="ask_decline" in actions,
                 can_dismiss="ask_dismiss" in actions,
@@ -121,12 +127,33 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
     return rows
 
 
+def queue_summary(view: CloudRequestView, rows: list[AskRow]) -> str:
+    if view.partial:
+        parts = [_cloud(labels.queue_partial())]
+        if view.waiting is not None:
+            parts.append(_cloud(labels.queue_waiting(count=str(view.waiting))))
+        return " · ".join(parts)
+    if not any(r.answerable for r in rows) and any(r.delivering for r in rows):
+        return _cloud(labels.receipt_delivering())
+    open_rows = [row for row in rows if row.answerable]
+    if open_rows and all(row.read_only for row in open_rows):
+        reasons = {row.card_title for row in open_rows}
+        reason = next(iter(reasons)) if len(reasons) == 1 else _cloud(labels.card_unavailable())
+        return f"{len(open_rows)} · {reason}" if len(open_rows) > 1 else reason
+    if any(row.read_only for row in open_rows):
+        # The bar opens the list. A mixed list cannot promise an answer on
+        # its head row, or conflate a protected gate with a writable one.
+        return _cloud(labels.queue_waiting(count=str(len(open_rows))))
+    return ""
+
+
 def picker_action(card: Card, answers: dict[str, list[str]]) -> tuple[str, dict[str, Any]] | None:
     """An Escape, skip or close on a blocking request never answers it."""
     kind = card.item["kind"]
     if kind == "ask":
-        action = "ask_revise" if card.item["state"] == "answered" else "ask_respond"
-        return action, {"answers": answers}
+        # Editing is a different gesture. Never reclassify a stale response
+        # as a correction to an answer submitted by another viewer.
+        return "ask_respond", {"answers": answers}
     if set(answers) != {card.handle}:
         return None
     values = answers[card.handle]
@@ -142,9 +169,11 @@ def request_outcome(
 ) -> dict[str, Any]:
     if error is not None:
         if getattr(error, "status", None) == 504:
-            text = tr("wire.tool_rows.bridge")(wire_tool_rows_bridge.outcome_short_unconfirmed())
-        elif getattr(error, "status", None) in (409, 422):
-            text = _small(tui_small.settings_view_read_only_pane())
+            text = _cloud(labels.receipt_unconfirmed())
+        elif getattr(error, "status", None) == 409:
+            text = _cloud(labels.receipt_stale())
+        elif getattr(error, "status", None) in (403, 422):
+            text = _cloud(labels.card_unavailable())
         else:
             text = cloud_refusal_copy_text(error)
         return {"ok": False, "error": f"{CLOUD_BRAND} · {text}"}
@@ -153,10 +182,10 @@ def request_outcome(
         notice = _small(tui_small.approval_decision_denied()).strip()
     elif receipt["action"] == "ask_dismiss":
         notice = _asks(relay_asks.status_dismissed())
+    elif receipt["action"] == "ask_decline":
+        notice = _cloud(labels.receipt_declined())
     elif receipt.get("delivered") is False:
-        notice = _asks(relay_asks.status_delivering())
+        notice = _cloud(labels.receipt_delivering())
     else:
-        notice = _asks(relay_asks.sheet_settled())
-    if receipt.get("answer_proof", {}).get("counted") is False:
-        notice += " · " + _asks(relay_asks.card_proof_not_counted())
+        notice = _cloud(labels.receipt_answered())
     return {"ok": True, "notice": f"{CLOUD_BRAND} · {notice}", "receipt": receipt}

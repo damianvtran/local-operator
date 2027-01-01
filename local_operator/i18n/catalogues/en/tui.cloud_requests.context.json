@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": {"role":"Cloud terminal question header", "tone":"concise, factual", "note":"Ordinary text replies are unsigned and never grant permission. Preserve both facts; one short line even in a 60-column terminal."},
+  "tui.cloud_requests.card.deny_only": {"role":"Cloud terminal permission header", "tone":"concise, direct", "note":"Denying this one action is available, granting it is not. Not an instruction to deny. One short line."},
+  "tui.cloud_requests.card.legacy": {"role":"Cloud terminal request header", "tone":"concise, factual", "note":"Previous runtime version can show requests but cannot safely accept replies. No automatic upgrade or action."},
+  "tui.cloud_requests.card.original": {"role":"Cloud terminal protected request header", "tone":"direct", "note":"The specific original device is required, not just any computer. Keep short."},
+  "tui.cloud_requests.card.paired": {"role":"Cloud terminal protected request header", "tone":"concise, factual", "note":"Requires an eligible paired device, not a new login. Keep short."},
+  "tui.cloud_requests.card.unavailable": {"role":"Cloud terminal request header and refusal", "tone":"concise, factual", "note":"Visible request with no permitted action on this surface. Do not imply it was answered or refused by the user."},
+  "tui.cloud_requests.card.edit": {"role":"Cloud terminal revision header", "tone":"concise, factual", "note":"Editing an already recorded reply; an edit still does not grant approval."},
+  "tui.cloud_requests.queue.edit": {"role":"Cloud terminal list action", "tone":"direct", "note":"Explicit action to edit an undelivered answer. Appears beside a keyboard shortcut."},
+  "tui.cloud_requests.queue.partial": {"role":"Cloud terminal request bar", "tone":"concise, factual", "note":"Only part of the request list is visible. Omission does not imply completion."},
+  "tui.cloud_requests.queue.waiting": {"role":"Cloud terminal request bar", "tone":"concise, factual", "note":"{count} is the total number of still-open questions plus pending blocking requests, even when the list is partial. Excludes recorded answers."},
+  "tui.cloud_requests.receipt.answered": {"role":"Cloud terminal answer receipt", "tone":"concise, factual", "note":"Answer recorded. It never counts as approval. Do not imply execution."},
+  "tui.cloud_requests.receipt.delivering": {"role":"Cloud terminal answer receipt", "tone":"concise, factual", "note":"Answer recorded but not delivered to the agent yet. It is not an approval."},
+  "tui.cloud_requests.receipt.declined": {"role":"Cloud terminal decline receipt", "tone":"concise, factual", "note":"Declined to answer a question, not a refusal of a tool execution. Do not claim delivery."},
+  "tui.cloud_requests.receipt.unconfirmed": {"role":"Cloud terminal uncertain outcome", "tone":"calm, direct", "note":"Server did not confirm a decision. Review status, do not automatically retry."},
+  "tui.cloud_requests.receipt.stale": {"role":"Cloud terminal stale request notice", "tone":"calm, direct", "note":"A stale display cannot be used to decide a changed request. Review afresh."}
+}

@@ -1,0 +1,17 @@
+{
+  "tui.cloud_requests.card.unsigned": "جواب پر دستخط نہیں · یہ منظوری نہیں",
+  "tui.cloud_requests.card.deny_only": "صرف مسترد کر سکتے ہیں · یہاں منظوری نہیں دے سکتے",
+  "tui.cloud_requests.card.legacy": "پرانا رنر · صرف دیکھ سکتے ہیں",
+  "tui.cloud_requests.card.original": "اصل ڈیوائس استعمال کریں",
+  "tui.cloud_requests.card.paired": "جوڑی گئی ڈیوائس درکار ہے",
+  "tui.cloud_requests.card.unavailable": "صرف دیکھ سکتے ہیں · کارروائی دستیاب نہیں",
+  "tui.cloud_requests.card.edit": "جواب میں ترمیم · یہ منظوری نہیں",
+  "tui.cloud_requests.queue.edit": "جواب میں ترمیم کریں",
+  "tui.cloud_requests.queue.partial": "نامکمل فہرست",
+  "tui.cloud_requests.queue.waiting": "زیرِ انتظار: {count}",
+  "tui.cloud_requests.receipt.answered": "جواب درج ہو گیا · یہ منظوری نہیں",
+  "tui.cloud_requests.receipt.delivering": "جواب درج ہو گیا · بھیجا جا رہا ہے · یہ منظوری نہیں",
+  "tui.cloud_requests.receipt.declined": "آپ نے سوال کا جواب دینے سے انکار کیا",
+  "tui.cloud_requests.receipt.unconfirmed": "تصدیق نہیں ہوئی · درخواست دیکھیں",
+  "tui.cloud_requests.receipt.stale": "درخواست بدل گئی ہے · دوبارہ دیکھیں"
+}

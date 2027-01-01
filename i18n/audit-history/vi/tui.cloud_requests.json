@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "tui.cloud_requests",
+  "history_sha256": "d9b94ca56d9d974cd82d12123c09afff864e656d48e8c77d49a1418e8bc9cab4",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent i18n-auditor",
+        "session": "3f67e7369216",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent translation audit 3f67e7369216: 15/15. T-C1 fixed; UI-only T-C2 open: two read-only legacy requests show answer hint. Second independent audit separate.",
+      "target_sha256": "4041e0e4f85ebc9075eec0d910b54be2db02fea93a8caecb9f0385fae46f4810",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "source": "local_operator/i18n/catalogues/en/tui.cloud_requests.json",
+      "target": "local_operator/i18n/catalogues/vi/tui.cloud_requests.json",
+      "context": "local_operator/i18n/catalogues/en/tui.cloud_requests.context.json",
+      "style_guide": "i18n/style-guides/vi.md",
+      "glossary": "i18n/glossary.md",
+      "base": "f15fb77b95efd3529b087bfe8e2b762861c2757a",
+      "scope": "Full TUI translation namespace, not release or widget sign-off",
+      "keys": [
+        "tui.cloud_requests.card.unsigned",
+        "tui.cloud_requests.card.deny_only",
+        "tui.cloud_requests.card.legacy",
+        "tui.cloud_requests.card.original",
+        "tui.cloud_requests.card.paired",
+        "tui.cloud_requests.card.unavailable",
+        "tui.cloud_requests.card.edit",
+        "tui.cloud_requests.queue.edit",
+        "tui.cloud_requests.queue.partial",
+        "tui.cloud_requests.queue.waiting",
+        "tui.cloud_requests.receipt.answered",
+        "tui.cloud_requests.receipt.delivering",
+        "tui.cloud_requests.receipt.declined",
+        "tui.cloud_requests.receipt.unconfirmed",
+        "tui.cloud_requests.receipt.stale"
+      ],
+      "semantic_review": "« không có chữ ký » and « không phải phê duyệt » preserve both conditions. « Chỉ có thể » describes an available action, not a command. « đang gửi » marks pending delivery; Đang chờ counts outstanding items. NFC verified.",
+      "copy_findings": [],
+      "ui_findings": [
+        "T-C2"
+      ],
+      "runtime": {
+        "tests": 22,
+        "measurements": {
+          "tui.cloud_requests.card.unsigned": 46,
+          "tui.cloud_requests.card.deny_only": 46,
+          "tui.cloud_requests.card.legacy": 29,
+          "tui.cloud_requests.card.original": 21,
+          "tui.cloud_requests.card.paired": 24,
+          "tui.cloud_requests.card.unavailable": 28,
+          "tui.cloud_requests.card.edit": 38,
+          "tui.cloud_requests.queue.edit": 15,
+          "tui.cloud_requests.queue.partial": 21,
+          "tui.cloud_requests.queue.waiting": 15,
+          "tui.cloud_requests.receipt.answered": 33,
+          "tui.cloud_requests.receipt.delivering": 44,
+          "tui.cloud_requests.receipt.declined": 26,
+          "tui.cloud_requests.receipt.unconfirmed": 32,
+          "tui.cloud_requests.receipt.stale": 37
+        },
+        "header_count": 7,
+        "counters": [
+          "Đang chờ: 0",
+          "Đang chờ: 1",
+          "Đang chờ: 2",
+          "Đang chờ: 3",
+          "Đang chờ: 11",
+          "Đang chờ: 21",
+          "Đang chờ: 101",
+          "Đang chờ: 10000"
+        ],
+        "receipt_wraps": {
+          "tui.cloud_requests.receipt.answered": 1,
+          "tui.cloud_requests.receipt.delivering": 2,
+          "tui.cloud_requests.receipt.declined": 1,
+          "tui.cloud_requests.receipt.unconfirmed": 1,
+          "tui.cloud_requests.receipt.stale": 2
+        },
+        "rtl_source": false
+      }
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "target_sha256": "4041e0e4f85ebc9075eec0d910b54be2db02fea93a8caecb9f0385fae46f4810",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent core i18n-auditor",
+        "session": "d85ea57547ca",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent catalogue audit by copy-reviewer d85ea57547ca; translator 967b36d4852d. 15 keys, count and trust reviewed. Widget fit tracked separately."
+    }
+  ]
+}

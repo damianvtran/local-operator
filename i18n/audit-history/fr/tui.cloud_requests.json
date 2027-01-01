@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "tui.cloud_requests",
+  "history_sha256": "7f39b324e8274dd01e74d46e4c2b28a7b8cfe0a7377468d03536680476825947",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent i18n-auditor",
+        "session": "3f67e7369216",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-31",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent translation audit 3f67e7369216: 15/15. T-C1 fixed; UI-only T-C2 open: two read-only legacy requests show answer hint. Second independent audit separate.",
+      "target_sha256": "bda3147331e19973ab4f71d72b93f450a6a35b175f84c8f1bf409e50314f9aac",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "3c74519879c062d865aa649bf83d27b7b55016aed12ed7f2ad6c9d0a59aa7832",
+      "source": "local_operator/i18n/catalogues/en/tui.cloud_requests.json",
+      "target": "local_operator/i18n/catalogues/fr/tui.cloud_requests.json",
+      "context": "local_operator/i18n/catalogues/en/tui.cloud_requests.context.json",
+      "style_guide": "i18n/style-guides/fr.md",
+      "glossary": "i18n/glossary.md",
+      "base": "f15fb77b95efd3529b087bfe8e2b762861c2757a",
+      "scope": "Full TUI translation namespace, not release or widget sign-off",
+      "keys": [
+        "tui.cloud_requests.card.unsigned",
+        "tui.cloud_requests.card.deny_only",
+        "tui.cloud_requests.card.legacy",
+        "tui.cloud_requests.card.original",
+        "tui.cloud_requests.card.paired",
+        "tui.cloud_requests.card.unavailable",
+        "tui.cloud_requests.card.edit",
+        "tui.cloud_requests.queue.edit",
+        "tui.cloud_requests.queue.partial",
+        "tui.cloud_requests.queue.waiting",
+        "tui.cloud_requests.receipt.answered",
+        "tui.cloud_requests.receipt.delivering",
+        "tui.cloud_requests.receipt.declined",
+        "tui.cloud_requests.receipt.unconfirmed",
+        "tui.cloud_requests.receipt.stale"
+      ],
+      "semantic_review": "« non signée » and « pas une approbation » both survive in the catalogue. « d’origine » versus « appairé » separates possession requirements; « refusé de répondre » is not a tool denial. Narrow no-break space before the count colon.",
+      "copy_findings": [],
+      "ui_findings": [
+        "T-C2"
+      ],
+      "runtime": {
+        "tests": 22,
+        "measurements": {
+          "tui.cloud_requests.card.unsigned": 40,
+          "tui.cloud_requests.card.deny_only": 45,
+          "tui.cloud_requests.card.legacy": 29,
+          "tui.cloud_requests.card.original": 29,
+          "tui.cloud_requests.card.paired": 23,
+          "tui.cloud_requests.card.unavailable": 35,
+          "tui.cloud_requests.card.edit": 41,
+          "tui.cloud_requests.queue.edit": 19,
+          "tui.cloud_requests.queue.partial": 15,
+          "tui.cloud_requests.queue.waiting": 18,
+          "tui.cloud_requests.receipt.answered": 41,
+          "tui.cloud_requests.receipt.delivering": 46,
+          "tui.cloud_requests.receipt.declined": 28,
+          "tui.cloud_requests.receipt.unconfirmed": 34,
+          "tui.cloud_requests.receipt.stale": 29
+        },
+        "header_count": 7,
+        "counters": [
+          "En attente : 0",
+          "En attente : 1",
+          "En attente : 2",
+          "En attente : 3",
+          "En attente : 11",
+          "En attente : 21",
+          "En attente : 101",
+          "En attente : 10000"
+        ],
+        "receipt_wraps": {
+          "tui.cloud_requests.receipt.answered": 2,
+          "tui.cloud_requests.receipt.delivering": 2,
+          "tui.cloud_requests.receipt.declined": 1,
+          "tui.cloud_requests.receipt.unconfirmed": 1,
+          "tui.cloud_requests.receipt.stale": 1
+        },
+        "rtl_source": false
+      }
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.cloud_requests",
+      "source_sha256": "dc48fc5cacac964f060b99b559c97ceba389e6fb151e7bb7516c16ae680d232c",
+      "target_sha256": "bda3147331e19973ab4f71d72b93f450a6a35b175f84c8f1bf409e50314f9aac",
+      "context_sha256": "0abacbe63c3938d5f4d3fd89abe1dd464cc678ce2a4bf51a41fef4fd7634b5b4",
+      "glossary_sha256": "8953b08a9aab2366b0e3f63dc09ae969fc8918a6d38bccd9700d7d27ae9274a5",
+      "style_sha256": "3c74519879c062d865aa649bf83d27b7b55016aed12ed7f2ad6c9d0a59aa7832",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "967b36d4852d",
+        "role": "coder delegated as dedicated i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "role": "copy-reviewer delegated as independent core i18n-auditor",
+        "session": "d85ea57547ca",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-31",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent catalogue audit by copy-reviewer d85ea57547ca; translator 967b36d4852d. 15 keys, count and trust reviewed. Widget fit tracked separately."
+    }
+  ]
+}

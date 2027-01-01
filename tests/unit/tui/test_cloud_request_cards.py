@@ -90,7 +90,8 @@ async def test_live_app_shows_parallel_gate_and_answers_once(monkeypatch):
         rid, body = owner.sent[0]
         assert rid == "r_ask1" and body["input"] == {"answers": {"format": ["Table"]}}
         assert body["action"] == "ask_respond" and "by" not in body
-        assert [r.head_question for r in app._ask_rows] == ["bash\nworkspace checks"]
+        assert [r.head_question for r in app._ask_rows] == ["bash · workspace checks"]
+        assert app._ask_rows[0].questions[0]["question"] == "bash · workspace checks"
         assert not app._ask_rows[0].can_decline
         await pilot.press("escape")
         assert len(owner.sent) == 1
@@ -100,7 +101,7 @@ async def test_legacy_mirror_is_visible_never_callable_and_sparse_status_preserv
     owner = _Owner()
     facade = _viewer(owner)
     projection = {
-        "pending": {"request_id": "a1", "kind": "ask", "title": "Mirror"},
+        "pending": {"request_id": "a-1234.0", "kind": "ask", "title": "Mirror"},
         "asks": [ask_item()["ask"]],
         "asks_open": 1,
         "pending_count": 0,

@@ -9,19 +9,30 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
+from starlette.routing import Route
 
 from local_operator.asks import store
 from local_operator.harness.approval import ACCOUNT_PROFILE_GATE
-from local_operator.harness.types import AskQuestion, StreamEndEvent, StreamTextDelta
+from local_operator.harness.types import (
+    AskOption,
+    AskQuestion,
+    StreamEndEvent,
+    StreamTextDelta,
+)
 from local_operator.mobile.daemon import (
     MobileDaemon,
     _projection_frame,
+    _projection_live_event,
     _projection_seed_event,
     build_app,
 )
@@ -31,9 +42,15 @@ from local_operator.remote_compute.runner import (
     loopback_cookie_header,
     write_runner_config,
 )
-from local_operator.remote_compute.runner_requests import RunnerRequests
+from local_operator.remote_compute.runner_requests import (
+    RequestSegment,
+    RunnerRequests,
+    _Channel,
+    receive_cutoff,
+)
 from local_operator.session.runtime.cloud_requests import attach_owner
 from local_operator.session.runtime.serving import ServingSessionHandle
+from local_operator.session.runtime.types import SessionRecord
 from tests.unit.session.test_ask_revise_wire import _run_delivery_turns
 from tests.unit.session.test_session import make_session
 
@@ -55,7 +72,9 @@ SCOPE = {
 class Control:
     def __init__(self):
         self.calls = []
-        self.hook = None
+        self.hook: (
+            Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any], None]]] | None
+        ) = None
         self.live = True
 
     async def post(self, path, compare, *, timeout):
@@ -113,7 +132,7 @@ def enqueue(h, questions=None, **kwargs):
 
 
 @asynccontextmanager
-async def rig(tmp_path, monkeypatch, *, stream=None, tools=None):
+async def rig(tmp_path, monkeypatch, *, stream=None, tools=None, supervisor=None):
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     write_runner_config(tmp_path, "https://api.invalid")
@@ -138,31 +157,113 @@ async def rig(tmp_path, monkeypatch, *, stream=None, tools=None):
     )
     control = Control()
     daemon = MobileDaemon(port=0, password="fixture")
-    runner = RunnerRequests(
-        session_id=SID,
-        generation=3,
-        tunnel_version=4,
-        segment_run_id=SCOPE["segment_run_id"],
-        hosts=frozenset({HOST}),
-        target=lambda: DAEMON if control.live else None,
-        control=control,
-    )
-    daemon.cloud_requests = runner
-    parent, child = socket.socketpair()
-    exited = asyncio.get_running_loop().create_future()
-    runner.attach(DAEMON, parent, exited)
-    attach_owner(handle, child, SID, 3)
+    if supervisor is not None:
+        runner = await supervisor(daemon, control)
+    else:
+        segment = RequestSegment(
+            SCOPE["segment_run_id"],
+            time.monotonic_ns(),
+            time.time_ns(),
+            time.time_ns() + 3600_000_000_000,
+        )
+        runner = RunnerRequests(
+            session_id=SID,
+            generation=3,
+            tunnel_version=4,
+            segment=segment,
+            gateway_cutoff=lambda: segment.cutoff(),
+            hosts=frozenset({HOST}),
+            target=lambda: DAEMON if control.live else None,
+            control=control,
+        )
+        daemon.cloud_requests = runner
+    loop = asyncio.get_running_loop()
+    exited = loop.create_future()
+    # Exercise the same inherited socket and preamble as the subprocess, but
+    # duplicate the child end in-process instead of launching a native app.
+    env = {"LOP_MOBILE_CHILD_RESUME": DAEMON}
+    with runner.child(env, loop, exited) as (fd,):
+        inherited = socket.socket(fileno=fd)
+        try:
+            child = inherited.dup()
+        finally:
+            inherited.detach()
+    cutoff = await receive_cutoff(child)
+    attach_owner(handle, child, SID, 3, segment_cutoff_ns=cutoff)
+    await asyncio.sleep(0)
     app = build_app(daemon, cloud_runner=True)
-    headers = {"Origin": f"https://{HOST}", "Cookie": loopback_cookie_header("fixture")}
+    host = next(iter(runner.hosts))
+    headers = {"Origin": f"https://{host}", "Cookie": loopback_cookie_header("fixture")}
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url=f"https://{HOST}", headers=headers
+            transport=httpx.ASGITransport(app=app), base_url=f"https://{host}", headers=headers
         ) as client:
             yield client, handle, control, requests
     finally:
         await handle.dispose()
         runner.close()
         exited.set_result(0)
+
+
+@asynccontextmanager
+async def supervised(tmp_path, monkeypatch, *, changes=None, include_segment=True):
+    from tests.unit.remote_compute.test_cloud_runner import (
+        _bootstrap_fixture,
+        _make_daemon_asgi,
+        _supervisor_for_sse,
+    )
+
+    captured = {"start_bodies": [], "resume_bodies": [], "commands": []}
+    loopback = _make_daemon_asgi(captured, sid=DAEMON)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=loopback), base_url="http://127.0.0.1:4098"
+    ) as http:
+        sup, ctl = _supervisor_for_sse(tmp_path, http)
+        bootstrap = _bootstrap_fixture()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        bootstrap.update(
+            cloud_session_id=SID,
+            active_generation=3,
+            queued_commands=[],
+            segment_run_id=SCOPE["segment_run_id"],
+            server_time=now.strftime("%Y-%m-%dT%H:%M:%S.123456789Z"),
+            deadline_at=(now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        bootstrap.update(changes or {})
+        if not include_segment:
+            del bootstrap["segment_run_id"]
+        bootstrap["connection"]["tunnel"]["version"] = 4
+        bootstrap["connection"]["origin_auth"]["version"] = 4
+        sup.state.cloud_session_id = SID
+        sup.state.active_generation = 3
+        sup._bootstrap_started_ns = time.monotonic_ns()
+        sup.validate_bootstrap(bootstrap, 3)
+        original = ctl.post
+
+        async def setup(daemon, control):
+            async def post(path, body, *, timeout):
+                if path == "requests/commit":
+                    return await control.post(path, body, timeout=timeout)
+                return await original(path, body, timeout=timeout)
+
+            monkeypatch.setattr(ctl, "post", post)
+            sup._daemon = daemon
+            await sup._step6_start_gateway(bootstrap)
+            assert await sup._step8_start_session_and_drain(bootstrap) == DAEMON
+            assert ctl.posts[-1][1]["status"] == "ready"
+            return daemon.cloud_requests
+
+        try:
+            async with rig(tmp_path, monkeypatch, supervisor=setup) as (
+                client,
+                handle,
+                control,
+                turns,
+            ):
+                yield client, handle, control, turns, sup
+        finally:
+            await sup._cleanup()
+            await sup._ensure_shared_client().aclose()
 
 
 async def page(client):
@@ -184,7 +285,8 @@ async def test_queue_answer_real_delivery_and_reconciliation(tmp_path, monkeypat
         assert sse["requests_v1"] == result
         # The same queue must survive the mobile registrant's real wire fold
         # and SSE encoder, not just the handle's in-process projection.
-        rebuilt = _projection_from_json(sse, SimpleNamespace(pid=42))
+        record = SessionRecord(42, "daemon", DAEMON, "fixture", str(tmp_path), "offline", 0, "")
+        rebuilt = _projection_from_json(sse, record)
         frame = _projection_seed_event(_projection_frame(rebuilt), None)
         assert json.loads(frame.split("data: ", 1)[1])["requests_v1"] == result
         assert result["trust_revision"] is None
@@ -235,7 +337,9 @@ async def test_parallel_gates_deny_and_blocking_answer(tmp_path, monkeypatch):
             h._ask_gate(
                 [
                     AskQuestion(
-                        id="q", question="Format?", options=[{"label": "Table"}, {"label": "List"}]
+                        id="q",
+                        question="Format?",
+                        options=[AskOption(label="Table"), AskOption(label="List")],
                     )
                 ]
             )
@@ -273,7 +377,8 @@ async def test_parallel_gates_deny_and_blocking_answer(tmp_path, monkeypatch):
         finally:
             for t in [*gates, q]:
                 t.cancel()
-            await asyncio.gather(*gates, q, return_exceptions=True)
+            await asyncio.gather(*gates, return_exceptions=True)
+            await asyncio.gather(q, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -322,6 +427,320 @@ async def test_commit_is_single_use_exact_and_fenced(tmp_path, monkeypatch):
         assert h._session.ask_queue().find(key)["status"] == "open"
         assert len(control.calls) == 3
         assert (await page(client))["items"][0]["binding"] != item["binding"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["deny", "ask_respond"])
+@pytest.mark.parametrize("stop", ["segment_roll", "revoked"])
+async def test_committed_owner_receipt_precedes_drain(tmp_path, monkeypatch, action, stop):
+    async with supervised(tmp_path, monkeypatch) as (client, h, control, turns, sup):
+        # Pause the real socket reader BETWEEN receiving authorization and
+        # exposing it to the runtime. No timer-based ordering assumptions.
+        authorized, release = asyncio.Event(), asyncio.Event()
+        original_read = _Channel.read
+
+        async def pause_reader(channel):
+            frame = await original_read(channel)
+            if "committed" in frame:
+                authorized.set()
+                await release.wait()
+            return frame
+
+        monkeypatch.setattr(_Channel, "read", pause_reader)
+        gate = None
+        key = None
+        if action == "deny":
+            gate = asyncio.create_task(h._approval_gate("bash", "review"))
+            await asyncio.sleep(0)
+            data = {}
+        else:
+            key = enqueue(h)
+            data = {"answers": {"q1": ["List"]}}
+        (item,) = (await page(client))["items"]
+        op = gesture(item, action, data)
+        url = BASE + "/" + item["id"] + "/answer"
+        post = asyncio.create_task(client.post(url, json=op))
+        try:
+            await asyncio.wait_for(authorized.wait(), timeout=5)
+            if stop == "revoked":
+                sup._revoke_now()
+            else:
+                sup.state.begin_drain(stop)
+            drain = asyncio.create_task(sup._perform_drain())
+            await asyncio.sleep(0)
+            assert not drain.done() and not post.done()
+            assert (await client.post(url, json=op)).status_code == 409
+            assert len(control.calls) == 1
+        finally:
+            release.set()
+        response = await post
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "settled"
+        assert response.json()["attempt_id"] == op["request"]["attempt_id"]
+        assert await drain == (1 if stop == "revoked" else 0)
+        if gate is not None:
+            assert await gate is False and response.json()["state"] == "denied"
+        else:
+            await _run_delivery_turns(h._session)
+            assert h._session.ask_queue().find(key)["delivered"]
+            assert len([r for r in turns if r.purpose == "turn"]) == 1
+        assert len(control.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"segment_run_id": None},
+        {"segment_run_id": "invalid"},
+        {"deadline_at": None},
+        {"deadline_at": "2099-12-31T12:00:00"},
+        {"server_time": None},
+        {"server_time": "2032-01-01T00:00:00Z", "deadline_at": "2032-01-01T00:05:00Z"},
+        {"server_time": "2020-01-01T00:00:00Z", "deadline_at": "2020-01-01T00:20:00Z"},
+    ],
+)
+async def test_unproven_segment_is_read_only(tmp_path, monkeypatch, changes):
+    from local_operator.session.runtime.cloud_requests import CloudApprovalUnavailable
+
+    async with supervised(tmp_path, monkeypatch, changes=changes) as (client, h, control, _, sup):
+        key = enqueue(h)
+        result = await page(client)
+        assert result["availability"] == "legacy" and result["capabilities"] == ["read"]
+        (item,) = result["items"]
+        assert not item["actions"] and "binding" not in item
+        assert h.session_projection_seed.to_json()["requests_v1"] == result
+        url = BASE + "/" + item["id"] + "/answer"
+        assert (await client.post(url, json=gesture(item, "ask_decline"))).status_code == 409
+        assert not control.calls and h._session.ask_queue().find(key)["status"] == "open"
+        with pytest.raises(CloudApprovalUnavailable):
+            await h._approval_gate("bash", "unsupported")
+        sup.state.begin_drain("sigterm")
+        assert (await client.get(BASE)).status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_segment", [False, True], ids=["rescue", "enabled"])
+async def test_unredacted_legacy_projection_respects_bootstrap(
+    tmp_path, monkeypatch, include_segment
+):
+    from local_operator.session.runtime.cloud_requests import CloudApprovalUnavailable
+
+    async with supervised(tmp_path, monkeypatch, include_segment=include_segment) as (
+        client,
+        h,
+        control,
+        _,
+        _,
+    ):
+        record = SessionRecord(42, "daemon", DAEMON, "fixture", str(tmp_path), "offline", 0, "")
+        frames = []
+
+        def publish(encode=_projection_live_event):
+            # Older agents nest this entire daemon frame without stripping
+            # requests_v1. Inspect what actually leaves the owner, before GET
+            # or a new relay could repair even a transient actionable frame.
+            projection = _projection_from_json(h.session_projection_seed.to_json(), record)
+            event = encode(_projection_frame(projection), None)
+            assert event.startswith("event: projection\n")
+            raw = json.loads(event.split("data: ", 1)[1])
+            frames.append({"type": "projection", "session_id": SID, "projection": raw})
+
+        enqueue(h)
+        publish(_projection_seed_event)
+        monkeypatch.setattr(h, "_on_projection", publish)
+        gate = asyncio.create_task(h._approval_gate("bash", "review"))
+        try:
+            await asyncio.sleep(0)
+            if include_segment:
+                assert not gate.done()
+            else:
+                with pytest.raises(CloudApprovalUnavailable):
+                    await gate
+            pages = [frame["projection"]["requests_v1"] for frame in frames]
+            assert pages[0]["asks_open"] == 1
+            assert any(p["pending_count"] == 1 for p in pages[1:])
+            assert pages[-1] == await page(client)
+            for p in pages:
+                assert p["trust_revision"] is None
+                if not include_segment:
+                    assert p["availability"] == "legacy" and p["capabilities"] == ["read"]
+                    assert all(not item["actions"] and "binding" not in item for item in p["items"])
+                else:
+                    assert p["availability"] == "live"
+                    for item in p["items"]:
+                        assert item["binding"] and item["actions"]
+                        assert all(action["proof"] == "none" for action in item["actions"])
+            if not include_segment:
+                assert '"binding":' not in json.dumps(frames)
+            assert control.calls == []
+        finally:
+            gate.cancel()
+            await asyncio.gather(gate, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_segment_pin_and_effective_lease_cutoff(tmp_path, monkeypatch):
+    async with supervised(tmp_path, monkeypatch) as (client, h, control, _, sup):
+        key = enqueue(h)
+        (item,) = (await page(client))["items"]
+        url = BASE + "/" + item["id"] + "/answer"
+        op = gesture(item, "ask_decline")
+        op["admission"]["scope"]["segment_run_id"] = "9" * 32
+        assert (await client.post(url, json=op)).status_code == 409
+        assert not control.calls
+
+        async def lapse(compare):
+            sup.gateway.authorized_until = time.monotonic() - 1
+            return ack(compare)
+
+        control.hook = lapse
+        assert (await client.post(url, json=gesture(item, "ask_decline"))).status_code == 409
+        assert len(control.calls) == 1
+        sup.gateway.authorize()
+        sup.segment_deadline_unix = time.time() + 299
+        assert (await client.post(url, json=gesture(item, "ask_decline"))).status_code == 409
+        assert len(control.calls) == 1 and h._session.ask_queue().find(key)["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_drain_wins_before_authorization(tmp_path, monkeypatch):
+    async with supervised(tmp_path, monkeypatch) as (client, h, control, _, sup):
+        key = enqueue(h)
+        (item,) = (await page(client))["items"]
+
+        async def stop_before_ack(compare):
+            sup.state.begin_drain("segment_roll")
+            return ack(compare)
+
+        control.hook = stop_before_ack
+        url = BASE + "/" + item["id"] + "/answer"
+        assert (await client.post(url, json=gesture(item, "ask_decline"))).status_code == 409
+        assert len(control.calls) == 1 and h._session.ask_queue().find(key)["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_lost_settlement_response_reconciles_only_this_attempt(tmp_path, monkeypatch):
+    async with supervised(tmp_path, monkeypatch) as (client, h, control, turns, _):
+        key = enqueue(h)
+        (item,) = (await page(client))["items"]
+        op = gesture(item, "ask_respond", {"answers": {"q1": ["List"]}})
+        url = BASE + "/" + item["id"]
+        received, release = asyncio.Event(), asyncio.Event()
+        original_read = _Channel.read
+
+        async def pause_receipt(channel):
+            frame = await original_read(channel)
+            if frame.get("result", {}).get("status") == "settled":
+                received.set()
+                await release.wait()
+            return frame
+
+        monkeypatch.setattr(_Channel, "read", pause_receipt)
+        with monkeypatch.context() as patch:
+            patch.setattr(wire, "RPC_SECONDS", 1)
+
+            # Production timeout remains 10; only the request wait is shortened
+            # here. A lost result is unknown even though settlement won.
+            async def post(path, compare, *, timeout):
+                assert path == "requests/commit" and timeout == 1
+                control.calls.append(compare)
+                return ack(compare)
+
+            patch.setattr(control, "post", post)
+            try:
+                response = await client.post(url + "/answer", json=op)
+                assert received.is_set() and response.status_code == 504
+                assert response.json()["code"] == "request_unconfirmed"
+            finally:
+                release.set()
+        proof = await client.get(url, params={"attempt_id": op["request"]["attempt_id"]})
+        assert proof.json()["receipt"]["state"] == "answered"
+        assert (
+            "receipt"
+            not in (await client.get(url, params={"attempt_id": str(uuid.uuid4())})).json()
+        )
+        await _run_delivery_turns(h._session)
+        assert h._session.ask_queue().find(key)["delivered"]
+        assert len(control.calls) == len([r for r in turns if r.purpose == "turn"]) == 1
+
+
+def test_server_clock_bounds_lease_and_roll_during_slow_boot():
+    started = time.monotonic_ns() - 5_000_000_000
+    # Server clock is ahead. The real boot has already used more than the
+    # authenticated time remaining, even though UTC on this host says otherwise.
+    segment = RequestSegment.from_bootstrap(
+        {
+            "segment_run_id": SCOPE["segment_run_id"],
+            "server_time": "2099-05-21T00:00:00.000000001Z",
+            "deadline_at": "2099-05-21T00:05:02.000000001Z",
+        },
+        started_ns=started,
+        roll_lead=300,
+    )
+    assert segment is not None
+    assert segment.cutoff() == started + 2_000_000_000 < time.monotonic_ns()
+    assert segment.cutoff(segment.server_ns // 1_000_000 + 100) == started + 99_999_999
+
+
+@pytest.mark.asyncio
+async def test_owner_rechecks_cutoff_after_authorization(tmp_path, monkeypatch):
+    async with supervised(tmp_path, monkeypatch) as (client, h, control, _, _):
+        key = enqueue(h)
+        (item,) = (await page(client))["items"]
+        original = _Channel.read
+
+        async def delayed(channel):
+            frame = await original(channel)
+            if "committed" in frame:
+                # The owner reads the actual monotonic deadline, not the
+                # supervisor's pre-ACK belief that there is still time left.
+                monkeypatch.setattr(
+                    "local_operator.session.runtime.cloud_requests.time",
+                    SimpleNamespace(monotonic_ns=lambda: frame["cutoff_ns"]),
+                )
+            return frame
+
+        monkeypatch.setattr(_Channel, "read", delayed)
+        url = BASE + "/" + item["id"] + "/answer"
+        assert (await client.post(url, json=gesture(item, "ask_decline"))).status_code == 409
+        assert len(control.calls) == 1 and h._session.ask_queue().find(key)["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_callback_timeout_does_not_disconnect_or_consume_siblings(tmp_path, monkeypatch):
+    async with supervised(tmp_path, monkeypatch) as (client, h, control, _, _):
+        key = enqueue(h)
+        gate = asyncio.create_task(h._approval_gate("bash", "review"))
+        await asyncio.sleep(0)
+        try:
+            sibling, item = (await page(client))["items"]
+            url = BASE + "/" + item["id"] + "/answer"
+            entered = asyncio.Event()
+
+            async def stalled(path, compare, *, timeout):
+                assert path == "requests/commit" and timeout == wire.RPC_SECONDS
+                control.calls.append(compare)
+                entered.set()
+                await asyncio.Event().wait()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(wire, "RPC_SECONDS", 0.5)
+                patch.setattr(control, "post", stalled)
+                response = await client.post(url, json=gesture(item, "ask_decline"))
+                assert entered.is_set() and response.status_code == 504
+            assert (await page(client))["items"] == [sibling, item]
+            assert h._session.ask_queue().find(key)["status"] == "open"
+            assert len(control.calls) == 1 and not gate.done()
+            reply = await client.post(
+                BASE + "/" + sibling["id"] + "/answer", json=gesture(sibling, "deny")
+            )
+            assert reply.status_code == 200 and await gate is False
+            assert [row["action"] for row in control.calls] == ["ask_decline", "deny"]
+            assert (await page(client))["items"] == [item]
+        finally:
+            gate.cancel()
+            await asyncio.gather(gate, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -385,7 +804,7 @@ async def test_strict_auth_and_closed_wire(tmp_path, monkeypatch):
         ).status_code == 413
         assert not control.calls
         assert not any(
-            "/api/cloud/sessions" in r.path
+            isinstance(r, Route) and "/api/cloud/sessions" in r.path
             for r in build_app(MobileDaemon(port=0, password="fixture")).routes
         )
 
@@ -427,6 +846,7 @@ async def test_lapsed_dismiss_and_explicit_revision(tmp_path, monkeypatch):
 
         async def validate(compare):
             assert compare["action"] == "ask_revise"
+            return time.monotonic_ns() + 10_000_000_000
 
         changed = await live.answer(
             item["id"], gesture(item, "ask_revise", {"answers": {"q1": []}}), validate
@@ -573,6 +993,48 @@ async def test_protected_disclosure_and_single_use_cas(tmp_path, monkeypatch):
         finally:
             gate.cancel()
             await asyncio.gather(gate, return_exceptions=True)
+
+
+def test_seed_carries_history_not_live_asks_even_to_an_old_reader(tmp_path):
+    from local_operator.remote_compute.runner import (
+        restore_session_transcript_archive,
+        safe_extract_archive,
+    )
+    from local_operator.remote_compute.session_seed import (
+        build_session_seed_archive,
+        copy_set_basenames,
+    )
+    from tests.unit.remote_compute.test_cloud_definitions_and_seed import (
+        ATTACHMENT_REF,
+        SESSION_ID,
+        _laptop_root,
+    )
+
+    root = _laptop_root(tmp_path)
+    source = root / "sessions" / SESSION_ID
+    log = source / "asks.jsonl"
+    history = b'{"kind":"answered","by":{"surface":"phone"}}\n'
+    log.write_bytes(history)
+    (source / "inbox.jsonl").write_text("{}\n")
+    seed = build_session_seed_archive(root, SESSION_ID, tmp_path / "seed")
+    audit = copy_set_basenames(root, SESSION_ID)
+    assert "asks.jsonl" not in audit and ".cloud-history-v1" in audit
+    # An old reader just extracts the archive. It must find no active log,
+    # even if it has no concept of the new reader's quarantine.
+    legacy = tmp_path / "legacy"
+    safe_extract_archive(seed.path, legacy)
+    current = tmp_path / "current"
+    assert restore_session_transcript_archive(seed.path, current, SESSION_ID, run_token="")
+    for restored in (legacy / SESSION_ID, current / "sessions" / SESSION_ID):
+        assert not (restored / "asks.jsonl").exists()
+        assert not (restored / "inbox.jsonl").exists()
+        assert next(restored.rglob("asks.jsonl.archive")).read_bytes() == history
+        assert (restored / "transcript.jsonl").read_bytes() == (
+            source / "transcript.jsonl"
+        ).read_bytes()
+        assert (restored / "attachments" / f"{ATTACHMENT_REF}.bin").read_bytes() == b"blob-bytes"
+    assert (current / "attachments" / f"{ATTACHMENT_REF}.bin").read_bytes() == b"blob-bytes"
+    assert log.read_bytes() == history
 
 
 def test_checkpoint_is_history_only_including_on_rollback(tmp_path):

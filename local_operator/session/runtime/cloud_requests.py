@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -85,10 +86,12 @@ class _Settlement:
     tombstone: dict[str, Any]
 
 
-def attach_owner(handle: Any, sock: Any, session_id: str, generation: int) -> None:
+def attach_owner(
+    handle: Any, sock: Any, session_id: str, generation: int, *, segment_cutoff_ns: int
+) -> None:
     from local_operator.remote_compute.runner_requests import serve_owner
 
-    live = LiveRequests(handle, session_id, generation)
+    live = LiveRequests(handle, session_id, generation, segment_cutoff_ns)
     handle._cloud_requests = live
     live.publish(force=True)
     handle._cloud_request_task = asyncio.create_task(serve_owner(sock, live))
@@ -97,8 +100,11 @@ def attach_owner(handle: Any, sock: Any, session_id: str, generation: int) -> No
 class LiveRequests:
     """All methods run on the originating session loop, including the final CAS."""
 
-    def __init__(self, handle: Any, session_id: str, generation: int) -> None:
+    def __init__(
+        self, handle: Any, session_id: str, generation: int, segment_cutoff_ns: int
+    ) -> None:
         self.handle = handle
+        self._segment_cutoff_ns = segment_cutoff_ns
         self.session_id = session_id
         self.generation = generation
         self.incarnation = secrets.token_hex(16)
@@ -151,6 +157,13 @@ class LiveRequests:
             or h._gates_closed_for_exit
         )
 
+    def _writable(self) -> bool:
+        return time.monotonic_ns() < self._segment_cutoff_ns
+
+    def _check_cutoff(self, cutoff_ns: int) -> None:
+        if time.monotonic_ns() >= min(cutoff_ns, self._segment_cutoff_ns):
+            raise Refused("request_stale")
+
     def _card(
         self,
         kind: str,
@@ -163,6 +176,9 @@ class LiveRequests:
         complete: bool = True,
         origin: str = "self",
     ) -> _Card:
+        if not self._writable():
+            actions = ()
+            reason = "requires_original_device"
         ident = "r_" + _digest(self.session_id, origin, kind, key)[:32]
         item: dict[str, Any] = {
             "id": ident,
@@ -347,6 +363,7 @@ class LiveRequests:
             h._explicit_approvals_mode,
             h._default_approvals_mode,
             self._live(),
+            self._writable(),
         )
         if not force and inputs == self._last_inputs:
             return
@@ -389,8 +406,8 @@ class LiveRequests:
                 self.incarnation, [(k, c.item["revision"]) for k, c in self._cards.items()]
             ),
             "trust_revision": None,
-            "availability": "live",
-            "capabilities": ["read", *wire.ORDINARY],
+            "availability": "live" if self._writable() else "legacy",
+            "capabilities": ["read", *wire.ORDINARY] if self._writable() else ["read"],
             "total": len(cards),
             "pending_count": len(gates),
             "asks_open": sum(c.item["state"] == store.STATUS_OPEN for c in asks),
@@ -487,7 +504,7 @@ class LiveRequests:
         policy = CloudPolicy.from_live(
             original=review.original, disclosure=review.disclosure, statement=review.statement
         )
-        args = dict(scope=scope, policy=policy, disclosure=review.disclosure)
+        args: dict[str, Any] = dict(scope=scope, policy=policy, disclosure=review.disclosure)
         if body is not None:
             args.update(request=body["request"], connection_id=self.incarnation)
         elif review.authority.offers(**args).get("approve_once") != "approve":
@@ -497,6 +514,7 @@ class LiveRequests:
 
     def challenge(self, ident: str, body: dict[str, Any]) -> dict[str, Any]:
         wire.validate(body, challenge=True)
+        self._check_cutoff(self._segment_cutoff_ns)
         card = self._match(ident, body["request"])
         try:
             review, args = self._review(card, body)
@@ -624,7 +642,7 @@ class LiveRequests:
         return result
 
     async def answer(
-        self, ident: str, body: dict[str, Any], commit: Callable[[dict[str, Any]], Awaitable[None]]
+        self, ident: str, body: dict[str, Any], commit: Callable[[dict[str, Any]], Awaitable[int]]
     ) -> dict[str, Any]:
         wire.validate(body)
         admission, request = body["admission"], body["request"]
@@ -663,9 +681,11 @@ class LiveRequests:
                     raise Refused("request_proof_invalid") from None
             # Serialize competing gestures, not local Stop. The epoch, expiry,
             # actual gate and policy are re-read after the one remote await.
-            await commit(compare)
+            cutoff = await commit(compare)
+            self._check_cutoff(cutoff)
             card = self._match(ident, request)
             wire.check_expiry(admission)
+            self._check_cutoff(cutoff)
             try:
                 if decision is not None:
                     from local_operator.remote_compute.cloud_authority import (
@@ -678,6 +698,7 @@ class LiveRequests:
                     except AuthorityRefused:
                         raise Refused("request_proof_invalid") from None
                     wire.check_expiry(admission)
+                    self._check_cutoff(cutoff)
                     state = await self.handle.approval_answer(card.local_id, True, False)
                     receipt = {
                         "id": ident,
