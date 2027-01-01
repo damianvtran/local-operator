@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -27,7 +28,11 @@ from unittest.mock import patch
 import pytest
 
 from local_operator.harness.types import Message, MessageStartEvent, MessageUpdateEvent
-from local_operator.session.attached import AttachedSession, _FrontendApplyPump
+from local_operator.session.attached import (
+    AttachedSession,
+    _FrontendApplyPump,
+    _FrontendApplyWork,
+)
 from local_operator.session.frontend_state import (
     FrontendModelSpec,
     FrontendSessionState,
@@ -309,6 +314,23 @@ async def test_a_worker_validation_error_takes_the_same_disconnect_path(
     viewer._flush_frontend_applies()
     assert client.closed == ["closed"]
     assert "owner frame could not be applied:" in caplog.text
+
+
+def test_backlog_refusal_counts_queued_frames_not_the_one_in_flight() -> None:
+    """One slow in-flight apply must not refuse the next frame on an empty queue."""
+    pump = _FrontendApplyPump("refusal-test", on_ready=lambda: None, max_age_s=2.0)
+    store = FrontendStateStore(_state())
+    inflight = _FrontendApplyWork("fold", store, None)
+    queued = _FrontendApplyWork("fold", store, None)
+    pump._busy = True  # one frame is being applied right now
+    inflight.enqueued_at = time.monotonic() - 60.0
+    assert (
+        pump._backlog_refusal(time.monotonic()) is None
+    ), "an in-flight item is not a backlog, however long its wall apply runs"
+    queued.enqueued_at = time.monotonic() - 5.0
+    pump._queue.append(queued)
+    refusal = pump._backlog_refusal(time.monotonic())
+    assert refusal is not None and "oldest queued frame waited" in refusal
 
 
 @pytest.mark.asyncio

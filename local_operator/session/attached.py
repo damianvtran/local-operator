@@ -2004,7 +2004,7 @@ class _FrontendApplyPump:
     attach client down through the same disconnect path the synchronous raise
     used to reach (``_on_disconnected`` with "owner frame could not be
     applied: …"), so recovery redials for a fresh snapshot. A bounded backlog —
-    more than ``max_frames`` queued or an item waiting longer than
+    more than ``max_frames`` queued or a queued frame waiting longer than
     ``max_age_s`` — is refused at submit with a reason the caller turns into
     the same disconnect, so a stalled applier can never accumulate an unbounded
     queue.
@@ -2033,7 +2033,6 @@ class _FrontendApplyPump:
         self._completions: deque[Any] = deque()
         self._generation = 0
         self._busy = False
-        self._inflight_since: float | None = None
         self._thread: threading.Thread | None = None
         self._stopped = False
         self._failed: BaseException | None = None
@@ -2062,16 +2061,18 @@ class _FrontendApplyPump:
         return None
 
     def _backlog_refusal(self, now: float) -> str | None:
-        """The refusal for a submit at ``now``; caller holds ``_cond``."""
+        """The refusal for a submit at ``now``; caller holds ``_cond``.
+
+        Counts QUEUED items only, never the one in flight: a single frame whose
+        own wall apply runs long must not refuse the next frame arriving behind
+        it on an otherwise empty queue — the bound is for a growing backlog,
+        not a cap on one apply's latency.
+        """
         if len(self._queue) >= self._max_frames:
             return f"{self._max_frames} frames queued"
-        oldest = (
-            self._inflight_since
-            if self._inflight_since is not None
-            else (self._queue[0].enqueued_at if self._queue else None)
-        )
-        if oldest is not None and now - oldest > self._max_age_s:
-            return f"oldest frame waited {now - oldest:.1f}s (> {self._max_age_s:.1f}s)"
+        if self._queue and now - self._queue[0].enqueued_at > self._max_age_s:
+            waited = now - self._queue[0].enqueued_at
+            return f"oldest queued frame waited {waited:.1f}s (> {self._max_age_s:.1f}s)"
         return None
 
     def wait_idle(self) -> None:
@@ -2122,7 +2123,6 @@ class _FrontendApplyPump:
                     return
                 work = self._queue.popleft()
                 self._busy = True
-                self._inflight_since = work.enqueued_at
             completion: Any = None
             error: BaseException | None = None
             try:
@@ -2135,7 +2135,6 @@ class _FrontendApplyPump:
             wake = False
             with self._cond:
                 self._busy = False
-                self._inflight_since = None
                 if work.generation == self._generation:
                     if error is not None:
                         # Stop at the refusal: frames behind a refused one
@@ -2162,7 +2161,13 @@ class _FrontendApplyPump:
             except Exception:  # noqa: BLE001 — a live-seed fold is not fatal (pump parity)
                 logger.debug("frontend live-seed fold failed", exc_info=True)
             return None
-        resolved = resolve_frame_attachments(work.payload, work.attachment_store)
+        # Update items always carry the store (``_on_frontend_update`` resolves
+        # ``self._attachment_store()`` on the loop before submitting); fold
+        # items returned above.
+        attachment_store = work.attachment_store
+        if attachment_store is None:
+            raise RuntimeError("frontend update work item has no attachment store")
+        resolved = resolve_frame_attachments(work.payload, attachment_store)
         update = FrontendUpdate.model_validate(resolved)
         view, pending = work.store.apply_update_for_publish(update)
         return _AppliedFrontendUpdate(update, view, pending, work.publish, work.client)
@@ -9940,9 +9945,7 @@ class AttachedSession:
                 try:
                     self._complete_frontend_update(completion)
                 except Exception as error:  # noqa: BLE001 — teardown as the sync raise did
-                    self._complete_frontend_failure(
-                        _FailedFrontendApply(error, completion.client)
-                    )
+                    self._complete_frontend_failure(_FailedFrontendApply(error, completion.client))
                     return
             else:
                 self._complete_frontend_failure(completion)
@@ -10010,6 +10013,7 @@ class AttachedSession:
         if client is not None and current is not client:
             # The failure belongs to a connection this facade has already
             # replaced; the new connection's stream is independent.
+            logger.warning("frontend apply failure for a replaced connection ignored: %s", reason)
             return
         self._discard_frontend_applies()
         if current is None:

@@ -9416,17 +9416,25 @@ class FrontendStateStore:
             state._live_text = None
             state._live_inline_ui = None
             state._live_inline_ui_provider = None
-        self._bump_revisions(self._state, state)
+        # The bumped counters are built OUTSIDE the section too (same reason:
+        # proportional to the roster) and published in the SAME section as the
+        # swap, so a concurrent ``revision()`` read sees the old state with the
+        # old counters or the new state with the new ones, never the new
+        # counters pinned to the old state.
+        revisions = self._bumped_revisions(self._state, state)
         with self._publish_lock:
             self._state = state
+            self.__dict__["_revisions"] = revisions
             return list(self._subscribers)
 
     #: The collections :meth:`revision` counts, i.e. what the TUI's dock band is
     #: painted from (the subagent, todo, wake and monitor rows).
     _REVISED_COLLECTIONS: Final = ("jobs", "todos", "wakes", "monitors")
 
-    def _bump_revisions(self, before: FrontendSessionState, after: FrontendSessionState) -> None:
-        """Advance :meth:`revision` for each collection whose content moved.
+    def _bumped_revisions(
+        self, before: FrontendSessionState, after: FrontendSessionState
+    ) -> dict[str, int]:
+        """The next :meth:`revision` counters: a fresh copy advanced for what moved.
 
         By IDENTITY, which is exact here rather than approximate: canonical
         collections are replaced, never edited in place, and a ``jobs`` delta
@@ -9439,9 +9447,16 @@ class FrontendStateStore:
         ``lifecycle`` is the narrower question a coalescing reader must never
         wait on: did a child appear, leave, start, settle or get admitted from
         the queue. Only asked when the roster moved at all.
+
+        Returns a COPY instead of mutating the live mapping: the caller
+        publishes it in the same ``_publish_lock`` section that swaps
+        ``_state`` (``_install``), so a loop-side :meth:`revision` read can never
+        pair the new counters with the old state's epoch. Call OUTSIDE the lock.
         """
-        revisions = self.__dict__.setdefault(
-            "_revisions", dict.fromkeys((*self._REVISED_COLLECTIONS, "lifecycle"), 0)
+        previous: dict[str, int] | None = self.__dict__.get("_revisions")
+        keys: tuple[str, ...] = (*self._REVISED_COLLECTIONS, "lifecycle")
+        revisions: dict[str, int] = (
+            dict(previous) if previous is not None else dict.fromkeys(keys, 0)
         )
         for name in self._REVISED_COLLECTIONS:
             old, new = getattr(before, name), getattr(after, name)
@@ -9466,6 +9481,7 @@ class FrontendStateStore:
                 elif _job_lifecycle(old) != _job_lifecycle(new):
                     revisions["lifecycle"] += 1
             revisions[name] += 1
+        return revisions
 
     def revision(self) -> "FrontendRevision":
         """A token that moves whenever ``jobs``, ``todos``, ``wakes`` or
@@ -9478,9 +9494,11 @@ class FrontendStateStore:
         other meaning. Carries the epoch, because a re-seated store continues
         its counters across a lineage change.
         """
-        revisions = self.__dict__.get("_revisions") or {}
+        with self._publish_lock:
+            epoch = self._state.epoch
+            revisions = self.__dict__.get("_revisions") or {}
         return FrontendRevision(
-            epoch=self._state.epoch,
+            epoch=epoch,
             jobs=revisions.get("jobs", 0),
             todos=revisions.get("todos", 0),
             wakes=revisions.get("wakes", 0),

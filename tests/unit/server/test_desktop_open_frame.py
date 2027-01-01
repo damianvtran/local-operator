@@ -971,6 +971,7 @@ async def test_desktop_open_tail_cut(
                 remote._ready_for_events = True
                 remote._note_wire_answer()
                 owner = FrontendStateStore(state)
+
                 def _apply_to_remote(update: Any) -> None:
                     # The viewer applies off-loop now; drain synchronously so the
                     # test observes each owner publication before the next step.
