@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import socket
+import tarfile
+from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,13 +16,18 @@ from typing import Any
 import httpx
 import pytest
 
+from local_operator.config import ConfigManager
 from local_operator.harness.types import Message
 from local_operator.remote_compute import runner
 from local_operator.remote_compute.runner_requests import _Channel, receive_cutoff
+from local_operator.remote_compute.session_seed import build_session_seed_archive
+from local_operator.session.model_selection import read_model_selection
 from local_operator.session.transcript import Transcript
+from local_operator.session_factory import resolve_hosting_model
 from tests.unit.remote_compute.test_cloud_runner import (  # noqa: F401 — step 5 env fixture
     _bootstrap_fixture,
     _isolated_daemon_env,
+    _make_tar,
     _mock_shared,
 )
 from tests.unit.remote_compute.test_cloud_seed_resume import (
@@ -37,6 +45,23 @@ from tests.unit.remote_compute.test_cloud_seed_resume import (
     [
         ("fresh", 200),
         ("paired", 200),
+        ("paired_saved", 200),
+        ("wrong_provider", 200),
+        ("original_missing_provider", 200),
+        ("original_missing_model", 200),
+        ("blank_model", 200),
+        ("bad_model", 200),
+        ("token_model", 200),
+        ("oversize_model", 200),
+        ("control_model", 200),
+        ("workspace_scratch", 200),
+        ("workspace_link", 200),
+        ("workspace_hardlink", 200),
+        ("workspace_linked_scratch", 200),
+        ("workspace_config", 200),
+        ("workspace_token", 200),
+        ("workspace_duplicate", 200),
+        ("workspace_malformed", 200),
         ("user_requested", 200),
         ("laptop_offline", 200),
         ("bootstrap_conflict", 200),
@@ -81,7 +106,8 @@ async def test_restore_boot_fences_execution(
     # Use a real paired checkpoint with live rows: resume failure must gate
     # BOTH the runner's indexes and the owner's independent journal replay.
     boot = _bootstrap_fixture()
-    valid = case in {"user_requested", "laptop_offline", "paired"}
+    paired = case in {"paired", "paired_saved"}
+    valid = paired or case in {"user_requested", "laptop_offline"}
     original = case in {"user_requested", "laptop_offline"} or case.startswith("original_")
     conflict = case in {"bootstrap_conflict", "conflict_no_binding"}
     archives: dict[str, runner.BuiltArchive] = {}
@@ -104,9 +130,44 @@ async def test_restore_boot_fences_execution(
             config["prior_daemon_session_id"] = NEW
         elif case == "malformed_prior":
             config["prior_daemon_session_id"] = False
-        source = tmp_path / "source"
+        elif case == "paired":
+            del config["seed"]  # a Cloud-born session has no laptop metadata
+        elif case == "user_requested":
+            config["model_id"] = "auto"
+        elif case == "wrong_provider":
+            config["provider"] = "openai"
+        elif case == "original_missing_provider":
+            del config["provider"]
+        elif case == "original_missing_model":
+            del config["model_id"]
+        elif case == "blank_model":
+            config["model_id"] = "   "
+        elif case == "bad_model":
+            config["model_id"] = ["auto"]
+        elif case == "token_model":
+            config["model_id"] = "fixture"
+        elif case == "oversize_model":
+            config["model_id"] = "a" * 201
+        elif case == "control_model":
+            config["model_id"] = "bad\x00model"
+        source = tmp_path / "source" / "sessions"
         folder = source / PRIOR
         history = Transcript(folder)
+        selector = None
+        if valid and case != "paired":
+            # Only a paired checkpoint carries a live session selection. A laptop
+            # copy must instead use bootstrap even when its journal chose otherwise.
+            selector = "radient/auto" if case == "user_requested" else "openai/gpt-4o"
+            await history.append_custom(
+                "selected_model",
+                {
+                    "version": 2,
+                    "selector": selector,
+                    "effort": None,
+                    "fast": False,
+                    "boot": selector,
+                },
+            )
         if case.endswith(("role_only", "whitespace")):
             await history.append_message(
                 Message.user("" if case.endswith("role_only") else "  \t ")
@@ -123,6 +184,9 @@ async def test_restore_boot_fences_execution(
             {"schedules": [{"id": "future", "message": "next", "next_due_at": 4102444800000}]},
         )
         history.flush()
+        if selector:
+            saved = read_model_selection(folder)
+            assert saved is not None and saved.selector == selector
         if case.endswith("empty_cut"):
             file = folder / "transcript.jsonl"
             rows = [json.loads(row) for row in file.read_bytes().splitlines()]
@@ -135,12 +199,35 @@ async def test_restore_boot_fences_execution(
                 file.write(b"not-json\n")
         (folder / "asks.jsonl").write_text('{"kind":"answered"}\n')
         (folder / "approvals.json").write_text('{"mode":"auto"}')
-        empty = tmp_path / "project"
-        empty.mkdir()
+        project = tmp_path / "project"
+        project.mkdir()
+        if paired:
+            (project / "empty").write_bytes(b"")
+            (project / "data").write_bytes(b"retained workspace")
         archives = {
-            "workspace": runner.build_workspace_archive(empty, tmp_path / "ws"),
-            "session": runner.build_session_archive(source, PRIOR, tmp_path / "ss"),
+            "workspace": runner.build_workspace_archive(project, tmp_path / "ws"),
+            "session": (
+                build_session_seed_archive(source.parent, PRIOR, tmp_path / "ss")
+                if original and valid
+                else runner.build_session_archive(source, PRIOR, tmp_path / "ss")
+            ),
         }
+        if case.startswith("workspace_"):
+            path = archives["workspace"].path
+            if case == "workspace_malformed":
+                path.write_bytes(b"not a tar")
+            else:
+                name = {
+                    "workspace_scratch": "tmp/./snapshots/bad",
+                    "workspace_link": "alias/bad",
+                    "workspace_config": "config/local-operator/bad",
+                }.get(case, "bad")
+                data = b"fixture" if case == "workspace_token" else b"not runtime state"
+                rows = [(name, data, tarfile.REGTYPE)]
+                if case == "workspace_duplicate":
+                    rows.append(("./bad", b"duplicate", tarfile.REGTYPE))
+                _make_tar(path, rows)
+            archives["workspace"].sha256 = runner._sha256_file(path)
         latest["session_sha256"] = archives["session"].sha256
         if not original and case != "unmarked":
             latest.update(
@@ -162,8 +249,37 @@ async def test_restore_boot_fences_execution(
     children: list[socket.socket] = []
     starts: list[asyncio.Task[int]] = []
     exchanges: list[asyncio.Task[None]] = []
-    cfg = tmp_path / "cfg"
+    workspace = tmp_path / "workspace"
+    cfg = workspace / "config" / "local-operator"
     wake = cfg / "wakes" / f"{PRIOR}.json"
+    if case == "workspace_link":
+        workspace.mkdir()
+        (workspace / "alias").symlink_to("tmp/snapshots", target_is_directory=True)
+    elif case == "workspace_hardlink":
+        cfg.mkdir(parents=True)
+        (cfg / "private").write_bytes(b"unchanged")
+        (workspace / "bad").hardlink_to(cfg / "private")
+    elif case == "workspace_linked_scratch":
+        (workspace / "tmp").mkdir(parents=True)
+        (tmp_path / "external").mkdir()
+        (workspace / "tmp" / "snapshots").symlink_to(
+            tmp_path / "external", target_is_directory=True
+        )
+    if case == "laptop_offline":
+        cfg.mkdir(parents=True)
+        (cfg / "config.yml").write_text(
+            "values:\n  hosting: openai\n  model_name: stale\n  tool_approval_mode: auto\n"
+        )
+    if paired:
+        # In ECS the volume is writable but its parent is the read-only image.
+        mkdir = os.mkdir
+
+        def volume_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path).parent == workspace.parent and Path(path) != workspace:
+                raise OSError(errno.EROFS, "Read-only file system", path)
+            mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "mkdir", volume_mkdir)
 
     def storage(req: httpx.Request) -> httpx.Response:
         assert req.url.host == "storage.invalid" and req.method == "GET"
@@ -252,6 +368,19 @@ async def test_restore_boot_fences_execution(
                 assert not wake.exists() and "relay" not in requests and not syncs
                 if case.endswith("failed_ack"):
                     raise RuntimeError("constructor failed")
+                # Use the real child preflight before the owner may report
+                # constructed, without launching a process or making a model call.
+                cm = ConfigManager(config_dir=cfg, require_saved_approval=True)
+                assert cm.get_config_value("tool_approval_mode") == "ask"
+                args = Namespace(
+                    hosting=None, model=None, resume=PRIOR, model_selection_override=False
+                )
+                expected_model = (
+                    ("openai", "gpt-4o")
+                    if case == "paired_saved"
+                    else ("radient", boot["session_config"]["model_id"])
+                )
+                assert resolve_hosting_model(None, args, cm) == expected_model
                 exchanges.append(asyncio.create_task(activate()))
                 return 42
 
@@ -307,7 +436,7 @@ async def test_restore_boot_fences_execution(
                     "" if case == "conflict_no_binding" else boot["cloud_session_id"]
                 ),
             },
-            workspace_root=tmp_path / "workspace",
+            workspace_root=workspace,
             config_dir=cfg,
             control=control,
             shared_client=shared,
@@ -323,6 +452,14 @@ async def test_restore_boot_fences_execution(
     for child in children:
         with child:
             assert child.recv(1) == b""  # no unread startup frame even on lost HTTP response
+    if case.startswith("workspace_"):
+        assert not any((workspace / "tmp" / "snapshots").iterdir())
+        assert not (cfg / "bad").exists()
+        if case == "workspace_token":
+            assert not (workspace / "bad").exists()
+        elif case == "workspace_hardlink":
+            assert (cfg / "private").read_bytes() == b"unchanged"
+    assert "fixture" not in (cfg / "config.yml").read_text()
     assert not (cfg / "sessions" / PRIOR / "asks.jsonl").exists()
     assert not (cfg / "sessions" / PRIOR / "approvals.json").exists()
     actions = [s for s in requests if s.startswith("/") or s == "relay"]
@@ -335,10 +472,15 @@ async def test_restore_boot_fences_execution(
         assert actions == [*expected, f"/api/sessions/{sid}/command"]
         assert syncs[-1]["status"] == "ready" and syncs[-1]["daemon_session_id"] == sid
         assert syncs[-1]["delivered_command_ids"] == [command_id]
-        assert wake.exists() == (case == "paired")
+        assert wake.exists() == paired
+        if paired:
+            assert (workspace / "empty").read_bytes() == b""
+            assert (workspace / "data").read_bytes() == b"retained workspace"
+            assert not any((workspace / "tmp" / "snapshots").iterdir())
         if sid == PRIOR:
             history = Transcript(cfg / "sessions" / PRIOR, read_only=True)
-            assert bool(history.latest_custom("wake_schedules")) == (case == "paired")
+            assert bool(history.latest_custom("wake_schedules")) == paired
+            assert bool(read_model_selection(history.directory)) == (case == "paired_saved")
             assert [m.text for m in history.build_llm_history() if isinstance(m, Message)] == [
                 "prior reply"
             ]
