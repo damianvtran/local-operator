@@ -1385,22 +1385,33 @@ def _max_cap_trace() -> dict[str, Any]:
 class _PagingTracesClient:
     """Mimics agent-server: pages by the ``limit`` it receives, cursor past the page."""
 
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+    def __init__(self, rows: list[dict[str, Any]], *, cursor_len: int = 25) -> None:
         self.rows = rows
+        self.cursor_len = cursor_len
         self.calls: list[dict[str, Any]] = []
         self.page_sizes: list[int] = []
+
+    def _cursor(self, offset: int) -> str:
+        payload = f"c{offset}"
+        fill = max(0, self.cursor_len - len(payload) - 1 - 22)
+        return f"{payload}{'A' * fill}.{'B' * 22}"
 
     def get_guard_insights_traces(self, tenant_id: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(dict(kwargs))
         raw_limit = kwargs.get("limit")
         limit = int(raw_limit) if raw_limit is not None else 20
         cursor = kwargs.get("cursor")
-        start = int(cursor.split(".")[0][1:]) if cursor else 0
+        if cursor:
+            match = re.match(r"c(\d+)", cursor.split(".")[0])
+            assert match is not None, cursor
+            start = int(match.group(1))
+        else:
+            start = 0
         page = self.rows[start : start + limit]
         self.page_sizes.append(len(page))
         result: dict[str, Any] = {"tenant_id": tenant_id, "traces": page}
         if start + len(page) < len(self.rows):
-            result["next_cursor"] = f"c{start + len(page)}.{'A' * 22}"
+            result["next_cursor"] = self._cursor(start + len(page))
         return result
 
 
@@ -1512,11 +1523,11 @@ def test_traces_truncated_display_never_prints_a_skipping_cursor() -> None:
         "Acme", {"traces": [_max_cap_trace() for _ in range(25)], "next_cursor": long_cursor}
     )
     assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
-    assert "Display limited." in text
     assert f"cursor={long_cursor}" not in text
     match = re.search(r"Display limit hit: re-run the same filters with limit=(\d+)", text)
     assert match is not None and 0 < int(match.group(1)) < 25
     assert f"Showing {match.group(1)} of 25 rows." in text
+    assert sum(1 for line in text.splitlines() if line.startswith("- ")) == int(match.group(1))
     assert text.splitlines()[-1].startswith("Display limit hit: re-run the same filters with")
     assert "to read the next page." not in text
 
@@ -1552,7 +1563,7 @@ def test_traces_display_limited_text_in_fields_does_not_drop_the_cursor() -> Non
     assert member_text.splitlines()[-1].endswith(f"cursor={cursor} to read the next page.")
 
 
-def _multibyte_max_cap_trace(i: int) -> dict[str, Any]:
+def _multibyte_max_cap_trace(i: int, *, break_width: int = 48) -> dict[str, Any]:
     """A max-cap row with multibyte text: wider than any ASCII worst-case row."""
 
     wide = "界"
@@ -1566,31 +1577,27 @@ def _multibyte_max_cap_trace(i: int) -> dict[str, Any]:
         "billing_mode": wide * 24,
         "total_ms": 5000 + i,
         "cache_break_breakdown": {
-            wide * 48: 999999999999,
-            wide * 47 + "a": 999999999998,
-            wide * 46 + "bc": 999999999997,
-            wide * 45 + "def": 999999999996,
+            wide * break_width: 999999999999,
+            wide * (break_width - 1) + "a": 999999999998,
+            wide * (break_width - 2) + "bc": 999999999997,
+            wide * (break_width - 3) + "def": 999999999996,
         },
     }
 
 
-def test_traces_multibyte_wide_page_is_lossless_via_smaller_page_recovery(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+def _walk_traces_with_recovery(
+    fake: _PagingTracesClient, *, max_calls: int = 60
+) -> tuple[list[int], int, int]:
+    """Act as the calling agent: follow cursors, retry same cursor on a recovery hint."""
 
-    total = guard_tool._TRACES_PAGE_LIMIT
-    fake = _PagingTracesClient([_multibyte_max_cap_trace(i) for i in range(total)])
-    _team(monkeypatch, "admin")
-    _raise_guard(root)
-    monkeypatch.setattr(C, "default_transport", lambda _root: fake)
+    from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
 
     seen: list[int] = []
     cursor: str | None = None
     limit: int | None = None
     recoveries = 0
     calls = 0
-    while calls < 30:
+    while calls < max_calls:
         args: dict[str, Any] = {
             "action": "traces",
             "from_day": "2027-01-01",
@@ -1618,8 +1625,9 @@ def test_traces_multibyte_wide_page_is_lossless_via_smaller_page_recovery(
             assert "Note: native guard returns up to" not in text
             assert text.splitlines()[-1].startswith("Display limit hit: re-run the same filters")
             new_limit = int(recovery.group(1))
-            assert 0 < new_limit < total
+            assert 0 < new_limit < guard_tool._TRACES_PAGE_LIMIT
             assert len(_rendered_ids(text)) == new_limit
+            assert f"Showing {new_limit} of " in text
             limit = new_limit
             continue
         page_ids = _rendered_ids(text)
@@ -1627,10 +1635,43 @@ def test_traces_multibyte_wide_page_is_lossless_via_smaller_page_recovery(
         seen.extend(page_ids)
         match = re.search(r"cursor=(\S+) to read the next page\.", text)
         if match is None:
-            break
+            return seen, recoveries, calls
         cursor = match.group(1)
         limit = None
+    raise AssertionError("pagination did not finish within max_calls")
+
+
+def test_traces_multibyte_wide_page_is_lossless_via_smaller_page_recovery(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    total = guard_tool._TRACES_PAGE_LIMIT
+    fake = _PagingTracesClient([_multibyte_max_cap_trace(i) for i in range(total)])
+    _team(monkeypatch, "admin")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _root: fake)
+
+    seen, recoveries, _calls = _walk_traces_with_recovery(fake)
     assert recoveries > 0
+    assert seen == list(range(total))
+    assert len(set(seen)) == total
+
+
+@pytest.mark.parametrize("kwidth", [40, 44, 45, 46, 48])
+@pytest.mark.parametrize("cursor_len", [180, 240, 300, 500])
+def test_traces_multibyte_long_cursor_recovery_always_makes_progress(
+    root: Path, monkeypatch: pytest.MonkeyPatch, kwidth: int, cursor_len: int
+) -> None:
+    # Round-2 stall repro: the suggested limit must be one whose re-run page
+    # renders whole WITH its (long) continuation cursor, or the instruction
+    # would re-print itself forever and later rows would be unreachable.
+    total = 12
+    rows = [_multibyte_max_cap_trace(i, break_width=kwidth) for i in range(total)]
+    fake = _PagingTracesClient(rows, cursor_len=cursor_len)
+    _team(monkeypatch, "admin")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _root: fake)
+
+    seen, _recoveries, _calls = _walk_traces_with_recovery(fake)
     assert seen == list(range(total))
     assert len(set(seen)) == total
 

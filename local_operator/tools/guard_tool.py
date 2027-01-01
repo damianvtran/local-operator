@@ -3617,26 +3617,35 @@ def _format_traces(
             # overflow the byte cap even at the page limit. The server cursor
             # points past every row it returned, so printing it would skip the
             # rows the display omitted. Ask for a smaller page instead: the
-            # server pages by the limit it receives, so the same cursor with
-            # limit=<shown> returns exactly the rows that fit. The note about the
-            # normal page size is dropped with the cursor it refers to.
-            shown = len(section.shown)
-            for _ in range(10):
-                recovery = (
-                    f"Display limit hit: re-run the same filters with limit={shown} "
-                    "(same cursor, if any) to read every row without skipping."
-                    if shown
-                    else (
-                        "Display limit hit: narrow from_day/to_day or other filters, "
-                        "request a smaller limit, or review Guard in Console."
-                    )
-                )
-                section = _InsightRows(heading, rows, len(traces))
-                text = _format_insight_view({}, lead, section, footer=[recovery])
-                displayed = len(rows) if not section.truncated else len(section.shown)
-                if displayed == shown:
+            # server pages by the limit it receives, so the same cursor with a
+            # smaller limit returns rows that fit along with their next cursor.
+            # The suggested limit is the largest page that still renders whole
+            # WITH a worst-case continuation hint reserved, so the re-run always
+            # makes forward progress (a page that fits only without its cursor
+            # would re-print this same hint forever). The normal page-size note
+            # is dropped with the cursor it refers to.
+            worst_hint = _pagination_hint("traces", "a" * 510 + ".b")
+            safe_limit = 0
+            for candidate in range(min(len(rows), _TRACES_PAGE_LIMIT), 0, -1):
+                trial = _InsightRows(f"Traces ({candidate}):", rows[:candidate], candidate)
+                _format_insight_view({}, lead, trial, footer=[worst_hint])
+                if not trial.truncated:
+                    safe_limit = candidate
                     break
-                shown = displayed
+            if safe_limit:
+                recovery = (
+                    f"Display limit hit: re-run the same filters with limit={safe_limit} "
+                    "(same cursor, if any) to read every row without skipping."
+                )
+                section = _InsightRows(heading, rows[:safe_limit], len(traces))
+                return _format_insight_view({}, lead, section, footer=[recovery])
+            terminal = (
+                "Display limit hit before any row fit with a page cursor: narrow "
+                "from_day/to_day or other filters, request a smaller limit, or review "
+                "Guard in Console."
+            )
+            section = _InsightRows(heading, rows, len(traces))
+            return _format_insight_view({}, lead, section, footer=[terminal])
         return text
     return "\n".join([*lead, "Traces: none in this window.", *footer])
 

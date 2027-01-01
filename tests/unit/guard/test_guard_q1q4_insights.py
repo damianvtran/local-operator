@@ -1628,7 +1628,7 @@ def test_guard_trace_retries_fit_whole_rows_within_byte_budget(team: str) -> Non
     # with a visible count and a no-skip recovery hint, never a partial row.
     over = guard_tool._format_traces("AB", {"traces": [retried] * 25})
     assert len(over.encode()) <= TOOL_OUTPUT_LIMIT_CHARS and truncate_output(over) == over
-    assert "Display limited." in over
+    assert "to read the next page." not in over
     rows = over.split("Traces (25):\n", 1)[1].splitlines()
     shown_idx = next(i for i, ln in enumerate(rows) if ln.startswith("Showing "))
     shown = shown_idx
