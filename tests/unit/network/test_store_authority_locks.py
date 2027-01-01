@@ -856,3 +856,140 @@ def test_nm1_peerlink_context_and_authorizer_audit_busy_under_cold_lock(
             link._closed.set()  # noqa: SLF001
         c_sock.close()
         s_sock.close()
+
+
+# ---------------------------------------------------------------------------
+# Store OSError for I/O locks vs closed MeshRefusal vocabulary (R11-6 / resume)
+# ---------------------------------------------------------------------------
+
+
+def test_io_lock_secrets_store_raises_path_free_oserror_and_keeps_closed_codes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+    import re
+
+    raise_ = inspect.getsource(store.require_secrets) + inspect.getsource(store.load_secrets)
+    codes = set(re.findall(r'raise MeshRefusal\(\s*\n?\s*"([a-z_]+)"', raise_))
+    assert codes == {"secrets_missing", "no_network_secret"}, codes
+
+    secret_hex = wire.b64u(b"z" * 32)
+    store.save_secrets(types.SecretState(network_id=NET, epoch=1, secret=secret_hex), root)
+    sfile = store.secrets_path(NET, root)
+    assert store.load_secrets(NET, root).secret == secret_hex
+    store._JSON_FILE_CACHE.clear()
+
+    ctl = _deny_target(monkeypatch, sfile)
+    try:
+        for fn in (store.load_secrets, store.require_secrets):
+            with pytest.raises(OSError) as err:
+                fn(NET, root)
+            assert type(err.value) is OSError
+            assert err.value.errno is None and err.value.filename is None
+            assert not isinstance(err.value, (types.MeshRefusal, FileNotFoundError))
+            assert str(sfile) not in str(err.value) and str(root) not in str(err.value)
+            assert "unreadable" in str(err.value)
+    finally:
+        ctl["locked"] = False
+
+    # ENOENT keeps origin/main semantics: require_secrets -> no_network_secret,
+    # load_secrets -> FileNotFoundError; both clear and immediate (no lock retry).
+    sfile.unlink()
+    store._JSON_FILE_CACHE.clear()
+    with pytest.raises(types.MeshRefusal) as gone:
+        store.require_secrets(NET, root)
+    assert gone.value.code == "no_network_secret"
+    with pytest.raises(FileNotFoundError):
+        store.load_secrets(NET, root)
+
+
+def test_io_lock_serverpolicy_translates_secrets_oserror_to_busy_meshrefusal(
+    rig: _Mesh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sfile = store.secrets_path(NET, rig.root)
+    store._JSON_FILE_CACHE.clear()
+    ctl = _deny_target(monkeypatch, sfile)
+    try:
+        with pytest.raises(types.MeshRefusal) as pol_err:
+            relay.ServerPolicy(rig.server, NET)
+        assert pol_err.value.code == "busy"
+        assert str(rig.root) not in str(pol_err.value)
+        assert sfile.exists()
+    finally:
+        ctl["locked"] = False
+    pol = relay.ServerPolicy(rig.server, NET)
+    assert pol.trust_active(NET) is True
+
+
+def test_io_lock_dial_returns_connect_failed_reason_and_never_peer_refusal(
+    rig: _Mesh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator import resume
+
+    target_rec = store.record_path(NET, rig.root)
+    target_sec = store.secrets_path(NET, rig.root)
+
+    for label, locked_path in (("secrets", target_sec), ("record", target_rec)):
+        store._JSON_FILE_CACHE.clear()
+        ctl = _deny_target(monkeypatch, locked_path)
+        p_sock, c_sock = socket.socketpair()
+        try:
+            link, reason = rig.server.dial(
+                NET, host="127.0.0.1:9", epoch=1, timeout_s=1.0, connected=p_sock
+            )
+            assert link is None
+            assert reason != "busy"
+            assert reason.startswith(relay.CONNECT_FAILED_PREFIX)
+            assert relay.is_probe_detail(reason) is True
+            assert p_sock.fileno() == -1, f"{label}: connected probe socket must be closed"
+            words = resume.peer_reason_words(reason)
+            dwords = resume.doctor_detail_words(reason)
+            assert words != resume._BARE_CODE_WORDS, (label, words)  # noqa: SLF001
+            assert dwords != resume._BARE_CODE_WORDS, (label, dwords)  # noqa: SLF001
+            assert "refused" not in words and "refused" not in dwords
+            assert str(rig.root) not in words and str(rig.root) not in dwords
+            if label == "secrets":
+                assert reason == "connect_failed:OSError"
+        finally:
+            ctl["locked"] = False
+            p_sock.close()
+            c_sock.close()
+
+    # Documents why dial never returns bare 'busy': resume renders it as peer refusal.
+    assert resume.peer_reason_words("busy") == resume._BARE_CODE_WORDS  # noqa: SLF001
+    assert resume.doctor_detail_words("busy") == resume._BARE_CODE_WORDS  # noqa: SLF001
+
+
+def test_io_lock_control_dispatch_and_network_cli_main_return_clean_busy(
+    rig: _Mesh, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    from local_operator.network import cli as net_cli
+
+    target = store.secrets_path(NET, rig.root)
+    store._JSON_FILE_CACHE.clear()
+    ctl = _deny_target(monkeypatch, target)
+    try:
+        reply = rig.server.control_dispatch(
+            "net_panic_local", {"network": NET, "req": "r_ctl_busy"}
+        )
+        assert reply["op"] == "error" and reply["code"] == "busy", reply
+        assert str(rig.root) not in json.dumps(reply)
+    finally:
+        ctl["locked"] = False
+
+    # network/cli.py main converts a path-free OSError from a local verb into a
+    # clean busy refusal (exit 1 + --json body) instead of re-raising a traceback.
+    real_handler = net_cli._HANDLERS.get("ls")  # noqa: SLF001
+    assert real_handler is not None
+
+    def locked_ls(args: Any) -> int:
+        raise OSError("network secrets are temporarily unreadable") from None
+
+    monkeypatch.setitem(net_cli._HANDLERS, "ls", locked_ls)  # noqa: SLF001
+    rc = net_cli.main(argparse.Namespace(network_command="ls", json=True))
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and out["code"] == "busy"
+    assert str(rig.root) not in json.dumps(out)

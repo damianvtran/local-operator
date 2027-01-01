@@ -1061,7 +1061,16 @@ def load_raw(network_id: str, root: Path | None = None) -> dict[str, Any] | None
 
 def load_secrets(network_id: str, root: Path | None = None) -> SecretState:
     path = secrets_path(network_id, root)
-    data = _read_json(path, raise_oserror=True)
+    try:
+        data = _read_json(path, raise_oserror=True)
+    except OSError:
+        # Non-absent OSError after bounded retries (ENOENT/ENOTDIR becomes None
+        # in _read_json, never reaching here). Raise a PATH-FREE OSError, never
+        # FileNotFoundError and never MeshRefusal('busy'): resume maps the closed
+        # MeshRefusal code set of load_secrets/require_secrets via
+        # PEER_REASON_WORDS (R11-6, GH #6216). Network boundaries (ServerPolicy,
+        # dial, _run_handler) translate OSError to a clean busy refusal.
+        raise OSError("network secrets are temporarily unreadable") from None
     if data is None:
         raise FileNotFoundError(f"no epoch secrets at {path}")
     state = SecretState.from_json(data)
@@ -1114,10 +1123,11 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
     """The epoch secrets, or a NAMED refusal when this device no longer has them.
 
     A missing secrets file is a legitimate state, not a bug: ``lop network
-    disconnect`` deletes it on purpose. Every operator-facing reader goes through
-    this so the answer is a sentence ("this device left that network; re-pair
-    with an invite") and a code, never a ``FileNotFoundError`` traceback — the
-    rule the CLI's whole error surface now follows.
+    disconnect`` deletes it on purpose. When ``stat`` confirms the file is absent
+    (``ENOENT``) this raises ``MeshRefusal('no_network_secret')`` exactly as before.
+    A transient non-absent lock (``PermissionError`` past retries) instead raises
+    ``load_secrets``'s PATH-FREE ``OSError`` — never ``no_network_secret`` and never
+    ``MeshRefusal('busy')`` (whose code is outside ``PEER_REASON_WORDS``).
     """
     path = secrets_path(network_id, root)
     try:
@@ -1132,17 +1142,7 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
             "`lop network rm`, deleted by `lop network disconnect`, or never written. "
             "Re-join with `lop network join` and a fresh invite from a member.",
         )
-    try:
-        return load_secrets(network_id, root)
-    except FileNotFoundError:
-        # Corrupt JSON secrets (or vanished mid-read) keep their FileNotFoundError.
-        raise
-    except OSError:
-        # A lock must never be reported as "this device left / has no secret"
-        # (no_network_secret) and must never leak local paths in str(exc).
-        raise MeshRefusal(
-            "busy", "network secrets are temporarily unreadable; retry shortly"
-        ) from None
+    return load_secrets(network_id, root)
 
 
 #: Stat-validated cache for network store JSON files so repeated reads

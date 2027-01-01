@@ -9508,7 +9508,12 @@ class RelayServer:
                         # redeemable by exactly the device it was bound away from.
                         store.save(joined, self.root)
                         raise
-                    joined_secrets = store.require_secrets(network_id, self.root)
+                    try:
+                        joined_secrets = store.require_secrets(network_id, self.root)
+                    except OSError:
+                        # Local secrets lock during join: audited handshake
+                        # refusal busy, not socket-failure io or path text.
+                        raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
                     handshake.credential = invite_credential_for(
                         joined, joined_secrets.secret, invite_id
                     )
@@ -16649,7 +16654,12 @@ class RelayServer:
                     pool_member=pool_join,
                 )
                 store.save(record, self.root)
-            state = store.require_secrets(result.network_id, self.root)
+            try:
+                state = store.require_secrets(result.network_id, self.root)
+            except OSError:
+                # Pairing refusal code 'pairing_busy' is retryable (never burns the
+                # invite) and audited with cause='busy' in CAUSES. Never send str(exc).
+                raise MeshRefusal("pairing_busy", _STORE_BUSY_SENTENCE) from None
             frame = pair_result_frame(
                 # The joiner's correlation id, echoed so it can match this answer
                 # to its own request. It is read off an UNTRUSTED frame, so a
@@ -17105,24 +17115,22 @@ class RelayServer:
         ``link.peer_addr`` report.
         """
         budget = self.settings.handshake_timeout_s if timeout_s is None else float(timeout_s)
-        # Keep load/require_secrets errors inside dial's (link, reason) contract:
-        # non-absent OSError locks and busy secret refusals return reason 'busy'
-        # (and close a pre-connected probe socket) instead of escaping as OSError.
+        # Authority record/secrets read before dialling. Local MeshRefusal codes
+        # (secrets_missing, no_network_secret) keep origin/main's propagation.
+        # Non-absent OSError (a local file lock past retries) NEVER escapes as
+        # OSError and NEVER returns bare 'busy': resume renders bare 'busy' as
+        # 'the link was refused' (blaming the peer!). Use dial's existing
+        # connect_failed:<Class> family: is_probe_detail accepts it and resume
+        # renders 'it did not answer' / 'nothing answered at that address'.
         try:
             record = store.load(network_id, self.root)
             state = store.require_secrets(network_id, self.root)
-        except FileNotFoundError:
+        except (MeshRefusal, FileNotFoundError):
             raise
-        except MeshRefusal as refusal:
-            if refusal.code != "busy":
-                raise
+        except OSError as exc:
             if connected is not None:
                 _close_quietly(connected)
-            return None, "busy"
-        except OSError:
-            if connected is not None:
-                _close_quietly(connected)
-            return None, "busy"
+            return None, f"connect_failed:{exc.__class__.__name__}"
         if mode != "join":
             expected_device = _current_member_id(record, expected_device)
         # THE CARRIER IS TYPED AS THE SOCKET IT STANDS IN FOR. A ``host:port``
@@ -18051,7 +18059,12 @@ class RelayServer:
         resolved = self._require_network(str(frame.get("network") or ""))
         binding_keep = store.binding_invite_ids(self.root)
         with store.mutate(resolved.network_id, self.root) as record:
-            state = store.require_secrets(record.network_id, self.root)
+            try:
+                state = store.require_secrets(record.network_id, self.root)
+            except OSError:
+                # Only secrets-lock OSError -> clean busy refusal. Other OSErrors
+                # (e.g. persistence writes) keep existing recovery codes.
+                raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
             minted: MintedInvite = mint_invite(
                 record,
                 state.secret,
@@ -18197,7 +18210,10 @@ class RelayServer:
         # triggers are one read-modify-write of the member table, so they read
         # inside the lock (see ``_op_leave`` for why that ordering is load-bearing).
         resolved = self._require_network(str(frame.get("network") or ""))
-        state = store.require_secrets(resolved.network_id, self.root)
+        try:
+            state = store.require_secrets(resolved.network_id, self.root)
+        except OSError:
+            raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
         device_id = str(frame.get("device_id") or "")
         # ONE UNIT OF DECISION (review round 3 QA observation): a removal the
         # rotation lock will refuse must not run its ending exchange first —
@@ -18929,7 +18945,10 @@ class RelayServer:
         # the secret, so the read is inside the lock. The broadcast that follows it
         # stays outside, because a socket send is not part of the record's state.
         resolved = self._require_network(str(frame.get("network") or ""))
-        state = store.require_secrets(resolved.network_id, self.root)
+        try:
+            state = store.require_secrets(resolved.network_id, self.root)
+        except OSError:
+            raise MeshRefusal("busy", _STORE_BUSY_SENTENCE) from None
         # THE STATE AND THE TABLE ARE SET IN ONE CRITICAL SECTION, and the section
         # has to span the WHOLE ``mutate``: ``set_trust`` writes the record's file
         # when the body calls ``save``, and an admission reads that trust back out of
