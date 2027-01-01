@@ -595,7 +595,8 @@ def _opcap_last_user_text(body: dict[str, Any]) -> str:
     # An open Ask crossing a minute re-anchors its [session-state] AFTER the
     # typed answer. Peel off only trailing notices: a tool result or assistant
     # reply ends this input, even if another notice follows it.
-    for message in reversed(body.get("messages") or ()):
+    messages: list[object] = body.get("messages") or []
+    for message in reversed(messages):
         if not isinstance(message, dict) or message.get("role") != "user":
             break
         content = message.get("content")
