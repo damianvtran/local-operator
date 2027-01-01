@@ -6916,6 +6916,10 @@ def _verified_chat_answer_surface(
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
+    # Local index-only hosts can use the facade without running __init__.
+    # A Cloud candidate overrides this before constructing either scheduler.
+    _schedules_deferred: bool = False
+
     def __init__(
         self,
         model: ModelSpec,
@@ -7240,6 +7244,7 @@ class Session:
                 exc_info=True,
             )
         self._session_id = session_id or transcript.directory.name
+        self._schedules_deferred = _defer_schedules_for.get() == self._session_id
         # The delegating session as ``origin.json`` records it, read ONCE here.
         # A child resumed by id has no live parent handle (``_parent_session_id``
         # is ``""``), yet it is still a child: the divergence judge and
@@ -9979,7 +9984,6 @@ class Session:
         self._resume_catchup_entries: list[MissedWakeOccurrence] = []
         self._resume_catchup_live_skips: dict[str, int] = {}
         self._resume_catchup_prepared_ms: int = 0
-        self._schedules_deferred = _defer_schedules_for.get() == self._session_id
         if not self._schedules_deferred:
             self._load_wake_schedules()
         # Rebuild this session's wake-index entry from the transcript on EVERY
