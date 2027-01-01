@@ -6068,8 +6068,21 @@ class PeerLink:
         narrows a member's authority must take effect on an already-open link the
         moment the record changes — the same reason revocation is evaluated against
         the current member list rather than a cached one.
+
+        On a transient store ``OSError`` (a Windows sharing/AV lock surviving
+        store retries) return EMPTY role capabilities rather than letting raw
+        ``OSError`` escape ``link.context`` and ``PeerLink.__init__`` onto threads
+        that do not treat ``OSError`` as a refusal (``_answer_source_availability``,
+        ``_stream_pump``, ``register_link``). Empty role caps are strictly
+        fail-closed: downstream ``Authorizer.check`` still runs its own fresh
+        ``_network_for``/``_check_epoch`` lookup FIRST, which raises audited
+        ``Refusal("busy")`` on the lock (or enforces real member capabilities once
+        the lock clears), so empty role caps can never grant access.
         """
-        record = self.server.store_view.network(self.network_id)
+        try:
+            record = self.server.store_view.network(self.network_id)
+        except OSError:
+            return set()
         if record is None:
             return set()
         member = record.member(self.device_id)

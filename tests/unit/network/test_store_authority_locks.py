@@ -14,13 +14,15 @@ Covers GH #6216 Round 1 review blockers B1/B2, majors M1/M2, and deletion safety
 
 from __future__ import annotations
 
+import json
 import os
+import queue
 import socket
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 
 import pytest
 
@@ -619,3 +621,237 @@ def test_m1_live_peerlink_survives_persistent_lock_and_succeeds_after_unlock(
         for t in (getattr(link, "_reader", None), getattr(link, "_writer", None)):
             if t is not None and t.is_alive():
                 t.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# N-M1 / N-m1: non-dispatch paths must never see raw OSError from link.context
+# ---------------------------------------------------------------------------
+
+
+def test_nm1_settle_source_waiters_answers_every_waiter_busy_under_store_lock(
+    rig: _Mesh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c_sock, s_sock = socket.socketpair()
+    link = _make_real_peer_link(rig.server, s_sock, rig.member.device_id, "l_nm1_waiters")
+    sent_frames: list[dict[str, Any]] = []
+
+    def capture_send(frame: dict[str, Any], **kw: Any) -> bool:
+        sent_frames.append(frame)
+        return True
+
+    monkeypatch.setattr(link, "send", capture_send)
+    session_id = "sess_nm1_waiters"
+    n_waiters = 3
+    req_ids = {f"req_wait_{i}" for i in range(n_waiters)}
+    with rig.server._source_wait_lock:  # noqa: SLF001
+        waiters = rig.server._source_waiters.setdefault(session_id, [])  # noqa: SLF001
+        for req_id in sorted(req_ids):
+            frame = {"op": "net_session_history", "req": req_id, "session_id": session_id}
+            waiters.append((link, dict(frame)))
+            rig.server._source_wait_keys.add((link.link_id, req_id))  # noqa: SLF001
+            rig.server._source_wait_total += 1  # noqa: SLF001
+
+    target = store.record_path(NET, rig.root)
+    store._JSON_FILE_CACHE.clear()
+    ctl = _deny_target(monkeypatch, target)
+    try:
+        # Must NOT raise PermissionError and must answer EVERY coalesced waiter.
+        rig.server._settle_source_waiters(session_id, ready=True)  # noqa: SLF001
+
+        assert (
+            len(sent_frames) == n_waiters
+        ), f"every waiter must get one reply, got {len(sent_frames)} for {n_waiters}"
+        assert {f.get("req") for f in sent_frames} == req_ids
+        for reply in sent_frames:
+            assert reply.get("op") == "error", f"expected refusal not grant: {reply}"
+            assert "busy" in str(reply.get("message", "")).lower()
+            assert "source_available" not in str(reply)
+            assert str(rig.root) not in str(reply)
+
+        with rig.server._source_wait_lock:  # noqa: SLF001
+            assert session_id not in rig.server._source_waiters  # noqa: SLF001
+            assert rig.server._source_wait_total == 0  # noqa: SLF001
+            assert all(k[0] != link.link_id for k in rig.server._source_wait_keys)  # noqa: SLF001
+        assert _corrupt_files(rig.root) == [] and target.exists()
+    finally:
+        ctl["locked"] = False
+        link._closed.set()  # noqa: SLF001
+        c_sock.close()
+        s_sock.close()
+
+
+def test_nm1_stream_pump_survives_store_lock_on_notice_and_streams_after_unlock(
+    rig: _Mesh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
+
+    notice_code = TEAM_RESTORE_NOTICE_CODES[0]
+    c_sock, s_sock = socket.socketpair()
+    link = _make_real_peer_link(rig.server, s_sock, rig.member.device_id, "l_nm1_pump")
+
+    class _ScriptedDial:
+        def __init__(self) -> None:
+            self.q: queue.Queue[dict[str, Any]] = queue.Queue()
+            self.eof = False
+
+        def recv(self, timeout: float) -> dict[str, Any] | None:
+            try:
+                return self.q.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
+        def close(self) -> None:
+            self.eof = True
+
+    dial = _ScriptedDial()
+    sent_frames: list[dict[str, Any]] = []
+    sentinel1_seen = threading.Event()
+    sentinel2_seen = threading.Event()
+    sentinel1 = {"op": "event", "data": {"type": "custom", "marker": "sentinel-1"}}
+    sentinel2 = {"op": "event", "data": {"type": "custom", "marker": "sentinel-2"}}
+
+    def capture_send(frame: dict[str, Any], **kw: Any) -> bool:
+        sent_frames.append(frame)
+        inner = frame.get("frame") if isinstance(frame.get("frame"), dict) else {}
+        if inner == sentinel1:
+            sentinel1_seen.set()
+        if inner == sentinel2:
+            sentinel2_seen.set()
+        return True
+
+    monkeypatch.setattr(link, "send", capture_send)
+
+    # Spy delegates to real authorizer.check and records Refusal codes.
+    real_check = rig.server.authorizer.check
+    refusal_codes: list[str] = []
+
+    def spy_check(ctx: Any, frame: dict[str, Any]) -> Any:
+        try:
+            return real_check(ctx, frame)
+        except az.Refusal as exc:
+            refusal_codes.append(exc.code)
+            raise
+
+    monkeypatch.setattr(rig.server.authorizer, "check", spy_check)
+
+    stream = relay._Stream(  # noqa: SLF001
+        stream_id="st_nm1",
+        session_id="sess_stream_nm1",
+        peer_device_id=rig.member.device_id,
+        link=link,
+        dial=cast(Any, dial),
+    )
+    rig.server._streams[stream.stream_id] = stream  # noqa: SLF001
+    # Session scope requires a session owned by this device so post-unlock notice passes.
+    (rig.root / "sessions" / "sess_stream_nm1").mkdir(parents=True, exist_ok=True)
+
+    def make_notice(tag: str) -> dict[str, Any]:
+        return {"op": "event", "data": {"type": "notice", "code": notice_code, "tag": tag}}
+
+    locked_notices = [make_notice(f"locked-{i}") for i in range(3)]
+    for f in (*locked_notices, sentinel1):
+        dial.q.put(f)
+
+    target = store.record_path(NET, rig.root)
+    store._JSON_FILE_CACHE.clear()
+    ctl = _deny_target(monkeypatch, target)
+    pump = threading.Thread(
+        target=rig.server._stream_pump, args=(stream,), daemon=True
+    )  # noqa: SLF001
+    stream.pump = pump
+    try:
+        pump.start()
+        # Reaching sentinel-1 proves all 3 locked notices were consumed past the
+        # authorizer recheck without killing the pump thread.
+        assert sentinel1_seen.wait(2.0), "pump never reached post-notice sentinel (thread died?)"
+        assert pump.is_alive(), "pump thread died during store lock"
+        assert not stream.closed, "stream leaked closed prematurely during lock"
+
+        pushed_inner = [
+            f["frame"]
+            for f in sent_frames
+            if f.get("op") == "net_stream" and f.get("action") == "push"
+        ]
+        assert pushed_inner == [sentinel1], f"locked notices must be skipped, got {pushed_inner}"
+        assert refusal_codes[:3] == ["busy", "busy", "busy"], f"got refusal codes {refusal_codes}"
+
+        # After unlock: normal notice flows (and ordinary frames) are unaffected.
+        ctl["locked"] = False
+        post_notice = make_notice("after-unlock")
+        dial.q.put(post_notice)
+        dial.q.put(sentinel2)
+        assert sentinel2_seen.wait(2.0), "pump did not stream after lock release"
+        assert pump.is_alive() and not stream.closed
+        pushed_inner = [
+            f["frame"]
+            for f in sent_frames
+            if f.get("op") == "net_stream" and f.get("action") == "push"
+        ]
+        assert post_notice in pushed_inner and sentinel2 in pushed_inner
+    finally:
+        ctl["locked"] = False
+        stream.closed = True
+        pump.join(timeout=5)
+        link._closed.set()  # noqa: SLF001
+        c_sock.close()
+        s_sock.close()
+
+
+def test_nm1_peerlink_context_and_authorizer_audit_busy_under_cold_lock(
+    rig: _Mesh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = store.record_path(NET, rig.root)
+    # Cold caches BEFORE PeerLink(...) construction: PeerLink.__init__ calls role_capabilities().
+    store._JSON_FILE_CACHE.clear()
+    for name in ("_LAST_GOOD_JSON", "_LAST_GOOD_LISTINGS"):
+        pool = getattr(store, name, None)
+        if pool is not None:
+            pool.clear()
+
+    ctl = _deny_target(monkeypatch, target)
+    c_sock, s_sock = socket.socketpair()
+    link: relay.PeerLink | None = None
+    try:
+        try:
+            # N-M1 #3: PeerLink(...) construction under lock must not raise OSError.
+            link = _make_real_peer_link(rig.server, s_sock, rig.member.device_id, "l_nm1_ctor")
+            assert link.role_capabilities() == set()
+            assert set(link.context.capabilities) == set()
+
+            # Authorizer.check runs fresh _network_for/_check_epoch first -> audited busy Refusal.
+            with pytest.raises(az.Refusal) as refusal:
+                rig.server.authorizer.check(link.context, {"op": "net_member_list", "epoch": 1})
+            assert refusal.value.code == "busy"
+
+            # N-m1: locked link.context frames produce real authorisation_refused audit cause=busy.
+            rig.log.flush()
+            audit_lines = [
+                line
+                for line in store.audit_path(rig.root).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            rows = [json.loads(line) for line in audit_lines]
+            busy_rows = [
+                r
+                for r in rows
+                if r.get("event") == "authorisation_refused" and r.get("cause") == "busy"
+            ]
+            assert busy_rows, f"expected audited busy authorisation_refused row, got {rows}"
+            assert str(rig.root) not in json.dumps(busy_rows[-1])
+            assert "not_a_member" not in [r.get("cause") for r in rows]
+            assert rig.server._refusal_reason(NET) == "busy"
+            assert target.exists() and _corrupt_files(rig.root) == []
+        finally:
+            ctl["locked"] = False
+
+        # Fresh context after unlock recomputes real role capabilities and authorizes normally.
+        assert link is not None
+        assert "list" in link.role_capabilities()
+        assert "list" in link.context.capabilities
+        granted = rig.server.authorizer.check(link.context, {"op": "net_member_list", "epoch": 1})
+        assert granted.action == "net_member_list"
+    finally:
+        if link is not None:
+            link._closed.set()  # noqa: SLF001
+        c_sock.close()
+        s_sock.close()
