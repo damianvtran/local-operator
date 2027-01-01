@@ -8542,12 +8542,15 @@ def installer_invocation(
             ], None
         return ["uv", "tool", "install", "--force", "local-operator"], None
     if kind is InstallKind.PIPX:
+        if version:
+            return ["pipx", "install", "--force", f"{DISTRIBUTION_NAME}=={version}"], None
         return ["pipx", "upgrade", "local-operator"], None
     if kind is InstallKind.PIP:
         from local_operator import procname
 
         argv0, image = procname.spawn_identity(procname.LABEL_INSTALL)
-        return [argv0, "-m", "pip", "install", "-U", "local-operator"], executable or image
+        spec = f"{DISTRIBUTION_NAME}=={version}" if version else DISTRIBUTION_NAME
+        return [argv0, "-m", "pip", "install", "-U", spec], executable or image
     raise UpdateError(f"no installer for {kind.value}")
 
 
@@ -8579,6 +8582,8 @@ def rescue_installer_invocation(
             spec,
         ], None
     if kind is InstallKind.PIPX:
+        if version:
+            return ["pipx", "install", "--force", f"{DISTRIBUTION_NAME}=={version}"], None
         return ["pipx", "reinstall", DISTRIBUTION_NAME], None
     if kind is InstallKind.PIP:
         from local_operator import procname
@@ -9041,6 +9046,8 @@ def perform_upgrade(
     quiet: bool = False,
     reclaim: bool = True,
     publication: PublicationEvidence | None = None,
+    target_mode: Literal["latest", "exact"] = "latest",
+    note: str = "",
 ) -> str:
     """Run the detected installer. Returns ``target`` (this process cannot re-read it).
 
@@ -9106,9 +9113,11 @@ def perform_upgrade(
             "version": target,
             "commit": commit,
             "ref": ref,
-            "target_mode": "latest",
+            "target_mode": target_mode,
             "team_signing_prompt": team_signing_prompt,
         }
+        if note:
+            install_kwargs["note"] = note
         if publication is not None:
             install_kwargs["publication"] = publication
         promoted = install_into_generation(source, **install_kwargs)
@@ -9135,14 +9144,16 @@ def perform_upgrade(
         if reclaim:
             reclaim_after_promotion(promoted, previous=previous, on_prune=on_prune)
         return target
+    pin_version = target if (detected is InstallKind.UV_TOOL or target_mode == "exact") else ""
     argv, image = installer_invocation(
         detected,
         executable=executable,
         # uv takes the pin here too (2026-09-26, the stale-index incident): a
         # platform without the generation layout must not be the one place
         # where uv installs a different version than the fresh check resolved.
-        # pip and pipx are deliberately unchanged — this change is uv-scoped.
-        version=target if detected is InstallKind.UV_TOOL else "",
+        # On exact-target updates (`--target-version`), pip and pipx also pin
+        # `==<target>` so an explicit version request never substitutes latest.
+        version=pin_version,
     )
     if run is not None:
         # The injected runner sees the argv alone: it is a seam for tests and for
@@ -9198,7 +9209,7 @@ def perform_upgrade(
                     rescue_argv, rescue_image = rescue_installer_invocation(
                         detected,
                         executable=executable,
-                        version=target if detected is InstallKind.UV_TOOL else "",
+                        version=pin_version,
                     )
                     code = _run_installer(rescue_argv, executable=rescue_image)
                     health_report = _verify_in_place_install(root) if code == 0 else None
@@ -9212,7 +9223,7 @@ def perform_upgrade(
                         force_argv, force_image = rescue_installer_invocation(
                             InstallKind.PIP,
                             executable=executable,
-                            version="",
+                            version=pin_version,
                             force_reinstall=True,
                         )
                         code = _run_installer(force_argv, executable=force_image)
@@ -9228,6 +9239,20 @@ def perform_upgrade(
                         f"({_format_health_failure(health_report)}); "
                         "run `lop install repair` to recover"
                     )
+            if code == 0 and target_mode == "exact":
+                # Fail closed on exact-version requests: only verify after a
+                # successful installer exit so a non-zero exit keeps its own
+                # `installer exited <code>` error and single stop-withdrawal.
+                found = _distribution_at(root)
+                found_version = (
+                    found.version if found is not None else "no local-operator distribution"
+                )
+                if found_version != target:
+                    withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
+                    raise UpdateError(
+                        f"installer installed {found_version}, not the requested {target}; "
+                        "run `lop install repair` to recover"
+                    )
     if code != 0:
         raise UpdateError(f"installer exited {code}")
 
@@ -9241,7 +9266,12 @@ def perform_upgrade(
     # (``install_into_generation`` step 2) rather than into a tree already in use.
     if detected is InstallKind.UV_TOOL:
         root = Path(prefix) if prefix is not None else Path(sys.prefix)
-        if not write_source_marker(root, version=target):
+        marker_ok = (
+            write_source_marker(root, version=target, note=note)
+            if note
+            else write_source_marker(root, version=target)
+        )
+        if not marker_ok:
             # Deliberately not fatal: the upgrade itself SUCCEEDED, and a
             # failed marker only costs accuracy in the labels. But without a
             # line here the host silently reverts to the pre-fix behaviour —
@@ -13205,6 +13235,235 @@ def _no_upgrade_sentence(result: VersionCheck) -> str:
     return f"local-operator {result.installed} is the latest"
 
 
+def _parse_target_version(raw: str) -> tuple[str, Any] | None:
+    """Validate ``--target-version`` as a single exact canonical PEP 440 version.
+
+    Fail-closed: rejects empty strings, any whitespace, leading ``-``, URLs,
+    paths, version specifiers (``==``, ``>=``, ``!=``, etc.), local segments
+    (``+...``, disallowed on PyPI), and non-canonical spellings (``v1.2.3``,
+    ``01.2.3``) so the validated token matches PyPI ``info.version``, wheel
+    filenames, dist-info metadata, and ``local-operator==<version>`` verbatim.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw.startswith("-") or any(ch.isspace() for ch in raw):
+        return None
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        parsed = Version(raw)
+    except InvalidVersion:
+        return None
+    if parsed.local is not None or str(parsed) != raw:
+        return None
+    return raw, parsed
+
+
+def _verify_target_publication(
+    target: str, *, client: Any | None = None
+) -> tuple[PublicationEvidence | None, str, str]:
+    """Verify exact ``target`` is published and downloadable on PyPI for this host.
+
+    Returns ``(evidence, failure_kind, message)``. Queries PyPI's per-release
+    JSON document directly and never consults or falls back to ``latest``.
+    """
+    document, complaint = _pypi_release_document(target, client=client)
+    if document is None:
+        if complaint == "PyPI could not be reached to check it":
+            return (
+                None,
+                "network",
+                f"could not reach PyPI to verify local-operator {target}",
+            )
+        if complaint == "PyPI does not serve it":
+            return (
+                None,
+                "publication",
+                f"local-operator {target} is not published on PyPI; nothing was installed",
+            )
+        return (
+            None,
+            "publication",
+            f"could not verify local-operator {target} on PyPI "
+            f"({complaint or 'version disagrees'}); nothing was installed",
+        )
+    evidence = _publication_evidence_from_document(target, "exact", document)
+    if evidence is None:
+        return (
+            None,
+            "publication",
+            f"PyPI serves no compatible downloadable wheel for local-operator {target}; "
+            "nothing was installed",
+        )
+    return evidence, "", ""
+
+
+def _active_installed_version(kind: InstallKind) -> str:
+    """The active on-disk install version to compare against a pinned target.
+
+    On generation-layout ``uv-tool`` installs, read the version pointed to by
+    ``current`` (:func:`current_generation`) — matching
+    :func:`classify_snapshot_downgrade` and :func:`_check_promotion` — so
+    invoking a superseded generation binary while ``current`` is newer still
+    classifies downgrades accurately and propagates :data:`DOWNGRADE_NOTE`.
+    Falls back to :func:`installed_version` when no generation pointer exists
+    yet (legacy ``uv-tool``, ``pip``, ``pipx``, or editable/unknown installs).
+    """
+    if upgrade_runs_in_generation(kind):
+        pointer_version = generation_version(current_generation())
+        if pointer_version:
+            return pointer_version
+    return installed_version()
+
+
+def _target_version_command(
+    raw_target: str,
+    *,
+    services: bool = True,
+    allow_downgrade: bool = False,
+    roll: bool = True,
+) -> int:
+    """``lop update --target-version <VERSION>``: install an exact PyPI release.
+
+    Pinned installs exist so automated callers (notably Desktop's combined
+    "Install all updates") install the exact reviewed version rather than
+    silently substituting a newer PyPI release uploaded mid-confirmation.
+    Fail-closed on syntax, downgrades (unless ``--allow-downgrade``), PyPI
+    publication/wheel readiness, and post-install version verification; never
+    falls back to PyPI ``latest``.
+    """
+    _reach("check")
+    parsed_target = _parse_target_version(raw_target)
+    if parsed_target is None:
+        return _fail(
+            "check",
+            "refused",
+            f"invalid --target-version {raw_target!r}: "
+            "must be a single exact PEP 440 version (for example, 0.136.36)",
+        )
+    canonical, target_parsed = parsed_target
+
+    kind = install_kind()
+    installed_before = _active_installed_version(kind)
+    _note_versions(install_version=installed_before, target=canonical)
+
+    from packaging.version import InvalidVersion, Version
+
+    installed_parsed: Version | None = None
+    if installed_before:
+        try:
+            installed_parsed = Version(installed_before)
+        except InvalidVersion:
+            installed_parsed = None
+
+    is_downgrade = installed_parsed is not None and target_parsed < installed_parsed
+    if is_downgrade and not allow_downgrade:
+        return _fail(
+            "check",
+            "refused",
+            f"refusing to downgrade from {installed_before} to {canonical}; "
+            "pass --allow-downgrade to install an older release",
+            target=canonical,
+        )
+
+    if installed_before == canonical:
+        # Match the default PyPI path's `not result.behind` contract: "already
+        # on target" still runs the services tail so any daemon serving an
+        # older generation rolls onto `canonical`, then emits `update_report`.
+        # Require exact canonical string equality (not PEP 440 numeric
+        # equivalence) so an unpublished trailing-zero spelling like
+        # `0.136.36.0` is never reported as already installed over `0.136.36`.
+        print(f"local-operator {installed_before} is already at target {canonical}")
+        _reach("services")
+        stage = _run_services_tail(services=services)
+        _reach("report")
+        _emit_update_report(install_version=installed_before, target=canonical, stage=stage)
+        return 0
+
+    if kind is InstallKind.EDITABLE:
+        return _fail("environment", "refused", editable_refusal(), target=canonical)
+    if kind is InstallKind.UNKNOWN:
+        return _fail("environment", "refused", unknown_refusal(), target=canonical)
+
+    evidence, failure_kind, failure_msg = _verify_target_publication(canonical)
+    if evidence is None:
+        return _fail("check", failure_kind, failure_msg, target=canonical)
+
+    if is_downgrade:
+        print(
+            f"warning: downgrading on purpose — current install {installed_before}, "
+            f"target {canonical}; the install marker will record {DOWNGRADE_NOTE}",
+            file=sys.stderr,
+        )
+
+    if is_git_snapshot():
+        print(git_snapshot_notice())
+
+    verb = "downgrading" if is_downgrade else "upgrading"
+    print(f"local-operator {installed_before} (target is {canonical})")
+    print(f"{verb} via {installer_label(kind)}…")
+    previous_generation = (
+        previous_generation_for_reclaim() if upgrade_runs_in_generation(kind) else None
+    )
+    pruned: list[str] = []
+    promoted: list[Path] = []
+    _reach("install")
+    upgrade_kwargs: dict[str, Any] = {
+        "target": canonical,
+        "kind": kind,
+        "target_mode": "exact",
+        "publication": evidence,
+        "on_prune": lambda plan: pruned.extend(prune_notice_lines(plan)),
+        "on_promoted": promoted.append,
+        "team_signing_prompt": True,
+        "reclaim": False,
+    }
+    if is_downgrade:
+        upgrade_kwargs["note"] = DOWNGRADE_NOTE
+    try:
+        installed = perform_upgrade(**upgrade_kwargs)
+    except UpdateError as exc:
+        step = _progress().step
+        return _fail(
+            step,
+            _classify_failure(step, exc),
+            str(exc),
+            target=canonical,
+            failure_code=_failure_code(exc),
+        )
+    if installed != canonical:
+        return _fail(
+            "install",
+            "refused",
+            f"installer reported {installed}, not the requested {canonical}",
+            target=canonical,
+        )
+
+    print(f"installed {installed}")
+    _print_current_generation()
+    _reach("services")
+    stage = _run_services_tail(services=services, installed=True)
+    if promoted:
+        reclaim_after_promotion(
+            promoted[0],
+            previous=previous_generation,
+            on_prune=lambda plan: pruned.extend(prune_notice_lines(plan)),
+        )
+    for line in pruned:
+        print(line)
+    if not services:
+        _advise_inplace_daemons(kind, installed=True)
+    _roll_after_update(before=installed_before, after=installed, via="update", roll=roll)
+    _reach("report")
+    _emit_update_report(
+        install_version=installed,
+        target=canonical,
+        stage=stage,
+        promoted_generation=promoted[0] if promoted else None,
+    )
+    return 0
+
+
 def _update_command_body(
     *,
     check: bool = False,
@@ -13212,6 +13471,7 @@ def _update_command_body(
     services_only: bool = False,
     refresh_mobile: bool = False,
     from_snapshot: str | None = None,
+    target_version: str | None = None,
     services: bool = True,
     allow_downgrade: bool = False,
     roll: bool = True,
@@ -13265,6 +13525,42 @@ def _update_command_body(
     on that path can answer.
     """
     _begin_update()
+    if target_version is not None:
+        # Reject conflicting flag combinations fail-closed BEFORE the hidden
+        # refresh flags so `--target-version X --refresh-daemons` never
+        # silently runs a refresh child instead of refusing.
+        if refresh_daemons:
+            return _fail(
+                "check",
+                "refused",
+                "--target-version cannot be combined with --refresh-daemons",
+            )
+        if refresh_mobile:
+            return _fail(
+                "check",
+                "refused",
+                "--target-version cannot be combined with --refresh-mobile",
+            )
+        if from_snapshot is not None:
+            return _fail(
+                "check",
+                "refused",
+                "--target-version installs a published PyPI release; "
+                "--from-snapshot installs a tree",
+            )
+        if check:
+            return _fail(
+                "check",
+                "refused",
+                "--check compares against PyPI; --target-version installs an exact release",
+            )
+        return _target_version_command(
+            target_version,
+            services=services,
+            allow_downgrade=allow_downgrade,
+            roll=roll,
+        )
+
     if refresh_daemons:
         # Handed off to a watched background worker when slow (see
         # ``_run_refresh_child``): the parent's bound must never be what kills a
@@ -13295,7 +13591,7 @@ def _update_command_body(
         return _fail(
             "check",
             "refused",
-            "--allow-downgrade applies to --from-snapshot; "
+            "--allow-downgrade applies to --from-snapshot or --target-version; "
             "the PyPI path only installs newer versions",
         )
 
@@ -13448,6 +13744,7 @@ def update_command(
     services_only: bool = False,
     refresh_mobile: bool = False,
     from_snapshot: str | None = None,
+    target_version: str | None = None,
     services: bool = True,
     allow_downgrade: bool = False,
     roll: bool = True,
@@ -13474,6 +13771,7 @@ def update_command(
             services_only=services_only,
             refresh_mobile=refresh_mobile,
             from_snapshot=from_snapshot,
+            target_version=target_version,
             services=services,
             allow_downgrade=allow_downgrade,
             roll=roll,

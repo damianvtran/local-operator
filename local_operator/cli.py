@@ -2911,6 +2911,22 @@ def build_cli_parser() -> LocalizedArgumentParser:
         default=None,
         help=(_up.from_snapshot().envelope(locale=help_locale)["text"]),
     )
+    # Pin an exact published PyPI release instead of chasing whatever is newest
+    # at execution time. Desktop's combined "Install all updates" relies on
+    # this so a release uploaded mid-confirmation cannot silently substitute
+    # for the reviewed version. Refuses downgrades unless --allow-downgrade is
+    # also passed.
+    update_parser.add_argument(
+        "--target-version",
+        dest="target_version",
+        metavar="VERSION",
+        default=None,
+        # i18n: ignore pinned target-version CLI copy pending translation
+        help=(
+            "Install an exact published PyPI release instead of the latest "
+            "(refuses downgrades unless --allow-downgrade is also passed)"
+        ),
+    )
     # The deliberate-downgrade override for --from-snapshot: without it a target
     # STRICTLY OLDER than the install the pointer names is refused before any
     # install work (update.classify_snapshot_downgrade). Named after the flag
@@ -21464,6 +21480,7 @@ def main() -> int:
                 services_only=bool(getattr(args, "services_only", False)),
                 refresh_mobile=bool(getattr(args, "refresh_mobile", False)),
                 from_snapshot=getattr(args, "from_snapshot", None),
+                target_version=getattr(args, "target_version", None),
                 services=not bool(getattr(args, "no_services", False)),
                 allow_downgrade=bool(getattr(args, "allow_downgrade", False)),
                 roll=not bool(getattr(args, "no_roll", False)),

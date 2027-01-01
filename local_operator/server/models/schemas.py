@@ -946,6 +946,17 @@ class HealthCheckResponse(BaseModel):
             "null when not served by `lop serve` or not yet resolved"
         ),
     )
+    # Positive capability advertisement: defaulted to False so parsing a payload
+    # from a server predating Phase 18A fails closed rather than assuming
+    # `lop update --target-version <VERSION>` is supported.
+    update_target_version: bool = Field(
+        default=False,
+        description=(
+            "Whether this install's `lop update` CLI supports pinning an exact "
+            "PyPI release via `--target-version <VERSION>` (false when absent "
+            "on older servers)"
+        ),
+    )
 
 
 class WebsocketConnectionType(str, Enum):
