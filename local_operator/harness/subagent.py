@@ -3182,6 +3182,7 @@ def _make_runner(
         forced_snapshot = False
         take_checkpoint: Callable[..., Awaitable[None]] | None = None
         child: Session | None = None
+        activity = None
         unsubscribe: Callable[[], None] | None = None
         # Mutable cells the relay handler writes into across the run.
         final: dict[str, Any] = {"text": "", "error": None}
@@ -3224,6 +3225,11 @@ def _make_runner(
                 apply_subagent_budget=(surface is None),
                 include_tool_intent=include_tool_intent,
             )
+            # Subscribe before publishing this child to comms or starting any
+            # turn. A parent relay is lossy and cannot distinguish descendants.
+            parent_activity = getattr(parent_session, "_exec_activity", None)
+            if parent_activity is not None:
+                activity = parent_activity.child(child)
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
             try:
@@ -3679,6 +3685,10 @@ def _make_runner(
                 raise ChildFailedWithBrowserFates(failed_text) from exc
             raise
         finally:
+            if activity is not None:
+                activity.close(
+                    {"completed": "ok", "cancelled": "cancelled"}.get(settled_status, "error")
+                )
             await stop_checkpoint_background()
             if (
                 checkpoint is not None
