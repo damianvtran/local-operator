@@ -53,9 +53,13 @@ private func canonical(_ object: [String: Any]) throws -> Data {
 }
 
 // ASCII can still reorder next to RTL labels (42_Acct-X becomes Acct-X_42).
-// Isolate only at display time: never modify a binding, proof, or empty tenant.
+// NSAlert also hyphenates long words, making a missing dash look real. Give
+// AppKit a zero-width break opportunity between ASCII characters instead.
+// These controls belong only in display text, never a binding or proof.
 private func displayValue(_ raw: String) -> String {
-    raw.isEmpty ? "" : "\u{2066}\(raw)\u{2069}"  // LRI … PDI
+    guard !raw.isEmpty else { return "" }
+    let breakable = raw.map(String.init).joined(separator: "\u{200B}")
+    return "\u{2066}\(breakable)\u{2069}"  // LRI … PDI
 }
 
 @MainActor final class CloudEnrollment {

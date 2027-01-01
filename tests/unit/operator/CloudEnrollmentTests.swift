@@ -162,21 +162,33 @@ private func check(_ ok: Bool, _ name: String) {
 // Logical string equality misses bidi transpositions. Measure glyph order in
 // native layout, without showing a dialog or depending on an operator's locale.
 private func checkDisplayOrder(_ row: String, _ value: String) {
-    let range = (row as NSString).range(of: value, options: .backwards)
-    let line = CTLineCreateWithAttributedString(NSAttributedString(string: row))
-    var glyphs: [(CGFloat, Int)] = []
-    for run in CTLineGetGlyphRuns(line) as! [CTRun] {
-        let count = CTRunGetGlyphCount(run)
-        var indices = [CFIndex](repeating: 0, count: count)
-        var points = [CGPoint](repeating: .zero, count: count)
-        CTRunGetStringIndices(run, CFRange(), &indices)
-        CTRunGetPositions(run, CFRange(), &points)
-        for i in indices.indices where NSLocationInRange(indices[i], range) {
-            glyphs.append((points[i].x, indices[i]))
+    // Check the rendered text, not an approximation with the controls removed.
+    let run = value.map(String.init).joined(separator: "\u{200B}")
+    let range = (row as NSString).range(of: run, options: .backwards)
+    check(range.location != NSNotFound, "break opportunities between literal characters")
+    let font = CTFontCreateUIFontForLanguage(.system, 13, nil)!
+    let text = NSAttributedString(string: row, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+    let path = CGPath(rect: CGRect(x: 0, y: 0, width: 408, height: 400), transform: nil)
+    let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(text), CFRange(), path, nil)
+    check(CTFrameGetVisibleStringRange(frame).length == text.length, "complete wrapped field")
+    var order: [Int] = []
+    for line in CTFrameGetLines(frame) as! [CTLine] {
+        var glyphs: [(CGFloat, Int)] = []
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let count = CTRunGetGlyphCount(run)
+            var indices = [CFIndex](repeating: 0, count: count)
+            var points = [CGPoint](repeating: .zero, count: count)
+            CTRunGetStringIndices(run, CFRange(), &indices)
+            CTRunGetPositions(run, CFRange(), &points)
+            for i in indices.indices where NSLocationInRange(indices[i], range)
+                && (row as NSString).character(at: indices[i]) != 0x200B
+            {
+                glyphs.append((points[i].x, indices[i]))
+            }
         }
+        order += glyphs.sorted { $0.0 < $1.0 }.map(\.1)
     }
-    let order = glyphs.sorted { $0.0 < $1.0 }.map(\.1)
-    check(order == Array(range.location..<NSMaxRange(range)), "visual identifier order")
+    check(order == Array(stride(from: range.location, to: NSMaxRange(range), by: 2)), "visual identifier order")
 }
 
 @MainActor private func packagedDisclosure(_ vector: [String: Any], _ anchor: Data) throws {
@@ -194,7 +206,15 @@ private func checkDisplayOrder(_ row: String, _ value: String) {
             let native = bundle.localizedString(forKey: key, value: nil, table: CloudHostRelease.table)
             check(native == value, "Foundation lookup")
         }
-        for (account, tenant) in [("42_Acct-X", "9_Team-7"), ("_Acct-123_", "-9--5_B_"), ("123-Mac_A-6", "")] {
+        // AppKit previously synthesized a hyphen at 408 pt, making the real
+        // dash in each second identifier visually indistinguishable.
+        let letters = String(repeating: "internationalfinance", count: 4)
+        let hex = "c0d4c2ccc9791ae5c44aa9e3cc21c95224e758092fb6a5f218745b3a615d78a"
+        for (account, tenant) in [
+            ("42_Acct-X", "9_Team-7"), ("_Acct-123_", "-9--5_B_"), ("123-Mac_A-6", ""),
+            (letters, hex),
+            (letters.prefix(65) + "-" + letters.dropFirst(65), hex.prefix(42) + "-" + hex.dropFirst(42)),
+        ] {
             let binding = CloudEnrollment.Binding(
                 account: account, tenant: tenant, loginDigest: Data(), ownerPublicKey: Data(),
                 anchorDigest: Data(), policyDigest: anchor.hash256, scopes: ["approve_once"],
@@ -204,8 +224,9 @@ private func checkDisplayOrder(_ row: String, _ value: String) {
             let rows = review.disclosure { entries[$0]! }.components(separatedBy: "\n")
             for (row, field) in zip(rows, review.fields) {
                 let (key, raw) = field
+                let logical = row.replacingOccurrences(of: "\u{200B}", with: "")
                 let isolated = raw.isEmpty ? "" : "\u{2066}\(raw)\u{2069}"
-                check(row == entries[key]! + ": " + isolated, "isolated display field")
+                check(logical == entries[key]! + ": " + isolated, "isolated display field")
                 if !raw.isEmpty { checkDisplayOrder(row, raw) }
             }
             check(review.fields[0].1 == account && review.fields[1].1 == tenant, "unmodified IDs")

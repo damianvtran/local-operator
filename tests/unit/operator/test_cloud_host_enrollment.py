@@ -90,7 +90,9 @@ def test_native_ceremony(tmp_path: Path) -> None:
     resources.mkdir(parents=True)
     subprocess.run(
         [sys.executable, "-IBS", _MAC / "stage_cloud_disclosures.py", resources],
-        env=env, check=True, cwd=tmp_path,
+        env=env,
+        check=True,
+        cwd=tmp_path,
     )
     binary = tmp_path / "ceremony"
     # Only the test executable targets 14: CLT 27 lacks x86_64 slices in its

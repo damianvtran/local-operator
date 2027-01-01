@@ -18,9 +18,21 @@ NAMESPACE = "operator.cloud_enrollment"
 # Keep the signing job Python/stdlib-only. The native test checks this inventory
 # against CloudHostRelease.disclosure + scopes, not just against English.
 KEYS = (
-    "code", "enroll", "confirm", "cancel", "presence", "account_id", "tenant_id",
-    "fingerprint", "root.presence", "not_after_ms", "policy_digest", "expires_at_ms",
-    "transaction_sha256", "approve_once", "loosen_session",
+    "code",
+    "enroll",
+    "confirm",
+    "cancel",
+    "presence",
+    "account_id",
+    "tenant_id",
+    "fingerprint",
+    "root.presence",
+    "not_after_ms",
+    "policy_digest",
+    "expires_at_ms",
+    "transaction_sha256",
+    "approve_once",
+    "loosen_session",
 )
 
 

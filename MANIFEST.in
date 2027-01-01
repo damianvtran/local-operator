@@ -20,3 +20,11 @@
 prune packaging/macos/__pycache__
 global-exclude *.py[cod]
 graft packaging/macos
+
+# The pre-signing stage uses the same append-only reader in a checkout and
+# in a release source archive. It verifies the whole immutable baseline, but
+# needs only the enrollment suffixes. Keep audit inputs out of package data.
+include scripts/i18n/ledger.py
+include i18n/languages.json i18n/audit-history.json i18n/ledger.json
+include i18n/ledger/*.json
+include i18n/audit-history/*/operator.cloud_enrollment.json
