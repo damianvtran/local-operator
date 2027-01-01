@@ -20937,12 +20937,12 @@ def main() -> int:
 
         release_launcher()
 
-    # Fast-path ``lop --version`` / ``lop -V`` before logging setup, saver
-    # folding, or building the 50+ subcommand parser (which eagerly imports
-    # ``update.py`` and renders every localized help string). Raises
-    # ``SystemExit(0)`` to match argparse's ``action="version"`` contract
-    # (including in-process callers such as Windows launcher tests).
-    if sys.argv[1:] in (["--version"], ["-V"]):
+    # Fast-path bare ``lop --version`` before logging setup, saver folding, or
+    # building the 50+ subcommand parser (which eagerly imports ``update.py``
+    # and renders every localized help string). Raises ``SystemExit(0)`` to
+    # match argparse's ``action="version"`` contract (including in-process
+    # callers such as Windows launcher tests).
+    if sys.argv[1:] == ["--version"]:
         try:
             print(f"v{_fast_installed_version()}")
         except BrokenPipeError:

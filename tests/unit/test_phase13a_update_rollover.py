@@ -29,16 +29,15 @@ REPO = Path(__file__).resolve().parents[2]
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("flag", ["--version", "-V"])
-def test_version_fast_path_matches_installed_version_without_importing_update(flag: str) -> None:
-    """``lop --version`` / ``-V`` prints ``v<version>``, exits 0, without importing ``update``."""
+def test_version_fast_path_matches_installed_version_without_importing_update() -> None:
+    """``lop --version`` prints ``v<version>``, exits 0, without importing ``update``."""
     expected = f"v{update_mod.installed_version()}"
     probe = (
         "import json, sys\n"
-        f"sys.argv = ['lop', {flag!r}]\n"
+        "sys.argv = ['lop', '--version']\n"
         "from local_operator import cli\n"
         "def _boom():\n"
-        "    raise AssertionError('build_cli_parser must not run on --version/-V fast path')\n"
+        "    raise AssertionError('build_cli_parser must not run on --version fast path')\n"
         "cli.build_cli_parser = _boom\n"
         "code = None\n"
         "try:\n"
@@ -74,18 +73,27 @@ def test_version_fast_path_matches_installed_version_without_importing_update(fl
 
 
 def test_version_fast_path_honours_loaded_update_and_cli_module_entry() -> None:
-    """Subprocess ``-m local_operator.cli --version`` and ``-V`` exit 0 with identical output."""
+    """Subprocess ``-m local_operator.cli --version`` exits 0; unregistered ``-V`` exits 2."""
     expected = f"v{update_mod.installed_version()}"
-    for flag in ("--version", "-V"):
-        proc = subprocess.run(
-            [sys.executable, "-m", "local_operator.cli", flag],
-            capture_output=True,
-            text=True,
-            cwd=str(REPO),
-            timeout=60,
-        )
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        assert proc.stdout.strip() == expected
+    proc = subprocess.run(
+        [sys.executable, "-m", "local_operator.cli", "--version"],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert proc.stdout.strip() == expected
+
+    # Unregistered ``-V`` is not fast-pathed and matches ``build_cli_parser()`` (exit 2).
+    proc_short = subprocess.run(
+        [sys.executable, "-m", "local_operator.cli", "-V"],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        timeout=60,
+    )
+    assert proc_short.returncode == 2
 
 
 def test_version_fast_path_with_extra_flags_falls_through_to_parser(
@@ -176,6 +184,66 @@ def test_main_does_not_prioritize_non_serve_or_reload_early(
     assert called == []
 
 
+def test_prioritize_serve_loop_does_not_import_fastapi_pydantic_or_desktop() -> None:
+    """MAJOR-1: early QoS elevation must stay stdlib-only before FastAPI/Pydantic imports."""
+    probe = (
+        "import json, sys\n"
+        "from local_operator.server import serve_qos\n"
+        "serve_qos.prioritize_serve_loop()\n"
+        "print('META:' + json.dumps({\n"
+        "    'fastapi': 'fastapi' in sys.modules,\n"
+        "    'pydantic': 'pydantic' in sys.modules,\n"
+        "    'starlette': 'starlette' in sys.modules,\n"
+        "    'desktop': 'local_operator.server.desktop' in sys.modules,\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    meta = json.loads(proc.stdout.strip().splitlines()[-1].removeprefix("META:"))
+    assert meta == {"fastapi": False, "pydantic": False, "starlette": False, "desktop": False}
+
+    # Same guarantee through cli.main() on an early-QoS serve invocation.
+    cli_probe = (
+        "import json, sys\n"
+        "sys.argv = ['lop', 'serve', '--bogus-flag']\n"
+        "from local_operator import cli\n"
+        "code = None\n"
+        "try:\n"
+        "    cli.main()\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code\n"
+        "print('META:' + json.dumps({\n"
+        "    'code': code,\n"
+        "    'fastapi': 'fastapi' in sys.modules,\n"
+        "    'pydantic': 'pydantic' in sys.modules,\n"
+        "    'starlette': 'starlette' in sys.modules,\n"
+        "    'desktop': 'local_operator.server.desktop' in sys.modules,\n"
+        "}))\n"
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-c", cli_probe],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        timeout=60,
+    )
+    assert proc2.returncode == 0, proc2.stderr[-2000:]
+    meta2 = json.loads(proc2.stdout.strip().splitlines()[-1].removeprefix("META:"))
+    assert meta2 == {
+        "code": 2,
+        "fastapi": False,
+        "pydantic": False,
+        "starlette": False,
+        "desktop": False,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 2. Strip bytecode overrides + slim refresh entrypoint + resilient deadline
 # ---------------------------------------------------------------------------
@@ -238,6 +306,113 @@ def test_start_watched_worker_strips_bytecode_overrides_for_non_app_worker(
     assert len(seen_env) == 1
     assert "PYTHONPYCACHEPREFIX" not in seen_env[0]
     assert "PYTHONDONTWRITEBYTECODE" not in seen_env[0]
+
+
+def test_rung2_generation_spawn_from_app_bundle_parent_strips_bytecode_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3: rung-2 ``executable=None`` uses ``argv[0]``, never the ``.app`` parent's exe."""
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", "/tmp/electron-pycache")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(
+        sys,
+        "executable",
+        "/Applications/Local Operator.app/Contents/Resources/python/bin/python3",
+    )
+    gen_python = "/Users/example/.local/share/lop/generations/g1/tools/local-operator/bin/python3"
+
+    # Rung-2 generation child: executable=None, argv[0]=gen_python -> MUST strip both vars.
+    env = update_mod._refresh_child_env(
+        60.0,
+        executable=None,
+        argv=[gen_python, SAFE_PATH_FLAG, "-m", "local_operator.update", "--refresh-mobile"],
+    )
+    assert "PYTHONPYCACHEPREFIX" not in env
+    assert "PYTHONDONTWRITEBYTECODE" not in env
+
+    # Rung-2 .app child: executable=None, argv[0]=.app python -> MUST preserve both vars.
+    app_env = update_mod._refresh_child_env(
+        60.0,
+        executable=None,
+        argv=[sys.executable, SAFE_PATH_FLAG, "-m", "local_operator.update", "--refresh-mobile"],
+    )
+    assert app_env["PYTHONPYCACHEPREFIX"] == "/tmp/electron-pycache"
+    assert app_env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+    # Same behavior inside _start_watched_worker for rung-2 (executable=None).
+    seen_env: list[dict[str, str]] = []
+
+    class _FakeProc:
+        pid = 99998
+
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda _argv, **kw: seen_env.append(dict(kw["env"])) or _FakeProc()
+    )
+    update_mod._start_watched_worker(
+        unit="serve",
+        argv=[gen_python, SAFE_PATH_FLAG, "-m", "local_operator.services", "--retry-serve-move"],
+        executable=None,
+        bound_s=30.0,
+        runs_root=tmp_path,
+    )
+    assert len(seen_env) == 1
+    assert "PYTHONPYCACHEPREFIX" not in seen_env[0]
+    assert "PYTHONDONTWRITEBYTECODE" not in seen_env[0]
+
+
+def test_refresh_invocations_fall_back_to_cli_for_pre_phase13a_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-2: an older target generation without ``update.__main__`` uses ``cli.py``."""
+    old_root = tmp_path / "gen-old" / "tools" / "local-operator"
+    old_python = old_root / "bin" / "python3"
+    old_python.parent.mkdir(parents=True)
+    old_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    old_update = old_root / "lib" / "python3.14" / "site-packages" / "local_operator" / "update.py"
+    old_update.parent.mkdir(parents=True)
+    old_update.write_text("def update_command():\n    return 0\n", encoding="utf-8")
+
+    monkeypatch.setattr(update_mod, "current_interpreter", lambda: old_python)
+    monkeypatch.setattr(update_mod, "current_install_root", lambda: old_root)
+    monkeypatch.setattr(
+        procname, "spawn_identity_for_interpreter", lambda _label, interp: (interp, None)
+    )
+
+    m_inv = update_mod._mobile_restart_invocation()
+    d_inv = update_mod._daemon_refresh_invocation()
+    assert m_inv is not None and d_inv is not None
+    assert m_inv[0][1:] == [
+        SAFE_PATH_FLAG,
+        "-m",
+        "local_operator.cli",
+        "update",
+        "--refresh-mobile",
+    ]
+    assert d_inv[0][1:] == [
+        SAFE_PATH_FLAG,
+        "-m",
+        "local_operator.cli",
+        "update",
+        "--refresh-daemons",
+        "--services-only",
+    ]
+
+    # Once the target generation's update.py exposes __main__ + _main, slim entry is selected.
+    old_update.write_text(
+        'def _main(argv=None):\n    return 0\nif __name__ == "__main__":\n    _main()\n',
+        encoding="utf-8",
+    )
+    m_new = update_mod._mobile_restart_invocation()
+    d_new = update_mod._daemon_refresh_invocation()
+    assert m_new is not None and d_new is not None
+    assert m_new[0][1:] == [SAFE_PATH_FLAG, "-m", "local_operator.update", "--refresh-mobile"]
+    assert d_new[0][1:] == [
+        SAFE_PATH_FLAG,
+        "-m",
+        "local_operator.update",
+        "--refresh-daemons",
+        "--services-only",
+    ]
 
 
 def test_slim_refresh_invocations_and_module_entrypoint() -> None:
@@ -629,6 +804,42 @@ def test_expired_publication_evidence_falls_back_to_fresh_fetch(
     with pytest.raises(update_mod.UpdateError, match="refetched"):
         update_mod.install_into_generation(
             version="0.136.99", target_mode="latest", publication=expired
+        )
+    assert calls == [("0.136.99", "latest")]
+
+
+@pytest.mark.parametrize(
+    ("artifact", "url", "digest"),
+    [
+        ("../evil.whl", "https://files.pythonhosted.org/packages/x.whl", "a" * 64),
+        ("x.whl", "http://127.0.0.1:9/evil.whl", "a" * 64),
+        ("x.whl", "https://evil.example/x.whl", "a" * 64),
+        ("x.whl", "https://files.pythonhosted.org/packages/x.whl", "not-a-sha256"),
+    ],
+)
+def test_invalid_publication_evidence_is_rejected_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, artifact: str, url: str, digest: str
+) -> None:
+    """MINOR-2: forged/malformed ``PublicationEvidence`` never bypasses ``_fresh_publication``."""
+    forged = update_mod.PublicationEvidence(
+        "0.136.99",
+        "latest",
+        artifact,
+        url,
+        digest,
+        time.monotonic() + 60.0,
+    )
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+
+    def stop_at_publish(target: str, mode: str) -> None:
+        calls.append((target, mode))
+        raise update_mod.UpdateError("refetched-invalid")
+
+    monkeypatch.setattr(update_mod, "_fresh_publication", stop_at_publish)
+    with pytest.raises(update_mod.UpdateError, match="refetched-invalid"):
+        update_mod.install_into_generation(
+            version="0.136.99", target_mode="latest", publication=forged
         )
     assert calls == [("0.136.99", "latest")]
 

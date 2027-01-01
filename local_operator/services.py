@@ -1688,9 +1688,12 @@ def restart_services(
     THE ONE OWNER of that sentence, so ``lop update`` and ``lop services
     restart`` cannot drift into two different ideas of what "everything" means.
 
-    The supervised daemons go first and are repaired by a child of the NEW build
+    The supervised daemons are repaired by a child of the NEW build
     (``update.refresh_daemons_after_upgrade``, which owns that rule and its
-    reasons); the ``serve`` reloads follow. A run that moved nothing is a
+    reasons) CONCURRENTLY with the ``serve`` reloads so ``lop serve`` begins
+    rolling over immediately after the pointer flip rather than waiting behind
+    launchd plist rewrites; the returned list still preserves deterministic
+    ``[supervised..., serve...]`` ordering. A run that moved nothing is a
     success with nothing to say — the list comes back with skips in it rather
     than with an error.
 

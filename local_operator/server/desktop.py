@@ -421,19 +421,9 @@ def _relaunchable_argv() -> list[str] | None:
     would orphan the app's ``ChildProcess`` handle, and the ``ps -E`` exposure it closes is
     the macOS/BSD ``KERN_PROCARGS2`` / Linux ``/proc/<pid>/environ`` shape.
     """
-    if os.name != "posix":
-        return None
-    argv = list(getattr(sys, "orig_argv", []) or [])
-    if len(argv) < 2 or not sys.executable:
-        return None
-    from local_operator import procname
+    from local_operator.server import serve_qos
 
-    if procname.is_own_launch():
-        return argv
-    for index, item in enumerate(argv[1:-1], start=1):
-        if item == "-c":
-            return argv if _DESKTOP_SERVE_PROGRAM in argv[index + 1] else None
-    return None
+    return serve_qos._relaunchable_argv()
 
 
 def _relaunch_with_bearer_fd() -> None:

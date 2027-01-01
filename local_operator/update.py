@@ -3312,6 +3312,16 @@ class PublicationEvidence:
 _PUBLICATION_FRESH_S = 15.0
 
 
+def _valid_publication_evidence(evidence: PublicationEvidence) -> bool:
+    """Fail-closed validation for caller-supplied :class:`PublicationEvidence`."""
+    if not evidence.artifact or Path(evidence.artifact).name != evidence.artifact:
+        return False
+    parsed = urlparse(evidence.url)
+    if parsed.scheme != "https" or parsed.hostname != "files.pythonhosted.org":
+        return False
+    return bool(re.fullmatch(r"[0-9a-f]{64}", evidence.digest))
+
+
 def _publication_evidence_from_document(
     target: str, mode: str, document: dict[str, Any]
 ) -> PublicationEvidence | None:
@@ -5173,6 +5183,7 @@ def install_into_generation(
         and publication.target == version
         and publication.mode == mode
         and time.monotonic() < publication.fresh_until
+        and _valid_publication_evidence(publication)
     ):
         built: PublicationEvidence | None = publication
     else:
@@ -9321,18 +9332,45 @@ def _is_inside_app_bundle(executable: str | Path | None) -> bool:
     return any(part.endswith(".app") for part in parts)
 
 
+def _child_target_path(
+    executable: str | Path | None = None, argv: Sequence[str] | None = None
+) -> str | Path | None:
+    """Resolve the child executable path: explicit ``executable``, else ``argv[0]``."""
+    if executable:
+        return executable
+    if argv:
+        return argv[0]
+    return None
+
+
 def _strip_bytecode_overrides(
-    env: dict[str, str], *, executable: str | Path | None = None
+    env: dict[str, str],
+    *,
+    executable: str | Path | None = None,
+    argv: Sequence[str] | None = None,
 ) -> dict[str, str]:
-    """Drop bytecode-redirect env vars for non-``.app`` generation children."""
-    target = executable if executable is not None else sys.executable
+    """Drop bytecode-redirect env vars for non-``.app`` generation children.
+
+    Uses ``executable`` first (rung-1 branded spawns), then ``argv[0]`` (rung-2
+    unbranded spawns where ``executable`` is ``None`` and ``argv[0]`` is the
+    generation interpreter path), falling back to ``sys.executable`` only when
+    neither is supplied. That way a ``.app`` parent launching a rung-2
+    generation child still strips ``PYTHONPYCACHEPREFIX`` and
+    ``PYTHONDONTWRITEBYTECODE``.
+    """
+    target = _child_target_path(executable, argv) or sys.executable
     if not _is_inside_app_bundle(target):
         env.pop("PYTHONPYCACHEPREFIX", None)
         env.pop("PYTHONDONTWRITEBYTECODE", None)
     return env
 
 
-def _refresh_child_env(timeout: float, *, executable: str | Path | None = None) -> dict[str, str]:
+def _refresh_child_env(
+    timeout: float,
+    *,
+    executable: str | Path | None = None,
+    argv: Sequence[str] | None = None,
+) -> dict[str, str]:
     """The refresh child's environment: this process's, plus its hand-off time.
 
     The child hands off :data:`_REFRESH_HANDOFF_MARGIN_S` before ``timeout`` (the
@@ -9353,7 +9391,7 @@ def _refresh_child_env(timeout: float, *, executable: str | Path | None = None) 
     # very bug the hand-off fixes (PR #4004 review R1-5 / QA Q2). The nested child
     # is a refresh child in its own right and hands off under its own watchdog.
     env.pop(_REFRESH_ROLE_ENV, None)
-    return _strip_bytecode_overrides(env, executable=executable)
+    return _strip_bytecode_overrides(env, executable=executable, argv=argv)
 
 
 def _refresh_runs_root() -> Path:
@@ -9587,7 +9625,7 @@ def _start_watched_worker(
         # told apart from a daemon the worker never reached.
         "env": {**(worker_env or {}), _REFRESH_ROLE_ENV: "worker", "PYTHONUNBUFFERED": "1"},
     }
-    watchdog_env = _strip_bytecode_overrides(dict(os.environ), executable=executable)
+    watchdog_env = _strip_bytecode_overrides(dict(os.environ), executable=executable, argv=argv)
     watchdog = subprocess.Popen(
         [sys.executable, "-I", "-c", _REFRESH_WATCHDOG_SOURCE, json.dumps(spec)],
         stdin=subprocess.DEVNULL,
@@ -9921,6 +9959,42 @@ def schedule_serve_move_retry(
         return False
 
 
+def _target_supports_slim_update_entry() -> bool:
+    """True only when the post-upgrade interpreter's ``update.py`` defines ``__main__``.
+
+    Pre-Phase-13A generations have no ``if __name__ == "__main__":`` entry point
+    in ``local_operator/update.py``: invoking them with
+    ``-P -m local_operator.update --refresh-mobile`` silently exits 0 without
+    doing anything, causing the parent to report ``MobileRefresh(kind="restarted")``
+    or skip daemon refresh. Fail closed to ``local_operator.cli update ...``
+    whenever the target build cannot be proven to expose the slim entry point.
+    """
+    interpreter = current_interpreter()
+    if interpreter is None or str(interpreter) == sys.executable:
+        return True
+    roots: list[Path] = [interpreter.parent.parent]
+    install_root = current_install_root()
+    if install_root is not None and install_root not in roots:
+        roots.append(install_root)
+    for root in roots:
+        site = _site_packages(root)
+        if site is None:
+            continue
+        update_py = site / "local_operator" / "update.py"
+        if not update_py.is_file():
+            continue
+        try:
+            size = update_py.stat().st_size
+            with update_py.open("rb") as handle:
+                if size > 4096:
+                    handle.seek(size - 4096)
+                tail = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return False
+        return 'if __name__ == "__main__":' in tail and "_main(" in tail
+    return False
+
+
 def _mobile_restart_invocation() -> tuple[list[str], str | None] | None:
     """``(argv, executable)`` for the mobile unit's child, ``update --refresh-mobile``.
 
@@ -9964,13 +10038,20 @@ def _mobile_restart_invocation() -> tuple[list[str], str | None] | None:
     """
     from local_operator import procname
 
-    # Dispatch via the slim ``local_operator.update`` module entrypoint rather
-    # than ``local_operator.cli`` so the child avoids building the 50+ subparser
-    # CLI tree just to bounce mobile.
+    # Dispatch via the slim ``local_operator.update`` module entrypoint only
+    # when the target generation exposes ``__main__``; older builds fall back
+    # to ``local_operator.cli update --refresh-mobile`` so downgrades/rollbacks
+    # never silently exit 0 without bouncing mobile.
+    if _target_supports_slim_update_entry():
+        return _post_upgrade_invocation(
+            procname.LABEL_MOBILE_RESTART,
+            ["--refresh-mobile"],
+            module="local_operator.update",
+        )
     return _post_upgrade_invocation(
         procname.LABEL_MOBILE_RESTART,
-        ["--refresh-mobile"],
-        module="local_operator.update",
+        ["update", "--refresh-mobile"],
+        module="local_operator.cli",
     )
 
 
@@ -10034,7 +10115,7 @@ def refresh_mobile_after_upgrade(*, deadline: float | None = None) -> MobileRefr
             timeout=timeout,
             # The hand-off time rides in the env so a slow bounce is handed to the
             # child's background worker BEFORE this bound can kill it.
-            env=_refresh_child_env(timeout, executable=executable),
+            env=_refresh_child_env(timeout, executable=executable, argv=argv),
         )
         if completed.returncode != 0:
             tail = (completed.stderr or completed.stdout or "").strip()
@@ -10082,15 +10163,21 @@ def _daemon_refresh_invocation() -> tuple[list[str], str | None] | None:
     """
     from local_operator import procname
 
+    if _target_supports_slim_update_entry():
+        return _post_upgrade_invocation(
+            procname.LABEL_DAEMONS_REFRESH,
+            # ``--services-only``: this child's caller owns the mobile half. An upgrade
+            # bounces that daemon itself concurrently (:func:`refresh_daemons_after_upgrade`),
+            # so a child that bounced it too would restart the phone relay twice for one
+            # upgrade. Dispatched via slim ``local_operator.update`` rather than full
+            # ``local_operator.cli`` to skip building 50+ argparse subparsers.
+            ["--refresh-daemons", "--services-only"],
+            module="local_operator.update",
+        )
     return _post_upgrade_invocation(
         procname.LABEL_DAEMONS_REFRESH,
-        # ``--services-only``: this child's caller owns the mobile half. An upgrade
-        # bounces that daemon itself concurrently (:func:`refresh_daemons_after_upgrade`),
-        # so a child that bounced it too would restart the phone relay twice for one
-        # upgrade. Dispatched via slim ``local_operator.update`` rather than full
-        # ``local_operator.cli`` to skip building 50+ argparse subparsers.
-        ["--refresh-daemons", "--services-only"],
-        module="local_operator.update",
+        ["update", "--refresh-daemons", "--services-only"],
+        module="local_operator.cli",
     )
 
 
@@ -10386,7 +10473,7 @@ def refresh_service_daemons_after_upgrade(*, deadline: float | None = None) -> D
             timeout=timeout,
             # See ``_refresh_child_env``: the child hands a slow restart off before
             # this bound fires, so the kill below is reserved for a wedged child.
-            env=_refresh_child_env(timeout, executable=executable),
+            env=_refresh_child_env(timeout, executable=executable, argv=argv),
         )
     except subprocess.TimeoutExpired as exc:
         # The kill is the bound working as designed; what must not happen is that it
