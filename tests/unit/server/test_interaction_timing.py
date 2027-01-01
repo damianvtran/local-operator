@@ -1,13 +1,57 @@
 """Only the first usable paint and classified interactions produce timing records."""
 
+import asyncio
 import json
 import threading
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 
 from local_operator.server import interaction_timing as timing
+from local_operator.tunnels.request_log import RequestLog
+
+
+def _reset_interaction_timing_state() -> None:
+    """Clear process-global interaction_timing state so tests do not share a log handle."""
+    timing._pending.clear()
+    timing._writer = None
+    old_log = timing._log
+    timing._log = None
+    if old_log is not None:
+        try:
+            old_log.close()
+        except OSError:
+            pass
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _isolate_interaction_timing_state() -> AsyncIterator[None]:
+    """Isolate module-level interaction_timing state across tests and xdist workers.
+
+    Earlier tests on the same worker (for example ASGI requests that never run
+    lifespan teardown) can leave ``timing._log`` open on their own ``log_dir()``
+    or leave a stale ``_writer``/``_pending`` behind. Resetting before each test
+    ensures monkeypatching ``timing.log_dir`` always opens a fresh log in
+    ``tmp_path``, and flushing/clearing afterward prevents leaks onward.
+    """
+    _reset_interaction_timing_state()
+    try:
+        yield
+    finally:
+        timing._pending.clear()
+        if (
+            timing._writer is not None
+            and timing._writer.get_loop() is not asyncio.get_running_loop()
+        ):
+            timing._writer = None
+        try:
+            await timing.flush()
+        finally:
+            _reset_interaction_timing_state()
 
 
 @pytest.mark.asyncio
@@ -372,3 +416,74 @@ async def test_receipt_route_rejects_junk_cheaply_and_writes_nothing(tmp_path, m
     assert timing.record_receipt({"session_id": SESSION}) is False
     await timing.flush()
     assert not (tmp_path / timing.LOG_NAME).exists()
+
+
+class TestPreOpenedLogIsolation:
+    """Verify the autouse fixture isolates a test even when an earlier test leaked state."""
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def leaked_prior_state(
+        cls, tmp_path_factory: pytest.TempPathFactory
+    ) -> Iterator[tuple[Path, RequestLog]]:
+        """Simulate a prior test on the same xdist worker that opened ``timing._log``
+        without calling ``timing.flush()``, leaving an open log, queued row, and a
+        task bound to a closed event loop."""
+        prior_dir = tmp_path_factory.mktemp("leaked_interaction_timing")
+        leaked_log = RequestLog(prior_dir / timing.LOG_NAME)
+        leaked_log.record({"op": "leaked", "status": 200, "at": 0.0, "ms": 0.0})
+        stale_loop = asyncio.new_event_loop()
+        try:
+
+            async def _noop() -> None:
+                return None
+
+            stale_task = stale_loop.create_task(_noop())
+            stale_loop.run_until_complete(stale_task)
+        finally:
+            stale_loop.close()
+        timing._log = leaked_log
+        timing._writer = stale_task
+        timing._pending.append({"op": "stale_pending", "status": 200, "at": 0.0, "ms": 0.0})
+        try:
+            yield prior_dir, leaked_log
+        finally:
+            _reset_interaction_timing_state()
+
+    @pytest.mark.asyncio
+    async def test_pre_opened_log_does_not_hijack_monkeypatched_log_dir(
+        self,
+        leaked_prior_state: tuple[Path, RequestLog],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        prior_dir, leaked_log = leaked_prior_state
+        # The function-scoped autouse fixture runs after the class-scoped leak
+        # fixture and must close/clear all leaked globals before the test body.
+        assert timing._log is None
+        assert timing._writer is None
+        assert not timing._pending
+        assert leaked_log._handler is None
+
+        calls: list[int] = []
+
+        def location() -> Path:
+            calls.append(threading.get_ident())
+            return tmp_path
+
+        monkeypatch.setattr(timing, "log_dir", location)
+        assert timing.record_receipt(_valid_body()) is True
+        await timing.flush()
+
+        assert calls
+        isolated_rows = [
+            json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()
+        ]
+        assert len(isolated_rows) == 1
+        assert isolated_rows[0]["op"] == "receipt"
+        assert isolated_rows[0]["stream_id"] == STREAM
+
+        prior_rows = [
+            json.loads(line) for line in (prior_dir / timing.LOG_NAME).read_text().splitlines()
+        ]
+        assert [row["op"] for row in prior_rows] == ["leaked"]
