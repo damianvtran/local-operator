@@ -1827,10 +1827,13 @@ def _handoff_read_attach_outran_s(pool: Any) -> float:
     if not callable(hint_of):
         return 0.0
     try:
-        return float(hint_of())
+        raw = hint_of()
     except Exception:  # noqa: BLE001 — a hint never blocks a move
         logger.debug("[facade-prewarm] read-attach outran hint unavailable", exc_info=True)
         return 0.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    return float(raw)
 
 
 def capture_move_handoff(app: Any) -> Path | None:

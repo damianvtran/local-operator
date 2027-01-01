@@ -21,7 +21,7 @@ import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -90,7 +90,8 @@ def test_the_handoff_writer_records_the_outran_window(tmp_path: Path) -> None:
     assert record["written"]["read_attach_outran_s"] == module.ADAPTIVE_ATTACH_GRACE_QUIET_S
 
     # Unreadable values mean "no carry": the pre-existing behaviour.
-    for bad in (float("nan"), float("inf"), -3.0, True, "12", None):
+    bad_values: tuple[Any, ...] = (float("nan"), float("inf"), -3.0, True, "12", None)
+    for bad in bad_values:
         assert module.write_prewarm_handoff(tmp_path, [SID], read_attach_outran_s=bad) == 1
         record = module._read_prewarm_handoff_record(tmp_path)
         assert record["written"]["read_attach_outran_s"] == 0.0, bad
@@ -126,14 +127,17 @@ async def test_the_leaving_pool_reports_its_longest_armed_quiet_window(tmp_path:
     try:
         now = time.monotonic()
         assert pool.prewarm_handoff_read_attach_outran_s() == 0.0
-        pool.bridges["aaaa00000001"] = SimpleNamespace(
-            remote_row=None, _read_attach_outran_until=now + 10.0
+        pool.bridges["aaaa00000001"] = cast(
+            "module.DesktopSessionBridge",
+            SimpleNamespace(remote_row=None, _read_attach_outran_until=now + 10.0),
         )
-        pool.bridges["aaaa00000002"] = SimpleNamespace(
-            remote_row=None, _read_attach_outran_until=now + 30.0
+        pool.bridges["aaaa00000002"] = cast(
+            "module.DesktopSessionBridge",
+            SimpleNamespace(remote_row=None, _read_attach_outran_until=now + 30.0),
         )
-        pool.bridges["aaaa00000003"] = SimpleNamespace(
-            remote_row=SimpleNamespace(), _read_attach_outran_until=now + 40.0
+        pool.bridges["aaaa00000003"] = cast(
+            "module.DesktopSessionBridge",
+            SimpleNamespace(remote_row=SimpleNamespace(), _read_attach_outran_until=now + 40.0),
         )
         remaining = pool.prewarm_handoff_read_attach_outran_s()
         assert 25.0 < remaining <= 30.0, remaining
