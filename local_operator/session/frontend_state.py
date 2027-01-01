@@ -8855,6 +8855,52 @@ def _resolve_process_cpu_clock(clock: Any = time) -> Callable[[], float]:
 _process_cpu_s: Callable[[], float] = _resolve_process_cpu_clock()
 
 
+class PendingFrontendPublish:
+    """The subscriber fan-out of ONE applied update, held until the loop can run it.
+
+    ``FrontendStateStore._apply_update`` does the payload-proportional work —
+    reduce, row validation, freeze, install — and returns this handle so the
+    caller decides WHERE the delivery runs. The inline paths (``apply_update``,
+    ``apply_update_view``) call :meth:`publish` immediately; a viewer that
+    reduces off its loop (``AttachedSession``'s serial frontend applier) carries
+    the handle to the loop thread, because subscriber callbacks are loop-affine
+    (the desktop bridge subscribes there) — the reduce moves, the delivery order
+    does not.
+
+    ``subscribers`` is the audience ``_install`` captured under
+    ``_publish_lock`` together with the installed state. A joiner admitted
+    after that install is in the NEXT update's list, never this one, so the
+    fan-out keeps the exact-once, in-sequence guarantee ``_join`` documents.
+    ``started``/``cpu_started`` are the readings taken when the reduce began, so
+    the slow-apply diagnostic still reports the whole wall (reduce + fan-out)
+    and process CPU even when the two halves ran on different threads.
+    """
+
+    __slots__ = ("_store", "_subscribers", "_update", "_started", "_cpu_started", "_site")
+
+    def __init__(
+        self,
+        store: "FrontendStateStore",
+        subscribers: list[Callable[[FrontendUpdate], None]],
+        update: FrontendUpdate,
+        started: float,
+        cpu_started: float,
+        site: str,
+    ) -> None:
+        self._store = store
+        self._subscribers = subscribers
+        self._update = update
+        self._started = started
+        self._cpu_started = cpu_started
+        self._site = site
+
+    def publish(self) -> None:
+        """Deliver the installed update to the audience captured with it."""
+        self._store._fan_out(
+            self._subscribers, self._update, self._started, self._cpu_started, self._site
+        )
+
+
 class FrontendStateStore:
     """Atomic snapshot/update store shared by local and remote sessions.
 
@@ -9706,7 +9752,25 @@ class FrontendStateStore:
         self._apply_update(update, publish=publish)
         return PublicStateView(self._state)
 
-    def _apply_update(self, update: FrontendUpdate, *, publish: bool = True) -> None:
+    def apply_update_for_publish(
+        self, update: FrontendUpdate
+    ) -> tuple[PublicStateView, "PendingFrontendPublish"]:
+        """Apply ``update`` WITHOUT fanning out; return the view and the publish handle.
+
+        THE SEPARABLE STEP an off-loop applier needs. Everything proportional to
+        the payload — the reduce, the validation of moved rows and the freeze +
+        install — runs on the calling thread, while the fan-out itself stays
+        loop-affine and ordered: the caller invokes
+        :meth:`PendingFrontendPublish.publish` on the store's loop thread, once
+        per applied update, in install order. ``apply_update_view`` keeps the
+        inline path unchanged (reduce and fan-out in one call).
+        """
+        pending = self._apply_update(update, publish=False)
+        return PublicStateView(self._state), pending
+
+    def _apply_update(
+        self, update: FrontendUpdate, *, publish: bool = True
+    ) -> "PendingFrontendPublish":
         """Apply one already-validated ordered delta from the runtime.
 
         A DEGRADED delta advances the sequence and touches nothing else. The
@@ -9749,9 +9813,12 @@ class FrontendStateStore:
             subscribers = self._install(
                 self._state.model_copy(update={"sequence": update.sequence})
             )
+            pending = PendingFrontendPublish(
+                self, subscribers, update, started, cpu_started, "apply-degraded"
+            )
             if publish:
-                self._fan_out(subscribers, update, started, cpu_started, "apply-degraded")
-            return
+                pending.publish()
+            return pending
         # The roster is copied PER ROW below, and only for rows that changed: a
         # whole-``changes`` deep copy was ~2.5 ms of a 252-row delta on its own,
         # almost all of it rows the delta merely repeated.
@@ -10026,8 +10093,10 @@ class FrontendStateStore:
                     if job.id in bodies or (job.id in recorded and recorded[job.id][1] is job)
                 }
         self._todo_sequences = todo_sequences
+        pending = PendingFrontendPublish(self, subscribers, update, started, cpu_started, "apply")
         if publish:
-            self._fan_out(subscribers, update, started, cpu_started, "apply")
+            pending.publish()
+        return pending
 
     def _reusable_job(
         self, job_id: str, prior: JobState | None, received: Any, update: FrontendUpdate

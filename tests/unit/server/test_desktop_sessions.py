@@ -7637,6 +7637,7 @@ async def test_a_bound_move_publishes_the_moved_directory_at_once(move_api) -> N
                 "changes": {"conversation_title": "Final owner update"},
             }
         )
+        bridge.remote._flush_frontend_applies()
         assert bridge.remote.frontend_state.cwd == str(after)
         assert bridge.remote.frontend_state.conversation_title == "Final owner update"
 

@@ -3842,11 +3842,11 @@ async def test_a_degrade_folded_into_an_in_flight_refresh_is_still_retried(
         # rather than assumed.
         for _ in range(400):
             buffered = remote._pending_frontend_updates
-            if buffered and any(update.degraded for update in buffered):
+            if buffered and any(frame.get("degraded") for frame in buffered):
                 break
             await asyncio.sleep(0.02)
         buffered = remote._pending_frontend_updates
-        assert buffered and any(update.degraded for update in buffered), (
+        assert buffered and any(frame.get("degraded") for frame in buffered), (
             "the degraded frame never reached the in-flight pass's buffer, so this run "
             "does not exercise the delegating branch this test exists for"
         )
