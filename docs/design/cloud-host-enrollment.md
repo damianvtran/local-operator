@@ -1,0 +1,64 @@
+# macOS Cloud enrollment evidence (not activated)
+
+[Verified-device amendment](https://app.notion.com/p/447f0efb9266811da47cef1b260affd8) · [Authority v1](https://github.com/radient-ml/agent-server/blob/631dcd344e3f18b509674954e6b079504c8e874a/docs/remote-compute-cloud/cloud-authority-v1.md) · [Operator anchor](./approval-authority.md#21-the-trust-anchor--decided-by-measurement-not-assumption)
+
+`packaging/macos/lop-keyagent/CloudEnrollment.swift` is a separate in-process
+producer for **initial root enrollment only**. It is not linked into the signed
+helper. There is no CLI verb, dispatch, IPC listener, config switch, account
+adapter, key creation, trust root, decision, grant or issuance here. In
+particular, the existing generic `sign` verb can prove possession but cannot
+prove installation. A root is not an app-bound answer key.
+
+## Protected inputs
+
+- Only a protected host integration can implement `ProtectedEnrollment`. Its
+  `current()` must independently supply the authenticated interactive account
+  and exact tenant, login digest (never a raw login), pinned account public key,
+  canonical installed-statement digest (`trust.anchor_bytes`), current policy
+  digest (SHA-256 of the same canonical effective statement as the verifier),
+  selected privileges and expiry. It must fail if any fact, root eligibility,
+  freshness, MFA, revocation or policy check is unavailable. No caller evidence,
+  renderer, login session or installed-policy claim is such an implementation.
+- Require a **previously admitted**, per-account, production App Attest key and
+  exact reviewed code-directory hash for this build and architecture. An
+  independent provisioner must have checked the Apple chain, nonce, environment,
+  key, signing-identifier RP, expected Team ID, version, Developer ID validation
+  category 6 and exact macOS SIP/full-security ACL blob. See [Apple's server
+  validation guide](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server).
+  [WWDC26 session 201](https://developer.apple.com/videos/play/wwdc2026/201/)
+  adds macOS 27+ despite older `isSupported` prose; runtime support **and**
+  actual eligibility of the signed build remain mandatory and unproven here.
+- Signed, audited native `CloudEnrollment` disclosure resources are a required
+  integration input, not shipped here. No missing-copy fallback. The Mac reads
+  the installed root-owned statement directly, displays the random one-use
+  code locally and sends only the plan to the protected account channel. That
+  channel must require the matching code, exact account review and authenticated
+  owner confirmation. The Mac verifies its Ed25519 proof over the reconstructed
+  authority transaction before native review and a fresh main-key gesture.
+
+## Output is not authority
+
+After verifying the exact ECDSA possession signature, the producer requests one
+Apple assertion with this `clientDataHash` (raw bytes; `H` is SHA-256):
+
+```text
+H("lop-cloud-macos-enrollment-v1" || 00 || appAttestID[32] || cdhash[20] ||
+  H(installed statement) || H(canonical transaction) || H(possession DER))
+```
+
+This is a private evidence commitment, **not** an extension to the authority
+confirmation schema. Deliver `UnverifiedEvidence` only to the independent
+provisioner. It must independently reconstruct and match all commitments and
+verify the Apple assertion, RP, current admission, increasing counter, host
+isolation and presence enforcement. App Attest does not directly attest the
+operator key's ACL. Never treat a returned blob as a verdict or forward it as
+`installed_proof`. Do not retry a lost or cancelled ceremony. No provisioning,
+trust changes, live eligibility or protected display guarantees are established
+by the offline test.
+
+`tests/unit/operator/test_cloud_host_enrollment.py` builds and exercises the
+native ceremony with a historical synthetic subset of `cloud-enrollment-v1.json`.
+The fixture provides a policy commitment, not its preimage. The test independently
+pins that commitment, uses the actual Python installer serialization, verifies
+existing owner and possession signatures and checks the Apple challenge preimage
+without contacting a service, opening a keychain or raising a prompt.
