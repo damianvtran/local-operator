@@ -11351,13 +11351,27 @@ class DesktopSessionBridge:
             }
         return await transcript_find.find_view(self.root, self.session_id, query=query, limit=limit)
 
-    async def watch(self, subscription_id: str, *, visible: bool, can_notify: bool) -> None:
+    async def watch(
+        self,
+        subscription_id: str,
+        *,
+        visible: bool,
+        can_notify: bool,
+        sync: bool = True,
+    ) -> None:
         sub = self.subscribers.get(subscription_id)
         if sub is None or sub.overflow:
             raise KeyError("This event subscription is no longer connected")
         sub.visible, sub.can_notify = visible, can_notify
         sub.expires = time.monotonic() + WATCH_TTL
-        await self.refresh_watch()
+        if sync:
+            await self.refresh_watch()
+        else:
+            # HTTP ``POST /watch`` heartbeats update local lease state and
+            # coalesce the runtime RPC off the request path so a slow or
+            # restarting owner cannot stall HTTP 200 behind the 5 s watch-ack
+            # envelope.
+            self.schedule_refresh_watch()
         if self.watch_task is None or self.watch_task.done():
             self.watch_task = asyncio.create_task(self._expire_watches())
 
@@ -12743,14 +12757,17 @@ class DesktopSessionBridge:
                 await self._arm_dwell(sub)
             else:
                 self.subscribers.pop(sub.id, None)
-            # ASGI disconnect runs inside a cancelled anyio scope. Cleanup must
-            # still reach the runtime; otherwise a dead renderer leaves presence
-            # asserted until TTL expiry and the bridge never releases its socket.
-            # Skip during server shutdown so a slow runtime watch-ack RPC (up to
-            # 5 s) cannot stall HTTP stream close before ``lifespan.shutdown()``.
+            # ASGI disconnect runs inside a cancelled anyio scope. Schedule the
+            # coalesced background refresh instead of awaiting ``refresh_watch()``
+            # inline: an inline await serializes on ``self.watch_lock`` behind up
+            # to 5 s watch-ack timeouts, stacking rapid disconnects into 5-21 s
+            # teardown stalls and holding ``PaintHeldResponse``'s process-wide
+            # interactive paint hold until teardown exits.
+            # ``_quiesce_detach_locked()`` cancels ``_refresh_watch_task`` cleanly
+            # on detach/close. Skip during server shutdown so stream close never
+            # queues watch RPCs ahead of ``lifespan.shutdown()``.
             if not shutting_down:
-                with CancelScope(shield=True), contextlib.suppress(ConnectionError, RuntimeError):
-                    await self.refresh_watch()
+                self.schedule_refresh_watch()
 
 
 @dataclass(frozen=True)

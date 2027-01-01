@@ -1550,6 +1550,18 @@ _ASK_QUEUE_OPS = frozenset(
     {"ask_respond", "ask_revise", "ask_decline", "ask_dismiss", "bridge_decide"}
 )
 
+#: Desktop presence lease mutations routed onto :attr:`_ClientConn.presence_chain`.
+#:
+#: Why a dedicated chain rather than unchained or ``conn.op_chain``: preserves
+#: strict FIFO ordering *among* presence ops from the same connection (e.g.
+#: ``desktop_watch`` followed immediately by ``desktop_withdraw`` cannot
+#: reorder and clobber the newer lease state), while completely decoupling them
+#: from ``conn.op_chain`` (turns, prompts, commands), ``conn.switch_chain``,
+#: ``conn.ask_chain``, and ``conn.steer_chain`` so presence heartbeats never
+#: stall behind parked prompts and prompts never head-of-line block behind
+#: presence beats.
+_PRESENCE_OPS = frozenset({"desktop_watch", "desktop_withdraw"})
+
 #: The error frame's message bound. A refusal's prose is unbounded in principle
 #: (provider text, nested causes), and every reader prints it on one receipt.
 ERROR_MESSAGE_MAX = 400
@@ -3542,6 +3554,12 @@ class _ClientConn:
     #: slow command on ``op_chain``), preserving FIFO among steers and switch
     #: ordering while eliminating head-of-line stalls on busy sessions.
     steer_chain: asyncio.Task[None] | None = None
+    #: The last desktop presence op admitted on this connection. Presence ops
+    #: wait on THIS rather than on ``op_chain`` so a parked prompt/command
+    #: cannot head-of-line block ``desktop_watch`` / ``desktop_withdraw`` (and
+    #: vice versa), while preserving FIFO ordering among presence mutations —
+    #: see :data:`_PRESENCE_OPS`.
+    presence_chain: asyncio.Task[None] | None = None
     #: Set once the most recently admitted ``defer_ok`` switch on this
     #: connection has written its ``queued`` ack. A later deferred switch
     #: acks only after it, so acks stay in send order even though each ack
@@ -7199,6 +7217,10 @@ class RuntimeServer:
         # ``op_chain``. They still wait on earlier steers (FIFO) and any active
         # model/effort switch on ``switch_chain``.
         steer = chained and not switch and not ask_queue and op == "steer"
+        # Presence lease mutations wait only on earlier presence ops on this
+        # connection, never on ``op_chain``, ``switch_chain``, ``ask_chain``, or
+        # ``steer_chain``: see :data:`_PRESENCE_OPS`.
+        presence = chained and not switch and not ask_queue and not steer and op in _PRESENCE_OPS
         previous: asyncio.Task[None] | None = None
         wait_set: set[asyncio.Task[None]] = set()
         if switch:
@@ -7213,6 +7235,10 @@ class RuntimeServer:
             for dep in (conn.steer_chain, conn.switch_chain):
                 if dep is not None and not dep.done():
                     wait_set.add(dep)
+        elif presence:
+            previous = conn.presence_chain
+            if previous is not None:
+                wait_set.add(previous)
         elif chained:
             previous = conn.op_chain
             if previous is not None:
@@ -7262,6 +7288,11 @@ class RuntimeServer:
             # do not stall behind ask mutations, and ``stop``/``cancel`` keep
             # their exact chaining on ``op_chain``.
             conn.ask_chain = task
+        elif presence:
+            # Completely decoupled from ``op_chain``: prompts/commands never
+            # stall behind presence beats, and presence beats never stall behind
+            # turns.
+            conn.presence_chain = task
         elif chained:
             conn.op_chain = task
         conn.op_tasks.add(task)
@@ -9906,6 +9937,12 @@ class RuntimeServer:
                 "unwatch",
                 "watch_job",
                 "unwatch_job",
+                # Desktop presence lease ops mutate only connection/session
+                # presence tracking, never session projection state: skipping
+                # the post-ack refresh/push avoids hopping onto a busy session
+                # loop and serializing a full projection frame on every beat.
+                "desktop_watch",
+                "desktop_withdraw",
                 "stop",
                 "stop_if_idle",
                 "retire_if_pristine",

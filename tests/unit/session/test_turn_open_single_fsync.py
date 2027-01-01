@@ -118,3 +118,80 @@ def test_turn_phase_mark_is_a_noop_outside_an_admitted_prompt() -> None:
     stub._turn_phase_mark("turn_open")  # no clock: a wake, steer-only run, etc.
     stub._log_turn_phases()
     assert stub._turn_phases is None
+
+
+def test_admitted_yields_so_cross_thread_prompt_ack_resolves_before_post_admission_setup(
+    tmp_path: Path,
+) -> None:
+    """``admitted.set_result(None)`` yields before post-admission turn setup runs.
+
+    Structural cross-thread proof (no wall-clock sleeps): ``ServingSessionHandle``
+    runs on a dedicated session loop thread via ``@_on_session_loop``
+    (``asyncio.run_coroutine_threadsafe`` + ``await asyncio.shield(admitted)``).
+    Blocking the session loop thread inside ``_start_turn_start_verification_baseline``
+    must NOT prevent the caller loop's ``await handle.prompt(...)`` from returning
+    ``"prompt admitted"`` immediately — proving all three ready-queue hops flushed
+    the cross-thread ACK before post-admission setup started.
+    """
+    import threading
+
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from tests.e2e.harness import ScriptedStream, build_session, text_turn
+
+    session_loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+
+    def _run_session_loop() -> None:
+        asyncio.set_event_loop(session_loop)
+        loop_ready.set()
+        session_loop.run_forever()
+
+    thread = threading.Thread(target=_run_session_loop, daemon=True)
+    thread.start()
+    assert loop_ready.wait(5.0)
+
+    baseline_entered = threading.Event()
+    baseline_release = threading.Event()
+
+    async def _exercise() -> None:
+        session = build_session(tmp_path / "sess", ScriptedStream([text_turn("ok")]))
+        handle = ServingSessionHandle(session, session_loop, cwd=str(tmp_path))
+        original_baseline = session._start_turn_start_verification_baseline
+
+        def _blocking_baseline(initial: Any) -> None:
+            # Simulates synchronous post-admission work blocking the session
+            # loop thread. If ``_run_turn`` did not yield enough turns after
+            # ``admitted.set_result(None)`` to flush ``asyncio.shield`` +
+            # ``ServingSessionHandle.prompt`` + ``run_coroutine_threadsafe``'s
+            # ``_chain_future`` callback, the caller's ``handle.prompt()`` below
+            # cannot resolve until this gate releases.
+            baseline_entered.set()
+            baseline_release.wait(5.0)
+            original_baseline(initial)
+
+        session._start_turn_start_verification_baseline = (  # type: ignore[method-assign]
+            _blocking_baseline
+        )
+        try:
+            prompt_task = asyncio.create_task(handle.prompt("hello", command_id="cmd-yield-ack"))
+            result = await asyncio.wait_for(prompt_task, timeout=5.0)
+            assert result == "prompt admitted"
+            # Wait until the turn reaches post-admission setup, or verify it
+            # did not block prompt admission even if already parked inside it.
+            assert await asyncio.to_thread(baseline_entered.wait, 5.0)
+            assert (
+                not baseline_release.is_set()
+            ), "handle.prompt() must resolve BEFORE post-admission baseline work completes"
+        finally:
+            baseline_release.set()
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(handle.dispose(), session_loop)
+            )
+            session._transcript.close()
+
+    try:
+        asyncio.run(_exercise())
+    finally:
+        session_loop.call_soon_threadsafe(session_loop.stop)
+        thread.join(timeout=5.0)
+        session_loop.close()

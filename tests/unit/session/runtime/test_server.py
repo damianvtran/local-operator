@@ -321,6 +321,7 @@ async def _dial(
     record: registry.SessionRecord,
     *,
     client: str | None = None,
+    surface: str | None = None,
     locality: str | None = None,
     slash_consumers: list[str] | None = None,
 ):
@@ -329,6 +330,8 @@ async def _dial(
     auth: dict[str, object] = {"key": record.control_key}
     if client is not None:
         auth["client"] = client
+    if surface is not None:
+        auth["surface"] = surface
     if locality is not None:
         auth["locality"] = locality
     if slash_consumers is not None:
@@ -7958,6 +7961,178 @@ async def test_a_tui_hosted_owner_answers_a_deferred_switch_on_landing() -> None
         assert replies[0].get("queued") is not True and replies[0]["detail"] != "queued"
         assert handle.commands == ["/model test/A"], "the switch ran before the reply"
     finally:
+        if writer is not None:
+            writer.close()
+        runtime.close()
+
+
+class _ParkedPromptCountingRefreshHandle(FakeHandle):
+    """Handle whose ``prompt()`` parks on a gate and whose ``refresh()`` is counted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompt_entered = threading.Event()
+        self.release_prompt = threading.Event()
+        self.refresh_calls = 0
+
+    async def prompt(self, text: str, *args: Any, **kwargs: Any) -> str:
+        self.prompt_entered.set()
+        await asyncio.to_thread(self.release_prompt.wait, 5.0)
+        return await super().prompt(text, *args, **kwargs)
+
+    async def refresh(self) -> None:
+        self.refresh_calls += 1
+        await super().refresh()
+
+
+@pytest.mark.asyncio
+async def test_desktop_watch_and_withdraw_bypass_parked_prompt_and_skip_refresh_push() -> None:
+    """Presence ops run on ``presence_chain`` (never behind ``prompt``) with no refresh/push."""
+    handle = _ParkedPromptCountingRefreshHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    push_calls = 0
+    original_push = runtime._push
+
+    async def counting_push(*args: Any, **kwargs: Any) -> None:
+        nonlocal push_calls
+        push_calls += 1
+        await original_push(*args, **kwargs)
+
+    runtime._push = counting_push  # type: ignore[method-assign]
+    runtime.start()
+    writer = None
+    try:
+        record = await _wait_record()
+        reader, writer = await _dial(record, client="attach", surface="desktop")
+
+        # Park a prompt on conn.op_chain.
+        await _send(writer, {"op": "prompt", "req": 1, "text": "hold op_chain"})
+        assert await asyncio.to_thread(handle.prompt_entered.wait, 5.0)
+
+        # Reset counters after handshake so only presence ops are measured.
+        handle.refresh_calls = 0
+        push_calls = 0
+
+        # Both desktop_watch and desktop_withdraw must ACK while prompt is still parked.
+        await _send(writer, {"op": "desktop_watch", "req": 2, "visible": True, "can_notify": True})
+        ack_watch = await asyncio.wait_for(_until(reader, "ack", 2), timeout=5.0)
+        assert ack_watch["detail"] == "desktop lease renewed"
+        assert not handle.release_prompt.is_set(), "desktop_watch waited for parked prompt"
+        assert runtime.watching_surfaces() == frozenset({"desktop"})
+
+        await _send(writer, {"op": "desktop_withdraw", "req": 3})
+        ack_withdraw = await asyncio.wait_for(_until(reader, "ack", 3), timeout=5.0)
+        assert ack_withdraw["detail"] == "desktop lease withdrawn"
+        assert not handle.release_prompt.is_set(), "desktop_withdraw waited for parked prompt"
+        assert runtime.attached_surfaces() == frozenset()
+
+        assert handle.refresh_calls == 0, "presence ops must not invoke handle.refresh()"
+        assert push_calls == 0, "presence ops must not invoke runtime._push()"
+
+        handle.release_prompt.set()
+        ack_prompt = await asyncio.wait_for(_until(reader, "ack", 1), timeout=5.0)
+        assert ack_prompt["op"] == "ack"
+    finally:
+        handle.release_prompt.set()
+        if writer is not None:
+            writer.close()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_desktop_watch_on_presence_chain_does_not_block_prompt_on_op_chain() -> None:
+    """A stalled ``presence_chain`` op must never head-of-line block ``prompt`` on ``op_chain``."""
+    handle = FakeHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    watch_ack_entered = threading.Event()
+    watch_ack_release = threading.Event()
+    original_send = runtime._send_to
+
+    async def gated_send(conn: Any, frame: dict[str, Any]) -> None:
+        if frame.get("op") == "ack" and frame.get("req") == 10:
+            watch_ack_entered.set()
+            await asyncio.to_thread(watch_ack_release.wait, 5.0)
+        await original_send(conn, frame)
+
+    runtime._send_to = gated_send  # type: ignore[method-assign]
+    runtime.start()
+    writer = None
+    try:
+        record = await _wait_record()
+        reader, writer = await _dial(record, client="attach", surface="desktop")
+
+        # Park desktop_watch on conn.presence_chain inside its ACK write.
+        await _send(writer, {"op": "desktop_watch", "req": 10, "visible": True, "can_notify": True})
+        assert await asyncio.to_thread(watch_ack_entered.wait, 5.0)
+
+        # Prompt on the same connection runs on conn.op_chain and ACKs immediately.
+        await _send(writer, {"op": "prompt", "req": 11, "text": "must not stall"})
+        ack_prompt = await asyncio.wait_for(_until(reader, "ack", 11), timeout=5.0)
+        assert ack_prompt["op"] == "ack"
+        assert not watch_ack_release.is_set(), "prompt waited for stalled desktop_watch"
+
+        watch_ack_release.set()
+        ack_watch = await asyncio.wait_for(_until(reader, "ack", 10), timeout=5.0)
+        assert ack_watch["detail"] == "desktop lease renewed"
+    finally:
+        watch_ack_release.set()
+        if writer is not None:
+            writer.close()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_watch_then_withdraw_preserves_fifo_order_on_presence_chain() -> None:
+    """Rapid ``desktop_watch`` -> ``desktop_withdraw`` on one connection stay strictly FIFO."""
+    handle = FakeHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    first_entered = threading.Event()
+    first_release = threading.Event()
+    order: list[int] = []
+    original_send = runtime._send_to
+
+    async def gated_send(conn: Any, frame: dict[str, Any]) -> None:
+        req = frame.get("req")
+        if frame.get("op") == "ack" and req in (20, 21):
+            order.append(int(req))
+            if req == 20:
+                first_entered.set()
+                await asyncio.to_thread(first_release.wait, 5.0)
+        await original_send(conn, frame)
+
+    runtime._send_to = gated_send  # type: ignore[method-assign]
+    runtime.start()
+    writer = None
+    try:
+        record = await _wait_record()
+        reader, writer = await _dial(record, client="attach", surface="desktop")
+
+        # Pipeline desktop_watch immediately followed by desktop_withdraw on one socket.
+        writer.write(
+            json.dumps(
+                {"op": "desktop_watch", "req": 20, "visible": True, "can_notify": True}
+            ).encode()
+            + b"\n"
+            + json.dumps({"op": "desktop_withdraw", "req": 21}).encode()
+            + b"\n"
+        )
+        await writer.drain()
+        assert await asyncio.to_thread(first_entered.wait, 5.0)
+
+        # While req 20 still holds presence_chain, req 21 has not overtaken it.
+        assert order == [20], f"desktop_withdraw overtook in-flight desktop_watch: {order}"
+        assert runtime.watching_surfaces() == frozenset({"desktop"})
+
+        first_release.set()
+        ack_watch = await asyncio.wait_for(_until(reader, "ack", 20), timeout=5.0)
+        ack_withdraw = await asyncio.wait_for(_until(reader, "ack", 21), timeout=5.0)
+        assert ack_watch["detail"] == "desktop lease renewed"
+        assert ack_withdraw["detail"] == "desktop lease withdrawn"
+        assert order == [20, 21]
+        assert runtime.attached_surfaces() == frozenset()
+        assert runtime._desktop_attach_seen == 0.0
+    finally:
+        first_release.set()
         if writer is not None:
             writer.close()
         runtime.close()

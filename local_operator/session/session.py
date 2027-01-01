@@ -35961,6 +35961,17 @@ class Session:
                     # only now may a producer discard its retained command.
                     admitted.set_result(None)
                     self._turn_phase_mark("user_row")
+                    # Yield the session loop so the awaiting prompt RPC flushes
+                    # its cross-thread ACK before post-admission setup runs
+                    # (_start_turn_start_verification_baseline,
+                    # _note_advice_inputs, rebuild_spend_if_needed). Three
+                    # ready-queue turns cover the full wakeup chain on this loop:
+                    #   1. asyncio.shield(admitted) outer-future callback,
+                    #   2. ServingSessionHandle.prompt() resuming and returning,
+                    #   3. run_coroutine_threadsafe's _chain_future callback
+                    #      waking RuntimeServer's serving loop to write the ACK.
+                    for _ in range(3):
+                        await asyncio.sleep(0)
 
             # Completion-verification turn-start baseline (git HEAD, bounded
             # workspace stat walk + fingerprints, passive-discovery

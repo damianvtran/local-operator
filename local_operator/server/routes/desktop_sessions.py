@@ -6298,7 +6298,9 @@ async def child_message(session_id: str, child_id: str, body: ChildMessage, requ
                     model=body.model,
                     **inline_ui_opt_in(inline_ui),
                 )
-                await bridge.refresh_watch()
+                pending_watch = _schedule_bridge_refresh_watch(bridge)
+                if pending_watch is not None:
+                    await pending_watch
                 return {
                     "status": "admitted",
                     "command_id": body.request_id,
@@ -9432,7 +9434,12 @@ async def watch(session_id: str, body: Watch, request: Request):
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
     ):
-        await bridge.watch(body.subscription_id, visible=body.visible, can_notify=body.can_notify)
+        await bridge.watch(
+            body.subscription_id,
+            visible=body.visible,
+            can_notify=body.can_notify,
+            sync=False,
+        )
         return reply({"lease_seconds": 45})
 
 
