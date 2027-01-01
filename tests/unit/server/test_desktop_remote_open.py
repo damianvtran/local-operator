@@ -1268,7 +1268,7 @@ async def test_the_events_route_forwards_entry_ts_into_the_open_frame(remote_api
 
         # ...and the interactive-first admission hold the /events route takes
         # (``DesktopSessions.hold_interactive_open``); nothing here is held.
-        def hold_interactive_open(self):
+        def hold_interactive_open(self, *_args: Any, **_kwargs: Any):
             return lambda: None
 
         @contextlib.asynccontextmanager
