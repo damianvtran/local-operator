@@ -66,11 +66,13 @@ class _Streams:
     def __init__(self, *streams: list[CloudStreamEvent]) -> None:
         self.streams = iter(streams)
         self.calls: list[str] = []
+        self.offers: list[bool] = []
         self.waiting = asyncio.Event()
 
     async def stream(
-        self, sid: str, *, cursor: str | None
+        self, sid: str, *, cursor: str | None = None, runner_handoff: bool = False
     ) -> AsyncGenerator[CloudStreamEvent, None]:
+        self.offers.append(runner_handoff)
         self.calls.append(f"open {sid} {cursor}")
         try:
             for event in next(self.streams, []):
@@ -216,7 +218,11 @@ async def test_confirmed_binding_keeps_epoch_and_fences_provisioning_reads() -> 
             _projection(3, "first", "replay"),
         ]
     )
-    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    facade = CloudSessionFacade(
+        "c_test",
+        client=cast(CloudComputeClient, streams),
+        summary={"session_id": "c_test", "status": "provisioning"},
+    )
     events: list[Any] = []
     initial_version = facade.cloud_requests.version
     try:
@@ -229,6 +235,7 @@ async def test_confirmed_binding_keeps_epoch_and_fences_provisioning_reads() -> 
         await asyncio.wait_for(cancelled.wait(), DEADLOCK_GUARD_S)
         await asyncio.wait_for(refreshed.wait(), DEADLOCK_GUARD_S)
         assert streams.calls == ["open c_test None"]
+        assert streams.offers == [True]
         assert facade.cloud_requests.version > initial_version
         assert [_text(e.message) for e in events if isinstance(e, MessageEndEvent)] == [
             "earlier",
@@ -238,6 +245,31 @@ async def test_confirmed_binding_keeps_epoch_and_fences_provisioning_reads() -> 
     finally:
         await facade.dispose()
     assert streams.calls[-1] == "close"
+
+
+@pytest.mark.asyncio
+async def test_handoff_spends_the_reopen_even_before_the_first_projection() -> None:
+    streams = _Streams(
+        [
+            _snapshot("provisioning"),
+            _frame("session_status", 2, status="running", runner_stream=True),
+            _frame("session_status", 3, status="provisioning"),
+            _frame("session_status", 4, status="running"),
+            _projection(5, "first", "live"),
+        ]
+    )
+    facade = CloudSessionFacade(
+        "c_test",
+        client=cast(CloudComputeClient, streams),
+        summary={"session_id": "c_test", "status": "provisioning"},
+    )
+    facade.subscribe(lambda _: None)
+    try:
+        await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
+        assert streams.calls == ["open c_test None"]
+        assert [_text(m) for m in facade.history()] == ["earlier", "prompt", "live"]
+    finally:
+        await facade.dispose()
 
 
 @pytest.mark.asyncio
@@ -465,13 +497,18 @@ async def test_replayed_transition_cannot_hot_loop() -> None:
     # rather than serializing another poll ahead of the first live token.
     empty = _frame("snapshot", 1, "second", session={"status": "provisioning"}, messages_tail=[])
     streams = _Streams(frames, [empty, _frame("session_status", 2, "second", status="running")])
-    facade = CloudSessionFacade("c_test", client=cast(CloudComputeClient, streams))
+    facade = CloudSessionFacade(
+        "c_test",
+        client=cast(CloudComputeClient, streams),
+        summary={"session_id": "c_test", "status": "provisioning"},
+    )
     facade.subscribe(lambda _: None)
     try:
         await asyncio.wait_for(streams.waiting.wait(), DEADLOCK_GUARD_S)
     finally:
         await facade.dispose()
     assert streams.calls == ["open c_test None", "close", "open c_test first-2", "close"]
+    assert streams.offers == [True, False]
 
 
 @pytest.mark.asyncio
@@ -480,7 +517,7 @@ async def test_dispose_while_closing_status_stream_does_not_open_replacement() -
 
     class _Closing(_Streams):
         async def stream(
-            self, sid: str, *, cursor: str | None
+            self, sid: str, *, cursor: str | None = None, runner_handoff: bool = False
         ) -> AsyncGenerator[CloudStreamEvent, None]:
             self.calls.append(sid)
             try:

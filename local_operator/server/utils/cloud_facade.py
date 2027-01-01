@@ -1824,6 +1824,9 @@ class CloudSessionFacade:
         cursor: str | None = None
         backoff = 1.0
         tracker = StreamEpochTracker()
+        # Only a first provisioning attach can transfer its immediate reopen.
+        # A cursor can be absent even on a replacement or backed-off reconnect.
+        first_attach = self._summary is not None and self._summary.status == "provisioning"
         reattach = False
         while not self._closed and self._handlers:
             # A replacement replaying the same transition must not hot-loop. Only
@@ -1842,7 +1845,12 @@ class CloudSessionFacade:
                         return
                     await asyncio.sleep(self._poll_interval_s)
                     continue
-                stream_iter = self._get_client().stream(self.cloud_session_id, cursor=cursor)
+                offered, first_attach = first_attach, False
+                client = self._get_client()
+                if offered:
+                    stream_iter = client.stream(self.cloud_session_id, runner_handoff=True)
+                else:
+                    stream_iter = client.stream(self.cloud_session_id, cursor=cursor)
                 while not self._closed and self._handlers:
                     try:
                         ev = await asyncio.wait_for(anext(stream_iter, None), timeout=60.0)
@@ -1903,16 +1911,21 @@ class CloudSessionFacade:
                         # Only the ready frame can confirm a bind on this stream.
                         # Never probe a legacy socket by waiting for another read.
                         if (
-                            previous_status != "provisioning"
+                            not offered
+                            or previous_status != "provisioning"
                             or kind != "session_status"
                             or ev.data.get("runner_stream") is not True
                         ):
                             await stream_iter.aclose()
                             reattach = True
                             break
-                        # Keep the same request authority fence as a fresh attach.
+                        # A confirmed handoff has spent the sole immediate reopen,
+                        # even if status changes again before the first projection.
+                        status_only = False
                         self.cloud_requests.invalidate()
                         self._refresh_requests_soon(rebind=True)
+                    if status != "provisioning":
+                        offered = False
                     previous_status = status
                 if reattach:
                     continue
