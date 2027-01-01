@@ -519,6 +519,119 @@ async def test_mobile_session_event_response_cancel_during_response_start_preser
     assert len(daemon.table.list_subscribers) == 0
 
 
+def test_mobile_daemon_shutdown_event_is_safe_across_sequential_event_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One ``MobileDaemon`` serves SSE across sequential ``asyncio.run`` loops without error."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = mobile_daemon.MobileDaemon(port=0, password="test-password", dial_registrants=False)
+    app = mobile_daemon.build_app(daemon)
+
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+
+    cookie = f"{COOKIE_NAME}={sign_cookie('test-password')}".encode()
+
+    def _make_scope() -> dict[str, Any]:
+        return {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/sessions/events",
+            "raw_path": b"/api/sessions/events",
+            "query_string": b"",
+            "headers": [(b"cookie", cookie), (b"host", b"127.0.0.1:4098")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 4098),
+        }
+
+    # Loop 1: open SSE, receive initial frame, then disconnect normally.
+    async def _run_loop_one() -> None:
+        disconnect = asyncio.Event()
+        first_body = asyncio.Event()
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_body.set()
+
+        async def receive() -> dict[str, Any]:
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        task = asyncio.create_task(app(_make_scope(), receive, send))
+        try:
+            await asyncio.wait_for(first_body.wait(), timeout=2.0)
+            disconnect.set()
+            await asyncio.wait_for(task, timeout=1.0)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    # Loop 2: reuse the SAME daemon on a brand-new event loop, then trigger shutdown.
+    async def _run_loop_two() -> list[MutableMapping[str, Any]]:
+        sent: list[MutableMapping[str, Any]] = []
+        first_body = asyncio.Event()
+        never_disconnect = asyncio.Event()
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(message)
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_body.set()
+
+        async def receive() -> dict[str, Any]:
+            await never_disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        task = asyncio.create_task(app(_make_scope(), receive, send))
+        try:
+            await asyncio.wait_for(first_body.wait(), timeout=2.0)
+            daemon.begin_shutdown()
+            await asyncio.wait_for(task, timeout=1.0)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        return sent
+
+    asyncio.run(_run_loop_one())
+    sent_two = asyncio.run(_run_loop_two())
+    assert any(m["type"] == "http.response.start" and m["status"] == 200 for m in sent_two)
+    assert sent_two[-1]["type"] == "http.response.body"
+    assert sent_two[-1].get("more_body") is False
+    assert len(daemon.table.list_subscribers) == 0
+
+
+def test_app_shutdown_event_is_safe_across_sequential_event_loops_and_threads() -> None:
+    """``shutdown_event_for(app)`` handles sequential loops and cross-thread ``set``."""
+    import threading
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    signal_ev = serve_shutdown.shutdown_event_for(app)
+
+    async def _wait_timeout_loop_one() -> None:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(signal_ev.wait(), timeout=0.02)
+
+    async def _wait_cross_thread_wake_loop_two() -> bool:
+        waiter = asyncio.create_task(signal_ev.wait())
+        await asyncio.sleep(0.01)
+        trigger = threading.Thread(target=signal_ev.set)
+        trigger.start()
+        try:
+            return await asyncio.wait_for(waiter, timeout=1.0)
+        finally:
+            trigger.join(timeout=1.0)
+
+    asyncio.run(_wait_timeout_loop_one())
+    assert not signal_ev.is_set()
+    assert asyncio.run(_wait_cross_thread_wake_loop_two()) is True
+    assert signal_ev.is_set()
+    # Calling wait() after set() on yet another loop returns immediately.
+    assert asyncio.run(signal_ev.wait()) is True
+
+
 def test_uvicorn_configs_set_bounded_timeout_graceful_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

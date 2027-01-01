@@ -6535,7 +6535,11 @@ class MobileDaemon:
         # Set by ``begin_shutdown()`` at the start of uvicorn shutdown so all
         # open ``SessionEventResponse`` SSE streams finish cleanly before
         # Python 3.12's ``asyncio.Server.wait_closed()`` waits on them.
-        self.shutdown_event: asyncio.Event = asyncio.Event()
+        # Loop-safe so a single ``MobileDaemon`` can serve requests across
+        # multiple sequential event loops (e.g. Starlette sync ``TestClient``).
+        from local_operator.server.shutdown import LoopSafeShutdownEvent
+
+        self.shutdown_event: LoopSafeShutdownEvent = LoopSafeShutdownEvent()
         # Only the cloud supervisor supplies this capability, and only for its
         # ready, pinned session. A local daemon cannot opt in via request data.
         self.cloud_team_target: Callable[[], tuple[str, Path] | None] | None = None
@@ -9954,8 +9958,10 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             self._release = release
 
         async def stream_response(self, send) -> None:
+            from local_operator.server.shutdown import LoopSafeShutdownEvent
+
             shutdown_event = getattr(daemon, "shutdown_event", None)
-            if not isinstance(shutdown_event, asyncio.Event):
+            if not isinstance(shutdown_event, (LoopSafeShutdownEvent, asyncio.Event)):
                 try:
                     await super().stream_response(send)
                 finally:

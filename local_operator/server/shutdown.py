@@ -39,13 +39,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import weakref
 from typing import Any
 
 logger = logging.getLogger("local_operator.server.shutdown")
 
-#: ``app.state`` attribute holding the process's ``asyncio.Event`` set as soon
-#: as ``uvicorn.Server.shutdown()`` begins (before ``lifespan.shutdown()``).
+#: ``app.state`` attribute holding the process's :class:`LoopSafeShutdownEvent`
+#: set as soon as ``uvicorn.Server.shutdown()`` begins (before
+#: ``lifespan.shutdown()``).
 SERVER_SHUTTING_DOWN_ATTR = "server_shutting_down"
 
 #: Mirrors ``local_operator.server.reload.UPDATE_STREAMS_ATTR`` without
@@ -57,26 +59,98 @@ _SERVER_SUBCLASS_CACHE: weakref.WeakKeyDictionary[type[Any], type[Any]] = (
 )
 
 
-def shutdown_event_for(app: Any) -> asyncio.Event:
-    """Return (creating lazily if absent) the app's server-shutdown ``asyncio.Event``."""
+class LoopSafeShutdownEvent:
+    """Event-loop-safe shutdown signal usable across sequential or concurrent loops.
+
+    A plain ``asyncio.Event`` binds to the first event loop that awaits it and
+    raises ``RuntimeError: ... is bound to a different event loop`` when a
+    subsequent loop (for example Starlette's sync ``TestClient`` making
+    multiple SSE requests across distinct AnyIO portal loops, or sequential
+    lifespans against a module-level ``FastAPI`` singleton) awaits it.
+
+    Holding a boolean flag plus a per-loop ``WeakKeyDictionary`` of lazy
+    ``asyncio.Event`` instances avoids cross-loop errors while waking every
+    live waiter immediately (directly on the running loop or via
+    ``call_soon_threadsafe`` for other live loops) when :meth:`set` fires.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._set: bool = False
+        self._events: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        """Mark shutdown active and wake every waiter across all live loops."""
+        with self._lock:
+            self._set = True
+            targets = list(self._events.items())
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        for loop, event in targets:
+            if loop.is_closed():
+                continue
+            if loop is running_loop:
+                event.set()
+            else:
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    # Loop closed between the check above and scheduling.
+                    pass
+
+    def clear(self) -> None:
+        """Reset the signal to unset for all loops."""
+        with self._lock:
+            self._set = False
+            self._events.clear()
+
+    def reset(self) -> None:
+        """Reset the signal to unset (alias for :meth:`clear`)."""
+        self.clear()
+
+    async def wait(self) -> bool:
+        """Return ``True`` immediately if set, else wait on the running loop's event."""
+        if self._set:
+            return True
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._set:
+                return True
+            event = self._events.get(loop)
+            if event is None:
+                event = asyncio.Event()
+                self._events[loop] = event
+        await event.wait()
+        return True
+
+
+def shutdown_event_for(app: Any) -> LoopSafeShutdownEvent:
+    """Return (creating lazily if absent) the app's loop-safe shutdown signal."""
     state = getattr(app, "state", None)
     if state is None:
-        return asyncio.Event()
+        return LoopSafeShutdownEvent()
     existing = getattr(state, SERVER_SHUTTING_DOWN_ATTR, None)
-    if isinstance(existing, asyncio.Event):
+    if isinstance(existing, LoopSafeShutdownEvent):
         return existing
-    event = asyncio.Event()
+    event = LoopSafeShutdownEvent()
     setattr(state, SERVER_SHUTTING_DOWN_ATTR, event)
     return event
 
 
-def reset_shutdown_event(app: Any) -> asyncio.Event:
-    """Install a fresh, unset ``server_shutting_down`` event at lifespan startup.
+def reset_shutdown_event(app: Any) -> LoopSafeShutdownEvent:
+    """Install a fresh, unset ``server_shutting_down`` signal at lifespan startup.
 
     ``local_operator.server.app:app`` is a module-level singleton reused across
-    multiple lifespans in tests, so every boot resets the event cleanly.
+    multiple lifespans in tests, so every boot resets the signal cleanly.
     """
-    event = asyncio.Event()
+    event = LoopSafeShutdownEvent()
     state = getattr(app, "state", None)
     if state is not None:
         setattr(state, SERVER_SHUTTING_DOWN_ATTR, event)

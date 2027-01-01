@@ -61,6 +61,7 @@ if TYPE_CHECKING:
         CloudComputeClient,
         CloudSessionSummary,
     )
+    from local_operator.server.shutdown import LoopSafeShutdownEvent
 
 logger = logging.getLogger("local_operator.server.routes.desktop_cloud_sessions")
 
@@ -875,7 +876,7 @@ async def cloud_session_stream(
     except LoginRequired as exc:
         return _refusal(exc)
 
-    shutdown_event: asyncio.Event | None = None
+    shutdown_event: LoopSafeShutdownEvent | None = None
     if request is not None:
         from local_operator.server.shutdown import shutdown_event_for
 
