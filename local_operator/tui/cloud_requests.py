@@ -5,11 +5,9 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from local_operator.i18n.keys import (
-    relay_asks,
-    tui_cloud_requests as labels,
-    tui_small,
-)
+from local_operator.i18n.keys import relay_asks
+from local_operator.i18n.keys import tui_cloud_requests as labels
+from local_operator.i18n.keys import tui_small
 from local_operator.i18n.text import tr
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_BRAND,
@@ -41,6 +39,9 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
         item, handle = card.item, card.handle
         kind = item["kind"]
         actions = {a for a, p in card.offer.actions if p == "none"}
+        unavailable = item["state"] == "unavailable"
+        if unavailable:
+            actions.clear()
         revising = "ask_revise" in actions
         gate = item.get("gate") or {}
         row = dict(item.get("ask") or {})
@@ -64,7 +65,7 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
                 if isinstance(q, dict)
             ]
         else:
-            if item["state"] != "pending":
+            if item["state"] != "pending" and not unavailable:
                 continue
             title = gate.get("title") or (item.get("typed") or {}).get("operation") or kind
             question = " · ".join(
@@ -88,7 +89,7 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
                 ],
             }
         readonly = not actions.intersection(("ask_respond", "ask_revise", "ask_answer", "deny"))
-        if card.context_only:
+        if unavailable or card.context_only:
             row["status"] = "unavailable"
         if readonly:
             reason = item.get("reason")
@@ -107,6 +108,15 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
         else:
             label = labels.card_unsigned()
         heading = _cloud(label)
+        marker = _cloud(labels.card_unavailable()) if unavailable else ""
+        if marker:
+            # The two complete labels together can exceed a narrow picker's
+            # title budget. Keep the terminal status persistent and let the
+            # read-only detail wrap the reason, not replace it with a brand.
+            if heading != marker and row["questions"]:
+                detail = row["questions"][0]
+                detail["question"] = f"{detail.get('question', '')}\n{heading}"
+            heading = marker
         # Runtime ids can collide across children; only the local, per-cut
         # handle goes into widget IDs, drafts and callbacks, never a binding.
         row["ask_id"] = handle
@@ -115,6 +125,7 @@ def terminal_rows(view: CloudRequestView) -> list[AskRow]:
                 ask_rows([row])[0],
                 card_title=heading,
                 display_id=f"#{number}",
+                receipt_label=marker,
                 urgent=not readonly and bool(row.get("urgent")),
                 can_revise=revising,
                 edit_label=_cloud(labels.queue_edit()) if revising else "",
@@ -136,6 +147,8 @@ def queue_summary(view: CloudRequestView, rows: list[AskRow]) -> str:
     if not any(r.answerable for r in rows) and any(r.delivering for r in rows):
         return _cloud(labels.receipt_delivering())
     open_rows = [row for row in rows if row.answerable]
+    if not open_rows and any(row.receipt_label for row in rows):
+        return _cloud(labels.card_unavailable())
     if open_rows and all(row.read_only for row in open_rows):
         reasons = {row.card_title for row in open_rows}
         reason = next(iter(reasons)) if len(reasons) == 1 else _cloud(labels.card_unavailable())

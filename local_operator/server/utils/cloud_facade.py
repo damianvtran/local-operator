@@ -974,6 +974,14 @@ def cloud_history_to_messages(payload: Any) -> list[Message]:
 # -- `CloudSessionFacade` (SessionProtocol + AttachedSession viewer surface) ---
 
 
+def _request_page_key(page: dict[str, Any]) -> bytes:
+    """Compare exact JSON semantics without retaining a second disclosure copy."""
+    import json
+
+    encoded = json.dumps(page, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).digest()
+
+
 class CloudSessionFacade:
     """`SessionProtocol` implementation backed by `CloudComputeClient` `/cloud/*`.
 
@@ -1030,6 +1038,9 @@ class CloudSessionFacade:
 
         self.cloud_requests = CloudRequestView(self.cloud_session_id)
         self._request_read: asyncio.Task[None] | None = None
+        # Viewer-local only. A version change (including logout, disconnect
+        # or a gesture) retires both in-flight and hydrated prefix evidence.
+        self._request_prefix: tuple[int, bytes] | None = None
 
     # -- lifecycle / client ------------------------------------------------
 
@@ -1043,6 +1054,7 @@ class CloudSessionFacade:
             loop = self._request_read.get_loop()
             if self._request_read is not asyncio.current_task(loop=loop):
                 loop.call_soon_threadsafe(self._request_read.cancel)
+        self._request_prefix = None
         self.cloud_requests.clear()
         self._history.clear()
         self._history_entries.clear()
@@ -1109,6 +1121,7 @@ class CloudSessionFacade:
             loop = self._request_read.get_loop()
             if self._request_read is not asyncio.current_task(loop=loop):
                 loop.call_soon_threadsafe(self._request_read.cancel)
+        self._request_prefix = None
         self.cloud_requests.clear()
         if self._pump_task is not None:
             self._pump_task.cancel()
@@ -1233,6 +1246,16 @@ class CloudSessionFacade:
         self._check_login()
         return self.cloud_requests.store.subscribe(handler)
 
+    def _apply_request_prefix(self, page: dict[str, Any], prefix: bytes) -> bool:
+        # GET and SSE may win this race in either order. Bind the exact page
+        # (including cursor, offers and bindings) to the current viewer cut,
+        # never just to a revision advertised by the producer.
+        if self._request_prefix == (self.cloud_requests.version, prefix):
+            return False
+        self.cloud_requests.apply(page)
+        self._request_prefix = self.cloud_requests.version, prefix
+        return True
+
     async def refresh_requests(
         self, first: dict[str, Any] | None = None, *, expected_version: int | None = None
     ) -> None:
@@ -1249,6 +1272,12 @@ class CloudSessionFacade:
                 if first is not None
                 else await self._checked(client.list_requests(self.cloud_session_id))
             )
+            if version != self.cloud_requests.version:
+                return
+            prefix = _request_page_key(page) if page.get("next_cursor") else None
+            if prefix is not None:
+                self._apply_request_prefix(page, prefix)
+                version = self.cloud_requests.version
             seen: set[str] = set()
             while cursor := page.get("next_cursor"):
                 if cursor in seen or version != self.cloud_requests.version:
@@ -1257,7 +1286,7 @@ class CloudSessionFacade:
                 part = await self._checked(
                     client.list_requests(self.cloud_session_id, cursor=cursor)
                 )
-                if any(
+                if self._request_prefix != (version, prefix) or any(
                     page[k] != part[k]
                     for k in (
                         "generation",
@@ -1271,6 +1300,8 @@ class CloudSessionFacade:
                 page = {**part, "items": [*page["items"], *part["items"]]}
             if version == self.cloud_requests.version:
                 self.cloud_requests.apply(page)
+                if prefix is not None and not self.cloud_requests.partial:
+                    self._request_prefix = self.cloud_requests.version, prefix
         except (LoginRequired, ValueError):
             # Old servers have no GET /requests. Only their legacy projection
             # describes pending work, and it is always read-only.
@@ -1909,9 +1940,15 @@ class CloudSessionFacade:
                 page = data["requests_v1"]
                 if not isinstance(page, dict):
                     raise wire.refusal(502)
-                self.cloud_requests.apply(page)
                 if page.get("next_cursor"):
-                    self._refresh_requests_soon(page)
+                    # Repeated transcript frames neither cancel an in-flight
+                    # continuation nor demote an already hydrated second page.
+                    changed = self._apply_request_prefix(page, _request_page_key(page))
+                    idle = self._request_read is None or self._request_read.done()
+                    if changed or (idle and self.cloud_requests.partial):
+                        self._refresh_requests_soon(page)
+                else:
+                    self.cloud_requests.apply(page)
             elif raw_kind in ("projection", "projection_delta", "snapshot"):
                 projection = data.get("projection", data)
                 if isinstance(projection, dict):

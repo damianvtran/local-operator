@@ -426,6 +426,7 @@ class AskRow:
     allow_free_text: bool = True
     read_only: bool = False
     card_title: str = ""
+    receipt_label: str = ""
     display_id: str = ""
     can_revise: bool = False
     edit_label: str = ""
@@ -625,6 +626,8 @@ def settled_chip(row: AskRow) -> tuple[str, str]:
     status this surface cannot name is still a fact about the row, and inventing
     a friendlier word for it would be the surface lying about the fold.
     """
+    if row.receipt_label:
+        return row.receipt_label, "muted"
     return SETTLED_CHIPS.get(row.status, (row.status or "settled", "muted"))
 
 
@@ -664,10 +667,11 @@ def _openable(row: AskRow) -> bool:
     An ANSWERABLE row opens its answer card. A LAPSED row opens the same card
     READ-ONLY (#2481 UX U1): the list row is one truncated line, and the card is
     the only place the whole question and its options can be read. Seeing it is
-    the explicit look Ben asked for, and the card sends nothing (D10). Every
-    other settled row, and a delivering one, stays inert.
+    the explicit look Ben asked for, and the card sends nothing (D10). A Cloud
+    receipt likewise opens for inspection. Other settled and delivering rows
+    stay inert.
     """
-    return row.answerable or row.lapsed
+    return row.answerable or row.lapsed or bool(row.receipt_label)
 
 
 def compact_headline(open_count: int, timed_out_count: int) -> str:
@@ -986,8 +990,10 @@ class AskBar(Widget):
         # "view", not "answer", over a queue that owes nothing: a lapsed-only bar
         # opens a list of read-only rows (D10), and the verb must not promise an
         # answer box the list will not offer.
-        verb = "collapse" if self._expanded else (
-            "answer" if self._count and not self._summary else "view"
+        verb = (
+            "collapse"
+            if self._expanded
+            else ("answer" if self._count and not self._summary else "view")
         )
         tail = f" — {ask_toggle_display(self)} or click to {verb}"
         head_part = f" · {self._head}" if self._head else ""
@@ -1581,8 +1587,13 @@ class AskQueueList(Widget):
 
     def action_edit_reply(self) -> None:
         row = self.current()
-        if (row and row.can_revise and not self.choosing and not self.passive
-                and row.ask_id not in self._in_flight):
+        if (
+            row
+            and row.can_revise
+            and not self.choosing
+            and not self.passive
+            and row.ask_id not in self._in_flight
+        ):
             self.post_message(self.Picked(row.ask_id))
 
     def action_pick(self) -> None:
@@ -2004,7 +2015,7 @@ class AskQueueList(Widget):
                 live.add("enter view" if row.read_only else "enter answer")
                 if row.can_decline:
                     live.add("d decline")
-            elif row.lapsed:
+            elif row.lapsed or row.receipt_label:
                 live.add("enter view")
             if row.can_dismiss and (row.answerable or row.lapsed):
                 live.add("x dismiss")

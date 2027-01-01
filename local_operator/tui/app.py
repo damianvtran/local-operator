@@ -30815,7 +30815,9 @@ class OperatorApp(App[None]):
             return
         outstanding = self._open_ask_rows()
         if ask_id is None:
-            if len(outstanding) == 1 and not any(row.can_revise for row in self._ask_rows):
+            if len(outstanding) == 1 and not any(
+                row.can_revise or row.receipt_label for row in self._ask_rows
+            ):
                 self._mount_ask_card(outstanding[0], caret=CARET_KEEP if by_policy else CARET_TAKE)
             else:
                 self._mount_ask_list(passive=by_policy)
@@ -31189,14 +31191,17 @@ class OperatorApp(App[None]):
         from local_operator.harness.types import AskRowQuestion
 
         try:
-            if row.read_only and row.display_id and not any(
-                q.get("options") for q in row.questions
+            if (
+                row.read_only
+                and row.display_id
+                and not any(q.get("options") for q in row.questions)
             ):
                 # A non-interactive Cloud detail is not a one-option question.
                 # Keep it inspectable without synthesizing disabled choices.
-                return [AskRowQuestion.model_construct(
-                    id=q["id"], question=q["question"], options=[]
-                ) for q in row.questions]
+                return [
+                    AskRowQuestion.model_construct(id=q["id"], question=q["question"], options=[])
+                    for q in row.questions
+                ]
             return [AskRowQuestion.model_validate(dict(question)) for question in row.questions]
         except Exception:  # noqa: BLE001 - a malformed row must not break the dock
             return None

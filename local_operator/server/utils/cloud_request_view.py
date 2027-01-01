@@ -11,6 +11,7 @@ from local_operator.remote_compute import cloud_request_wire as wire
 from local_operator.session.frontend_state import (
     FrontendSessionState,
     FrontendStateStore,
+    PendingGateState,
 )
 
 
@@ -96,6 +97,7 @@ class CloudRequestView:
             previous = self.cards.get(key)
             if (
                 previous
+                and not previous.context_only
                 and previous.item == item
                 and previous.offer == offer
                 and self.revision
@@ -190,7 +192,15 @@ class CloudRequestView:
                     is not None
                 )
             ]
+        # A legacy producer may mark a gate terminal before the full
+        # requests_v1 cut arrives. It is visible history, not a pending gate.
         replace_gates = projection.keys() & {"pending", "pending_gate", "pending_gates"}
+        unavailable = [
+            PendingGateState.model_validate(g)
+            for g in gates
+            if isinstance(g, dict) and g.get("state") == "unavailable"
+        ]
+        gates = [g for g in gates if not isinstance(g, dict) or g.get("state") != "unavailable"]
         count = projection.get(
             "pending_gates_total",
             projection.get(
@@ -230,6 +240,17 @@ class CloudRequestView:
             }
             for q in state.asks or ()
         ]
+        if not replace_gates:
+            items.extend(c.item for c in self.cards.values() if c.item["state"] == "unavailable")
+        for gate in unavailable:
+            items.append(
+                {
+                    "id": "legacy-gate-" + gate.request_id,
+                    "kind": "approval" if gate.kind == "approval" else "blocking_ask",
+                    "gate": gate.model_dump(),
+                    "state": "unavailable",
+                }
+            )
         if state.location_prompt:
             items.append(
                 {

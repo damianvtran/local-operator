@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from textual.app import App, ComposeResult
 
 from local_operator.harness.types import AskQuestion
+from local_operator.remote_compute.cloud_client import CloudStreamEvent
 from local_operator.remote_compute.cloud_tiers import CLOUD_BRAND
+from local_operator.server.utils.cloud_facade import CloudSessionFacade
 from local_operator.server.utils.cloud_request_view import CloudRequestView
 from local_operator.tui.cloud_requests import queue_summary, terminal_rows
 from local_operator.tui.widgets.ask_picker import AskPickerScreen
 from local_operator.tui.widgets.ask_queue import AskBar, AskQueueList, ask_rows
-from tests.unit.server.test_cloud_owner_requests import SID, approval_item, ask_item, page
+from tests.unit.server.test_cloud_owner_requests import (
+    SID,
+    approval_item,
+    ask_item,
+    page,
+)
 
 
 class _Dock(App[None]):
@@ -70,6 +79,105 @@ async def test_whole_disclosure_outbids_shortcuts_and_never_promises_an_answer()
         rows = terminal_rows(view)
         bar.set_state(count=2, expanded=False, summary=queue_summary(view, rows))
         assert "click to view" in bar.render().plain and "Waiting: 2" in bar.render().plain
+
+
+def _unavailable():
+    item = dict(
+        approval_item(),
+        id="r_lost",
+        actions=[],
+        state="unavailable",
+        reason="requires_original_device",
+    )
+    item.pop("binding")
+    return item
+
+
+@pytest.mark.parametrize("availability", ["legacy", "live"])
+def test_unavailable_receipt_is_history_without_authority(availability):
+    from local_operator.tui.widgets.ask_queue import settled_chip
+
+    view = CloudRequestView(SID)
+    item = _unavailable()
+    view.apply(dict(page(item), availability=availability, asks_open=0, pending_count=0))
+    rows = terminal_rows(view)
+    (row,) = rows
+    assert row.settled and row.read_only and not row.urgent
+    assert not (row.can_decline or row.can_dismiss or row.can_revise or row.answerable)
+    assert view.waiting == 0 and not view.store.state.pending_gates
+    assert "unavailable" in settled_chip(row)[0] and "unavailable" in queue_summary(view, rows)
+    assert row.card_title == row.receipt_label == settled_chip(row)[0]
+    assert not view.cards[item["id"]].offer.actions
+    blocking = dict(approval_item(), id="r_question", kind="blocking_ask", actions=[])
+    blocking["gate"]["kind"] = "ask"
+    view.apply(
+        dict(
+            page(approval_item(), ask_item(), blocking, item),
+            availability=availability,
+            pending_count=2,
+            set_revision="mixed",
+        )
+    )
+    rows = terminal_rows(view)
+    assert len(rows) == 4 and sum(r.settled for r in rows) == 1 and view.waiting == 3
+
+
+@pytest.mark.asyncio
+async def test_second_page_draft_survives_transcript_and_unavailable_opens_read_only(monkeypatch):
+    from local_operator.tui import ask_open_policy
+    from local_operator.tui.app import OperatorApp
+    from tests.unit.tui.conftest import await_booted
+    from tests.unit.tui.test_app_pilot import FakeSession, _factory
+
+    monkeypatch.setattr(ask_open_policy, "AUTO_OPEN", False)
+    calls = []
+    prefix = dict(page(approval_item()), complete=False, total=2, next_cursor="tail")
+    question = ask_item()
+    question["ask"]["questions"][0]["options"].append({"label": "List"})
+
+    class Owner:
+        async def stream(self, sid, *, cursor=None):
+            yield CloudStreamEvent(
+                "snapshot", {"session_id": sid, "version": 1, "epoch": "e1", "requests_v1": prefix}
+            )
+            await asyncio.Event().wait()
+
+        async def list_requests(self, sid, *, cursor=None):
+            calls.append(cursor)
+            return prefix if not cursor else dict(page(question), total=2)
+
+    owner: Any = Owner()
+    facade = CloudSessionFacade(SID, client=owner, summary={"session_id": SID, "status": "running"})
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(112, 32)) as pilot:
+        await await_booted(app, pilot)
+        await app._adopt_built_viewer(facade)
+        await pilot.pause()
+        await pilot.pause()
+        tail = next(r for r in app._ask_rows if r.head_question == "Which format?")
+        app._expand_asks(ask_id=tail.ask_id)
+        await pilot.pause()
+        await pilot.press("3", "h", "i")
+        picker = app._ask_card
+        assert picker and picker.state.typed == "hi"
+        before = list(calls)
+        facade._handle_stream_event(CloudStreamEvent("projection", {"requests_v1": dict(prefix)}))
+        await pilot.pause()
+        assert app._ask_card is picker and picker.state.typed == "hi" and calls == before
+        await pilot.press("escape")
+        terminal = dict(page(_unavailable()), set_revision="terminal", pending_count=0, asks_open=0)
+        facade._handle_stream_event(CloudStreamEvent("projection", {"requests_v1": terminal}))
+        await pilot.pause()
+        bar = app.query_one(AskBar)
+        assert bar.display and bar.count == 0 and "unavailable" in bar.render().plain
+        await pilot.press("f4")
+        listing = app.query_one(AskQueueList)
+        assert "unavailable" in listing.render().plain and "enter view" in listing.render().plain
+        await pilot.press("enter")
+        assert app._ask_card and app._ask_card.read_only
+        await pilot.press("d", "x", "1", "enter")
+        assert facade.cloud_requests.waiting == 0 and calls == before
+        await facade.dispose()
 
 
 @pytest.mark.asyncio
