@@ -22,6 +22,14 @@ Targets are `sidebar`, `newChat`, `chat` (active chats) and `both` (both chat
 screens). Opacity is a whole percentage from 0 to 100. Start low behind
 text and let the user compare themes in the preview.
 
+To adjust visibility without changing the image, skip generation and omit
+`attachment`. This is a device setting (see `guide://configuration` and
+`tool://setting`). Use the same targets and exactly one adjustment:
+
+- Set active chats to 30%: `setting(op="propose", key="desktop.background", value={"mode":"visibility","target":"chat","opacity":30})`. Use `opacity: 0` to hide without removing the image.
+- Dim both chat screens by 10 percentage points: `setting(op="propose", key="desktop.background", value={"mode":"visibility","target":"both","delta":-10})`. Use a positive delta to brighten. Whole points only (−100 to 100); each screen is clamped independently to 0–100%.
+- Restore sidebar theme defaults: `setting(op="propose", key="desktop.background", value={"mode":"visibility","target":"sidebar","reset":true})`.
+
 A pending result creates a preview in a compatible desktop app. The user
 applies it there. Never claim that the proposal changed a setting or that
 a reply in chat applied it. On an older client, direct the user to update

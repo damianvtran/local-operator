@@ -3656,24 +3656,26 @@ def collapse_plan(
 def _has_background_proposal(details: Mapping[str, Any], refs: Sequence[MediaRef]) -> bool:
     """Mirror desktop backgroundProposal on a settled, successful setting result.
 
-    Keep the same row available on reopen as on live delivery. Only the typed
-    receipt paired with its own image carries a review action. Looking at the
-    call arguments, caption, or an unrelated image would unfold ordinary tools.
+    Keep the review action available on reopen. Image proposals still need
+    their own attachment; visibility proposals never carry media.
     """
-    proposal = details.get("background")
-    if details.get("key") != "desktop.background" or not isinstance(proposal, Mapping):
+    if details.get("key") != "desktop.background":
         return False
-    digest = proposal.get("attachment")
-    opacity = _int_or_none(proposal.get("opacity"))
-    if (
-        not isinstance(digest, str)
-        or not re.fullmatch(r"[a-f0-9]{32}", digest)
-        or proposal.get("target") not in ("sidebar", "newChat", "chat", "both")
-        or opacity is None
-        or not 0 <= opacity <= 100
-    ):
+    from local_operator.background_proposal import (
+        VisibilityProposal,
+        parse_background_proposal,
+    )
+
+    try:
+        proposal = parse_background_proposal(details.get("background"))
+    except ValueError:
         return False
-    return any(ref.kind == "image" and ref.attachment == digest and not ref.data for ref in refs)
+    if isinstance(proposal, VisibilityProposal):
+        return not refs
+    return any(
+        ref.kind == "image" and ref.attachment == proposal.attachment and not ref.data
+        for ref in refs
+    )
 
 
 def _is_ask_gate_divert_details(details: Any) -> bool:

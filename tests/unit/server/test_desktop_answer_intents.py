@@ -176,9 +176,9 @@ async def test_a_busy_owner_loop_answers_the_acceptance_promptly_and_applies_onc
     tmp_path, monkeypatch
 ) -> None:
     """The slow-owner case that used to hold the 17 s budget to a 503."""
-    frames: list[tuple[str, dict[str, Any]]] = []
+    frames: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
     async with answer_env(
-        tmp_path, monkeypatch, publish=lambda sid, intent: frames.append((sid, intent))
+        tmp_path, monkeypatch, publish=lambda sid, intent: frames.put_nowait((sid, intent))
     ) as (client, _app, applier, remote, pool):
         remote.blocked = True  # the owner's session loop is in a long sync step
 
@@ -214,9 +214,11 @@ async def test_a_busy_owner_loop_answers_the_acceptance_promptly_and_applies_onc
         assert settled["result"] == {"detail": "approved", "consent_bearing": None}
         assert len(remote.calls) == 1, "the freed owner loop applies the answer exactly once"
         assert pool.epoch_bumps == 1, "the list epoch bumped so the UI reconciles"
-        assert frames, "the outcome was published as an answer_intent frame"
-        assert frames[-1][0] == SID and frames[-1][1]["state"] == "applied"
-        assert "body" not in frames[-1][1], "the frame never carries the answer body"
+        # wait_settled can read the durable row before the worker resumes on
+        # the event loop to publish it. Observe that separate delivery directly.
+        sid, frame = await asyncio.wait_for(frames.get(), timeout=3.0)
+        assert sid == SID and frame["state"] == "applied"
+        assert "body" not in frame, "the frame never carries the answer body"
 
 
 async def test_a_busy_ack_is_retried_until_the_owner_loop_acks(tmp_path, monkeypatch) -> None:
@@ -243,12 +245,12 @@ async def test_a_busy_ack_is_retried_until_the_owner_loop_acks(tmp_path, monkeyp
 async def test_a_budget_spent_on_a_busy_owner_records_a_terminal_failure(
     tmp_path, monkeypatch
 ) -> None:
-    frames: list[tuple[str, dict[str, Any]]] = []
+    frames: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
     async with answer_env(
         tmp_path,
         monkeypatch,
         budget=0.2,
-        publish=lambda sid, intent: frames.append((sid, intent)),
+        publish=lambda sid, intent: frames.put_nowait((sid, intent)),
     ) as (client, _app, applier, remote, _pool):
         # The first attempt parks in the owner loop past the grace, so the POST
         # answers the ACCEPTANCE; the budget then runs out on the busy owner and
@@ -265,7 +267,8 @@ async def test_a_budget_spent_on_a_busy_owner_records_a_terminal_failure(
         assert settled["error"]["code"] == "runtime_busy"
         assert settled["error"]["retryable"] is False
         assert settled["detail"]["http_status"] == 503
-        assert frames and frames[-1][1]["state"] == "failed"
+        sid, frame = await asyncio.wait_for(frames.get(), timeout=3.0)
+        assert sid == SID and frame["state"] == "failed"
 
 
 async def test_a_duplicate_post_after_the_receipt_applies_once(tmp_path, monkeypatch) -> None:

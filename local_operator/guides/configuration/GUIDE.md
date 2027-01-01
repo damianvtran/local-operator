@@ -5,6 +5,10 @@ description: Set Local Operator custom instructions, system prompt, standing rul
 
 # Local Operator configuration
 
+## Desktop background visibility
+
+Use `setting(op="propose", key="desktop.background", value={"mode":"visibility","target":"both","opacity":0})` to propose hiding the background on both chat screens without removing it. This is device-local, not a `config.yml` edit. The user must apply the preview. See `tool://setting` and `guide://image-generation` for targets, relative adjustments, theme resets and new images.
+
 ## Find the effective files first
 
 The backend configuration root is:
