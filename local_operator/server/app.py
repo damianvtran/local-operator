@@ -1183,7 +1183,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # in one. Publishing a placeholder (an empty host, port 0) would recreate
     # exactly the artefact this module removes — a reader dials nothing, and
     # cannot tell that record from a live daemon's until the heartbeat ages out.
-    announced = serve_registry.advertised_address(app)
+    # Ready-successor boots replace the throwaway ``--port 0`` announcement with
+    # the transferred listener's real ``(host, port)`` inside
+    # ``await_successor_handoff_commit``; defer reading ``advertised_address``
+    # until ``_publish_announced_daemon`` runs post-ACK while normal and
+    # ``--reload`` child boots consume ``SERVE_ANNOUNCE_ENV`` at most once.
+    announced = None if successor_handoff is not None else serve_registry.advertised_address(app)
     serve_publisher: session_registry.RecordPublisher | None = None
     serve_heartbeat: asyncio.Task[None] | None = None
     # The retirement poll and the Event that ends it: both None on a boot that
@@ -1211,7 +1216,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         nonlocal announced, serve_publisher, serve_heartbeat
         nonlocal retire_task, retire_stop, reload_task, reload_stop, reload_watch
         nonlocal loop_beat, loop_guard
-        announced = serve_registry.advertised_address(app)
+        if announced is None:
+            announced = serve_registry.advertised_address(app)
         if announced is None:
             return
         if not skip_prune:
