@@ -1513,6 +1513,11 @@ class ServingSessionHandle(SessionHandle):
     #: digest refs via ``stat`` at admission and hydrate bytes post-admission.
     supports_image_refs: bool = True
 
+    # Ask notifications can reach a partially initialized handle. Cloud is
+    # absent until attach_owner installs the relay and task on that instance.
+    _cloud_requests: Any = None
+    _cloud_request_task: asyncio.Task[None] | None = None
+
     def _unresolved_attachment_error(self) -> ValueError:
         """The admission refusal for a stored attachment that did not resolve.
 
@@ -1552,8 +1557,6 @@ class ServingSessionHandle(SessionHandle):
         cloud_owner: bool = False,
     ) -> None:
         self._session = session
-        self._cloud_requests: Any = None
-        self._cloud_request_task: asyncio.Task[None] | None = None
         self._goal_loop: Any = None
         self._loop_command_id: str | None = None
         self._loop_reservation_generation: int | None = None
