@@ -22,9 +22,12 @@ placeholder's cousin — technically present, visually wrong.
 
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
+from io import BytesIO
 from pathlib import Path
 
 # macOS reads these exact names out of an iconset; anything else is ignored.
@@ -48,6 +51,56 @@ _RADIUS_RATIO = 0.2237
 #: The glyph sits on a dark plate rather than transparency: a notification
 #: banner is itself translucent, and a transparent icon reads as a hole.
 _PLATE = (28, 32, 44, 255)
+
+
+def _compact_png(png: bytes) -> bytes:
+    """Keep iconutil's color/scale metadata; replace only the PNG image data."""
+    from PIL import Image, PngImagePlugin
+
+    source = BytesIO(png)
+    out = BytesIO()
+    out.write(source.read(8))  # PNG signature
+    chunks = PngImagePlugin.ChunkStream(source)
+    wrote_pixels = False
+    while True:
+        kind, _, length = chunks.read()
+        data = source.read(length)
+        chunks.crc(kind, data)
+        # Only non-interlaced RGBA8 has the scanline layout below.
+        if kind == b"IHDR" and data[8:] != b"\x08\x06\x00\x00\x00":
+            return png
+        if kind == b"IDAT":
+            if wrote_pixels:
+                continue
+            # This flat artwork compresses better without predictive filtering.
+            # IDAT chunks together carry ONE zlib stream, not one per chunk.
+            with Image.open(BytesIO(png)) as image:
+                pixels = image.tobytes()
+                stride = image.width * 4
+            rows = (b"\0" + pixels[i : i + stride] for i in range(0, len(pixels), stride))
+            data = zlib.compress(b"".join(rows), level=9)
+            wrote_pixels = True
+        PngImagePlugin.putchunk(out, kind, data)
+        if kind == b"IEND":
+            return out.getvalue() if out.tell() < len(png) else png
+
+
+def _compact_icns(icon: bytes) -> bytes:
+    """Save wheel space after iconutil re-encodes the PNGs, before app signing."""
+    from PIL import IcnsImagePlugin
+
+    entries = IcnsImagePlugin.IcnsFile(BytesIO(icon)).dct
+    # Don't rewrite an unfamiliar layout with duplicate types or a size table.
+    if b"TOC " in entries or sum(8 + n for _, n in entries.values()) != len(icon) - 8:
+        raise ValueError("Unexpected iconutil resource directory")
+    body = bytearray()
+    for kind, (offset, length) in entries.items():
+        data = icon[offset : offset + length]
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            data = _compact_png(data)
+        body.extend(struct.pack(">4sI", kind, len(data) + 8))
+        body.extend(data)
+    return struct.pack(">4sI", b"icns", len(body) + 8) + body
 
 
 def build(repo_root: Path) -> Path:
@@ -89,10 +142,12 @@ def build(repo_root: Path) -> Path:
             )
             canvas.save(iconset / name)
 
+        raw = Path(tmp) / "icon.icns"
         subprocess.run(  # noqa: S603 — fixed argv, no shell
-            ["iconutil", "-c", "icns", str(iconset), "-o", str(icns)],
+            ["iconutil", "-c", "icns", str(iconset), "-o", str(raw)],
             check=True,
         )
+        icns.write_bytes(_compact_icns(raw.read_bytes()))
     return icns
 
 
