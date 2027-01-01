@@ -33,7 +33,10 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, TypedDict, cast
+
+if TYPE_CHECKING:
+    import concurrent.futures
 
 from local_operator.harness.approval import ApprovalGate
 from local_operator.harness.approval import ask_approval as call_approval_gate
@@ -2018,11 +2021,19 @@ class _FrontendApplyPump:
     the same disconnect, so a stalled applier can never accumulate an unbounded
     queue.
 
-    LIFECYCLE. The worker is a daemon burst thread: ``submit`` starts one when
-    none is live and the worker exits as soon as the queue drains, so an idle
-    viewer parks no thread. ``discard`` bumps a generation so anything in
-    flight for a replaced connection is dropped instead of delivered, and
-    ``close`` stops the thread on disposal.
+    LIFECYCLE. When constructed with a shared ``executor`` (e.g.
+    ``ServerExecutors.frontend_apply`` inside ``lop serve``), ``submit``
+    schedules at most ONE drain task at a time onto that bounded pool via
+    ``_scheduled``, eliminating synchronous ``MainThread``
+    ``threading.Thread.start()`` (``pthread_create`` + ``_started.wait()``)
+    stalls on frame bursts while still preserving strict FIFO per-session
+    order and parking zero per-session threads. Without an ``executor``
+    (standalone tests / non-server callers), the worker is a daemon burst
+    thread that starts on demand and exits when the queue drains. ``discard``
+    bumps a generation so anything in flight for a replaced connection is
+    dropped instead of delivered, and ``close`` stops draining on disposal
+    (waiting boundedly on ``_busy`` for the shared-pool path without calling
+    ``thread.join()`` on a shared worker).
     """
 
     def __init__(
@@ -2032,16 +2043,20 @@ class _FrontendApplyPump:
         on_ready: Callable[[], None],
         max_frames: int = 256,
         max_age_s: float = 2.0,
+        executor: concurrent.futures.ThreadPoolExecutor | None = None,
     ) -> None:
         self._name = name
         self._on_ready = on_ready
         self._max_frames = max_frames
         self._max_age_s = max_age_s
+        self._executor = executor
         self._cond = threading.Condition()
         self._queue: deque[_FrontendApplyWork] = deque()
         self._completions: deque[Any] = deque()
         self._generation = 0
         self._busy = False
+        self._scheduled = False
+        self._worker_ident: int | None = None
         self._thread: threading.Thread | None = None
         self._stopped = False
         self._failed: BaseException | None = None
@@ -2054,6 +2069,7 @@ class _FrontendApplyPump:
         Items submitted while a worker failure is still being reported are
         dropped silently — that teardown is already scheduled.
         """
+        should_schedule = False
         with self._cond:
             if self._stopped or self._failed is not None:
                 return None
@@ -2062,11 +2078,27 @@ class _FrontendApplyPump:
                 return refusal
             work.generation = self._generation
             self._queue.append(work)
-            if self._thread is None:
+            if self._executor is not None:
+                if not self._scheduled:
+                    self._scheduled = True
+                    should_schedule = True
+            elif self._thread is None:
                 thread = threading.Thread(target=self._run, name=self._name, daemon=True)
                 self._thread = thread
                 thread.start()
             self._cond.notify_all()
+        if should_schedule:
+            assert self._executor is not None
+            try:
+                self._executor.submit(self._run)
+            except RuntimeError:
+                # Shared executor is already shutting down (server teardown):
+                # drop queued items that can never drain and clear ``_scheduled``
+                # so ``wait_idle`` / ``close`` never hang.
+                with self._cond:
+                    self._scheduled = False
+                    self._queue.clear()
+                    self._cond.notify_all()
         return None
 
     def _backlog_refusal(self, now: float) -> str | None:
@@ -2106,62 +2138,93 @@ class _FrontendApplyPump:
 
     def close(self) -> None:
         """Stop the worker and drop everything not yet delivered (disposal)."""
+        thread: threading.Thread | None = None
         with self._cond:
             self._generation += 1
             self._queue.clear()
             self._completions.clear()
             self._failed = None
             self._stopped = True
-            thread = self._thread
             self._cond.notify_all()
+            if self._executor is not None:
+                # Never ``thread.join()`` a shared pool worker: wait boundedly
+                # while this pump's in-flight apply finishes (skipping only if
+                # invoked re-entrantly from the worker thread itself).
+                deadline = time.monotonic() + 0.25
+                current_ident = threading.get_ident()
+                while self._busy and self._worker_ident != current_ident:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=remaining)
+            else:
+                thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             # The worker is a daemon: never hold the caller (the loop, in
             # ``dispose``) past a short join if it is mid-apply on a big frame.
             thread.join(timeout=0.25)
 
     def _run(self) -> None:
-        # The worker is a burst thread: it runs while the queue has work and
-        # exits when it drains (``submit`` starts a fresh one), so an idle
-        # viewer parks no thread — the suite's thread-leak reporter and
-        # process thread budget both rely on that.
-        while True:
-            with self._cond:
-                if self._stopped or not self._queue:
-                    if self._thread is threading.current_thread():
-                        self._thread = None
-                    return
-                work = self._queue.popleft()
-                self._busy = True
-            completion: Any = None
-            error: BaseException | None = None
-            try:
-                completion = self._process(work)
-            except BaseException as exc:  # noqa: BLE001 — reported to the loop, never raised here
-                # BaseException as well as Exception so no escape can leave
-                # ``_busy`` stuck (a waiter would block forever): the refusal is
-                # reported to the loop as a failure completion either way.
-                error = exc
-            wake = False
-            with self._cond:
-                self._busy = False
-                if work.generation == self._generation:
-                    if error is not None:
-                        # Stop at the refusal: frames behind a refused one
-                        # cannot be applied in sequence anyway.
-                        self._failed = error
-                        self._queue.clear()
-                        completion = _FailedFrontendApply(error, work.client)
-                    if completion is not None:
-                        self._completions.append(completion)
-                        wake = work.loop is not None
-                self._cond.notify_all()
-            if wake and work.loop is not None:
+        # Either a single-flight shared-executor drain (``_executor is not None``)
+        # or a daemon burst thread (``_executor is None``): loops while the queue
+        # has work and exits as soon as it drains, so an idle viewer parks no
+        # thread and at most one drain executes at a time per pump.
+        exited_cleanly = False
+        try:
+            while True:
+                with self._cond:
+                    if self._stopped or not self._queue:
+                        if self._executor is not None:
+                            self._scheduled = False
+                        elif self._thread is threading.current_thread():
+                            self._thread = None
+                        self._cond.notify_all()
+                        exited_cleanly = True
+                        return
+                    work = self._queue.popleft()
+                    self._busy = True
+                    self._worker_ident = threading.get_ident()
+                completion: Any = None
+                error: BaseException | None = None
                 try:
-                    work.loop.call_soon_threadsafe(self._on_ready)
-                except RuntimeError:
-                    # The loop closed before the completion could be delivered;
-                    # it stays queued for an explicit drain.
-                    pass
+                    completion = self._process(work)
+                except BaseException as exc:  # noqa: BLE001 — reported to loop, never raised here
+                    # BaseException as well as Exception so no escape can leave
+                    # ``_busy`` stuck (a waiter would block forever): the refusal is
+                    # reported to the loop as a failure completion either way.
+                    error = exc
+                wake = False
+                with self._cond:
+                    self._busy = False
+                    self._worker_ident = None
+                    if work.generation == self._generation:
+                        if error is not None:
+                            # Stop at the refusal: frames behind a refused one
+                            # cannot be applied in sequence anyway.
+                            self._failed = error
+                            self._queue.clear()
+                            completion = _FailedFrontendApply(error, work.client)
+                        if completion is not None:
+                            self._completions.append(completion)
+                            wake = work.loop is not None
+                    self._cond.notify_all()
+                if wake and work.loop is not None:
+                    try:
+                        work.loop.call_soon_threadsafe(self._on_ready)
+                    except RuntimeError:
+                        # The loop closed before the completion could be delivered;
+                        # it stays queued for an explicit drain.
+                        pass
+        finally:
+            if not exited_cleanly:
+                with self._cond:
+                    self._busy = False
+                    self._worker_ident = None
+                    if self._executor is not None:
+                        self._scheduled = False
+                    elif self._thread is threading.current_thread():
+                        self._thread = None
+                    self._cond.notify_all()
 
     def _process(self, work: _FrontendApplyWork) -> Any:
         if work.kind == "fold":
@@ -2416,11 +2479,13 @@ class AttachedSession:
     #: readable on EVERY construction path or it is a trap for the next reader.
     _deferred_history: "_DeferredHistory | None" = None
 
-    #: The per-session serial frontend applier (created on first use) and the
-    #: disconnect reason a refused frame chose. Class-level defaults for the
-    #: same reason as ``_deferred_history``: a facade allocated directly (tests,
-    #: diagnostics) must still answer instead of raising ``AttributeError``.
+    #: The per-session serial frontend applier (created on first use), optional
+    #: shared executor backing its drain tasks, and the disconnect reason a
+    #: refused frame chose. Class-level defaults for the same reason as
+    #: ``_deferred_history``: a facade allocated directly (tests, diagnostics)
+    #: must still answer instead of raising ``AttributeError``.
     _frontend_apply_pump: "_FrontendApplyPump | None" = None
+    _frontend_apply_executor: "concurrent.futures.ThreadPoolExecutor | None" = None
     _frontend_apply_disconnect_reason: str | None = None
 
     #: When True on a local placement, ``_load_frontend_history`` skips both
@@ -2453,10 +2518,12 @@ class AttachedSession:
         seed: "SessionSeed | None" = None,
         slash_consumers: Sequence[str] | None = ATTACHED_SLASH_CONSUMERS,
         skip_local_history_replay: bool = False,
+        frontend_apply_executor: "concurrent.futures.ThreadPoolExecutor | None" = None,
     ) -> None:
         self._config_dir = config_dir
         self._session_id = session_id
         self._skip_local_history_replay = bool(skip_local_history_replay)
+        self._frontend_apply_executor = frontend_apply_executor
         #: WHERE THIS SESSION'S RUNTIME LIVES, and how to reach it — the ONE
         #: collaborator the mesh injects (mesh-session-mobility.md §3.1). Three
         #: calls reach through it: the bind's discovery read, the bind's engage and
@@ -3322,6 +3389,7 @@ class AttachedSession:
         slash_consumers: Sequence[str] | None = ATTACHED_SLASH_CONSUMERS,
         deferred_history: bool = False,
         skip_local_history_replay: bool = False,
+        frontend_apply_executor: "concurrent.futures.ThreadPoolExecutor | None" = None,
         _trace_span: str | None = None,
     ) -> "AttachedSession":
         """A viewer bound to NOTHING: durable history and a spool, no runtime.
@@ -3377,6 +3445,7 @@ class AttachedSession:
                     seed=seed,
                     slash_consumers=slash_consumers,
                     skip_local_history_replay=skip_local_history_replay,
+                    frontend_apply_executor=frontend_apply_executor,
                 )
             if trace is not None:
                 self._cold_open_trace = trace
@@ -9934,6 +10003,7 @@ class AttachedSession:
             pump = _FrontendApplyPump(
                 f"frontend-apply-{self._session_id[:12]}",
                 on_ready=self._run_frontend_completions,
+                executor=self._frontend_apply_executor,
             )
             self._frontend_apply_pump = pump
         return pump

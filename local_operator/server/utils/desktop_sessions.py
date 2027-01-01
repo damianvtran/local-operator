@@ -92,6 +92,7 @@ from local_operator.server.utils.desktop_widget_recovery import (
     recover_widgets,
 )
 from local_operator.server.utils.executors import (
+    get_executors,
     run_background,
     run_interactive,
     run_mesh,
@@ -4737,6 +4738,10 @@ class DesktopSessionBridge:
         epoch/replay reset as one synchronous step once the build resolves.
         """
         if self.remote is None:
+            resolved_executors = get_executors(self._executors)
+            frontend_apply_executor = (
+                resolved_executors.frontend_apply if resolved_executors is not None else None
+            )
             if self.remote_row is not None:
                 # A PEER'S CONVERSATION IS OPENED AS ITS VIEWER, through the ONE
                 # seam that turns a peer row into a facade
@@ -4770,6 +4775,7 @@ class DesktopSessionBridge:
                     takeover=_no_takeover,
                     row=self.remote_row,
                     surface="desktop",
+                    frontend_apply_executor=frontend_apply_executor,
                 )
                 if remote_viewer is None:
                     # The row was resolved a moment ago and the projection has
@@ -4845,6 +4851,7 @@ class DesktopSessionBridge:
                     # ``load_transcript_page`` / ``read_condensed_page``), so
                     # skip both full-journal replays on live bind.
                     skip_local_history_replay=True,
+                    frontend_apply_executor=frontend_apply_executor,
                     _trace_span=trace_span,
                 )
                 cold_s = time.monotonic() - cold_at

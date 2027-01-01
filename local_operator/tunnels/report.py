@@ -47,6 +47,7 @@ from typing import Any
 
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.i18n.keys import tunnel_status
 from local_operator.i18n.text import tr
 from local_operator.providers.auth_store import (
@@ -173,7 +174,11 @@ async def probe(value: dict[str, Any]) -> dict[str, Any]:
     status_code: int | None = None
     last: dict[str, Any] | None = None
     try:
-        async with httpx.AsyncClient(trust_env=False) as client:
+        # Reuse the process-wide cached SSLContext (``tls_options``): even for a
+        # plain-HTTP loopback probe, ``httpx.AsyncClient(trust_env=False)``
+        # otherwise calls ``ssl.create_default_context()`` synchronously on the
+        # event loop (~9 ms idle, seconds under host load).
+        async with httpx.AsyncClient(trust_env=False, **tls_options()) as client:
             reply = await client.get(
                 f"http://127.0.0.1:{value['gateway_port']}/_lop_tunnel/health", timeout=2
             )

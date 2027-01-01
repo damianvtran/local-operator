@@ -76,6 +76,7 @@ from urllib.parse import quote
 
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.mobile.push_credentials import (
     CARRIER_EMIT,
     CARRIER_HEARTBEAT,
@@ -166,8 +167,9 @@ def _default_client() -> httpx.AsyncClient:
     # trust_env=False for the reason the tunnel connector gives
     # (``tunnels/service.py``): proxy configuration and environment credentials
     # are never forwarded to Radient. Per-request timeout=30 is set by
-    # ``RadientTunnels.request`` itself.
-    return httpx.AsyncClient(trust_env=False)
+    # ``RadientTunnels.request`` itself. ``tls_options()`` reuses the cached
+    # SSLContext so each short-lived push client avoids re-parsing CA roots.
+    return httpx.AsyncClient(trust_env=False, **tls_options())
 
 
 class RadientPushTransport:
