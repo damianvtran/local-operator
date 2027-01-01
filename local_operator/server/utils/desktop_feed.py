@@ -560,13 +560,6 @@ def _db_fingerprint(path: Path) -> tuple[tuple[int, int, int] | None, ...]:
     return (_fingerprint(path), *(_fingerprint(Path(f"{path}{s}")) for s in _DB_SIDECAR_SUFFIXES))
 
 
-class _CloseSentinel:
-    """Dedicated queue marker for clean server shutdown (distinct from ``None`` overflow)."""
-
-
-_CLOSE = _CloseSentinel()
-
-
 @dataclass(eq=False)
 class FeedSubscription:
     """One live SSE client of the feed.
@@ -593,9 +586,7 @@ class FeedSubscription:
 
     id: str
     baseline_completion_sequence: int
-    queue: asyncio.Queue[dict[str, Any] | _CloseSentinel | None] = field(
-        default_factory=asyncio.Queue
-    )
+    queue: asyncio.Queue[dict[str, Any] | None] = field(default_factory=asyncio.Queue)
     #: Serialized size of each queued entry, in step with ``queue`` because the
     #: two are only ever appended to and popped from together. Kept here rather
     #: than recomputed on read so the backlog bound costs one ``json.dumps`` per
@@ -1182,7 +1173,7 @@ class DesktopFeed:
                         return
                     yield self._frame("heartbeat", {"ts": time.time()})
                     continue
-                if isinstance(frame, _CloseSentinel) or self._closed:
+                if self._closed:
                     return
                 if frame is None:
                     # The backlog bound tripped. Say so and close: the client
@@ -1203,10 +1194,12 @@ class DesktopFeed:
 
         Called at the start of ``uvicorn.Server.shutdown()`` BEFORE uvicorn
         waits for active connections to drop, and again from :meth:`close`.
-        Clearing ``self.subscribers`` without enqueuing ``_CLOSE`` previously
+        Clearing ``self.subscribers`` without waking subscriber queues previously
         left every open ``GET /v1/desktop/events`` generator parked in
-        ``subscription.queue.get()`` across shutdown. Uses a dedicated sentinel
-        distinct from ``None`` (which signals backlog overflow ``gap``).
+        ``subscription.queue.get()`` across shutdown. Setting ``self._closed = True``
+        before enqueuing ``None`` lets ``events()`` distinguish clean shutdown
+        (no ``gap`` frame) from backlog overflow while keeping
+        ``FeedSubscription.queue`` typed as ``asyncio.Queue[dict[str, Any] | None]``.
         """
         self._closed = True
         task = self._task
@@ -1220,7 +1213,7 @@ class DesktopFeed:
         for subscription in list(self.subscribers.values()):
             while True:
                 try:
-                    subscription.queue.put_nowait(_CLOSE)
+                    subscription.queue.put_nowait(None)
                     break
                 except asyncio.QueueFull:
                     try:

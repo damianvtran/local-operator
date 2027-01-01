@@ -882,6 +882,8 @@ async def cloud_session_stream(
         shutdown_event = shutdown_event_for(getattr(request, "app", None))
 
     async def _gen():
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         from local_operator.remote_compute.cloud_client import (
             CloudStreamEvent,
             StreamEpochTracker,

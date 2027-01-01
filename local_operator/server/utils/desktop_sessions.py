@@ -12243,6 +12243,7 @@ class DesktopSessionBridge:
             inline_ui_image_grid=inline_ui_image_grid,
             inline_ui_provider_login_requested=inline_ui_provider_login_requested,
             inline_ui_image_grid_requested=inline_ui_image_grid_requested,
+            server_shutdown=self._server_shutting_down,
         )
         if retiring is not None:
             # Wait for successful admission, then transfer the slot without
@@ -12605,7 +12606,7 @@ class DesktopSessionBridge:
                     yield {"type": "gap", "session_id": self.session_id}
                     yield resynced
                 if disconnected:
-                    if not sub.server_shutdown:
+                    if not (sub.server_shutdown or self._server_shutting_down):
                         yield {"type": "gap", "session_id": self.session_id}
                     return
                 try:
@@ -12614,7 +12615,7 @@ class DesktopSessionBridge:
                     yield {"type": "heartbeat", "session_id": self.session_id}
                     continue
                 if item is None:
-                    if not sub.server_shutdown:
+                    if not (sub.server_shutdown or self._server_shutting_down):
                         yield {"type": "gap", "session_id": self.session_id}
                     return
                 frame, size = item
@@ -12642,9 +12643,10 @@ class DesktopSessionBridge:
             # says what ended the stream; what happens next is the dwell's
             # business.
             pending = sys.exc_info()[1]
+            shutting_down = sub.server_shutdown or self._server_shutting_down
             if self._closing:
                 reason = "bridge dispose"
-            elif sub.server_shutdown:
+            elif shutting_down:
                 reason = "server shutdown"
             elif sub.overflow:
                 reason = "subscriber overflow"
@@ -12720,7 +12722,7 @@ class DesktopSessionBridge:
             if (
                 RECONNECT_DWELL_S > 0
                 and not sub.overflow
-                and not sub.server_shutdown
+                and not shutting_down
                 and sub.id in self.subscribers
             ):
                 sub.dwelling = True
@@ -12732,7 +12734,7 @@ class DesktopSessionBridge:
             # asserted until TTL expiry and the bridge never releases its socket.
             # Skip during server shutdown so a slow runtime watch-ack RPC (up to
             # 5 s) cannot stall HTTP stream close before ``lifespan.shutdown()``.
-            if not sub.server_shutdown:
+            if not shutting_down:
                 with CancelScope(shield=True), contextlib.suppress(ConnectionError, RuntimeError):
                     await self.refresh_watch()
 

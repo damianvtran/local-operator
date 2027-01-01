@@ -9968,6 +9968,24 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
             from anyio import CancelScope
 
+            # Short-circuit cleanly if shutdown already started before this
+            # response entered ``stream_response``: emit valid ASGI framing
+            # without starting ``body_iterator`` or attaching subscribers.
+            if shutdown_event.is_set():
+                try:
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": self.status_code,
+                            "headers": self.raw_headers,
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                finally:
+                    await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
+                    await _cleanup_stream(self._release)
+                return
+
             headers_sent = False
             finished = False
             shutdown_scope = CancelScope()
@@ -9976,19 +9994,19 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 await shutdown_event.wait()
                 shutdown_scope.cancel()
 
-            watcher: asyncio.Task[None] | None = None
-            if shutdown_event.is_set():
-                shutdown_scope.cancel()
-            else:
-                watcher = asyncio.create_task(_watch_shutdown())
+            watcher = asyncio.create_task(_watch_shutdown())
 
             async def tracked_send(message: Any) -> None:
                 nonlocal headers_sent, finished
+                # Record progress ONLY AFTER ``await send(message)`` returns so
+                # a cancellation suspended inside ``http.response.start`` never
+                # tricks recovery into sending ``http.response.body`` without
+                # a completed ``http.response.start``.
+                await send(message)
                 if message["type"] == "http.response.start":
                     headers_sent = True
                 elif message["type"] == "http.response.body" and not message.get("more_body"):
                     finished = True
-                await send(message)
 
             try:
                 with shutdown_scope:
@@ -10004,8 +10022,10 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                         )
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
             finally:
-                if watcher is not None and not watcher.done():
+                if not watcher.done():
                     watcher.cancel()
+                with CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
+                    await watcher
                 # async-for does not close its generator when sending a chunk
                 # raises. Explicit closure also covers cancelled proxy streams;
                 # otherwise their unseen subscriber can pin a viewer forever.

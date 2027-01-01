@@ -39,16 +39,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from typing import Any
 
 logger = logging.getLogger("local_operator.server.shutdown")
-
-#: Hard upper bound (seconds) passed to ``uvicorn.Config(timeout_graceful_shutdown=...)``
-#: for ``lop serve``. Active SSE streams are drained synchronously at shutdown
-#: start and normally finish in < 200 ms; this bound guarantees Python 3.12's
-#: ``asyncio.Server.wait_closed()`` can never deadlock even if an unrelated HTTP
-#: handler or peer socket stalls.
-SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S = 3
 
 #: ``app.state`` attribute holding the process's ``asyncio.Event`` set as soon
 #: as ``uvicorn.Server.shutdown()`` begins (before ``lifespan.shutdown()``).
@@ -58,7 +52,9 @@ SERVER_SHUTTING_DOWN_ATTR = "server_shutting_down"
 #: importing the heavier reload module on shutdown's hot path.
 _UPDATE_STREAMS_ATTR = "serve_idle_update_streams"
 
-_SERVER_SUBCLASS_CACHE: dict[type[Any], type[Any]] = {}
+_SERVER_SUBCLASS_CACHE: weakref.WeakKeyDictionary[type[Any], type[Any]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def shutdown_event_for(app: Any) -> asyncio.Event:
@@ -115,8 +111,8 @@ def drain_active_streams(app: Any) -> None:
             except Exception:  # noqa: BLE001
                 pass
 
-    # 3. Wake /v1/desktop/events subscribers via the dedicated close sentinel
-    #    (exits cleanly without emitting a bogus overflow "gap" frame).
+    # 3. Wake /v1/desktop/events subscribers cleanly (exits without emitting a
+    #    bogus overflow "gap" frame).
     desktop_feed = getattr(state, "desktop_feed", None)
     if desktop_feed is not None:
         begin_feed = getattr(desktop_feed, "begin_shutdown", None)

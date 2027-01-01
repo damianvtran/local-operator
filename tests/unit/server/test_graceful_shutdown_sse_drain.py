@@ -204,6 +204,51 @@ async def test_desktop_sessions_close_streams_unblocks_events_without_disturbing
 
 
 @pytest.mark.asyncio
+async def test_desktop_sessions_subscribe_after_close_streams_skips_dwell_and_watch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Subscribing after ``pool.close_streams()`` inherits shutdown state cleanly (M-2)."""
+    pool = DesktopSessions(tmp_path)
+    session_id = "shutdown-race-sess"
+    bridge = DesktopSessionBridge(tmp_path, session_id, str(tmp_path))
+
+    watch_rpc_called = False
+
+    class FakeRemote:
+        is_cold = False
+        verified_at = 1.0
+        inline_ui_provider_login_capable = False
+        inline_ui_image_grid_capable = False
+
+        async def update_desktop_watch(self, *, visible: bool, can_notify: bool) -> None:
+            nonlocal watch_rpc_called
+            watch_rpc_called = True
+
+    bridge.remote = FakeRemote()  # type: ignore[assignment]
+    pool.bridges[session_id] = bridge
+
+    assert pool.close_streams() == 0
+    sub = bridge.subscribe()
+    assert sub.server_shutdown is True
+
+    received: list[dict[str, Any]] = []
+    with caplog.at_level(logging.WARNING, logger="local_operator.server.utils.desktop_sessions"):
+        async for frame in bridge.events(sub, epoch=None, after_seq=0):
+            received.append(frame)
+
+    assert received == []
+    assert not bridge.dwelling, "subscribe after close_streams must never arm reconnect dwell"
+    assert bridge._dwell_tasks == {}
+    assert not watch_rpc_called, "subscribe after close_streams must skip refresh_watch RPC"
+    assert any("server shutdown" in rec.getMessage() for rec in caplog.records)
+    assert not any("client disconnect" in rec.getMessage() for rec in caplog.records)
+    assert not any("subscriber overflow" in rec.getMessage() for rec in caplog.records)
+
+    pool.bridges.clear()
+    await pool.close()
+
+
+@pytest.mark.asyncio
 async def test_cloud_session_stream_exits_cleanly_on_server_shutdown_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -239,9 +284,7 @@ async def test_cloud_session_stream_exits_cleanly_on_server_shutdown_event(
         lambda: SimpleNamespace(needs_owner_read=lambda *_a, **_kw: False),
     )
 
-    response = await cloud_routes.cloud_session_stream(
-        "cloud:sess-abc", request=cast(Any, request)
-    )
+    response = await cloud_routes.cloud_session_stream("cloud:sess-abc", request=cast(Any, request))
     chunks: list[Any] = []
     connected = asyncio.Event()
 
@@ -264,6 +307,36 @@ async def test_cloud_session_stream_exits_cleanly_on_server_shutdown_event(
     assert producer_cancelled.is_set()
     assert client_closed.is_set()
     assert any(": connected" in str(c) for c in chunks)
+
+
+@pytest.mark.asyncio
+async def test_cloud_session_stream_pre_set_shutdown_skips_client_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-set shutdown makes ``cloud_session_stream`` skip client creation (m-2)."""
+    app = SimpleNamespace(state=SimpleNamespace())
+    request = SimpleNamespace(app=app)
+    serve_shutdown.shutdown_event_for(app).set()
+
+    client_factory = MagicMock()
+    fake_login = SimpleNamespace(client=client_factory)
+
+    async def fake_require_login(_expected: Any = None) -> Any:
+        return fake_login
+
+    monkeypatch.setattr(cloud_routes, "_require_login_offloop", fake_require_login)
+    monkeypatch.setattr(
+        cloud_routes,
+        "cloud_listing_cache",
+        lambda: SimpleNamespace(needs_owner_read=lambda *_a, **_kw: False),
+    )
+
+    response = await cloud_routes.cloud_session_stream(
+        "cloud:sess-pre-closed", request=cast(Any, request)
+    )
+    chunks = [chunk async for chunk in response.body_iterator]
+    assert chunks == []
+    client_factory.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -337,6 +410,115 @@ async def test_mobile_daemon_begin_shutdown_closes_sse_stream_cleanly(
     assert len(daemon.table.list_subscribers) == 0
 
 
+@pytest.mark.asyncio
+async def test_mobile_session_event_response_pre_set_shutdown_emits_valid_asgi_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-set ``shutdown_event`` emits start+empty body without starting the stream (M-3)."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = mobile_daemon.MobileDaemon(port=0, password="test-password", dial_registrants=False)
+    app = mobile_daemon.build_app(daemon)
+    daemon.begin_shutdown()
+
+    completed: list[tuple[str, Any, Any]] = []
+
+    async def checkpointing_send(message: MutableMapping[str, Any]) -> None:
+        await asyncio.sleep(0)
+        completed.append((str(message["type"]), message.get("status"), message.get("more_body")))
+
+    never_disconnect = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await never_disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+
+    cookie = f"{COOKIE_NAME}={sign_cookie('test-password')}".encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/sessions/events",
+        "raw_path": b"/api/sessions/events",
+        "query_string": b"",
+        "headers": [(b"cookie", cookie), (b"host", b"127.0.0.1:4098")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 4098),
+    }
+
+    await asyncio.wait_for(app(scope, receive, checkpointing_send), timeout=1.0)
+    assert completed == [
+        ("http.response.start", 200, None),
+        ("http.response.body", None, False),
+    ]
+    assert len(daemon.table.list_subscribers) == 0
+
+
+@pytest.mark.asyncio
+async def test_mobile_session_event_response_cancel_during_response_start_preserves_asgi_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling ``http.response.start`` during shutdown preserves valid ASGI framing (M-3)."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = mobile_daemon.MobileDaemon(port=0, password="test-password", dial_registrants=False)
+    app = mobile_daemon.build_app(daemon)
+
+    start_entered = asyncio.Event()
+    completed: list[tuple[str, Any, Any]] = []
+    first_start_blocked = True
+
+    async def blocking_start_send(message: MutableMapping[str, Any]) -> None:
+        nonlocal first_start_blocked
+        if message["type"] == "http.response.start" and first_start_blocked:
+            first_start_blocked = False
+            start_entered.set()
+            # Suspend BEFORE completing http.response.start so shutdown_scope cancels here.
+            await asyncio.Event().wait()
+        completed.append((str(message["type"]), message.get("status"), message.get("more_body")))
+
+    never_disconnect = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await never_disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+
+    cookie = f"{COOKIE_NAME}={sign_cookie('test-password')}".encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/sessions/events",
+        "raw_path": b"/api/sessions/events",
+        "query_string": b"",
+        "headers": [(b"cookie", cookie), (b"host", b"127.0.0.1:4098")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 4098),
+    }
+
+    req_task = asyncio.create_task(app(scope, receive, blocking_start_send))
+    try:
+        await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+        daemon.begin_shutdown()
+        await asyncio.wait_for(req_task, timeout=1.0)
+    finally:
+        if not req_task.done():
+            req_task.cancel()
+            await asyncio.gather(req_task, return_exceptions=True)
+
+    assert completed == [
+        ("http.response.start", 200, None),
+        ("http.response.body", None, False),
+    ]
+    assert len(daemon.table.list_subscribers) == 0
+
+
 def test_uvicorn_configs_set_bounded_timeout_graceful_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -356,8 +538,7 @@ def test_uvicorn_configs_set_bounded_timeout_graceful_shutdown(
     for sock in captured_direct["sockets"]:
         sock.close()
     assert (
-        captured_direct["config"].timeout_graceful_shutdown
-        == cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S
+        captured_direct["config"].timeout_graceful_shutdown == cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S
     )
     assert 0 < cli.SERVE_GRACEFUL_SHUTDOWN_TIMEOUT_S <= 5
 
@@ -467,9 +648,7 @@ async def test_graceful_uvicorn_server_shutdown_releases_master_dup_and_drains_b
     assert observed_at_super["scope_cancelled"] == [True]
 
 
-def _wait_for_port_and_health(
-    proc: subprocess.Popen[str], *, deadline_s: float = 20.0
-) -> int:
+def _wait_for_port_and_health(proc: subprocess.Popen[str], *, deadline_s: float = 20.0) -> int:
     """Read ``Starting server at http://127.0.0.1:<port>`` and verify ``/health`` 200."""
     assert proc.stdout is not None
     deadline = time.monotonic() + deadline_s
@@ -499,10 +678,12 @@ def _wait_for_port_and_health(
             raise AssertionError(f"lop serve exited before /health 200 (rc={proc.returncode})")
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
-                sock.sendall(
-                    f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                    .encode()
-                )
+                health_req = (
+                    f"GET /health HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                sock.sendall(health_req)
                 resp = sock.recv(4096)
                 if b"200 OK" in resp:
                     return port
@@ -618,9 +799,9 @@ def test_real_lop_serve_sigterm_drains_open_sse_and_frees_port(tmp_path: Path) -
                 raise AssertionError(f"SSE stream stayed open >= 1.5 s after SIGTERM: {tail!r}")
         sse_closed_s = time.monotonic() - sigterm_at
         assert sse_closed_s < 1.5, f"SSE stream took {sse_closed_s:.3f}s to close"
-        assert b'"reason": "overflow"' not in tail and b'"reason":"overflow"' not in tail, (
-            f"graceful shutdown must not emit an overflow gap frame: {tail!r}"
-        )
+        assert (
+            b'"reason": "overflow"' not in tail and b'"reason":"overflow"' not in tail
+        ), f"graceful shutdown must not emit an overflow gap frame: {tail!r}"
 
         # 2. ``lop serve`` must exit cleanly within < 2.0 s.
         # Note: uvicorn's ``capture_signals()`` runs ``lifespan.shutdown()`` to
