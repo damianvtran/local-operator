@@ -18,6 +18,46 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _Worker = Callable[..., Awaitable[Any]]
 _worker: ContextVar[_Worker | None] = ContextVar("open_worker", default=None)
+_flight_cancel: ContextVar[threading.Event | None] = ContextVar("open_flight_cancel", default=None)
+
+
+class FlightCancelled(Exception):
+    """Raised inside a worker when its coalesced flight has no awaiters left.
+
+    Cooperative cancellation allows already-running worker threads (e.g.
+    condensed page reads on ``lop-io-snap``) to exit early after every caller
+    disconnects, freeing the bounded worker lane for live clicks instead of
+    finishing dead work.
+    """
+
+
+def current_cancel_event() -> threading.Event | None:
+    """Return the active coalesced flight's cancellation event, or ``None``."""
+    return _flight_cancel.get()
+
+
+def is_cancelled(cancel: threading.Event | None = None) -> bool:
+    """Return whether ``cancel`` (or the active flight's cancel event) is set."""
+    event = cancel if cancel is not None else _flight_cancel.get()
+    return event is not None and event.is_set()
+
+
+def check_cancelled(cancel: threading.Event | None = None) -> None:
+    """Raise :class:`FlightCancelled` if ``cancel`` (or the active flight) was abandoned."""
+    event = cancel if cancel is not None else _flight_cancel.get()
+    if event is not None and event.is_set():
+        raise FlightCancelled()
+
+
+@contextmanager
+def use_cancel_event(cancel: threading.Event | None) -> Iterator[None]:
+    """Bind ``cancel`` as the active flight cancel event for nested reads in this context."""
+    token = _flight_cancel.set(cancel)
+    try:
+        yield
+    finally:
+        _flight_cancel.reset(token)
+
 
 #: Width of the lane a read lands on when its caller bound no worker.
 #:
@@ -239,13 +279,30 @@ async def offload(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) 
 
 
 class _Flight:
-    """One shared coalesced read: its driver task and how many callers await it."""
+    """One shared coalesced read: its driver task, waiter count, and cancel signal."""
 
-    __slots__ = ("task", "waiters")
+    __slots__ = ("task", "waiters", "cancel")
 
-    def __init__(self, task: asyncio.Task[Any]) -> None:
+    def __init__(self, task: asyncio.Task[Any], cancel: threading.Event) -> None:
         self.task = task
         self.waiters = 1
+        self.cancel = cancel
+
+
+def _run_cancellable(
+    cancel: threading.Event,
+    fn: Callable[..., _T],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> _T:
+    """Run ``fn`` bound to ``cancel``, aborting immediately if already abandoned."""
+    if cancel.is_set():
+        raise FlightCancelled()
+    token = _flight_cancel.set(cancel)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _flight_cancel.reset(token)
 
 
 #: In-flight coalesced reads per event loop, keyed by the caller's request key.
@@ -302,11 +359,12 @@ async def offload_coalesced(
     it. Each caller's own cancellation (a client disconnect) only leaves its
     share: a cancelled joiner never keeps the read alive, and a cancelled
     leader hands it to the joiners that remain. When the LAST awaiter leaves
-    before the read finished, the driver task is cancelled; if the read is
-    still queued on its lane that cancels the pool's pending item and ``fn``
-    never runs (a thread that already started cannot be interrupted -- its
-    result is simply dropped). The registry entry is removed in both exits, so
-    no flight outlives the read or the waiters.
+    before the read finished, the flight's cooperative cancel event is set
+    first (waking/aborting an already-started worker at its next check via
+    :class:`FlightCancelled`) and the driver task is cancelled (which also
+    cancels a still-queued pool future so ``fn`` never starts). The registry
+    entry is removed under the lock before signalling, so any fresh caller for
+    the same key gets a brand-new unset cancel event.
 
     The driver task copies this task's context, so a lane bound with
     :func:`use_worker` (or the unbound fallback lane choice) is the same one
@@ -317,8 +375,9 @@ async def offload_coalesced(
         table = _flight_table(loop)
         flight = table.get(key)
         if flight is None:
-            task = asyncio.ensure_future(offload(fn, *args, **kwargs))
-            flight = _Flight(task)
+            cancel = threading.Event()
+            task = asyncio.ensure_future(offload(_run_cancellable, cancel, fn, args, kwargs))
+            flight = _Flight(task, cancel)
             table[key] = flight
             task.add_done_callback(functools.partial(_flight_finished, loop, key, flight))
         else:
@@ -329,6 +388,7 @@ async def offload_coalesced(
         return await asyncio.shield(flight.task)
     finally:
         abandoned: asyncio.Task[Any] | None = None
+        abandoned_cancel: threading.Event | None = None
         with _flights_lock:
             flight.waiters -= 1
             if flight.waiters <= 0 and not flight.task.done():
@@ -336,6 +396,11 @@ async def offload_coalesced(
                 if table is not None and table.get(key) is flight:
                     del table[key]
                 abandoned = flight.task
+                abandoned_cancel = flight.cancel
+        if abandoned_cancel is not None:
+            # Set the cooperative cancel event BEFORE cancelling the asyncio
+            # task so an already-running worker thread sees abandonment at once.
+            abandoned_cancel.set()
         if abandoned is not None:
             abandoned.cancel()
 

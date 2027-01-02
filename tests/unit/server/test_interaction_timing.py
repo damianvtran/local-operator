@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import logging
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+from local_operator import gc_policy
 from local_operator.server import interaction_timing as timing
 from local_operator.tunnels.request_log import RequestLog
 
@@ -572,3 +576,384 @@ class TestPreOpenedLogIsolation:
             json.loads(line) for line in (prior_dir / timing.LOG_NAME).read_text().splitlines()
         ]
         assert [row["op"] for row in prior_rows] == ["leaked"]
+
+
+class _FakeGC:
+    """Minimal stand-in for ``gc`` so idle-GC scheduler tests stay deterministic and fast."""
+
+    def __init__(self) -> None:
+        self.enabled = True
+        self.thresholds = (4000, 15, 75)
+        self.counts = [0, 0, 0]
+        self.calls: list[int] = []
+        self.callbacks: list[object] = []
+
+    def isenabled(self) -> bool:
+        return self.enabled
+
+    def enable(self) -> None:
+        self.enabled = True
+
+    def disable(self) -> None:
+        self.enabled = False
+
+    def get_threshold(self) -> tuple[int, int, int]:
+        return self.thresholds
+
+    def get_count(self) -> tuple[int, int, int]:
+        return (self.counts[0], self.counts[1], self.counts[2])
+
+    def collect(self, generation: int = 2) -> int:
+        self.calls.append(generation)
+        if generation >= 2:
+            self.counts[:] = [0, 0, 0]
+        elif generation == 1:
+            self.counts[0] = 0
+            self.counts[1] = 0
+            self.counts[2] += 1
+        else:
+            self.counts[0] = 0
+            self.counts[1] += 1
+        return 0
+
+
+def _http_scope(
+    method: str,
+    path: str,
+    *,
+    route_path: str | None = None,
+    query_string: bytes = b"",
+) -> dict[str, object]:
+    scope: dict[str, object] = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "query_string": query_string,
+        "headers": [],
+    }
+    if route_path is not None:
+        scope["route"] = SimpleNamespace(path=route_path)
+    return scope
+
+
+@pytest.mark.asyncio
+async def test_background_session_posts_do_not_touch_gc_gate_or_wrap_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lease renewals (/watch) and background POSTs must pass through without resetting idle GC."""
+    gc_policy.reset_for_tests()
+    monkeypatch.setattr(timing, "_record", lambda *args, **kwargs: None)
+    try:
+        observed_send_wrapped: list[bool] = []
+        observed_activity_in_app: list[tuple[int, float | None]] = []
+
+        async def downstream(scope, receive, send):
+            observed_send_wrapped.append(send is not raw_send)
+            observed_activity_in_app.append(gc_policy.interaction_activity())
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        async def raw_send(message):
+            return None
+
+        middleware = timing.InteractionTiming(downstream)
+        base = "/v1/desktop/sessions"
+        background_requests = [
+            ("POST", f"{base}/abc123/watch", b""),
+            ("POST", f"{base}/abc123/warm", b""),
+            ("POST", f"{base}/abc123/checkpoints/warm", b""),
+            ("POST", f"{base}/abc123/seen", b""),
+            ("POST", f"{base}/abc123/notified", b""),
+            ("POST", f"{base}/draft", b""),
+            ("POST", f"{base}/preview", b""),
+            ("POST", f"{base}/abc123/profile-action-status", b""),
+            # Unrelated path prefix that previously matched ``startswith(_BASE)``.
+            ("POST", "/v1/desktop/sessions-foo/abc123/messages", b""),
+            ("GET", "/v1/desktop/sessions-foo/abc123/events", b"open_frame=1"),
+            ("GET", f"{base}/abc123/events", b"live=1"),
+            ("GET", f"{base}//events", b"open_frame=1"),
+            ("POST", f"{base}//messages", b""),
+        ]
+
+        # 1. While idle from process start, none of these touch interaction_activity().
+        assert gc_policy.interaction_activity() == (0, None)
+        for method, path, query in background_requests:
+            await middleware(_http_scope(method, path, query_string=query), AsyncMock(), raw_send)
+        assert gc_policy.interaction_activity() == (0, None)
+        assert all(not wrapped for wrapped in observed_send_wrapped)
+        assert all(act == (0, None) for act in observed_activity_in_app)
+
+        # 2. After a real interaction, background POSTs must NOT reset
+        # ``seconds_since_last_interaction``.
+        await middleware(
+            _http_scope(
+                "POST",
+                f"{base}/abc123/messages",
+                route_path=f"{base}/{{session_id}}/messages",
+            ),
+            AsyncMock(),
+            raw_send,
+        )
+        in_flight, _ = gc_policy.interaction_activity()
+        assert in_flight == 0
+        recorded_last = gc_policy._last_interaction_at
+        assert recorded_last is not None
+        await asyncio.sleep(0.03)
+        _, idle_before = gc_policy.interaction_activity()
+        assert idle_before is not None and idle_before >= 0.025
+
+        observed_send_wrapped.clear()
+        for method, path, query in background_requests:
+            await middleware(_http_scope(method, path, query_string=query), AsyncMock(), raw_send)
+
+        in_flight_after, idle_after = gc_policy.interaction_activity()
+        assert in_flight_after == 0
+        assert gc_policy._last_interaction_at == recorded_last
+        assert idle_after is not None and idle_after >= idle_before
+        assert all(not wrapped for wrapped in observed_send_wrapped)
+    finally:
+        gc_policy.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "route_path", "query", "expected_op"),
+    [
+        ("POST", "/v1/desktop/sessions", "/v1/desktop/sessions", b"", "create"),
+        (
+            "POST",
+            "/v1/desktop/sessions/abc123/messages",
+            "/v1/desktop/sessions/{session_id}/messages",
+            b"",
+            "send",
+        ),
+        (
+            "POST",
+            "/v1/desktop/sessions/abc123/answers",
+            "/v1/desktop/sessions/{session_id}/answers",
+            b"",
+            "answer",
+        ),
+        (
+            "POST",
+            "/v1/desktop/sessions/abc123/answers/batch",
+            "/v1/desktop/sessions/{session_id}/answers/batch",
+            b"",
+            None,
+        ),
+        (
+            "POST",
+            "/v1/desktop/sessions/abc123/commands",
+            "/v1/desktop/sessions/{session_id}/commands",
+            b"",
+            None,
+        ),
+        (
+            "POST",
+            "/v1/desktop/sessions/abc123/settings-intents",
+            "/v1/desktop/sessions/{session_id}/settings-intents",
+            b"",
+            None,
+        ),
+        (
+            "GET",
+            "/v1/desktop/sessions/abc123/events",
+            "/v1/desktop/sessions/{session_id}/events",
+            b"open_frame=1",
+            "switch",
+        ),
+        (
+            "GET",
+            "/v1/desktop/sessions/abc123/events",
+            "/v1/desktop/sessions/{session_id}/events",
+            b"condensed=1",
+            "switch",
+        ),
+    ],
+)
+async def test_every_interactive_route_gates_gc_across_success_error_and_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    route_path: str,
+    query: bytes,
+    expected_op: str | None,
+) -> None:
+    """Every tracked interactive endpoint increments in_flight and resets on all exits."""
+    gc_policy.reset_for_tests()
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    try:
+        for outcome in ("ok", "error", "cancel"):
+            gc_policy.reset_for_tests()
+            seen_in_flight: list[int] = []
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def downstream(scope, receive, send):
+                seen_in_flight.append(gc_policy.interaction_activity()[0])
+                entered.set()
+                if outcome == "error":
+                    raise RuntimeError("boom")
+                if outcome == "cancel":
+                    await release.wait()
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                if method == "GET":
+                    timing.painted(scope)
+                await send({"type": "http.response.body", "body": b"{}"})
+
+            middleware = timing.InteractionTiming(downstream)
+            scope = _http_scope(method, path, route_path=route_path, query_string=query)
+
+            if outcome == "ok":
+                await middleware(scope, AsyncMock(), AsyncMock())
+            elif outcome == "error":
+                with pytest.raises(RuntimeError, match="boom"):
+                    await middleware(scope, AsyncMock(), AsyncMock())
+            else:
+                task = asyncio.create_task(middleware(scope, AsyncMock(), AsyncMock()))
+                await entered.wait()
+                assert gc_policy.interaction_activity()[0] == 1
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            assert seen_in_flight == [1], (method, path, outcome)
+            in_flight, idle_s = gc_policy.interaction_activity()
+            assert in_flight == 0, (method, path, outcome)
+            assert idle_s is not None and idle_s < 5.0
+
+        await timing.flush()
+        log_file = tmp_path / timing.LOG_NAME
+        if expected_op is None:
+            assert not log_file.exists(), "untracked interactive route must not log undocumented op"
+        else:
+            rows = [json.loads(line) for line in log_file.read_text().splitlines()]
+            assert [(r["op"], r["status"]) for r in rows] == [
+                (expected_op, 200),
+                (expected_op, 500),
+                (expected_op, 499),
+            ]
+    finally:
+        gc_policy.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_periodic_watch_posts_do_not_block_idle_gc_while_interactive_requests_do(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """End-to-end gate: periodic /watch lets forced=no Gen-2 run; messages/opens defer it."""
+    gc_policy.reset_for_tests()
+    fake = _FakeGC()
+    monkeypatch.setattr(gc_policy, "gc", fake)
+    monkeypatch.setattr(timing, "_record", lambda *args, **kwargs: None)
+
+    gate_entered = asyncio.Event()
+    gate_release = asyncio.Event()
+
+    async def app(scope, receive, send):
+        if scope.get("hold"):
+            gate_entered.set()
+            await gate_release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        if scope["method"] == "GET":
+            timing.painted(scope)
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    middleware = timing.InteractionTiming(app)
+    base = "/v1/desktop/sessions"
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-idle-gc-gate")
+    try:
+        # Quiet window = 120 ms, defer cap = 60 s (so forced=yes cannot fire during this test).
+        assert gc_policy.install_serve_idle_gc(
+            executor, poll_s=0.005, quiet_s=0.12, defer_cap_s=60.0
+        )
+
+        # Phase 1: An active interactive POST .../messages DOES defer an overdue Gen-2 sweep.
+        with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+            msg_scope = _http_scope(
+                "POST",
+                f"{base}/sess-1/messages",
+                route_path=f"{base}/{{session_id}}/messages",
+            )
+            msg_scope["hold"] = True
+            in_flight_msg = asyncio.create_task(middleware(msg_scope, AsyncMock(), AsyncMock()))
+            await gate_entered.wait()
+            fake.counts[:] = [0, 0, 76]  # overdue Gen-2
+            deadline = time.monotonic() + 2.0
+            while not any("gen-2 sweep deferred" in r.getMessage() for r in caplog.records):
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.04)
+            assert 2 not in fake.calls, "Gen-2 ran while interactive POST /messages was in flight"
+            gate_release.set()
+            await in_flight_msg
+
+            # Phase 2: While waiting for quiet_s (120 ms), fire periodic POST .../watch
+            # every 20 ms (6x faster than quiet_s) — mirroring Desktop's 15s watch vs 20s quiet_s.
+            # Because /watch does NOT reset the idle-GC gate, Gen-2 must complete cleanly
+            # with forced=no instead of stalling until defer_cap_s.
+            watch_deadline = time.monotonic() + 2.0
+            watch_count = 0
+            while 2 not in fake.calls:
+                assert (
+                    time.monotonic() < watch_deadline
+                ), f"periodic /watch blocked Gen-2 sweep after {watch_count} watch POSTs"
+                await middleware(
+                    _http_scope(
+                        "POST",
+                        f"{base}/sess-1/watch",
+                        route_path=f"{base}/{{session_id}}/watch",
+                    ),
+                    AsyncMock(),
+                    AsyncMock(),
+                )
+                watch_count += 1
+                await asyncio.sleep(0.02)
+            assert watch_count >= 2
+            done_deadline = time.monotonic() + 2.0
+            while not any(
+                "gen-2 sweep completed" in r.getMessage() and "forced=no" in r.getMessage()
+                for r in caplog.records
+            ):
+                assert time.monotonic() < done_deadline
+                await asyncio.sleep(0.005)
+
+            # Phase 3: An active first-paint GET .../events?open_frame=1 DOES defer Gen-2 too.
+            caplog.clear()
+            fake.calls.clear()
+            gate_entered.clear()
+            gate_release.clear()
+            open_scope = _http_scope(
+                "GET",
+                f"{base}/sess-1/events",
+                route_path=f"{base}/{{session_id}}/events",
+                query_string=b"open_frame=1",
+            )
+            open_scope["hold"] = True
+            in_flight_open = asyncio.create_task(middleware(open_scope, AsyncMock(), AsyncMock()))
+            await gate_entered.wait()
+            fake.counts[:] = [0, 0, 76]
+            defer_deadline = time.monotonic() + 2.0
+            while not any("gen-2 sweep deferred" in r.getMessage() for r in caplog.records):
+                assert time.monotonic() < defer_deadline
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.04)
+            assert 2 not in fake.calls, "Gen-2 ran while GET /events?open_frame=1 was in flight"
+            gate_release.set()
+            await in_flight_open
+            finish_deadline = time.monotonic() + 2.0
+            while 2 not in fake.calls:
+                assert time.monotonic() < finish_deadline
+                await asyncio.sleep(0.005)
+            assert any(
+                "gen-2 sweep completed" in r.getMessage() and "forced=no" in r.getMessage()
+                for r in caplog.records
+            )
+            assert not any("forced=yes" in r.getMessage() for r in caplog.records)
+    finally:
+        gate_release.set()
+        gc_policy.stop_serve_idle_gc(timeout=2.0)
+        executor.shutdown(wait=True)
+        gc_policy.reset_for_tests()

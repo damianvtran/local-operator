@@ -61,7 +61,7 @@ from local_operator.harness.rows import (
     is_visible_transcript_row,
     visible_transcript_rows,
 )
-from local_operator.session import compression, index_read_model
+from local_operator.session import compression, index_read_model, open_io
 from local_operator.session import row_clip as _row_clip
 from local_operator.session import transcript_index as ti
 from local_operator.session.condensed_projection import (
@@ -408,9 +408,15 @@ def _store_hide_cross_reprojection(
 
 def _materialize_deferred(
     deferred: index_read_model.DeferredOlderRuns,
+    *,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[CondensedRunSummary], dict[int, tuple[str, int, int]]]:
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     try:
         return index_read_model.materialize_deferred_runs(deferred)
+    except open_io.FlightCancelled:
+        raise
     except index_read_model.DeferredWitnessLost as exc:
         raise _DeferredRedo(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — mapped to the eager select-error route
@@ -418,10 +424,18 @@ def _materialize_deferred(
 
 
 def _materialize_raw_ranges(
-    fetch: index_read_model.RawRangeFetch, lo: int, hi: int
+    fetch: index_read_model.RawRangeFetch,
+    lo: int,
+    hi: int,
+    *,
+    cancel: threading.Event | None = None,
 ) -> dict[int, tuple[str, int, int]]:
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     try:
         return fetch(lo, hi)
+    except open_io.FlightCancelled:
+        raise
     except index_read_model.DeferredWitnessLost as exc:
         raise _DeferredRedo(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — same path as an eager range query failure
@@ -545,6 +559,7 @@ def _pread_entries_by_seq(
     *,
     expected_inode: int | None = None,
     file_size: int | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[int, TranscriptEntry]:
     """Read and verify exact journal lines by ``(expected_id, byte_start, byte_end)``.
 
@@ -553,6 +568,8 @@ def _pread_entries_by_seq(
     syscall instead of N seeks. Raises :class:`_CompanionMismatch` if any line
     cannot be read or parses to a different entry id.
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     if not ranges_by_seq:
         return {}
     ordered = sorted(ranges_by_seq.items(), key=lambda kv: kv[1][1])
@@ -576,13 +593,17 @@ def _pread_entries_by_seq(
                 else:
                     groups.append([(seq, eid, bstart, bend)])
             for group in groups:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 g_start = group[0][2]
                 g_end = group[-1][3]
                 handle.seek(g_start)
                 buf = handle.read(g_end - g_start)
                 if len(buf) != g_end - g_start:
                     raise _CompanionMismatch("short read")
-                for seq, eid, bstart, bend in group:
+                for item_idx, (seq, eid, bstart, bend) in enumerate(group):
+                    if cancel is not None and (item_idx & 31) == 0 and cancel.is_set():
+                        raise open_io.FlightCancelled()
                     raw = buf[bstart - g_start : bend - g_start]
                     if raw.endswith(b"\n"):
                         raw = raw[:-1]
@@ -750,12 +771,15 @@ def _strip_and_clip_entries(
     clip_reason: Literal["open_frame_cap", "history_cap"] = "open_frame_cap",
     memo: StripMemo,
     skip_attention_markers: bool = False,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]:
     """Convert raw entries to stripped, clipped desktop wire rows.
 
     Returns ``(wire_entries, surviving_raw_entries, surviving_seqs)`` in
     chronological order (guaranteed same length).
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     if not raw_entries:
         return [], [], []
     seq_by_id: dict[str, int] = {}
@@ -763,6 +787,8 @@ def _strip_and_clip_entries(
     raw_by_id: dict[str, TranscriptEntry] = {}
     wire_candidates: list[dict[str, Any]] = []
     for idx, (seq, entry) in enumerate(raw_entries):
+        if cancel is not None and (idx & 31) == 0 and cancel.is_set():
+            raise open_io.FlightCancelled()
         if seq is not None:
             seq_by_id[entry.id] = seq
         sort_seq_by_id[entry.id] = seq if seq is not None else idx
@@ -775,7 +801,9 @@ def _strip_and_clip_entries(
     surviving_seqs: list[int] = []
     pending_invocation_start = False
     default_wire = _row_clip.wire_json is _row_clip._DEFAULT_WIRE_JSON
-    for row in visible:
+    for row_idx, row in enumerate(visible):
+        if cancel is not None and (row_idx & 31) == 0 and cancel.is_set():
+            raise open_io.FlightCancelled()
         if not skip_attention_markers:
             att = attention_started_info(row)
             if att is not None:
@@ -1491,6 +1519,7 @@ def _reproject_run_hide_cross(
     diff_bindings: bool,
     cache_view: tuple[Any, ...] | None = None,
     seq_span: tuple[int, int] | None = None,
+    cancel: threading.Event | None = None,
 ) -> CondensedRunSummary | None:
     """Re-project a single run after filtering cross-session records.
 
@@ -1503,6 +1532,8 @@ def _reproject_run_hide_cross(
     repeated open of the same publication reuses this exact projection instead
     of decoding and re-collapsing thousands of rows again.
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     if seq_span is not None:
         first_seq, last_seq = seq_span
     else:
@@ -1525,6 +1556,8 @@ def _reproject_run_hide_cross(
     raw_rows = _raw_run_rows_from_entries(
         entries_with_seq, supplements=supplements, diff_bindings=diff_bindings
     )
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     dropped_call_ids: set[str] = {
         rr.record.tool_call_id
         for rr in raw_rows
@@ -1534,7 +1567,9 @@ def _reproject_run_hide_cross(
         and rr.record.tool_call_id
     }
     filtered_rows: list[RawRunRow] = []
-    for rr in raw_rows:
+    for rr_idx, rr in enumerate(raw_rows):
+        if cancel is not None and (rr_idx & 31) == 0 and cancel.is_set():
+            raise open_io.FlightCancelled()
         drop_record = False
         if rr.record is not None:
             if is_cross_session_record(rr.record):
@@ -1558,6 +1593,8 @@ def _reproject_run_hide_cross(
             )
         else:
             filtered_rows.append(rr)
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     summary = project_run(
         filtered_rows,
         settled=settled,
@@ -1577,8 +1614,11 @@ def _resident_condensed_window(
     around_id: str | None,
     limit_turns: int,
     display_mode: str,
+    cancel: threading.Event | None = None,
 ) -> index_read_model.CondensedWindowSelection | None:
     """Build an in-memory :class:`CondensedWindowSelection` from a resident v9 index."""
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     sig = index.sig
     inode = sig.get("inode")
     size = sig.get("size")
@@ -1675,17 +1715,23 @@ def _resident_condensed_window(
             node_ranges[seq] = (eid, span[0], span[1])
 
     for run in runs:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         hi_seq = (
             cursor_seq - 1
             if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
             else run.last_seq
         )
         if not run.settled:
-            for s in range(run.first_seq, hi_seq + 1):
+            for seq_idx, s in enumerate(range(run.first_seq, hi_seq + 1)):
+                if cancel is not None and (seq_idx & 255) == 0 and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 _add_seq(s)
             continue
         if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
-            for s in range(run.first_seq, hi_seq + 1):
+            for seq_idx, s in enumerate(range(run.first_seq, hi_seq + 1)):
+                if cancel is not None and (seq_idx & 255) == 0 and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 _add_seq(s)
             continue
         needed_seqs.update(run.visible_seqs_by_turn)
@@ -1939,12 +1985,15 @@ def _read_appended_suffix(
     covered_last_id: str,
     live_inode: int,
     live_size: int,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[tuple[int, TranscriptEntry, int, int]], list[ti._Row]]:
     """Verify append prefix and read all complete rows in ``[covered_end, live_size)``.
 
     Returns ``(entries_with_ranges, classified_rows)`` or raises
     :class:`_CompanionMismatch` if the journal moved or contains a torn line.
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     if covered_end > 0 and covered_last_id:
         if not ti._verify_tail(journal, covered_end, covered_last_id):
             raise _CompanionMismatch("prefix boundary witness mismatch")
@@ -1961,12 +2010,16 @@ def _read_appended_suffix(
         raise _CompanionMismatch(str(exc)) from exc
     if len(data) != delta or not data.endswith(b"\n"):
         raise _CompanionMismatch("torn appended suffix")
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
 
     entries_out: list[tuple[int, TranscriptEntry, int, int]] = []
     classified: list[ti._Row] = []
     offset = covered_end
     seq = covered_rows
-    for raw in data[:-1].split(b"\n"):
+    for line_idx, raw in enumerate(data[:-1].split(b"\n")):
+        if cancel is not None and (line_idx & 31) == 0 and cancel.is_set():
+            raise open_io.FlightCancelled()
         end_off = offset + len(raw) + 1
         if not raw.strip():
             seq += 1
@@ -1999,6 +2052,7 @@ def _read_bounded_appended_suffix_page(
     inline_ui_provider_login: bool,
     inline_ui_image_grid: bool,
     max_items: int | None = None,
+    cancel: threading.Event | None = None,
 ) -> CondensedPageResult | None:
     """Serve a snapshot tail page from the newest rows of a large unindexed suffix.
 
@@ -2027,6 +2081,8 @@ def _read_bounded_appended_suffix_page(
       stays unsettled; any doubt or non-saturation returns ``None`` so the
       caller seamlessly takes :func:`_read_appended_suffix`.
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     covered_end = selection.covered_end
     covered_rows = selection.covered_rows
     covered_last_id = selection.covered_last_id
@@ -2070,10 +2126,14 @@ def _read_bounded_appended_suffix_page(
                 include_ordinals: bool,
                 require_capped: bool,
             ) -> _BoundedCondensedPage | None:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 if not rows_rev:
                     return None
                 pairs: list[tuple[int | None, TranscriptEntry]] = []
                 for idx_in_rows, (rev_idx, entry_obj) in enumerate(reversed(rows_rev)):
+                    if cancel is not None and (idx_in_rows & 31) == 0 and cancel.is_set():
+                        raise open_io.FlightCancelled()
                     seq = base_seq + (total_scanned_lines - 1 - rev_idx)
                     if hide_cross_session:
                         rev_pos = len(rows_rev) - 1 - idx_in_rows
@@ -2097,9 +2157,12 @@ def _read_bounded_appended_suffix_page(
                     journal_order=include_ordinals,
                     clip_reason="open_frame_cap",
                     memo=memo,
+                    cancel=cancel,
                 )
                 if not entries:
                     return None
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 bounded_page = _bound_condensed_page(
                     memo=memo,
                     entries=entries,
@@ -2130,8 +2193,12 @@ def _read_bounded_appended_suffix_page(
                 chunk_bytes=CONDENSED_STREAM_CHUNK_BYTES,
                 max_bytes=scan_limit,
             ):
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 done = False
-                for raw in lines:
+                for line_idx, raw in enumerate(lines):
+                    if cancel is not None and (line_idx & 31) == 0 and cancel.is_set():
+                        raise open_io.FlightCancelled()
                     line_start = cursor_offset - (len(raw) + 1)
                     if line_start < covered_end:
                         raise _CompanionMismatch("prefix boundary misalignment")
@@ -2195,6 +2262,8 @@ def _read_bounded_appended_suffix_page(
                 handle.seek(covered_end)
                 remaining = cursor_offset - covered_end
                 while remaining > 0:
+                    if cancel is not None and cancel.is_set():
+                        raise open_io.FlightCancelled()
                     buf = handle.read(min(CONDENSED_STREAM_CHUNK_BYTES, remaining))
                     if not buf:
                         raise _CompanionMismatch("truncated prefix during line count")
@@ -2676,6 +2745,7 @@ def _load_and_strip_span_bounded(
     strip_memo: StripMemo,
     allow_adjacent_replay_holes: bool = False,
     raw_ranges: index_read_model.DeferredRawRanges | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int, bool, bool]:
     """Load, filter, strip, and clip rows in ``[span_lo..span_hi]`` in bounded batches.
 
@@ -2713,19 +2783,23 @@ def _load_and_strip_span_bounded(
     def _process_batch(
         b_lo: int, b_hi: int, fetch_ranges: index_read_model.RawRangeFetch | None = None
     ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         if raw_ranges is not None and fetch_ranges is not None:
             # The selector already read the first (newest) batch. Each older
             # batch is visited once, in descending order. After its query, an
             # absent seq is a real hole, not an invitation to try another store.
             hi = min(b_hi, raw_ranges.loaded_from - 1)
             if b_lo <= hi:
-                node_ranges.update(_materialize_raw_ranges(fetch_ranges, b_lo, hi))
+                node_ranges.update(_materialize_raw_ranges(fetch_ranges, b_lo, hi, cancel=cancel))
             # Under ``is_prefix=True``, extending an unsettled tail into the
             # appended suffix can cross silent rows in ``(loaded_through, covered_rows)``.
             lo_above = max(b_lo, raw_ranges.loaded_through + 1)
             hi_above = min(b_hi, covered_rows - 1)
             if lo_above <= hi_above:
-                node_ranges.update(_materialize_raw_ranges(fetch_ranges, lo_above, hi_above))
+                node_ranges.update(
+                    _materialize_raw_ranges(fetch_ranges, lo_above, hi_above, cancel=cancel)
+                )
         else:
             missing = [
                 s
@@ -2783,7 +2857,11 @@ def _load_and_strip_span_bounded(
         if batch_ranges:
             batch_raw.update(
                 _pread_entries_by_seq(
-                    journal, batch_ranges, expected_inode=live_inode, file_size=live_size
+                    journal,
+                    batch_ranges,
+                    expected_inode=live_inode,
+                    file_size=live_size,
+                    cancel=cancel,
                 )
             )
 
@@ -2819,6 +2897,7 @@ def _load_and_strip_span_bounded(
             clip_reason="open_frame_cap",
             memo=strip_memo,
             skip_attention_markers=True,
+            cancel=cancel,
         )
         b_bytes = sum(_entry_wire_cost(row) for row in w_entries)
         return w_entries, r_entries, e_seqs, b_bytes
@@ -2880,6 +2959,8 @@ def _load_and_strip_span_bounded(
         )
         with reader as fetch_ranges:
             while cur_hi >= span_lo:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 cur_lo = max(span_lo, cur_hi - _RAW_RUN_BATCH_ROWS + 1)
                 w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi, fetch_ranges)
                 chunks.append((w_e, r_e, e_sq))
@@ -2976,6 +3057,7 @@ def _settled_run_tail_cost(
     strip_memo: StripMemo,
     budget: int | None = None,
     raw_entry_cache: dict[int, TranscriptEntry] | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[int, CondensedRunSummary | None]:
     """Conservative wire cost of one settled run for the tail-budget short-circuit.
 
@@ -3042,6 +3124,8 @@ def _settled_run_tail_cost(
     cost = 0
     hi = len(items) - 1
     while hi >= 0:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         lo = max(0, hi - _TAIL_COST_BATCH_ITEMS + 1)
         chunk_indices = range(hi, lo - 1, -1)  # newest item first
         entry_seqs = [items[i][2] for i in chunk_indices if items[i][1] == 0]
@@ -3085,7 +3169,11 @@ def _settled_run_tail_cost(
             ranges_to_pread[s] = rng
         if ranges_to_pread:
             pread_now = _pread_entries_by_seq(
-                journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
+                journal,
+                ranges_to_pread,
+                expected_inode=live_inode,
+                file_size=live_size,
+                cancel=cancel,
             )
             raw_by_seq.update(pread_now)
             if raw_entry_cache is not None:
@@ -3099,6 +3187,7 @@ def _settled_run_tail_cost(
             journal_order=journal_order,
             clip_reason="open_frame_cap",
             memo=strip_memo,
+            cancel=cancel,
         )
         row_by_seq = dict(zip(row_seqs, rows, strict=True))
         for i in chunk_indices:
@@ -3165,6 +3254,7 @@ def _materialize_deferred_tail_suffix(
     costs_out: list[int] | None = None,
     reprojected_out: list[bool] | None = None,
     trimmed_out: list[bool] | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[CondensedRunSummary], bool] | None:
     """Keep only the newest deferred runs whose wire cost can reach the budget.
 
@@ -3187,6 +3277,8 @@ def _materialize_deferred_tail_suffix(
     directly; without one this returns ``None`` so the caller takes the eager
     materialization, which computes and memoizes it for the next open.
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     decoded: list[CondensedRunSummary] = []
     decoded_costs: list[int] = []
     decoded_reprojected: list[bool] = []
@@ -3197,6 +3289,8 @@ def _materialize_deferred_tail_suffix(
     try:
         with index_read_model.deferred_run_range_reader(deferred) as reader:
             for rev_pos in range(total_deferred):
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 logical_idx = total_deferred - 1 - rev_pos
                 run = reader.load_run(logical_idx)
                 if not run.settled:
@@ -3243,6 +3337,7 @@ def _materialize_deferred_tail_suffix(
                     strip_memo=strip_memo,
                     budget=max(1, remaining_bytes - accumulated),
                     raw_entry_cache=raw_entry_cache,
+                    cancel=cancel,
                 )
                 accumulated += cost
                 was_trimmed = trimmed is not None
@@ -3255,6 +3350,8 @@ def _materialize_deferred_tail_suffix(
                 decoded_trimmed.append(was_trimmed)
                 if accumulated >= remaining_bytes:
                     break
+    except open_io.FlightCancelled:
+        raise
     except index_read_model.DeferredWitnessLost as exc:
         raise _DeferredRedo(str(exc)) from exc
     except (_CompanionMismatch, _DeferredRedo, _DeferredSelectFailed):
@@ -3297,8 +3394,11 @@ def _assemble_indexed_page(
     inline_ui_image_grid: bool = False,
     append_base: CondensedAppendBase | None = None,
     append_base_out: list[CondensedAppendBase | None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     if (
         selection.live_source is not None
         and selection.live_source[0] == live_source[0]
@@ -3335,7 +3435,7 @@ def _assemble_indexed_page(
         # upfront (the eager shape); plain tails (settled or unsettled, including
         # active ``is_prefix=True`` sessions) and unsettled ``before_id`` keep
         # older runs deferred.
-        older_runs, older_ranges = _materialize_deferred(deferred)
+        older_runs, older_ranges = _materialize_deferred(deferred, cancel=cancel)
         runs = older_runs + runs
         for k, v in older_ranges.items():
             node_ranges.setdefault(k, v)
@@ -3411,6 +3511,7 @@ def _assemble_indexed_page(
                                 require_structural=True,
                                 hide_cross_session=hide_cross_session,
                                 max_items=max_items,
+                                cancel=cancel,
                             )
                 except OSError:
                     fast_page = None
@@ -3447,6 +3548,8 @@ def _assemble_indexed_page(
                 and not runs[-1].settled
                 and _SUFFIX_TAIL_BOUND_THRESHOLD_BYTES < suffix_delta <= CONDENSED_PREFIX_MAX_BYTES
             ):
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 bounded_suffix_page = _read_bounded_appended_suffix_page(
                     journal,
                     selection=selection,
@@ -3462,11 +3565,14 @@ def _assemble_indexed_page(
                     inline_ui_provider_login=inline_ui_provider_login,
                     inline_ui_image_grid=inline_ui_image_grid,
                     max_items=max_items,
+                    cancel=cancel,
                 )
                 if bounded_suffix_page is not None:
                     if append_base_out is not None:
                         append_base_out.append(None)
                     return bounded_suffix_page
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             suffix_entries, suffix_rows = _read_appended_suffix(
                 journal,
                 covered_end=selection.covered_end,
@@ -3474,6 +3580,7 @@ def _assemble_indexed_page(
                 covered_last_id=selection.covered_last_id,
                 live_inode=live_inode,
                 live_size=live_size,
+                cancel=cancel,
             )
             for s, e, bstart, bend in suffix_entries:
                 appended_entries[s] = e
@@ -3665,9 +3772,12 @@ def _assemble_indexed_page(
                                 last_ranges,
                                 expected_inode=live_inode,
                                 file_size=live_size,
+                                cancel=cancel,
                             )
                             seed_entries.extend(sorted(last_loaded.items(), key=lambda kv: kv[0]))
                         seed_entries.extend((s, e) for s, e, _, _ in suffix_entries)
+                        if cancel is not None and cancel.is_set():
+                            raise open_io.FlightCancelled()
                         merged_tail_runs = _partition_entries_into_runs(
                             seed_entries,
                             supplements=supplements,
@@ -3716,7 +3826,9 @@ def _assemble_indexed_page(
                                 # deferred runs exist: materialize them so we
                                 # never return an empty page when eager kept
                                 # ``prefix_runs``.
-                                older_runs, older_ranges = _materialize_deferred(deferred)
+                                older_runs, older_ranges = _materialize_deferred(
+                                    deferred, cancel=cancel
+                                )
                                 for k, v in older_ranges.items():
                                     node_ranges.setdefault(k, v)
                                 deferred = None
@@ -3893,6 +4005,7 @@ def _assemble_indexed_page(
             strip_memo=strip_memo,
             budget=max_wire_bytes,
             raw_entry_cache=raw_entry_cache,
+            cancel=cancel,
         )
         tail_trim_cost[run_idx] = cost
         return trimmed
@@ -3904,6 +4017,8 @@ def _assemble_indexed_page(
         raw_acc_bytes = 0
         idx = len(runs) - 1
         while idx >= 0:
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
             if not is_raw_run:
                 break
@@ -3934,6 +4049,7 @@ def _assemble_indexed_page(
                 # settled runs, around_id, pre-expanded segments keep failing closed.
                 allow_adjacent_replay_holes=True,
                 raw_ranges=active_raw_ranges if idx == raw_ranges_run_idx else None,
+                cancel=cancel,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
@@ -4004,6 +4120,7 @@ def _assemble_indexed_page(
                         costs_out=tail_suffix_costs,
                         reprojected_out=tail_suffix_reprojected,
                         trimmed_out=tail_suffix_trimmed,
+                        cancel=cancel,
                     )
                 if tail_suffix is not None:
                     older_runs, skipped_older = tail_suffix
@@ -4016,7 +4133,7 @@ def _assemble_indexed_page(
                         # append-incremental base for a later page.
                         selection_window_valid = False
                 else:
-                    older_runs, older_ranges = _materialize_deferred(deferred)
+                    older_runs, older_ranges = _materialize_deferred(deferred, cancel=cancel)
                     if len(older_runs) != deferred_runs:
                         raise _DeferredSelectFailed("deferred run count mismatch")
                     for k, v in older_ranges.items():
@@ -4053,6 +4170,8 @@ def _assemble_indexed_page(
             idx -= 1
     else:
         for idx, run in enumerate(runs):
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
             if not is_raw_run:
                 continue
@@ -4087,6 +4206,7 @@ def _assemble_indexed_page(
                 diff_bindings=diff_bindings,
                 journal_order=journal_order,
                 strip_memo=strip_memo,
+                cancel=cancel,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             if om_older:
@@ -4121,6 +4241,8 @@ def _assemble_indexed_page(
         blocked_by_hide_cross = False
         if can_bound_runs:
             for idx_r in range(end_run_idx, start_run_idx - 1, -1):
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 is_raw_r, _mid_r, _hi_r = run_modes[idx_r]
                 if is_raw_r:
                     preloaded = preloaded_raw.get(idx_r)
@@ -4172,6 +4294,7 @@ def _assemble_indexed_page(
                     strip_memo=strip_memo,
                     budget=max(1, max_wire_bytes - acc_bytes),
                     raw_entry_cache=raw_entry_cache,
+                    cancel=cancel,
                 )
                 tail_trim_cost[idx_r] = cost_r
                 dropped_item_in_run = False
@@ -4246,6 +4369,7 @@ def _assemble_indexed_page(
                     costs_out=tail_suffix_s_costs,
                     reprojected_out=tail_suffix_s_reprojected,
                     trimmed_out=tail_suffix_s_trimmed,
+                    cancel=cancel,
                 )
             if tail_suffix_s is not None:
                 older_runs_s, skipped_older_s = tail_suffix_s
@@ -4255,7 +4379,7 @@ def _assemble_indexed_page(
                 elif hide_cross_session:
                     selection_window_valid = False
             else:
-                older_runs_s, older_ranges_s = _materialize_deferred(deferred)
+                older_runs_s, older_ranges_s = _materialize_deferred(deferred, cancel=cancel)
                 if len(older_runs_s) != deferred_runs:
                     raise _DeferredSelectFailed("deferred run count mismatch")
                 for k, v in older_ranges_s.items():
@@ -4291,6 +4415,8 @@ def _assemble_indexed_page(
 
     # Handle any non-tail raw run not reached by the tail loop above.
     for idx in range(start_run_idx, end_run_idx + 1):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
         if is_raw_run and idx not in preloaded_raw:
             run = runs[idx]
@@ -4317,6 +4443,7 @@ def _assemble_indexed_page(
                 journal_order=journal_order,
                 strip_memo=strip_memo,
                 raw_ranges=active_raw_ranges if idx == raw_ranges_run_idx else None,
+                cancel=cancel,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             if om_older:
@@ -4335,6 +4462,8 @@ def _assemble_indexed_page(
     hide_cross_reproj_indices: set[int] = set()
     mid_cut_run_idx: int | None = None
     for idx in range(start_run_idx, end_run_idx + 1):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         is_raw_run, is_mid_cut, _hi_seq = run_modes[idx]
         if is_raw_run:
             continue
@@ -4418,6 +4547,7 @@ def _assemble_indexed_page(
                         diff_bindings=diff_bindings,
                         journal_order=journal_order,
                         strip_memo=strip_memo,
+                        cancel=cancel,
                     )
                     preloaded_pre_expand[(idx, seg.id)] = (w_e, r_e, e_sq)
                     if om_older:
@@ -4508,6 +4638,8 @@ def _assemble_indexed_page(
     )
     bound_acc = 0
     for idx in range(end_run_idx, start_run_idx - 1, -1):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
         if is_raw_run:
             preloaded = preloaded_raw.get(idx)
@@ -4553,6 +4685,7 @@ def _assemble_indexed_page(
                         strip_memo=strip_memo,
                         budget=max(1, max_wire_bytes - bound_acc),
                         raw_entry_cache=raw_entry_cache,
+                        cancel=cancel,
                     )
                     if trimmed is not None:
                         trimmed_tail[idx] = trimmed
@@ -4615,7 +4748,11 @@ def _assemble_indexed_page(
     if ranges_to_pread:
         raw_by_seq.update(
             _pread_entries_by_seq(
-                journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
+                journal,
+                ranges_to_pread,
+                expected_inode=live_inode,
+                file_size=live_size,
+                cancel=cancel,
             )
         )
 
@@ -4625,6 +4762,8 @@ def _assemble_indexed_page(
     seen_settled_seqs: set[int] = set()
 
     for idx in range(start_run_idx, end_run_idx + 1):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
         if is_raw_run:
             continue
@@ -4645,6 +4784,7 @@ def _assemble_indexed_page(
                     diff_bindings=diff_bindings,
                     cache_view=reproject_view_key,
                     seq_span=(run.first_seq, cursor_seq - 1),
+                    cancel=cancel,
                 )
                 reprojected_hide_cross = True
             else:
@@ -4677,6 +4817,7 @@ def _assemble_indexed_page(
                     diff_bindings=diff_bindings,
                     cache_view=reproject_view_key,
                     seq_span=(run.first_seq, run.last_seq),
+                    cancel=cancel,
                 )
                 if reproj is not None and idx not in trimmed_tail:
                     trimmed = _trim_tail_run(reproj, idx)
@@ -4757,6 +4898,7 @@ def _assemble_indexed_page(
         journal_order=journal_order,
         clip_reason="open_frame_cap",
         memo=strip_memo,
+        cancel=cancel,
     )
 
     # Merge batched raw runs, batched pre-expanded segments, and settled entries
@@ -4823,6 +4965,8 @@ def _assemble_indexed_page(
 
     # Step 4: Enforce total SSE wire-byte page budget across entries, collapsed
     # segments, journal ordinals, and inline_ui.
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     bounded = _bound_condensed_page(
         memo=strip_memo,
         entries=merged_entries,
@@ -5045,6 +5189,7 @@ def _bounded_raw_tail_snapshot(
     live: bool = True,
     hide_cross_session: bool = False,
     max_items: int | None = None,
+    cancel: threading.Event | None = None,
 ) -> CondensedPageResult | None:
     """First-paint page for a live raw (unsettled) tail, bounded by the WIRE budget.
 
@@ -5101,6 +5246,8 @@ def _bounded_raw_tail_snapshot(
       saturation stamps ``wall_budget_hit`` on the returned page so the witness
       cache never latches a host-speed-dependent result.
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     scan_limit = min(max_bytes, end_of_file - floor_offset) if floor_offset > 0 else max_bytes
     if scan_limit <= 0:
         return None
@@ -5120,11 +5267,15 @@ def _bounded_raw_tail_snapshot(
     wall_budget_hit = False
 
     def _attempt(require_capped: bool = True) -> _BoundedCondensedPage | None:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         if not rows_rev:
             return None
         if hide_cross_session:
             pairs: list[tuple[int, TranscriptEntry]] = []
             for i, entry in enumerate(reversed(rows_rev)):
+                if cancel is not None and (i & 31) == 0 and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 rev_idx = len(rows_rev) - 1 - i
                 hidden = hidden_cross.get(rev_idx)
                 if hidden is None:
@@ -5148,9 +5299,12 @@ def _bounded_raw_tail_snapshot(
             memo=memo,
             journal_order=False,
             clip_reason="open_frame_cap",
+            cancel=cancel,
         )
         if not entries:
             return None
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         bounded = _bound_condensed_page(
             memo=memo,
             entries=entries,
@@ -5197,11 +5351,15 @@ def _bounded_raw_tail_snapshot(
         chunk_bytes=CONDENSED_STREAM_CHUNK_BYTES,
         max_bytes=scan_limit,
     ):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         done = False
         for line_idx, raw in enumerate(lines):
-            # Same per-row wall-budget checks as the generic walk below.
-            if deadline is not None and line_idx > 0 and (line_idx & 31) == 0:
-                if time.monotonic() >= deadline:
+            # Same per-row wall-budget and cooperative-cancel checks as the generic walk below.
+            if line_idx > 0 and (line_idx & 31) == 0:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
+                if deadline is not None and time.monotonic() >= deadline:
                     wall_budget_hit = True
                     done = True
                     break
@@ -5329,13 +5487,18 @@ def _project_streaming_runs(
     supplements: bool,
     diff_bindings: bool,
     local_target_seq: int | None,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[tuple[int | None, TranscriptEntry]], list[tuple[int, int, dict[str, Any]]]]:
     """Project streaming ``runs`` into chronological visible entries and collapsed segments."""
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     visible_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
     collapsed_with_seqs: list[tuple[int, int, dict[str, Any]]] = []
     seen_seqs: set[int] = set()
 
     for r_idx, run in enumerate(runs):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         active_run = run
         if (
             hide_cross_session
@@ -5354,6 +5517,7 @@ def _project_streaming_runs(
                 older_rows_exist=has_more or r_idx > 0,
                 supplements=supplements,
                 diff_bindings=diff_bindings,
+                cancel=cancel,
             )
             if reproj is None:
                 continue
@@ -5503,6 +5667,7 @@ def _try_streaming_early_wire_stop(
     wire_budget: int,
     limit_clamped: int,
     max_items: int | None = None,
+    cancel: threading.Event | None = None,
 ) -> _BoundedCondensedPage | None:
     """Return a byte-identical bounded page if ``candidate_entries`` already fills ``wire_budget``.
 
@@ -5522,6 +5687,8 @@ def _try_streaming_early_wire_stop(
       unclosed older run (proven via prior-run closure, unsettled tail-only cut,
       or cut strictly inside ``runs[1:]``).
     """
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     if not candidate_entries:
         return None
     for leading in candidate_entries:
@@ -5567,6 +5734,8 @@ def _try_streaming_early_wire_stop(
         if not started_tokens or not all(tok in started_tokens for tok in completion_tokens):
             return None
 
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     entries_with_seq = [(idx, e) for idx, e in enumerate(candidate_entries)]
     raw_by_seq = {idx: e for idx, e in entries_with_seq}
     cand_runs = _partition_entries_into_runs(
@@ -5590,6 +5759,7 @@ def _try_streaming_early_wire_stop(
         supplements=supplements,
         diff_bindings=diff_bindings,
         local_target_seq=None,
+        cancel=cancel,
     )
     binding_view = session_id if diff_bindings and session_id else None
     strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
@@ -5599,7 +5769,10 @@ def _try_streaming_early_wire_stop(
         memo=strip_memo,
         journal_order=False,
         clip_reason="open_frame_cap",
+        cancel=cancel,
     )
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     bounded = _bound_condensed_page(
         memo=strip_memo,
         entries=entries,
@@ -5688,6 +5861,7 @@ def read_condensed_tail_streaming(
     max_seconds: float = CONDENSED_SNAPSHOT_BUDGET_S,
     max_wire_bytes: int | None = None,
     max_items: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CondensedPageResult:
     """Bounded cold backward streaming fallback when no valid index exists.
 
@@ -5699,6 +5873,9 @@ def read_condensed_tail_streaming(
     :data:`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), and returns
     ``condensed_state="streaming"`` with ``needs_index_refresh=True``.
     """
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     proof: list[compression.ArchiveReadProof] = []
     opened = compression.open_seekable_transcript(directory, archive_proof=proof)
     if opened is None:
@@ -5767,7 +5944,11 @@ def read_condensed_tail_streaming(
             fwd_budget = max_bytes // 2
             handle.seek(anchor_end)
             has_newer = False
+            fwd_lines = 0
             while handle.tell() < end_of_file:
+                if cancel is not None and (fwd_lines & 31) == 0 and cancel.is_set():
+                    raise open_io.FlightCancelled()
+                fwd_lines += 1
                 raw_line = handle.readline()
                 if not raw_line:
                     break
@@ -5842,6 +6023,7 @@ def read_condensed_tail_streaming(
                 live=live,
                 hide_cross_session=hide_cross_session,
                 max_items=max_items,
+                cancel=cancel,
             )
             if fast is not None:
                 end_stat = os.fstat(handle.fileno())
@@ -5883,13 +6065,18 @@ def read_condensed_tail_streaming(
                 chunk_bytes=CONDENSED_STREAM_CHUNK_BYTES,
                 max_bytes=max_bytes,
             ):
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 bytes_scanned = scan_end - chunk_start
                 stop_line_idx = -1
                 for line_idx, raw in enumerate(lines):
-                    if line_idx > 0 and (line_idx & 31) == 0 and time.monotonic() >= deadline:
-                        hit_budget = True
-                        wall_budget_hit = True
-                        break
+                    if line_idx > 0 and (line_idx & 31) == 0:
+                        if cancel is not None and cancel.is_set():
+                            raise open_io.FlightCancelled()
+                        if time.monotonic() >= deadline:
+                            hit_budget = True
+                            wall_budget_hit = True
+                            break
                     raw_len = len(raw)
                     if not raw.strip() or _can_head_skip_cold_line(raw):
                         if raw_len > 65536 and time.monotonic() >= deadline:
@@ -6006,6 +6193,7 @@ def read_condensed_tail_streaming(
                                     wire_budget=wire_budget,
                                     limit_clamped=limit_clamped,
                                     max_items=max_items,
+                                    cancel=cancel,
                                 )
                                 if has_older_lines
                                 else None
@@ -6090,6 +6278,8 @@ def read_condensed_tail_streaming(
             wall_budget_hit=wall_budget_hit,
         )
 
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     has_more = (not reached_bof) or hit_budget
     entries_with_seq = [(idx, e) for idx, e in enumerate(all_entries)]
     raw_by_seq = {idx: e for idx, e in entries_with_seq}
@@ -6139,6 +6329,7 @@ def read_condensed_tail_streaming(
         supplements=supplements,
         diff_bindings=diff_bindings,
         local_target_seq=local_target_seq,
+        cancel=cancel,
     )
     full_visible_raw_pairs = visible_raw_pairs
     full_collapsed_with_seqs = collapsed_with_seqs
@@ -6195,7 +6386,10 @@ def read_condensed_tail_streaming(
         memo=strip_memo,
         journal_order=False,
         clip_reason="open_frame_cap",
+        cancel=cancel,
     )
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
 
     bounded = _bound_condensed_page(
         memo=strip_memo,
@@ -6229,7 +6423,10 @@ def read_condensed_tail_streaming(
             memo=strip_memo,
             journal_order=False,
             clip_reason="open_frame_cap",
+            cancel=cancel,
         )
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         bounded = _bound_condensed_page(
             memo=strip_memo,
             entries=entries,
@@ -6312,6 +6509,7 @@ def read_condensed_page(
     append_previous: CondensedPageResult | None = None,
     append_base_out: list[CondensedAppendBase | None] | None = None,
     phases_out: list[CondensedReadPhases] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CondensedPageResult:
     """Read one condensed transcript page via SQLite companion, resident index, or streaming.
 
@@ -6330,6 +6528,68 @@ def read_condensed_page(
     ``phases_out`` (when given) receives one :class:`CondensedReadPhases` naming
     the state that answered and the read's select / assemble / stream split.
     """
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
+    # Bind an explicit ``cancel_event`` onto ``open_io``'s task/thread ContextVar
+    # so nested ``index_read_model`` and ``read_condensed_tail_streaming`` calls
+    # observe it automatically without changing the kwargs passed across seams
+    # that tests spy on or monkeypatch.
+    cancel_scope = (
+        open_io.use_cancel_event(cancel_event) if cancel_event is not None else nullcontext()
+    )
+    with cancel_scope:
+        return _read_condensed_page_impl(
+            directory,
+            before_id=before_id,
+            around_id=around_id,
+            limit_turns=limit_turns,
+            display_mode=display_mode,
+            hide_cross_session=hide_cross_session,
+            live=live,
+            session_id=session_id,
+            journal_order=journal_order,
+            order_ids=order_ids,
+            supplements=supplements,
+            diff_bindings=diff_bindings,
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
+            snapshot_budget=snapshot_budget,
+            max_wire_bytes=max_wire_bytes,
+            append_base=append_base,
+            append_previous=append_previous,
+            append_base_out=append_base_out,
+            phases_out=phases_out,
+            cancel=cancel,
+        )
+
+
+def _read_condensed_page_impl(
+    directory: str | Path,
+    *,
+    before_id: str | None,
+    around_id: str | None,
+    limit_turns: int,
+    display_mode: Literal["by-turn", "by-response"],
+    hide_cross_session: bool,
+    live: bool,
+    session_id: str | None,
+    journal_order: bool,
+    order_ids: Sequence[str] | None,
+    supplements: bool,
+    diff_bindings: bool,
+    inline_ui: bool,
+    inline_ui_provider_login: bool,
+    inline_ui_image_grid: bool,
+    snapshot_budget: bool,
+    max_wire_bytes: int | None,
+    append_base: CondensedAppendBase | None,
+    append_previous: CondensedPageResult | None,
+    append_base_out: list[CondensedAppendBase | None] | None,
+    phases_out: list[CondensedReadPhases] | None,
+    cancel: threading.Event | None,
+) -> CondensedPageResult:
     session_dir = Path(directory)
     phase_acc = {"select": 0.0, "assemble": 0.0, "select_cpu": 0.0, "assemble_cpu": 0.0, "retry": 0}
 
@@ -6357,6 +6617,8 @@ def read_condensed_page(
             return append_previous
         if status is not None:
             verified_append = append_base
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
     wire_budget = (
         max(1, int(max_wire_bytes))
@@ -6375,6 +6637,8 @@ def read_condensed_page(
 
     def _indexed_attempt(defer_older_runs: bool) -> CondensedPageResult | None:
         """Paths 1-2 from a fresh source stat; ``None`` means fall to streaming."""
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         plain = _plain_journal_sig(session_dir)
         if plain is None or coords is None:
             return None
@@ -6383,6 +6647,8 @@ def read_condensed_page(
         resident_idx = ti.resident(root, sid)
 
         def _assemble(selection: index_read_model.CondensedWindowSelection) -> CondensedPageResult:
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             assemble_started = time.monotonic() if phases_out is not None else 0.0
             assemble_cpu_started = time.thread_time() if phases_out is not None else 0.0
             try:
@@ -6411,6 +6677,7 @@ def read_condensed_page(
                     max_items=max_items,
                     append_base=verified_append,
                     append_base_out=append_base_out,
+                    cancel=cancel,
                 )
             finally:
                 if phases_out is not None:
@@ -6418,6 +6685,8 @@ def read_condensed_page(
                     phase_acc["assemble_cpu"] += time.thread_time() - assemble_cpu_started
 
         # Path 1: SQLite companion (exact or append-prefix hybrid).
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         selection: index_read_model.CondensedWindowSelection | None = None
         select_started = time.monotonic() if phases_out is not None else 0.0
         select_cpu_started = time.thread_time() if phases_out is not None else 0.0
@@ -6440,6 +6709,10 @@ def read_condensed_page(
                 res.value, index_read_model.CondensedWindowSelection
             ):
                 selection = res.value
+        except open_io.FlightCancelled:
+            # Never fall through from Path 1 to Path 2 or Path 3 streaming
+            # when the coalesced flight has already been abandoned.
+            raise
         except Exception:  # noqa: BLE001 — fall through to resident / streaming
             selection = None
         finally:
@@ -6449,6 +6722,8 @@ def read_condensed_page(
                 if select_retries:
                     phase_acc["retry"] += select_retries[-1]
 
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         if selection is not None:
             try:
                 return _assemble(selection)
@@ -6465,6 +6740,8 @@ def read_condensed_page(
                 return None
 
         # Path 2: Resident in-memory TranscriptIndex.
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         if resident_idx is not None:
             resident_select_started = time.monotonic() if phases_out is not None else 0.0
             resident_cpu_started = time.thread_time() if phases_out is not None else 0.0
@@ -6476,13 +6753,18 @@ def read_condensed_page(
                     around_id=around_id,
                     limit_turns=limit_clamped,
                     display_mode=display_mode,
+                    cancel=cancel,
                 )
+            except open_io.FlightCancelled:
+                raise
             except Exception:  # noqa: BLE001
                 selection = None
             finally:
                 if phases_out is not None:
                     phase_acc["select"] += time.monotonic() - resident_select_started
                     phase_acc["select_cpu"] += time.thread_time() - resident_cpu_started
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             if selection is not None:
                 try:
                     return _assemble(selection)
@@ -6518,6 +6800,8 @@ def read_condensed_page(
         return page
 
     # Path 3: Bounded cold backward streaming fallback.
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     stream_started = time.monotonic() if phases_out is not None else 0.0
     streamed = read_condensed_tail_streaming(
         session_dir,

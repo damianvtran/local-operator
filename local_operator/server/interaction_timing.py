@@ -26,6 +26,23 @@ from local_operator.tunnels.request_log import RequestLog
 
 LOG_NAME = "desktop-interactions.log"
 _BASE = "/v1/desktop/sessions"
+_BASE_PREFIX = _BASE + "/"
+# Only user-driven POST endpoints under ``/v1/desktop/sessions`` count as
+# interactive for idle-GC gating and timing. Background lease renewals
+# (``/watch`` every ~15s) and prefetch/bookkeeping POSTs (``/warm``,
+# ``/checkpoints/warm``, ``/seen``, ``/notified``, ``/draft``, ``/preview``,
+# ``/profile-action-status``) must pass straight through; gating on them kept
+# ``gc_policy``'s quiet window perpetually reset below ``quiet_s=20s`` and
+# forced 3-4s Gen-2 sweeps at the 600s defer cap.
+_INTERACTIVE_POST_TAILS = frozenset(
+    {
+        "messages",
+        "answers",
+        "answers/batch",
+        "commands",
+        "settings-intents",
+    }
+)
 _ROUTES = {
     ("POST", _BASE): "create",
     ("POST", _BASE + "/{session_id}/messages"): "send",
@@ -35,6 +52,24 @@ _ROUTES = {
 _PICK = "local_operator.interaction_pick"
 _PAINT = "local_operator.interaction_paint"
 _FIELDS = "local_operator.interaction_fields"
+
+
+def _is_interactive_post(path: str) -> bool:
+    """Return True only for user-driven session POST routes, never background leases/warms."""
+    if path == _BASE:
+        return True
+    if not path.startswith(_BASE_PREFIX):
+        return False
+    sid, sep, tail = path[len(_BASE_PREFIX) :].partition("/")
+    return bool(sid) and sep == "/" and tail in _INTERACTIVE_POST_TAILS
+
+
+def _is_session_events_path(path: str) -> bool:
+    """Return True only for ``/v1/desktop/sessions/{session_id}/events``."""
+    if not path.startswith(_BASE_PREFIX):
+        return False
+    sid, sep, tail = path[len(_BASE_PREFIX) :].partition("/")
+    return bool(sid) and sep == "/" and tail == "events"
 
 
 def note_pick(request: Any, kind: str) -> None:
@@ -258,10 +293,12 @@ class InteractionTiming:
             finally:
                 await flush()
             return
-        if scope["type"] != "http" or not scope["path"].startswith(_BASE):
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        events = scope["method"] == "GET" and scope["path"].endswith("/events")
+        path = scope["path"]
+        method = scope["method"]
+        events = method == "GET" and _is_session_events_path(path)
         if events:
             # Ignore background reconnects that did not request a first paint.
             if not {b"open_frame=1", b"condensed=1"}.intersection(
@@ -273,11 +310,11 @@ class InteractionTiming:
             # header: the join key between this durable row and the
             # [snapshot-receipt] line (absent when the client sent none/invalid).
             stream_id = client_stream_id(scope)
-        elif scope["method"] != "POST":
+        elif method == "POST" and _is_interactive_post(path):
+            stream_id = None
+        else:
             await self.app(scope, receive, send)
             return
-        else:
-            stream_id = None
         start = time.monotonic()
         done = False
         # The serve's idle-gated GC scheduler defers its full (Gen-2) sweep while

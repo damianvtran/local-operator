@@ -47,6 +47,7 @@ from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
 
 from local_operator import procstate
 from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
+from local_operator.session import open_io
 from local_operator.session import transcript_index as ti
 from local_operator.session.condensed_projection import (
     CondensedRunSummary,
@@ -1783,6 +1784,7 @@ def _read(
     witness_file: bool = False,
     retries_out: list[int] | None = None,
     accept_grown_prefix: Callable[[Publication, Any, tuple[int, int, float]], Any] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Result:
     """One read-only handle per attempt; bounded retry on publication motion.
 
@@ -1818,6 +1820,7 @@ def _read(
     """
     attempts = 0
     root_path = Path(root)
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
     # ``(publication, selection, companion file identity, live journal signature
     # before the select)`` of a select whose publication moved underneath it,
     # kept only for the same-content retry.
@@ -1832,6 +1835,8 @@ def _read(
     ) = None
     try:
         for _ in range(2):
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             attempts += 1
             probe = header(root, sid, prefix_ok=prefix_ok)
             current = _current
@@ -1872,11 +1877,15 @@ def _read(
                 # this capture, so reuse requires the live signature to still match
                 # it (see the docstring).
                 live_before = _journal_signature(root_path, sid)
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 with closing(
                     sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)
                 ) as db:
                     _configure_read_db(db)
                     value = select(db, pub, _meta(db, pub))
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
                 if initial is not None and _file_identity(pub.path) != initial:
                     continue
                 if current(pub):
@@ -1904,6 +1913,9 @@ def _read(
                         promoted = accept_grown_prefix(pub, value, live_after)
                         return Result("ready", (pub, promoted) if with_publication else promoted)
                 previous = (pub, value, initial, live_before)
+            except open_io.FlightCancelled:
+                # Abandoned coalesced flight: never retry or report as corrupt.
+                raise
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
                 if not current(pub):
                     continue
@@ -2600,13 +2612,21 @@ def _fetch_seq_range(
     seq_hi: int,
     covered_end: int,
     node_ranges: dict[int, tuple[str, int, int]],
+    *,
+    cancel: threading.Event | None = None,
 ) -> None:
     """Use the same coordinate checks for eager and batch-wise raw reads."""
-    for nid, nseq, bstart, bend in db.execute(
-        "SELECT id, seq, byte_start, byte_end FROM nodes "
-        "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
-        (seq_lo, seq_hi),
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
+    for row_idx, (nid, nseq, bstart, bend) in enumerate(
+        db.execute(
+            "SELECT id, seq, byte_start, byte_end FROM nodes "
+            "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
+            (seq_lo, seq_hi),
+        )
     ):
+        if cancel is not None and (row_idx & 63) == 0 and cancel.is_set():
+            raise open_io.FlightCancelled()
         s_i, e_i = int(bstart), int(bend)
         if not (0 <= s_i < e_i <= covered_end):
             raise ValueError("node byte range outside covered journal")
@@ -2621,6 +2641,7 @@ def _fetch_run_ranges(
     target_seq: int | None,
     display_mode: str,
     covered_end: int,
+    cancel: threading.Event | None = None,
 ) -> tuple[dict[int, tuple[str, int, int]], list[str]]:
     """Byte ranges (and around-id pre-expanded span ids) for the rows ``runs`` paint.
 
@@ -2635,6 +2656,8 @@ def _fetch_run_ranges(
     pre_expand_span_ids: list[str] = []
 
     for run in runs:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         hi_seq = (
             cursor_seq - 1
             if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
@@ -2644,11 +2667,11 @@ def _fetch_run_ranges(
             # Honor ``cursor_seq`` even on an unsettled run: ``before_id`` is
             # strictly exclusive, so rows ``>= cursor_seq`` must never be
             # loaded or emitted when paging backward inside an unsettled run.
-            _fetch_seq_range(db, run.first_seq, hi_seq, covered_end, node_ranges)
+            _fetch_seq_range(db, run.first_seq, hi_seq, covered_end, node_ranges, cancel=cancel)
             continue
         if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
             # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
-            _fetch_seq_range(db, run.first_seq, hi_seq, covered_end, node_ranges)
+            _fetch_seq_range(db, run.first_seq, hi_seq, covered_end, node_ranges, cancel=cancel)
             continue
         needed_seqs.update(run.visible_seqs_by_turn)
         if display_mode == "by-response":
@@ -2667,11 +2690,15 @@ def _fetch_run_ranges(
                 and seg.first_seq <= target_seq <= seg.last_seq
             ):
                 pre_expand_span_ids.append(seg.id)
-                _fetch_seq_range(db, seg.first_seq, seg.last_seq, covered_end, node_ranges)
+                _fetch_seq_range(
+                    db, seg.first_seq, seg.last_seq, covered_end, node_ranges, cancel=cancel
+                )
 
     # Fetch remaining discrete visible/media seqs in bounded chunks
     missing_seqs = sorted(s for s in needed_seqs if s not in node_ranges)
     for idx in range(0, len(missing_seqs), 128):
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         chunk = missing_seqs[idx : idx + 128]
         slots = ",".join("?" for _ in chunk)
         for nid, nseq, bstart, bend in db.execute(
@@ -2698,6 +2725,7 @@ def condensed_window(
     defer_older_runs: bool = False,
     raw_batch_rows: int | None = None,
     retries_out: list[int] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Result:
     """Select ``limit_turns`` condensed runs and their visible/media row byte ranges in O(limit).
 
@@ -2723,10 +2751,15 @@ def condensed_window(
     Direct callers get all ranges unless they opt in.
     """
     limit_clamped = max(1, min(int(limit_turns), 50))
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
 
     def select(
         db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]
     ) -> CondensedWindowSelection | None:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         is_prefix = False
         if source is not None:
             is_prefix = _prefix_source(pub, source, prefix_ok)
@@ -2880,6 +2913,8 @@ def condensed_window(
 
         runs: list[CondensedRunSummary] = []
         deferred: DeferredOlderRuns | None = None
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         if pk_only_deferred:
             # Decode the newest run once and reuse it below so eager-shaped
             # reads (e.g. ``before_id`` on a settled run) never pay N+1 decodes.
@@ -2909,12 +2944,23 @@ def condensed_window(
                 )
                 if len(older_rows) != len(older_pos):
                     raise ValueError("missing condensed_runs rows")
-                runs = [_condensed_run(blob) for _pos, blob in older_rows] + [newest]
+                runs = []
+                for _pos, blob in older_rows:
+                    if cancel is not None and cancel.is_set():
+                        raise open_io.FlightCancelled()
+                    runs.append(_condensed_run(blob))
+                runs.append(newest)
             else:
                 runs = [newest]
         else:
-            runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
+            runs = []
+            for _pos, blob in rows_fetched:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
+                runs.append(_condensed_run(blob))
 
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         raw_ranges = None
         if (
             raw_batch_rows is not None
@@ -2955,10 +3001,16 @@ def condensed_window(
             target_seq=target_seq,
             display_mode=display_mode,
             covered_end=covered_end,
+            cancel=cancel,
         )
         if raw_ranges is not None:
             _fetch_seq_range(
-                db, raw_ranges.loaded_from, raw_ranges.loaded_through, covered_end, node_ranges
+                db,
+                raw_ranges.loaded_from,
+                raw_ranges.loaded_through,
+                covered_end,
+                node_ranges,
+                cancel=cancel,
             )
             # On an append-prefix tail read, extending the unsettled tail into
             # the appended suffix can cross silent trailing rows in
@@ -2976,7 +3028,12 @@ def condensed_window(
                 trailing: dict[int, tuple[str, int, int]] = {}
                 try:
                     _fetch_seq_range(
-                        db, raw_ranges.loaded_through + 1, scan.rows - 1, covered_end, trailing
+                        db,
+                        raw_ranges.loaded_through + 1,
+                        scan.rows - 1,
+                        covered_end,
+                        trailing,
+                        cancel=cancel,
                     )
                 except ValueError:
                     trailing = {}
@@ -3038,6 +3095,7 @@ def condensed_window(
         witness_file=around_id is None and (defer_older_runs or raw_batch_rows is not None),
         retries_out=retries_out,
         accept_grown_prefix=_promote_condensed_window if prefix_ok else None,
+        cancel_event=cancel,
     )
     if result.state == "ready" and result.value is None:
         return Result("missing")
@@ -3057,6 +3115,8 @@ def _witnessed_meta(db: sqlite3.Connection) -> tuple[tuple[Any, Any, Any], str]:
 
 def materialize_deferred_runs(
     deferred: DeferredOlderRuns,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[CondensedRunSummary], dict[int, tuple[str, int, int]]]:
     """Decode and fetch the older runs a deferred selection held back.
 
@@ -3072,7 +3132,12 @@ def materialize_deferred_runs(
     retried that from the top). Any other error propagates: the caller maps it to
     the route an eager select error takes (``_read`` -> ``Result("corrupt")``).
     """
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     with _witnessed_reader(deferred.witness) as db:
+        if cancel is not None and cancel.is_set():
+            raise open_io.FlightCancelled()
         if deferred.older_positions:
             positions = deferred.older_positions
             placeholders = ",".join("?" for _ in positions)
@@ -3085,9 +3150,17 @@ def materialize_deferred_runs(
             )
             if len(fetched) != len(positions):
                 raise ValueError("missing deferred condensed_runs rows")
-            runs = [_condensed_run(blob) for _pos, blob in fetched]
+            runs: list[CondensedRunSummary] = []
+            for _pos, blob in fetched:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
+                runs.append(_condensed_run(blob))
         else:
-            runs = [_condensed_run(blob) for _pos, blob in deferred.rows]
+            runs = []
+            for _pos, blob in deferred.rows:
+                if cancel is not None and cancel.is_set():
+                    raise open_io.FlightCancelled()
+                runs.append(_condensed_run(blob))
         node_ranges, _pre_expand = _fetch_run_ranges(
             db,
             runs,
@@ -3095,6 +3168,7 @@ def materialize_deferred_runs(
             target_seq=deferred.target_seq,
             display_mode=deferred.display_mode,
             covered_end=deferred.covered_end,
+            cancel=cancel,
         )
     return runs, node_ranges
 
@@ -3108,14 +3182,22 @@ class DeferredRunReader:
     :meth:`fetch_ranges` (or direct call) on the same witnessed connection.
     """
 
-    __slots__ = ("_db", "_deferred")
+    __slots__ = ("_db", "_deferred", "_cancel")
 
-    def __init__(self, db: sqlite3.Connection, deferred: DeferredOlderRuns) -> None:
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        deferred: DeferredOlderRuns,
+        cancel: threading.Event | None = None,
+    ) -> None:
         self._db = db
         self._deferred = deferred
+        self._cancel = cancel
 
     def load_run(self, index: int) -> CondensedRunSummary:
         """Load and decode the deferred run at ascending slot ``index``."""
+        if self._cancel is not None and self._cancel.is_set():
+            raise open_io.FlightCancelled()
         if self._deferred.older_positions:
             pos = self._deferred.older_positions[index]
             row = self._db.execute(
@@ -3134,6 +3216,7 @@ class DeferredRunReader:
             target_seq=self._deferred.target_seq,
             display_mode=self._deferred.display_mode,
             covered_end=self._deferred.covered_end,
+            cancel=self._cancel,
         )
         return node_ranges
 
@@ -3144,6 +3227,8 @@ class DeferredRunReader:
 @contextmanager
 def deferred_run_range_reader(
     deferred: DeferredOlderRuns,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[DeferredRunReader]:
     """One witnessed handle for loading deferred run BLOBs and byte ranges.
 
@@ -3152,8 +3237,11 @@ def deferred_run_range_reader(
     at a time and fetch ranges only for the suffix it keeps instead of reading
     every held-back run.
     """
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
+    if cancel is not None and cancel.is_set():
+        raise open_io.FlightCancelled()
     with _witnessed_reader(deferred.witness) as db:
-        yield DeferredRunReader(db, deferred)
+        yield DeferredRunReader(db, deferred, cancel=cancel)
 
 
 def decode_deferred_run(payload: Any) -> CondensedRunSummary:
@@ -3172,23 +3260,30 @@ def _witness_current(wit: PublicationWitness) -> bool:
 
 
 @contextmanager
-def raw_range_reader(witness: PublicationWitness) -> Iterator[RawRangeFetch]:
+def raw_range_reader(
+    witness: PublicationWitness,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[RawRangeFetch]:
     """Share one immutable handle for the rest of a single backward span.
 
     Open only if the first batch doesn't suffice or needs a replay proof.
     ExitStack closes on budget exit, retry, or cancellation during journal I/O.
     """
+    cancel = cancel_event if cancel_event is not None else open_io.current_cancel_event()
     with ExitStack() as stack:
         db: sqlite3.Connection | None = None
 
         def fetch(lo: int, hi: int) -> dict[int, tuple[str, int, int]]:
             nonlocal db
+            if cancel is not None and cancel.is_set():
+                raise open_io.FlightCancelled()
             if db is None:
                 if not _witness_current(witness):
                     raise DeferredWitnessLost("publication moved before batch read")
                 db = stack.enter_context(_witnessed_reader(witness))
             ranges: dict[int, tuple[str, int, int]] = {}
-            _fetch_seq_range(db, lo, hi, witness.signature[1], ranges)
+            _fetch_seq_range(db, lo, hi, witness.signature[1], ranges, cancel=cancel)
             return ranges
 
         yield fetch
