@@ -15,7 +15,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal, get_args
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -107,6 +107,14 @@ _RECEIPT_EPOCH_FIELDS = (
 )
 _RECEIPT_SPAN_FIELDS = ("main_fold_ms", "main_observer_ms", "main_emit_ms", "preload_ready_ms")
 _RECEIPT_DELIVERY = ("direct", "live", "replay")
+#: Which surface produced a renderer receipt. A closed vocabulary and the ONE
+#: authority: the route's ``OpenReceipt.surface`` is this exact Literal, so a
+#: label the route accepts is never dropped here. Absent stays absent -- a row
+#: recorded without the label (an older client, or a surface that does not send
+#: one yet) carries no field rather than a guessed default, so a reader can tell
+#: "not labelled" from "known surface".
+ReceiptSurface = Literal["desktop", "relay-web", "native"]
+_RECEIPT_SURFACES: tuple[str, ...] = get_args(ReceiptSurface)
 
 
 def _write(batch: list[dict[str, Any]]) -> None:
@@ -190,11 +198,14 @@ def record_receipt(fields: Mapping[str, Any]) -> bool:
     the known scalar keys survive here -- never text -- and the row rides the
     same off-loop, bounded writer as the server's own interaction rows, so a
     full queue or slow disk can drop a receipt but never stall the request that
-    delivered it. Returns False (and writes nothing) when the join key or the
-    session id is not a valid id. The join to the ``op:"switch"`` row of the
-    same first-paint open is ``stream_id``; ``e2e_ms`` (click -> settled) and
-    ``paint_e2e_ms`` (click -> painted) are derived here when their stamps are
-    present so an offline reader needs no arithmetic.
+    delivered it. ``delivery`` and ``surface`` are closed labels kept only when
+    they name a known value; an absent label stays absent, so an unlabelled row
+    is never mistaken for a measured surface. Returns False (and writes nothing)
+    when the join key or the session id is not a valid id. The join to the
+    ``op:"switch"`` row of the same first-paint open is ``stream_id``;
+    ``e2e_ms`` (click -> settled) and ``paint_e2e_ms`` (click -> painted) are
+    derived here when their stamps are present so an offline reader needs no
+    arithmetic.
     """
     stream_id = fields.get("stream_id")
     session_id = fields.get("session_id")
@@ -222,6 +233,9 @@ def record_receipt(fields: Mapping[str, Any]) -> bool:
     delivery = fields.get("delivery")
     if delivery in _RECEIPT_DELIVERY:
         row["delivery"] = delivery
+    surface = fields.get("surface")
+    if surface in _RECEIPT_SURFACES:
+        row["surface"] = surface
     click = row.get("click_ms")
     settled = row.get("settled_ms")
     if click is not None and settled is not None and settled >= click:

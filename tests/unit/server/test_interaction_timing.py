@@ -368,6 +368,86 @@ async def test_a_span_at_the_route_cap_is_accepted_and_recorded(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["desktop", "relay-web", "native"])
+async def test_receipt_surface_label_rides_the_recorded_row(tmp_path, monkeypatch, surface):
+    """Each closed surface label is accepted by the model and lands on the row."""
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    app = _receipt_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(RECEIPT_PATH, json=_valid_body(surface=surface))
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == {"recorded": True}
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["op"] == "receipt" and row["surface"] == surface
+    assert row["stream_id"] == STREAM and row["chars"] == 4096
+
+
+@pytest.mark.asyncio
+async def test_receipt_without_surface_records_no_surface_key(tmp_path, monkeypatch):
+    """Absent stays absent: an unlabelled receipt must never be given a default."""
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    app = _receipt_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # An explicit JSON null is the same statement as omitting the key.
+        response = await client.post(RECEIPT_PATH, json=_valid_body(surface=None))
+    assert response.status_code == 200, response.text
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert "surface" not in row
+    assert row["stream_id"] == STREAM and row["delivery"] == "live"
+
+
+@pytest.mark.asyncio
+async def test_record_receipt_keeps_only_a_known_surface(tmp_path, monkeypatch):
+    """The logger is the second gate: free text and unknown labels are dropped."""
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    assert timing.record_receipt(
+        {"stream_id": STREAM, "session_id": SESSION, "surface": "relay-web"}
+    )
+    assert timing.record_receipt(
+        {"stream_id": "b" * 32, "session_id": SESSION, "surface": "conversation text"}
+    )
+    assert timing.record_receipt(
+        {"stream_id": "c" * 32, "session_id": SESSION, "surface": "Desktop"}
+    )
+    assert timing.record_receipt({"stream_id": "d" * 32, "session_id": SESSION})
+    await timing.flush()
+    rows = {
+        row["stream_id"]: row
+        for row in (
+            json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()
+        )
+    }
+    assert rows[STREAM]["surface"] == "relay-web"
+    assert "surface" not in rows["b" * 32]
+    assert "surface" not in rows["c" * 32]
+    assert "surface" not in rows["d" * 32]
+
+
+def test_open_receipt_surface_vocabulary_is_the_loggers_one():
+    """Route model and logger share ONE authority for the closed vocabulary."""
+    from typing import Literal, get_args, get_origin
+
+    from pydantic import ValidationError
+
+    from local_operator.server.routes import desktop_sessions as routes
+
+    annotation = routes.OpenReceipt.model_fields["surface"].annotation
+    literals = [arg for arg in get_args(annotation) if get_origin(arg) is Literal]
+    assert len(literals) == 1 and get_args(literals[0]) == timing._RECEIPT_SURFACES
+    for label in timing._RECEIPT_SURFACES:
+        assert routes.OpenReceipt.model_validate(_valid_body(surface=label)).surface == label
+    with pytest.raises(ValidationError):
+        routes.OpenReceipt.model_validate(_valid_body(surface="web"))
+    assert routes.OpenReceipt.model_validate(_valid_body()).surface is None
+
+
+@pytest.mark.asyncio
 async def test_receipt_route_rejects_junk_cheaply_and_writes_nothing(tmp_path, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
@@ -388,6 +468,11 @@ async def test_receipt_route_rejects_junk_cheaply_and_writes_nothing(tmp_path, m
         _valid_body(chars=-1),
         _valid_body(chars=3.5),
         _valid_body(delivery="free text"),
+        _valid_body(surface="free text"),
+        _valid_body(surface="Desktop"),
+        _valid_body(surface="web"),
+        _valid_body(surface="relay_web"),
+        _valid_body(surface=["desktop"]),
         _valid_body(extra="conversation content"),
         {k: v for k, v in _valid_body().items() if k != "stream_id"},
         {k: v for k, v in _valid_body().items() if k != "session_id"},
