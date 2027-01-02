@@ -4729,8 +4729,9 @@ tunnel/phone access remains separate and unchanged.
 The renderer posts one metadata-only timing receipt after a conversation open has
 settled; it lands as a compact `op:"receipt"` row in
 `desktop-interactions.log` (keys `stream_id`, stamps, `delivery`, optional
-`surface`) joined to the `op:"switch"` row by `stream_id`. All fields are
-numbers, ids or closed labels — there is no free-text field.
+`surface`, plus derived diagnostics) joined to the `op:"switch"` row by
+`stream_id`. All fields are numbers, ids or closed labels — there is no
+free-text field.
 
 `surface` is an **additive, optional** closed label naming which surface rendered
 the open: one of `desktop`, `relay-web`, `native`. A client that omits it (an
@@ -4742,3 +4743,13 @@ key, is refused `422` by the route model (`extra="forbid"`).
 Because that model refuses unknown keys, a renderer sends `surface` only when
 `GET /v1/capabilities` advertises `features.receipt_surface >= 1`; absent that
 key (an older core) the body stays byte-identical to the pre-surface receipt.
+
+Two row keys are **derived diagnostics, never client-supplied**: `host_load`
+(the host's 1-minute load average, `round(os.getloadavg()[0], 2)`) and `ncpu`
+(`os.cpu_count()`), sampled once server-side when the row is recorded (beside
+the derived `e2e_ms` / `paint_e2e_ms`). They carry the host-contention context
+needed to tell "stolen CPU" — every leg ~1.5x slower with an unrelated process
+stalled in the same second — from our own work when judging the end-to-end
+budget. The request body schema is unchanged (`extra="forbid"` refuses both
+keys from a client); when the platform lacks `getloadavg` or sampling raises
+`OSError`, the key is omitted and the receipt records as before.

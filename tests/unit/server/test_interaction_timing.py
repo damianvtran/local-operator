@@ -275,6 +275,9 @@ async def test_receipt_route_records_a_bounded_row_keyed_by_stream_id(tmp_path, 
 
     monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
     monkeypatch.setattr(timing, "_write", slow_write)
+    # Derived host diagnostics: pinned so the exact key set is platform-independent.
+    monkeypatch.setattr(timing.os, "getloadavg", lambda: (2.5, 1.8, 1.2))
+    monkeypatch.setattr(timing.os, "cpu_count", lambda: 8)
     app = _receipt_app()
     started = time.monotonic()
     try:
@@ -323,6 +326,8 @@ async def test_receipt_route_records_a_bounded_row_keyed_by_stream_id(tmp_path, 
     assert first["preload_ready_ms"] == 2.0
     assert first["e2e_ms"] == 120.0
     assert first["paint_e2e_ms"] == 90.0
+    assert first["host_load"] == 2.5
+    assert first["ncpu"] == 8
     assert set(first) == {
         "op",
         "at",
@@ -349,6 +354,8 @@ async def test_receipt_route_records_a_bounded_row_keyed_by_stream_id(tmp_path, 
         "delivery",
         "e2e_ms",
         "paint_e2e_ms",
+        "host_load",
+        "ncpu",
     }
     assert second["stream_id"] == "b" * 32
     assert second["chars"] == 4096 and second["delivery"] == "live"
@@ -449,6 +456,80 @@ def test_open_receipt_surface_vocabulary_is_the_loggers_one():
     with pytest.raises(ValidationError):
         routes.OpenReceipt.model_validate(_valid_body(surface="web"))
     assert routes.OpenReceipt.model_validate(_valid_body()).surface is None
+
+
+@pytest.mark.asyncio
+async def test_receipt_records_host_load_and_ncpu_when_available(tmp_path, monkeypatch):
+    """Host contention is a derived, server-side diagnostic sampled on the row."""
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    monkeypatch.setattr(timing.os, "getloadavg", lambda: (3.14159, 2.5, 1.0))
+    monkeypatch.setattr(timing.os, "cpu_count", lambda: 12)
+    assert timing.record_receipt(_valid_body()) is True
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["host_load"] == 3.14 and row["ncpu"] == 12
+    # Never client-supplied: the body schema keeps refusing both keys.
+    from pydantic import ValidationError
+
+    from local_operator.server.routes import desktop_sessions as routes
+
+    for key in ("host_load", "ncpu"):
+        with pytest.raises(ValidationError):
+            routes.OpenReceipt.model_validate(_valid_body(**{key: 1}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "host_load", "ncpu"),
+    [
+        ("load_oserror", None, 4),
+        ("load_missing", None, 4),
+        ("no_cpu_count", 2.0, None),
+        ("nonfinite_load", None, 4),
+        ("negative_load", None, 4),
+    ],
+)
+async def test_receipt_omits_host_contention_when_unavailable(
+    tmp_path, monkeypatch, failure, host_load, ncpu
+):
+    """An OS error, a missing getloadavg or an unavailable cpu count still records the row."""
+
+    def load_error():
+        raise OSError("no load average")
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    if failure == "load_oserror":
+        monkeypatch.setattr(timing.os, "getloadavg", load_error)
+        monkeypatch.setattr(timing.os, "cpu_count", lambda: 4)
+    elif failure == "load_missing":
+        monkeypatch.delattr(timing.os, "getloadavg", raising=False)
+        monkeypatch.setattr(timing.os, "cpu_count", lambda: 4)
+    elif failure == "no_cpu_count":
+        monkeypatch.setattr(timing.os, "getloadavg", lambda: (2.0, 1.5, 1.0))
+        monkeypatch.setattr(timing.os, "cpu_count", lambda: None)
+    elif failure == "nonfinite_load":
+        monkeypatch.setattr(timing.os, "getloadavg", lambda: (float("nan"), 0.0, 0.0))
+        monkeypatch.setattr(timing.os, "cpu_count", lambda: 4)
+    else:
+        monkeypatch.setattr(timing.os, "getloadavg", lambda: (-2.0, 0.0, 0.0))
+        monkeypatch.setattr(timing.os, "cpu_count", lambda: 4)
+    assert timing.record_receipt(_valid_body()) is True
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["op"] == "receipt" and row["stream_id"] == STREAM
+    assert row.get("host_load") == host_load and ("host_load" in row) is (host_load is not None)
+    assert row.get("ncpu") == ncpu and ("ncpu" in row) is (ncpu is not None)
+
+
+def test_host_contention_helper_tolerates_cpu_count_oserror(monkeypatch):
+    """A raising cpu_count drops only ``ncpu``; the load sample still lands."""
+
+    def cpu_error():
+        raise OSError("no cpu count")
+
+    monkeypatch.setattr(timing.os, "getloadavg", lambda: (1.0, 1.0, 1.0))
+    monkeypatch.setattr(timing.os, "cpu_count", cpu_error)
+    assert timing._host_contention() == (1.0, None)
 
 
 @pytest.mark.asyncio
