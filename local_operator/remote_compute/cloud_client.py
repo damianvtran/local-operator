@@ -56,7 +56,11 @@ from local_operator.remote_compute.cloud_tiers import (
     canonical_pool,
     is_valid_compute_mode,
 )
-from local_operator.remote_compute.cloud_timestamps import summary_times, timestamp_text
+from local_operator.remote_compute.cloud_timestamps import (
+    conversation_activity,
+    summary_times,
+    timestamp_text,
+)
 from local_operator.remote_compute.config import is_loopback_host, resolve_api_url
 from local_operator.remote_compute.errors import (
     InvalidRequest,
@@ -215,6 +219,7 @@ class CloudSessionSummary:
     cost: CloudSessionCost | None = None
     model: str | None = None
     extra: Mapping[str, Any] = dataclasses.field(default_factory=dict, repr=False, compare=False)
+    conversation_activity_at: str | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> "CloudSessionSummary":
@@ -242,6 +247,7 @@ class CloudSessionSummary:
             "created_at",
             "updated_at",
             "last_activity_at",
+            "conversation_activity_at",
             "pinned",
             "repo_label",
             "cost",
@@ -262,6 +268,7 @@ class CloudSessionSummary:
             created_at=timestamp_text(value.get("created_at")),
             updated_at=timestamp_text(value.get("updated_at")),
             last_activity_at=timestamp_text(value.get("last_activity_at")),
+            conversation_activity_at=conversation_activity(value.get("conversation_activity_at")),
             pinned=bool(value.get("pinned", False)),
             repo_label=repo_label if isinstance(repo_label, str) and repo_label else None,
             cost=CloudSessionCost.from_dict(value.get("cost")),
@@ -286,6 +293,7 @@ class CloudSessionSummary:
                 "created_at": self.created_at,
                 "updated_at": self.updated_at,
                 "last_activity_at": self.last_activity_at,
+                "conversation_activity_at": self.conversation_activity_at,
                 "pinned": self.pinned,
                 "repo_label": self.repo_label,
                 "cost": self.cost.to_dict() if self.cost is not None else None,

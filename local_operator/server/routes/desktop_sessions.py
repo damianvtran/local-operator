@@ -4587,6 +4587,8 @@ async def search_sessions(
                                     "id": _cid,
                                     "name": _s.title or "Radient Cloud",
                                     "mtime": _cd["mtime"],
+                                    "conversation_activity_at": _cd["conversation_activity_at"],
+                                    "created_at": _cd["created_at"],
                                     "rank": -1,
                                     "pinned": bool(_cd.get("pinned", False)),
                                     "archived": False,

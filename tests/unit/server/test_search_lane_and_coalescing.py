@@ -274,11 +274,18 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
             "compute_mode": "cheap",
             "status": "running",
             "pinned": True,
-            "last_activity_at": "2026-12-28T00:00:00Z",
+            "created_at": "2026-12-27T00:00:00Z",
+            "conversation_activity_at": "2026-12-28T00:00:00Z",
+            "last_activity_at": "2027-01-01T00:00:00Z",
         }
     )
     undated = CloudSessionSummary.from_dict(
-        {"session_id": "cs-10", "title": "Cloud mfa", "status": "failed"}
+        {
+            "session_id": "cs-10",
+            "title": "Cloud mfa",
+            "status": "failed",
+            "conversation_activity_at": "2027-01-01T00:00:00",
+        }
     )
     list_calls: list[dict[str, object]] = []
 
@@ -312,6 +319,11 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
     assert [row.mtime for row in validated.sessions] == [1_700_000_000.0, 1_798_416_000.0, 0.0]
     cloud_row = validated.sessions[1]
     assert cloud_row.name == "Cloud mfa" and cloud_row.locality == "cloud"
+    assert cloud_row.conversation_activity_at == "2026-12-28T00:00:00Z"
+    assert cloud_row.created_at == "2026-12-27T00:00:00Z"
+    local, _, invalid = validated.model_dump(mode="json")["sessions"]
+    assert "conversation_activity_at" not in invalid
+    assert "conversation_activity_at" not in local and "created_at" not in local
     assert cloud_row.pinned is True and cloud_row.archived is False
 
 
