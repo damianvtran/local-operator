@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import math
+import os
 import re
 import time
 from collections import deque
@@ -225,6 +226,31 @@ def _bounded_number(value: Any, cap: float) -> float | None:
     return round(number, 1)
 
 
+def _host_contention() -> tuple[float | None, int | None]:
+    """Sample host load and CPU count once, for the receipt's derived diagnostics.
+
+    Both are DERIVED, never client-supplied: the 1-minute load average is the
+    only signal that separates stolen CPU (every leg slower with an unrelated
+    payload, processes stalling in the same second) from our own work when
+    judging the end-to-end budget. ``os.getloadavg`` is a cheap syscall, but a
+    platform without it (Windows) or any OS error must never fail the receipt,
+    so each value is optional and omitted when unavailable or out of bounds.
+    """
+    try:
+        load = float(os.getloadavg()[0])
+    except (OSError, AttributeError):
+        load = None
+    if load is not None and (not math.isfinite(load) or load < 0):
+        load = None
+    try:
+        cpus = os.cpu_count()
+    except OSError:
+        cpus = None
+    if not isinstance(cpus, int) or cpus <= 0:
+        cpus = None
+    return (round(load, 2) if load is not None else None, cpus)
+
+
 def record_receipt(fields: Mapping[str, Any]) -> bool:
     """Queue ONE renderer open-receipt row for the durable interaction log.
 
@@ -240,7 +266,8 @@ def record_receipt(fields: Mapping[str, Any]) -> bool:
     ``op:"switch"`` row of the same first-paint open is ``stream_id``;
     ``e2e_ms`` (click -> settled) and ``paint_e2e_ms`` (click -> painted) are
     derived here when their stamps are present so an offline reader needs no
-    arithmetic.
+    arithmetic. ``host_load`` (1-minute load average) and ``ncpu`` are derived
+    host-contention diagnostics sampled once here, likewise never from the body.
     """
     stream_id = fields.get("stream_id")
     session_id = fields.get("session_id")
@@ -278,6 +305,11 @@ def record_receipt(fields: Mapping[str, Any]) -> bool:
     painted = row.get("painted_ms")
     if click is not None and painted is not None and painted >= click:
         row["paint_e2e_ms"] = round(painted - click, 1)
+    host_load, ncpu = _host_contention()
+    if host_load is not None:
+        row["host_load"] = host_load
+    if ncpu is not None:
+        row["ncpu"] = ncpu
     _enqueue(row)
     return True
 
