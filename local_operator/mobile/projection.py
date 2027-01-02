@@ -1895,8 +1895,11 @@ def steer_journal_order_frame(frame: dict[str, Any], *, declared: bool) -> dict[
 #: Minimum rows allowed by ``?tail=<N>`` on ``GET /api/sessions/{id}/events``.
 TAIL_PARAM_MIN = 20
 
-#: Tool names whose details are rendered live even while collapsed (media cards
-#: and calm-ask summaries) and therefore never stripped by ``?details=lazy``.
+#: Tool names whose details are rendered live even while collapsed (media cards,
+#: calm-ask summaries, places, and the inline todo card — the relay and the phone
+#: both replay a turn's todo phases from ``details.args``, so ``todo`` args are a
+#: display field rather than an expand payload) and therefore never stripped by
+#: ``?details=lazy``.
 _LAZY_DETAILS_EXEMPT_TOOLS = frozenset(
     {
         "generate_image",
@@ -1905,12 +1908,16 @@ _LAZY_DETAILS_EXEMPT_TOOLS = frozenset(
         "generate_sound_effect",
         "ask",
         "places",
+        "todo",
     }
 )
 _LAZY_DETAILS_SETTLED_STATES = frozenset({"done", "failed", "interrupted"})
 _LAZY_DETAILS_ALWAYS_STRIP = ("output", "diff", "partial")
 _LAZY_DETAILS_SMALL_ARGS_BYTES = 256
-_LAZY_DETAILS_OP_TOOLS = frozenset({"todo", "jobs"})
+#: Tools whose ``args.op`` drives always-rendered condensed copy (``jobs cancel``
+#: is a cancellation, a bridge post says the team posted) even when the rest of
+#: the args are bulky enough to shed: the op survives, the payload does not.
+_LAZY_DETAILS_OP_TOOLS = frozenset({"jobs", "bridge"})
 _LAZY_DETAILS_REPR_RE = re.compile(r"=\s*['\"]")
 _APPEND_TEXT_MUTABLE_KEYS = frozenset({"text", "final", "text_complete", "elapsed_s"})
 _PROJECTION_DELTA_TOP_KEYS = frozenset({"transcript", "digest", "version", "session_id"})
@@ -1969,8 +1976,10 @@ def lazy_tool_details_frame(frame: dict[str, Any], *, enabled: bool) -> dict[str
     and BEFORE ``_frame_digest``, never mutating the shared frame. Preserves
     every field collapsed rows and turn-condensing inspect (``user_run``,
     ``delivery``, ``bridge_row``, ``bridge_copy``, small ``args <= 256 B``,
-    ``todo``/``jobs`` ``args.op``, and bare/repr-summary ``args``) and stamps
-    ``"details_lazy": True`` whenever any detail field was stripped.
+    ``jobs``/``bridge`` ``args.op``, and bare/repr-summary ``args``), and every
+    whole row whose details the transcript renders without a tap
+    (``_LAZY_DETAILS_EXEMPT_TOOLS``). Stamps ``"details_lazy": True`` whenever
+    any detail field was stripped.
     """
     if not enabled:
         return frame

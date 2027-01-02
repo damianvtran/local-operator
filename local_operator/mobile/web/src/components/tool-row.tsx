@@ -8,10 +8,17 @@
  * there is no separate spinner.
  */
 import { contentDir } from "../lib/content-direction";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "../lib/cn";
+import {
+	cachedEntryDetails,
+	entryDetailsKey,
+	loadEntryDetails,
+	withFetchedDetails,
+} from "../lib/entry-details";
 import { formatElapsed } from "../lib/format";
-import type { BridgeRowCopy, BridgeRowFacts, TranscriptEntry } from "../types";
+import { messageRuntime } from "../store";
+import type { BridgeRowCopy, BridgeRowFacts, TranscriptEntry, TranscriptEntryDetails } from "../types";
 import { Markdown } from "./markdown";
 
 const GLYPH: Record<TranscriptEntry["tool_state"], string> = {
@@ -472,9 +479,14 @@ export function ToolRowDetails({
 
 export function ToolRow({
 	entry,
+	sessionId,
 	children,
 }: {
 	entry: TranscriptEntry;
+	/* The conversation whose entry-details route serves this row's stripped
+	   payload (`?details=lazy`, `lib/entry-details.ts`). Only a test that
+	   renders a lone row passes none; a lazy row then keeps its seed copy. */
+	sessionId?: string;
 	/* Extra content rendered inside the row's own container, below the row
 	   button and above any expansion. Exactly one caller has anything to put
 	   here — the image-generation card, whose progress figure must sit on the
@@ -512,7 +524,51 @@ export function ToolRow({
 	const bridge = entry.tool_name.toLowerCase() === BRIDGE_TOOL;
 	const facts = bridgeFacts(entry);
 	const outcome = bridge ? bridgeOutcome(facts, bridgeCopy(entry)) : null;
-	const hasDetails = hasToolRowDetails(entry);
+
+	/* ON-DEMAND DETAILS (`?details=lazy`). The compact seed posts settled tool
+	   rows without their expand payload (output, diff, bulky args) and stamps
+	   `details_lazy`; the payload is fetched the first time the row is opened
+	   and kept for the tab (`lib/entry-details.ts`). Until it lands the
+	   expansion shows a spinner, never an empty block; a failed read offers the
+	   retry the seed copy permits, and re-expanding asks again. A row the seed
+	   kept whole never takes this path. */
+	const lazied = entry.details_lazy === true;
+	const detailsKey = lazied && sessionId ? entryDetailsKey(sessionId, entry) : null;
+	const [fetched, setFetched] = useState<{ key: string; details: TranscriptEntryDetails } | null>(null);
+	const [failedKey, setFailedKey] = useState<string | null>(null);
+	const [attempt, setAttempt] = useState(0);
+	const entryRef = useRef(entry);
+	entryRef.current = entry;
+	useEffect(() => {
+		if (!open || detailsKey === null || sessionId === undefined) return;
+		if (cachedEntryDetails(detailsKey)) return;
+		let cancelled = false;
+		const row = entryRef.current;
+		void loadEntryDetails(sessionId, { id: row.id, tool_call_id: row.tool_call_id }).then((details) => {
+			if (cancelled) return;
+			if (details) {
+				setFetched({ key: detailsKey, details });
+				setFailedKey(null);
+			} else {
+				setFailedKey(detailsKey);
+			}
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [open, detailsKey, sessionId, attempt]);
+	const resolved =
+		detailsKey === null
+			? null
+			: fetched?.key === detailsKey
+				? fetched.details
+				: cachedEntryDetails(detailsKey);
+	const shown = resolved ? withFetchedDetails(entry, resolved) : entry;
+	/* A lazy row always had content the seed shed, so it stays expandable even
+	   when the stripped copy left nothing to draw. */
+	const hasDetails = hasToolRowDetails(shown) || lazied;
+	const waiting = lazied && open && detailsKey !== null && resolved === null;
+	const failed = waiting && failedKey === detailsKey;
 
 	return (
 		<div
@@ -660,8 +716,32 @@ export function ToolRow({
 				) : null}
 			</button>
 			{children}
-			{open && hasDetails ? (
-				<ToolRowDetails entry={entry} className="pb-1 ps-6" />
+			{open && hasDetails ?(
+				resolved ? (
+					<ToolRowDetails entry={shown} className="pb-1 ps-6" />
+				) : waiting ? (
+					failed ? (
+						<div className="flex flex-col gap-1 pb-1 ps-6" role="status">
+							{hasToolRowDetails(entry) ? <ToolRowDetails entry={entry} /> : null}
+							<button
+								type="button"
+								className="h-9 self-start text-body-sm text-ink-muted"
+								onClick={() => {
+									setFailedKey(null);
+									setAttempt((n) => n + 1);
+								}}
+							>
+								{messageRuntime.t("relay.account_policy.retry")}
+							</button>
+						</div>
+					) : (
+						<div className="flex items-center pb-1 ps-6" role="status">
+							<span aria-hidden className="lo-spinner inline-block size-3 shrink-0 rounded-full" />
+						</div>
+					)
+				) : (
+					<ToolRowDetails entry={entry} className="pb-1 ps-6" />
+				)
 			) : null}
 		</div>
 	);

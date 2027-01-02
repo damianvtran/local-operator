@@ -1027,6 +1027,19 @@ transcript reorders/shrinks. Authenticated JSON reads also emit Weak ETags
 (`W/"..."`) with `304 Not Modified` and gzip compression (`Vary: Accept-Encoding`),
 while `text/event-stream` SSE responses are strictly exempt from compression.
 
+`?details=lazy` strips a settled tool row's expand payload — `output`, `diff`,
+`partial`, and `args` the collapsed row does not render — and stamps
+`details_lazy: true`; the full payload stays one `GET
+/api/sessions/{id}/entries/{entry_id}/details` away. A row whose details the
+transcript renders without a tap is never stripped: `ask`, the media generators,
+`places`, and `todo`, whose inline cards on the relay web and the phone replay
+the turn's phases from `details.args`. A bulky `jobs` or `bridge` row keeps
+`args.op` alone (the condensed copy's noun splits on it). `?tail=<N>` slices the
+transcript to its newest `N` rows (setting `transcript_has_older: true` and
+dropping `transcript_head_pinned`) before the lazy pass, so a `tail` +
+`details=lazy` + `have=` stream digests exactly the compact frame it would
+receive.
+
 ### Signed ask answers — `ask_answer_proof`
 
 A phone answer to a queued ask is recorded as `remote`, which never authorises a

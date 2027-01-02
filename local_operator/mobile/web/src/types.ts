@@ -254,6 +254,11 @@ export interface TranscriptEntry {
 	elapsed_s: number;
 	error: string;
 	details: TranscriptEntryDetails;
+	/** The relay's `?details=lazy` compact seed stripped this settled tool row's
+	    bulky detail fields (output, diff, partial, bulky args); the full payload
+	    is one `GET /api/sessions/{id}/entries/{id}/details` away
+	    (`lib/entry-details.ts`). Absent on every row the seed kept whole. */
+	details_lazy?: boolean;
 	/** Image attachments on a transcript row, as lightweight references (never the
 	    bytes): each is `{index, mime_type, name?}`. The pixels are fetched lazily from
 	    the image endpoint — see `imageUrl` in api.ts. */

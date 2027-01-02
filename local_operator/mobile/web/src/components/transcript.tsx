@@ -612,7 +612,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			return IMAGE_GEN_TOOLS.has(entry.tool_name.toLowerCase()) ? (
 				<ImageGenCard entry={entry} pid={pid} />
 			) : (
-				<ToolRow entry={entry}>
+				<ToolRow entry={entry} sessionId={pid}>
 					{(entry.images ?? []).length > 0 ? (
 						<div className="flex flex-wrap gap-1.5 pb-1 ps-6" data-tool-images="">
 							{(entry.images ?? []).map((img) => (
