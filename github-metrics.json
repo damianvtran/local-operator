@@ -1,16 +1,16 @@
 {
   "referrers": [
     {
-      "count": 30,
+      "count": 33,
       "referrer": "Google",
-      "uniques": 28,
-      "views": 30
+      "uniques": 31,
+      "views": 33
     },
     {
-      "count": 12,
+      "count": 14,
       "referrer": "github.com",
-      "uniques": 12,
-      "views": 12
+      "uniques": 13,
+      "views": 14
     },
     {
       "count": 2,
@@ -149,6 +149,11 @@
       "count": 4235,
       "date": "2026-12-31",
       "uniques": 455
+    },
+    {
+      "count": 5062,
+      "date": "2027-01-01",
+      "uniques": 490
     }
   ],
   "traffic_views": [
@@ -256,7 +261,12 @@
       "count": 78,
       "date": "2026-12-31",
       "uniques": 76
+    },
+    {
+      "count": 196,
+      "date": "2027-01-01",
+      "uniques": 188
     }
   ],
-  "updated_at": "2027-01-02T08:28:06Z"
+  "updated_at": "2027-01-02T09:05:49Z"
 }
