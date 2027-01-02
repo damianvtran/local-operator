@@ -1450,3 +1450,123 @@ def test_kimi_k32_flash_registry_prices_survive_priceless_listing() -> None:
     assert merged.context_window == 1_048_576
     assert merged.max_tokens == 131_072
     assert merged.supports_images is True
+
+
+# ---------------------------------------------------------------------------
+# Kimi K3.1 Pro (coding-plan OAuth route)
+# ---------------------------------------------------------------------------
+#
+# Same gap as K3.2 Flash above, caught by Guard's ``unpriced_sessions`` on a
+# ``kimi/k3.1-pro`` subscription trace: Kimi Code's /coding/v1/models listing
+# quotes NO ``pricing`` block, and the OAuth registry row carried no list
+# rates, so ``turn_cost("kimi/k3.1-pro", usage)`` was ``None``. Published list
+# rates (read 2027-01-02; same rates as ``kimi-k3.1-pro``):
+# https://www.kimi.ai/resources/kimi-k3-1-pro-pricing
+
+
+def _kimi_k31_pro_listing_row() -> DiscoveredModel:
+    """A row shaped like Kimi Code's live price-less ``/coding/v1/models`` entry."""
+    return DiscoveredModel(
+        id="k3.1-pro",
+        name="K3.1 Pro",
+        context_window=1_048_576,
+        input_price=0,
+        output_price=0,
+        supports_images=True,
+        reasoning=True,
+        reasoning_efforts=("low", "high", "max"),
+    )
+
+
+def test_kimi_k31_pro_prices_uncached_and_cached_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``turn_cost`` and ``stamp_record_estimate`` price ``kimi/k3.1-pro``.
+
+    The OAuth row carries the same Moonshot list rates as its API-key twin
+    ``kimi-k3.1-pro`` ($2.00 in / $10.00 out / $0.20 cache read / $2.00 cache
+    write per MTok). On this OpenAI-shaped wire ``cache_read_tokens`` and
+    ``cache_write_tokens`` are a SUBSET of ``input_tokens``, so
+    ``cost_for_usage`` bills ``input - read - written`` at the fresh-input rate
+    plus the two cache buckets at their own rates.
+    """
+    from local_operator.model.costs import stamp_record_estimate, turn_cost
+
+    # Hermetic: stub the background refresh a cold paint-memo miss schedules and
+    # never let any catalogue leg touch the network.
+    monkeypatch.setattr(
+        "local_operator.model.configure.refresh_model_info_background", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        "local_operator.model.discovery.available_models",
+        lambda *a, **kw: ([_kimi_k31_pro_listing_row()], "ok"),
+    )
+    monkeypatch.setattr("local_operator.model.prices.price_catalogue_row", lambda *a, **kw: None)
+    invalidate_model_info_cache()
+    try:
+        # Uncached: 1M input * $2.00/MTok + 1M output * $10.00/MTok = $12.00.
+        uncached = Usage(input_tokens=1_000_000, output_tokens=1_000_000)
+        cold_cost = turn_cost("kimi/k3.1-pro", uncached)
+        assert cold_cost is not None and cold_cost > 0
+        assert cold_cost == pytest.approx(12.00)
+
+        # Warm the paint memo through the live-resolution path (stubbed listing).
+        resolved = resolve_model_info("kimi", "k3.1-pro")
+        assert resolved.input_price == pytest.approx(2.00)
+        assert resolved.output_price == pytest.approx(10.00)
+        assert resolved.cache_reads_price == pytest.approx(0.20)
+        assert resolved.cache_writes_price == pytest.approx(2.00)
+        assert turn_cost("kimi/k3.1-pro", uncached) == pytest.approx(12.00)
+
+        # Cached: 1M total prompt tokens of which 500k cache-read and 100k
+        # cache-write -> plain input = 1,000,000 - 500,000 - 100,000 = 400,000.
+        # (400,000 * $2.00 + 500,000 * $0.20 + 100,000 * $2.00
+        #  + 200,000 * $10.00) / 1e6 = $0.80 + $0.10 + $0.20 + $2.00 = $3.10.
+        cached = Usage(
+            input_tokens=1_000_000,
+            output_tokens=200_000,
+            cache_read_tokens=500_000,
+            cache_write_tokens=100_000,
+        )
+        cached_cost = turn_cost("kimi/k3.1-pro", cached)
+        assert cached_cost is not None and cached_cost > 0
+        assert cached_cost == pytest.approx(3.10)
+
+        # A realistic subscription turn (12k in incl. 1.5k cached read, 800 out):
+        # (10,500 * $2.00 + 1,500 * $0.20 + 800 * $10.00) / 1e6
+        # = $0.021 + $0.0003 + $0.008 = $0.0293.
+        realistic = Usage(
+            input_tokens=12_000,
+            output_tokens=800,
+            cache_read_tokens=1_500,
+        )
+        realistic_cost = turn_cost("kimi/k3.1-pro", realistic)
+        assert realistic_cost == pytest.approx(0.0293)
+        stamped = stamp_record_estimate(realistic, "kimi", "k3.1-pro")
+        assert stamped.estimated_usd_cost == pytest.approx(realistic_cost)
+        assert stamped.usd_cost is None
+
+        # A provider receipt stays authoritative and is never overwritten.
+        receipt = Usage(input_tokens=12_000, output_tokens=800, usd_cost=0.42)
+        assert turn_cost("kimi/k3.1-pro", receipt) == pytest.approx(0.42)
+        receipt_stamped = stamp_record_estimate(receipt, "kimi", "k3.1-pro")
+        assert receipt_stamped.usd_cost == pytest.approx(0.42)
+        assert receipt_stamped.estimated_usd_cost is None
+    finally:
+        invalidate_model_info_cache()
+
+
+def test_kimi_k31_pro_registry_prices_survive_priceless_listing() -> None:
+    """A 0/0 listing row fills limits and capabilities without wiping list prices."""
+    from local_operator.model.configure import info_from_discovered_model
+
+    row = _kimi_k31_pro_listing_row()
+    assert row.input_price == 0 and row.output_price == 0
+    merged = info_from_discovered_model("kimi", "k3.1-pro", row, get_model_info("kimi", "k3.1-pro"))
+    assert merged.input_price == pytest.approx(2.00)
+    assert merged.output_price == pytest.approx(10.00)
+    assert merged.cache_reads_price == pytest.approx(0.20)
+    assert merged.cache_writes_price == pytest.approx(2.00)
+    assert merged.context_window == 1_048_576
+    assert merged.max_tokens == 131_072
+    assert merged.supports_images is True
