@@ -1262,7 +1262,12 @@ export function retainProjectionStream(
 		   strips settled tool rows' expand payloads, which `ToolRow` fetches on
 		   demand (`lib/entry-details.ts`) the first time a row is expanded. Older
 		   relays ignore both parameters; both transforms run before the daemon's
-		   `have=` digest, so the digest and an `unchanged` answer stay consistent. */
+		   `have=` digest, so the digest and an `unchanged` answer stay consistent.
+		   The sliced seed is a CONTIGUOUS tail (`transcript_has_older`, no
+		   `transcript_head_pinned`), so the transcript opens on it without a history
+		   request — no mount fetch, no head-completion auto-fill — and pages on the
+		   reader's first scroll up or top-slot tap (`components/transcript.tsx`,
+		   `contiguousSeed`): a switch is one request. */
 		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy`;
 		const close = openEventStream(
 			/* STEER JOURNAL ORDER (`capabilities.steer_journal_order`, docs/mobile.md):

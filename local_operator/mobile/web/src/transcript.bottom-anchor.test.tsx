@@ -19,7 +19,7 @@
 // spacer; the scroller reserves no `scrollbar-gutter`.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
 import { getHistory } from "./api";
@@ -86,10 +86,14 @@ function newestOffsetFromBottom(container: HTMLElement): number {
 }
 
 describe("short transcripts anchor to the bottom (D1)", () => {
-	it("keeps the newest row's offset from the bottom across the auto-fill prepend", async () => {
+	it("keeps the newest row's offset from the bottom across the earlier-page prepend", async () => {
 		let land!: (page: { entries: TranscriptEntry[]; has_more: boolean }) => void;
 		vi.mocked(getHistory).mockReturnValue(new Promise((resolve) => { land = resolve; }));
 		const { container } = render(<Transcript pid="s" entries={seed()} hasOlder />);
+		// A contiguous seed pages on the reader's tap, not on mount.
+		await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+		expect(getHistory).not.toHaveBeenCalled();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
 		await waitFor(() => expect(getHistory).toHaveBeenCalledTimes(1));
 		const before = newestOffsetFromBottom(container);
 

@@ -967,6 +967,172 @@ def test_entry_details_route_auth_404_live_and_durable(
         assert r_live_304.content == b""
 
 
+def _relay_switch_wire(
+    app: Any, sid: str, auth: str
+) -> tuple[dict[str, Any], int, dict[str, Any], int, dict[str, Any], int]:
+    """One conversation switch's daemon reads, in one event loop: the compact
+    seed, the legacy full frame (for comparison), and the `/history` page a
+    scroll-up would ask for behind the seed."""
+
+    async def call(path: str, query: str, *, first_event: bool) -> bytes:
+        buf = bytearray()
+        done = asyncio.Event()
+        sent_req = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal sent_req
+            if not sent_req:
+                sent_req = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg: MutableMapping[str, Any]) -> None:
+            if msg["type"] == "http.response.start":
+                assert msg["status"] == 200
+            elif msg["type"] == "http.response.body":
+                buf.extend(msg.get("body", b""))
+                if first_event:
+                    if b"\n\n" in bytes(buf):
+                        done.set()
+                elif not msg.get("more_body", False):
+                    done.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": query.encode("ascii"),
+            "headers": [
+                (b"host", b"test"),
+                (b"cookie", auth.encode("latin-1")),
+                (b"accept", b"text/event-stream" if first_event else b"application/json"),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 80),
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=10.0)
+        return bytes(buf)
+
+    def first_payload(raw: bytes) -> tuple[str, int]:
+        frame = raw.split(b"\n\n", 1)[0].decode("utf-8")
+        payload = "".join(
+            line[5:].strip() for line in frame.splitlines() if line.startswith("data:")
+        )
+        assert payload, f"no seed frame in {raw[:200]!r}"
+        return payload, len(payload.encode("utf-8"))
+
+    async def _run() -> tuple[dict[str, Any], int, dict[str, Any], int, dict[str, Any], int]:
+        seed_raw = await call(
+            f"/api/sessions/{sid}/events",
+            "steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy&have=",
+            first_event=True,
+        )
+        full_raw = await call(
+            f"/api/sessions/{sid}/events",
+            "steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&have=",
+            first_event=True,
+        )
+        seed_payload, seed_bytes = first_payload(seed_raw)
+        full_payload, full_bytes = first_payload(full_raw)
+        seed = json.loads(seed_payload)
+        full = json.loads(full_payload)
+        oldest_seed = seed["transcript"][0]["id"]
+        page_raw = await call(
+            f"/api/sessions/{sid}/history",
+            f"limit=120&before={oldest_seed}&inline_ui=1&inline_ui_image_grid=1",
+            first_event=False,
+        )
+        return seed, seed_bytes, full, full_bytes, json.loads(page_raw), len(page_raw)
+
+    return asyncio.run(_run())
+
+
+def test_tail_seed_is_contiguous_so_a_relay_web_switch_is_one_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The compact seed (PR #6304) is the newest rows of ONE continuous
+    transcript, so the relay web needs no second request to open a conversation:
+    the wire says `transcript_has_older` with NO `transcript_head_pinned` (no pin
+    = no hole for a mount fetch or head-completion auto-fill to fill), the seed's
+    rows are the journal's own newest rows, and the rows behind them are one
+    `/history` page away — what a scroll-up or the top slot asks for."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    sid = "tailseed0001"
+    sdir = cfg / "sessions" / sid
+    sdir.mkdir(parents=True)
+    tr = Transcript(sdir)
+    # Two turns of 12 tool calls: the newest 20 rows sit inside a turn's tool run,
+    # so the seed is head-cut — the exact shape that used to wake the transcript's
+    # eager mount fetch and then its head-completion auto-fill.
+    for t in range(2):
+        asyncio.run(tr.append_message(Message.user(f"task {t}", id=f"u-{t}")))
+        for k in range(12):
+            asyncio.run(
+                tr.append_message(
+                    Message.assistant(
+                        "",
+                        id=f"a-{t}-{k}",
+                        tool_calls=[
+                            ToolCall(
+                                id=f"call{t}_{k}",
+                                name="bash",
+                                arguments={"command": f"echo {t}-{k}"},
+                            )
+                        ],
+                    )
+                )
+            )
+            asyncio.run(
+                tr.append_message(
+                    Message.tool_result(
+                        ToolResult(
+                            tool_call_id=f"call{t}_{k}",
+                            tool_name="bash",
+                            content=[TextContent(text="line of output\n" * 20)],
+                        )
+                    )
+                )
+            )
+        asyncio.run(tr.append_message(Message.assistant(f"done {t}", id=f"f-{t}")))
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    app = build_app(daemon)
+    with TestClient(app) as client:
+        login = client.post("/login", data={"password": "pw"}, follow_redirects=False)
+        assert login.status_code in (200, 302, 303)
+        auth = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+    seed, seed_bytes, full, full_bytes, body, page_bytes = _relay_switch_wire(app, sid, auth)
+
+    rows = seed["transcript"]
+    assert len(rows) == 20
+    # Contiguous tail: older rows exist, and no pin (a pin is the only hole).
+    assert seed["transcript_has_older"] is True
+    assert "transcript_head_pinned" not in seed
+    # Head cut mid-turn: the seed starts inside a tool run, not at a user row.
+    assert rows[0]["kind"] == "tool"
+    # The seed is the journal's own newest rows — the same rows the reader saw
+    # at the bottom of a full frame — and far smaller (lazy tool details).
+    assert [r["id"] for r in rows] == [r["id"] for r in full["transcript"]][-20:]
+    assert len(full["transcript"]) > 20
+    assert seed_bytes < full_bytes // 2
+    # History behind the seed is ONE `/history` page away: the read a scroll-up
+    # or the top slot issues stays truthful and complete.
+    assert body["has_more"] is False
+    older_ids = [r["id"] for r in full["transcript"]][: -len(rows)]
+    assert [r["id"] for r in body["entries"]] == older_ids
+    print(
+        f"tail seed: {len(rows)} rows {seed_bytes} B (full {len(full['transcript'])} rows "
+        f"{full_bytes} B); one /history page {len(body['entries'])} rows {page_bytes} B"
+    )
+
+
 def test_remote_session_sse_bypasses_details_lazy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
