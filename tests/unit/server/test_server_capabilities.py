@@ -315,6 +315,26 @@ async def test_the_receipt_surface_key_gates_the_open_receipt_label(test_app_cli
 
 
 @pytest.mark.asyncio
+async def test_the_receipt_kind_key_gates_pick_and_answer_receipts(test_app_client) -> None:
+    """``features.receipt_kind`` is how the renderer knows the new fields are safe.
+
+    The receipt route keeps ``extra="forbid"``, so a pick/answer body carrying
+    ``kind``/``join_id``/``ack_ms``/``confirmed_ms`` against a backend that
+    predates them is a 422 that drops the whole receipt. The renderer therefore
+    sends no pick/answer receipt at all unless this key rides the capabilities
+    answer. Asserted as ``>= 1`` because that is the comparison the client makes.
+    """
+    from local_operator.server.features import static_feature_flags
+
+    response = await test_app_client.get("/v1/capabilities")
+
+    assert response.status_code == 200
+    features = _features(response.json())
+    assert features.get("receipt_kind", 0) >= 1
+    assert features["receipt_kind"] == static_feature_flags()["receipt_kind"] >= 1
+
+
+@pytest.mark.asyncio
 async def test_the_update_capability_is_advertised_desktop_only(test_app_client) -> None:
     """The desktop app gates the managed update flow on ``features.update >= 1``."""
     from local_operator.mobile.daemon import _feature_flags as relay_feature_flags

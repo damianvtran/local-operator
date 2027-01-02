@@ -4325,6 +4325,7 @@ no Discard for it, and never count it.
 | `voice` | 2 | per-session voice mode: the `/v1/desktop/voice*` routes and the `type: "voice"` feed frame; see §"Voice mode". `2` adds `segments` on `/voice/text` and `/voice/speech` (one audio segment by `(source, segment)`) and `voice_rate_limited` 429s | the renderer shows no voice affordance and calls no voice route. A backend on `1` has no `/voice/speech`: do not approximate it with the Speak button's routes |
 | `session_files` | 1 | `GET /v1/desktop/sessions/{id}/files` and `POST …/files/{file_id}/materialise` — the authoritative per-session file inventory (written, edited, command outputs, screenshots, downloads, generated images/videos, subagent files, Highlights callouts), and the `details.artifacts` list the image/video tools now write | the Files view builds from its own transcript scan exactly as today, and the renderer MUST NOT call the route (an older backend answers 404). A 404 from a backend that DID advertise the key is a broken backend: treat it as definitive "unsupported" for the session |
 | `receipt_surface` | 1 | the optional closed `surface` label (`desktop` \| `relay-web` \| `native`) on `POST /v1/desktop/interactions/receipt`, carried onto the `op:"receipt"` row in `desktop-interactions.log` | the renderer omits `surface` and sends today's byte-identical receipt body: the route model keeps `extra="forbid"`, so an older backend would 422 the whole receipt |
+| `receipt_kind` | 1 | the optional closed `kind` (`open` \| `model` \| `effort` \| `answer`) plus its bounded `join_id` (settings-intent `request_id` UUID / answer intent id) and the `ack_ms`/`confirmed_ms` stamps on `POST /v1/desktop/interactions/receipt`, carried onto the `op:"receipt"` row; pick/answer receipts derive `e2e_ms` = click → confirmed | the renderer sends no pick/answer receipts and keeps today's open receipt body without `kind`: the route model keeps `extra="forbid"`, so an older backend would 422 the whole receipt |
 
 `profile_scope` STATES A ROW'S STORE, not a caller's permission. `GET /v1/desktop/profiles`,
 `GET /v1/desktop/profiles/{name}`, `GET /v1/desktop/teams` and `GET /v1/desktop/teams/{name}`
@@ -4743,6 +4744,43 @@ key, is refused `422` by the route model (`extra="forbid"`).
 Because that model refuses unknown keys, a renderer sends `surface` only when
 `GET /v1/capabilities` advertises `features.receipt_surface >= 1`; absent that
 key (an older core) the body stays byte-identical to the pre-surface receipt.
+
+### Pick and answer receipts (`kind` `model` | `effort` | `answer`)
+
+`kind` is an **additive, optional** closed label naming WHICH interaction the
+receipt is for: one of `open`, `model`, `effort`, `answer`. Absent means `open`
+— every existing client's body and recorded row are byte-identical (no `kind`
+key), and the derivation below is unchanged. A client sends `kind` only when
+`GET /v1/capabilities` advertises `features.receipt_kind >= 1`; absent that key
+it sends no pick/answer receipt at all, because the route model keeps
+`extra="forbid"` and an older backend would 422 (dropping) the whole body.
+
+A pick/answer receipt describes a gesture with no conversation-open trace, so
+it carries no `stream_id` (refused on these kinds) and instead carries its
+bounded **`join_id`** — an id only, validated per kind:
+
+| `kind` | `join_id` | the server record it joins |
+| --- | --- | --- |
+| `model`, `effort` | the settings-intent `request_id` UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`) | the settings-intent slot; the `op:"model"`/`op:"effort"` row of the POST carries the same value as `request_id` |
+| `answer` | the answer intent id (`^[0-9a-f]{32}$`, `uuid4().hex`) — the `intent_id` of the 202 `AnswerReceipt` and the `answer_intent` feed frame's `intent.id` | the `op:"answer"` row of the POST carries the same value as `intent_id` |
+
+Stamps: `click_ms` (the gesture), optional `ack_ms` (when the route's reply
+arrived — the ACK, never an end) and `confirmed_ms` — the moment the applied
+state was **actually observed**, never the ACK: the renderer's store applied the
+settings-intent slot (`state: "applied"`, from the POST reply or the
+`settings_intent` frame) or the `answer_intent` frame reached
+`state: "applied"`. On a non-open row `e2e_ms` is derived as
+`confirmed_ms - click_ms` (`paint_e2e_ms` stays an open-receipt derivation);
+the row also carries `kind`, `join_id`, `session` and the same derived
+`host_load`/`ncpu` diagnostics. A missing `join_id`, a wrong id shape for the
+kind, a `stream_id` on a pick/answer receipt, a `join_id` on an open one, an
+unknown `kind` or any unknown key is a `422` from the route model and writes
+nothing.
+
+The `answer_intent` frame the renderer observes is the existing live-only feed
+frame the background answer applier publishes when an intent reaches a terminal
+state (`{intent: {id, seq, kind, target, state, ...}}`, `state` `applied` or
+`failed`); it adds no route and no log.
 
 Two row keys are **derived diagnostics, never client-supplied**: `host_load`
 (the host's 1-minute load average, `round(os.getloadavg()[0], 2)`) and `ncpu`

@@ -175,6 +175,56 @@ async def test_annotate_merges_bounded_scalars_into_the_tracked_row(tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_pick_and_answer_rows_carry_the_receipt_join_key(tmp_path, monkeypatch):
+    """The op:"model"|"effort"|"answer" rows carry the same id the receipt joins on.
+
+    The settings-intents route annotates its row with the client's request_id
+    UUID and the answer route with the durable intent id -- the values the
+    renderer's kind receipt carries as ``join_id`` -- so both rows join by value.
+    """
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    base = "/v1/desktop/sessions"
+    join_uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+    intent_id = "c" * 32
+
+    async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            return
+        if scope["path"].endswith("/settings-intents"):
+            timing.note_pick(SimpleNamespace(scope=scope), "model")
+            timing.annotate(scope, {"request_id": join_uuid})
+        if scope["path"].endswith("/answers"):
+            timing.annotate(scope, {"intent_id": intent_id})
+        await send({"type": "http.response.start", "status": 202})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    middleware = timing.InteractionTiming(app)
+
+    async def call(suffix):
+        route = base + "/{session_id}/" + suffix
+        await middleware(
+            {
+                "type": "http",
+                "path": base + "/s-1/" + suffix,
+                "route": SimpleNamespace(path=route),
+                "query_string": b"",
+                "method": "POST",
+            },
+            AsyncMock(),
+            AsyncMock(),
+        )
+
+    await call("settings-intents")
+    await call("answers")
+    await middleware({"type": "lifespan"}, AsyncMock(), AsyncMock())
+    rows = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert [(row["op"], row["status"]) for row in rows] == [("model", 202), ("answer", 202)]
+    assert rows[0]["request_id"] == join_uuid
+    assert rows[1]["intent_id"] == intent_id
+    assert all(isinstance(row["ms"], float) for row in rows)
+
+
+@pytest.mark.asyncio
 async def test_switch_row_records_the_validated_client_stream_id(tmp_path, monkeypatch):
     monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
     base = "/v1/desktop/sessions"
@@ -456,6 +506,207 @@ def test_open_receipt_surface_vocabulary_is_the_loggers_one():
     with pytest.raises(ValidationError):
         routes.OpenReceipt.model_validate(_valid_body(surface="web"))
     assert routes.OpenReceipt.model_validate(_valid_body()).surface is None
+
+
+#: One valid join id per non-open receipt kind: the settings-intent request UUID
+#: and the answer intent id (uuid4().hex) the answer route records.
+JOIN_UUID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+ANSWER_INTENT_ID = "b" * 32
+
+
+def _kind_body(_kind, _join, **overrides):
+    body = {
+        "kind": _kind,
+        "join_id": _join,
+        "session_id": SESSION,
+        "click_ms": 1700000000000.0,
+        "ack_ms": 1700000000020.0,
+        "confirmed_ms": 1700000000145.5,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_kind_vocabulary_is_the_loggers_one():
+    """`kind` is the closed vocabulary `interaction_timing` owns; absent = open."""
+    from typing import Literal, get_args, get_origin
+
+    from pydantic import ValidationError
+
+    from local_operator.server.routes import desktop_sessions as routes
+
+    annotation = routes.OpenReceipt.model_fields["kind"].annotation
+    literals = [arg for arg in get_args(annotation) if get_origin(arg) is Literal]
+    assert len(literals) == 1 and get_args(literals[0]) == timing._RECEIPT_KINDS
+    assert set(timing._RECEIPT_KINDS) == {"open", "model", "effort", "answer"}
+    # Absent kind is open: the pre-kind body validates and stays an open receipt.
+    assert routes.OpenReceipt.model_validate(_valid_body()).kind is None
+    assert routes.OpenReceipt.model_validate(_valid_body(kind="open")).kind == "open"
+    # Every non-open kind validates with its own join id shape alone.
+    for kind, join_id in (
+        ("model", JOIN_UUID),
+        ("effort", JOIN_UUID),
+        ("answer", ANSWER_INTENT_ID),
+    ):
+        parsed = routes.OpenReceipt.model_validate(_kind_body(kind, join_id))
+        assert parsed.kind == kind and parsed.join_id == join_id and parsed.stream_id is None
+    with pytest.raises(ValidationError):
+        routes.OpenReceipt.model_validate(_valid_body(kind="fast"))
+    with pytest.raises(ValidationError):
+        routes.OpenReceipt.model_validate(_valid_body(kind="free text"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "join_id"),
+    [("model", JOIN_UUID), ("effort", JOIN_UUID), ("answer", ANSWER_INTENT_ID)],
+)
+async def test_pick_answer_receipt_records_kind_join_id_and_click_to_confirmed(
+    tmp_path, monkeypatch, kind, join_id
+):
+    """A pick/answer receipt lands its kind + join id and e2e = click -> confirmed."""
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    monkeypatch.setattr(timing.os, "getloadavg", lambda: (1.0, 1.0, 1.0))
+    monkeypatch.setattr(timing.os, "cpu_count", lambda: 4)
+    app = _receipt_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(RECEIPT_PATH, json=_kind_body(kind, join_id))
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == {"recorded": True}
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["op"] == "receipt" and row["kind"] == kind and row["join_id"] == join_id
+    assert row["session"] == SESSION
+    assert row["click_ms"] == 1700000000000.0
+    assert row["ack_ms"] == 1700000000020.0
+    assert row["confirmed_ms"] == 1700000000145.5
+    # e2e is click -> CONFIRMED (never the ack, never a stream's settled stamp).
+    assert row["e2e_ms"] == 145.5
+    assert "stream_id" not in row
+    assert "paint_e2e_ms" not in row
+    assert set(row) == {
+        "op",
+        "at",
+        "kind",
+        "join_id",
+        "session",
+        "click_ms",
+        "ack_ms",
+        "confirmed_ms",
+        "e2e_ms",
+        "host_load",
+        "ncpu",
+    }
+
+
+@pytest.mark.asyncio
+async def test_open_receipt_without_kind_is_unchanged_by_the_confirmed_stamp(tmp_path, monkeypatch):
+    """Absent kind keeps the open row (stream_id, e2e from settled) byte-for-byte."""
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    assert (
+        timing.record_receipt(
+            {
+                "stream_id": STREAM,
+                "session_id": SESSION,
+                "click_ms": 1000.0,
+                "settled_ms": 1100.0,
+                "confirmed_ms": 9999.0,
+                "ack_ms": 1050.0,
+            }
+        )
+        is True
+    )
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["stream_id"] == STREAM
+    assert "kind" not in row and "join_id" not in row
+    assert row["e2e_ms"] == 100.0  # click -> settled, not confirmed
+    assert row["ack_ms"] == 1050.0 and row["confirmed_ms"] == 9999.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        _kind_body("model", JOIN_UUID, join_id=None),
+        _kind_body("effort", ANSWER_INTENT_ID),  # 32-hex is not the settings shape
+        _kind_body("answer", JOIN_UUID),  # a UUID is not the answer intent shape
+        _kind_body("model", "FREE TEXT"),
+        _kind_body("model", "A" * 36),
+        _kind_body("answer", "b" * 31),
+        _kind_body("answer", "g" * 32),
+        _kind_body("model", JOIN_UUID, stream_id=STREAM),
+        _kind_body("answer", ANSWER_INTENT_ID, stream_id=STREAM),
+        _kind_body("model", JOIN_UUID, extra="conversation content"),
+        _kind_body("model", JOIN_UUID, confirmed_ms=-1),
+        _kind_body("model", JOIN_UUID, ack_ms="1700000000020"),
+        _kind_body("model", JOIN_UUID, confirmed_ms=1e20),
+        _kind_body("model", JOIN_UUID, kind="cwd"),
+        _valid_body(join_id=JOIN_UUID),  # join_id on an open (absent kind) receipt
+        _valid_body(kind="open", join_id=JOIN_UUID),
+        _valid_body(kind="model"),  # open shape with a non-open kind
+        {k: v for k, v in _kind_body("answer", ANSWER_INTENT_ID).items() if k != "join_id"},
+    ],
+)
+async def test_pick_answer_receipt_refuses_bad_kind_and_join_shapes(tmp_path, monkeypatch, body):
+    """A wrong/missing join id, wrong kind or stray id field is a 422 that writes nothing."""
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    app = _receipt_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(RECEIPT_PATH, json=body)
+    assert response.status_code == 422, (body, response.status_code, response.text)
+    await timing.flush()
+    assert not (tmp_path / timing.LOG_NAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_record_receipt_rechecks_join_id_by_kind(tmp_path, monkeypatch):
+    """The logger re-validates the join id after pydantic, like every other id."""
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    assert (
+        timing.record_receipt({"kind": "model", "join_id": "bad", "session_id": SESSION}) is False
+    )
+    assert (
+        timing.record_receipt({"kind": "answer", "join_id": JOIN_UUID, "session_id": SESSION})
+        is False
+    )
+    assert (
+        timing.record_receipt({"kind": "model", "join_id": ANSWER_INTENT_ID, "session_id": SESSION})
+        is False
+    )
+    assert (
+        timing.record_receipt({"kind": "model", "join_id": JOIN_UUID, "session_id": "bad"}) is False
+    )
+    assert (
+        timing.record_receipt({"kind": "fast", "join_id": JOIN_UUID, "session_id": SESSION})
+        is False
+    )
+    assert timing.record_receipt({"kind": "model", "session_id": SESSION}) is False
+    await timing.flush()
+    assert not (tmp_path / timing.LOG_NAME).exists()
+    # A valid non-open row never carries a stray stream_id, even from a direct caller.
+    assert (
+        timing.record_receipt(
+            {
+                "kind": "answer",
+                "join_id": ANSWER_INTENT_ID,
+                "stream_id": STREAM,
+                "session_id": SESSION,
+                "click_ms": 10.0,
+                "confirmed_ms": 30.0,
+            }
+        )
+        is True
+    )
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["kind"] == "answer" and row["join_id"] == ANSWER_INTENT_ID
+    assert row["e2e_ms"] == 20.0
+    assert "stream_id" not in row
 
 
 @pytest.mark.asyncio

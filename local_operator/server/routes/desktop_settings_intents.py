@@ -418,6 +418,11 @@ async def submit_settings_intent(session_id: str, body: SettingsIntentRequest, r
     to neither ``base`` nor the pick means someone else changed it.
     """
     interaction_timing.note_pick(request, body.kind)
+    # The bounded join key of the renderer's pick receipt: the interaction row
+    # for this POST (op:"model"|"effort") carries the same request_id the
+    # client generated, so its `op:"receipt"` row joins it by value. An id,
+    # never free text; `annotate` keeps only short scalar strings.
+    interaction_timing.annotate(getattr(request, "scope", None), {"request_id": body.request_id})
     applier = ensure_applier(request.app)
     local, existing, seen = await applier.admission(session_id, body.request_id)
     peer = not local
