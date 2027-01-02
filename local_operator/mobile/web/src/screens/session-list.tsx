@@ -64,6 +64,7 @@ import { markPendingFocus } from "../lib/pending-focus";
 import { badgeText, inboxServed } from "../lib/notifications";
 import { navigate, useRouteGuard } from "../router";
 import { useSessionStart } from "../lib/session-start";
+import { useListPrefetch } from "../lib/session-prefetch";
 import {
 	applySessionPin,
 	clearSessionPinMark,
@@ -193,6 +194,7 @@ function SessionCard({
 	pinned,
 	elevated = false,
 	onLongPress,
+	onIntent,
 	ref,
 	temporaryLabel,
 }: {
@@ -215,6 +217,9 @@ function SessionCard({
 	   the gesture's timer lives with the screen that owns the sheet — and so the
 	   card can be rendered in a test with no gesture machinery at all. */
 	onLongPress?: () => void;
+	/* Hover intent: the reader is reaching for this row. The screen warms its
+	   seed from this; hover-capable pointers only (a tap is an open). */
+	onIntent?: () => void;
 	/* FLIP anchor: the list measures every card before/after a reorder so it
 	   can settle it into its new slot instead of teleporting it. */
 	ref?: Ref<HTMLButtonElement>;
@@ -339,6 +344,9 @@ function SessionCard({
 		<button
 			ref={ref}
 			type="button"
+			onPointerEnter={(event) => {
+				if (event.pointerType === "mouse") onIntent?.();
+			}}
 			onPointerDown={onPointerDown}
 			onPointerMove={onPointerMove}
 			onPointerUp={cancelPress}
@@ -1243,6 +1251,16 @@ export function SessionListScreen() {
 		groupingOn && query === "" && catalogue !== null && !catalogueError;
 	const groups = groupingApplied ? groupByPrimaryTag(rest, catalogue) : [];
 	const showGroups = hasGroupedRows(groups);
+	/* THE FIRST VISIBLE ROWS, in the order the reader sees them: the idle warm
+	   spends at most `LIST_PREFETCH_ROWS` seed requests there (and the hovered
+	   row on intent). */
+	const prefetchOrder = [
+		...(temporaryGroupIsOpen ? temporaryRows : []),
+		...needsYou,
+		...pinned,
+		...(showGroups ? groups.flatMap(group => group.rows) : sessionSections(rest).flatMap(section => section.rows)),
+	];
+	const warmSession = useListPrefetch(prefetchOrder);
 	/* THE TWO HINTS THE TOGGLE CAN CARRY (round 1, D3/Q-1 and U2/Q-2). Both leave
 	   the list exactly as the reader found it and change only the status line: a
 	   read still outstanding (against the cached catalogue too, QA round 2
@@ -1386,6 +1404,7 @@ export function SessionListScreen() {
 			temporaryLabel={temporaryEnabled ? temporaryLabelFor(s) : undefined}
 			pinned={renderedPin(s)}
 			elevated={elevated}
+			onIntent={() => warmSession(s.session_id)}
 			onLongPress={() => {
 				setPinTarget(s.session_id);
 				/* Opening a sheet clears the last refusal AND its text: they belonged

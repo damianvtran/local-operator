@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSessionOpenClick, noteSessionOpenClick, takeSessionOpenClick } from "./open-receipt";
 import { navigate } from "./router";
-import { retainProjectionStream, retainSessionListStream } from "./store";
+import { prefetchProjection, retainProjectionStream, retainSessionListStream } from "./store";
 import { FetchStreamFixture as Stream, settleStream } from "./sse-test-fixture";
 
 const SESSION = "abcdef123456";
@@ -129,6 +129,44 @@ describe("relay-web open receipts from the store", () => {
 		while (frames.length) nextFrame(T0 + 10);
 		expect(receiptCalls()).toHaveLength(0);
 	});
+
+	it("stamps the receipt when the real open is confirmed `unchanged` from a prefetched copy", async () => {
+		const warmed = "abcdef999999";
+		await listWithCapabilities({ interaction_receipt: { available: true, version: 1 } });
+		Stream.instances.at(-1)!.emit("sessions", {
+			sessions: [{ session_id: warmed }],
+			capabilities: { interaction_receipt: { available: true, version: 1 } },
+		});
+		await settleStream();
+		const pending = prefetchProjection(warmed);
+		await settleStream();
+		Stream.instances.at(-1)!.emit("projection", {
+			session_id: warmed, pid: 0, version: 1, transcript: [], todos: [], subagents: [], usage: {}, digest: "digest-w",
+		});
+		await settleStream();
+		expect(await pending).toBe(true);
+		vi.setSystemTime(T0);
+		noteSessionOpenClick();
+		vi.setSystemTime(T0 + 30);
+		const release = retainProjectionStream(warmed, { receipt: true });
+		releases.push(release);
+		const stream = Stream.instances.at(-1)!;
+		vi.setSystemTime(T0 + 60);
+		stream.emit("unchanged", { digest: "digest-w", version: 2 });
+		await settleStream();
+		expect(receiptCalls()).toHaveLength(0); // never before the frame paints
+		while (frames.length) nextFrame(T0 + 70);
+		expect(receiptCalls()).toHaveLength(1);
+		const [, init] = receiptCalls()[0] as unknown as [string, RequestInit];
+		expect(JSON.parse(String(init.body))).toMatchObject({
+			session_id: warmed, click_ms: T0, routed_ms: T0 + 30, parsed_ms: T0 + 60,
+		});
+		// A reconnect confirmation on the same open never re-posts.
+		stream.emit("unchanged", { digest: "digest-w", version: 3 });
+		await settleStream();
+		while (frames.length) nextFrame(T0 + 80);
+		expect(receiptCalls()).toHaveLength(1);
+	}, 10000);
 
 	it("posts nothing for a cross-conversation retain (asks sheet / bare ask card) and keeps a pending click", async () => {
 		await listWithCapabilities({ interaction_receipt: { available: true, version: 1 } });

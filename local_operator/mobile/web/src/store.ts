@@ -1189,6 +1189,9 @@ function touchCachedProjection(sessionId: string, value: { projection: SessionPr
 export function clearCachedProjections(force = false): void {
 	projectionDigests.clear();
 	if (force) {
+		for (const entry of prefetchInFlight.values()) entry.abort();
+		prefetchInFlight.clear();
+		prefetchedIds.clear();
 		for (const [key, entry] of Array.from(projectionStreams.entries())) {
 			if (entry.linger !== null) {
 				clearTimeout(entry.linger);
@@ -1205,12 +1208,22 @@ export function clearCachedProjections(force = false): void {
 			projections.delete(key);
 		}
 	}
+	for (const key of Array.from(prefetchedIds)) {
+		if (!projections.has(key)) prefetchedIds.delete(key);
+	}
 }
 
 const projectionStreams = new Map<
 	string,
 	{ close: () => void; refs: number; linger: ReturnType<typeof setTimeout> | null }
 >();
+
+/** The conversation screen's compact seed request. Shared with the list's
+ *  idle prefetch (`prefetchProjection`) so the digest the prefetch stores is
+ *  the one the real open sends back as `have=` and gets `unchanged` for. */
+function projectionSeedBaseUrl(sessionId: string): string {
+	return `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy`;
+}
 
 export function retainProjectionStream(
 	sessionId: string,
@@ -1222,6 +1235,11 @@ export function retainProjectionStream(
 		if (existing.linger !== null) clearTimeout(existing.linger);
 		existing.linger = null;
 	} else {
+		/* A real open supersedes any list prefetch still in flight for this
+		   session: the stream below is the same seed and owns the cache writes
+		   (and the receipt, which a prefetch must never post). */
+		prefetchInFlight.get(sessionId)?.abort();
+		prefetchInFlight.delete(sessionId);
 		/* Relay-web open receipt (`capabilities.interaction_receipt`): OPT-IN
 		   from the conversation screen only (`receipt: true`). Cross-
 		   conversation retains (the asks sheet / a bare ask card reading
@@ -1253,6 +1271,28 @@ export function retainProjectionStream(
 		touchCachedProjection(sessionId, cached ? { ...cached, connected: false } : { projection: null, connected: false });
 		let awaitingSnapshot = true;
 		let revealEpoch = {};
+		/* parsed -> painted: the first accepted snapshot, `projection` or the
+		   `unchanged` confirmation of a copy this screen already holds (a
+		   prefetched or cached open), stamps parsed here and paints after the
+		   frame it triggers, once per opted-in open. */
+		const markParsed = () => {
+			if (receipt === null || receipt.parsedMs !== null) return;
+			const parsedMs = Math.max(receipt.routedMs, Date.now());
+			receipt.parsedMs = parsedMs;
+			afterPaint(() => {
+				if (receipt.posted) return;
+				receipt.posted = true;
+				if (!receiptEnabled(capabilities)) return;
+				postOpenReceipt({
+					streamId: receipt.streamId,
+					sessionId,
+					clickMs: receipt.clickMs,
+					routedMs: receipt.routedMs,
+					parsedMs,
+					paintedMs: Math.max(parsedMs, Date.now()),
+				});
+			});
+		};
 		/* COMPACT SEED. The relay's seed frame is bounded by `PROJECTION_TRANSCRIPT_LIMIT`
 		   (80 rows, each carrying full tool details up to the 700 KB frame cap), and a
 		   conversation switch pays for every byte of it before the first row paints.
@@ -1268,7 +1308,7 @@ export function retainProjectionStream(
 		   request — no mount fetch, no head-completion auto-fill — and pages on the
 		   reader's first scroll up or top-slot tap (`components/transcript.tsx`,
 		   `contiguousSeed`): a switch is one request. */
-		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy`;
+		const baseUrl = projectionSeedBaseUrl(sessionId);
 		const close = openEventStream(
 			/* STEER JOURNAL ORDER (`capabilities.steer_journal_order`, docs/mobile.md):
 			   always pass `&have=` (empty on first open to opt in to daemon digest
@@ -1308,23 +1348,7 @@ export function retainProjectionStream(
 				if (incoming.pid > 0) projectionEpochs.set(incoming, revealEpoch);
 				touchCachedProjection(sessionId, { projection: incoming, connected });
 				emitStream();
-				if (receipt !== null && receipt.parsedMs === null) {
-					const parsedMs = Math.max(receipt.routedMs, Date.now());
-					receipt.parsedMs = parsedMs;
-					afterPaint(() => {
-						if (receipt.posted) return;
-						receipt.posted = true;
-						if (!receiptEnabled(capabilities)) return;
-						postOpenReceipt({
-							streamId: receipt.streamId,
-							sessionId,
-							clickMs: receipt.clickMs,
-							routedMs: receipt.routedMs,
-							parsedMs,
-							paintedMs: Math.max(parsedMs, Date.now()),
-						});
-					});
-				}
+				markParsed();
 				return true;
 			},
 			() => {
@@ -1391,6 +1415,7 @@ export function retainProjectionStream(
 				if (next.pid > 0) projectionEpochs.set(next, revealEpoch);
 				touchCachedProjection(sessionId, { projection: next, connected });
 				emitStream();
+				markParsed();
 				return true;
 			},
 		);
@@ -1419,6 +1444,118 @@ export function retainProjectionStream(
 			emitStream();
 		}, 5000);
 	};
+}
+
+/* ------------------------------------------------------------------ */
+/* Idle conversation prefetch                                          */
+/* ------------------------------------------------------------------ */
+
+/* The list warms the first visible conversations with the SAME SSE seed the
+   conversation screen opens (`lib/session-prefetch.ts`). Only the first
+   `projection` frame is kept: it fills the bounded `projections` LRU and the
+   `have=` digest, so a tap paints those rows from cache and the real open's
+   seed comes back as the tiny `unchanged` event. A prefetch is NOT an open:
+   it never posts an open receipt, never consumes the pending click stamp,
+   and never creates a `projectionStreams` entry — a real retain during the
+   flight aborts it and wins. */
+const PREFETCH_TIMEOUT_MS = 4000;
+const MAX_PREFETCHED_IDS = 32;
+const prefetchedIds = new Set<string>();
+const prefetchInFlight = new Map<string, AbortController>();
+
+/** Whether the list may spend a seed request on this session right now. */
+export function canPrefetchProjection(sessionId: string): boolean {
+	if (!sessionsConnected || !sessionsById.has(sessionId)) return false;
+	/* Live, lingering behind the 5 s retain, in flight, or already answered by
+	   an earlier prefetch: the stream or the cache owns it, so no second
+	   request. */
+	if (projectionStreams.has(sessionId) || prefetchInFlight.has(sessionId) || prefetchedIds.has(sessionId)) return false;
+	if (projections.get(sessionId)?.projection) return false;
+	if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
+	if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+	return true;
+}
+
+function rememberPrefetched(sessionId: string): void {
+	prefetchedIds.add(sessionId);
+	while (prefetchedIds.size > MAX_PREFETCHED_IDS) {
+		const oldest = prefetchedIds.values().next().value;
+		if (oldest === undefined) break;
+		prefetchedIds.delete(oldest);
+	}
+}
+
+/** Fetch the compact seed for one conversation, keep its first projection
+ *  frame in the cache, then close the stream. Resolves true when seeded. */
+export function prefetchProjection(sessionId: string, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted || !canPrefetchProjection(sessionId)) return Promise.resolve(false);
+	const controller = new AbortController();
+	prefetchInFlight.set(sessionId, controller);
+	const abort = () => controller.abort();
+	signal?.addEventListener("abort", abort, { once: true });
+	const timeout = setTimeout(abort, PREFETCH_TIMEOUT_MS);
+	const url = `${projectionSeedBaseUrl(sessionId)}&have=${encodeURIComponent(projectionDigests.get(sessionId) ?? "")}`;
+	return (async () => {
+		let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+		let settled = false;
+		let kept = false;
+		try {
+			const response = await fetch(url, {
+				credentials: "same-origin", cache: "no-store",
+				headers: { Accept: "text/event-stream" }, signal: controller.signal,
+			});
+			if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
+				void response.body?.cancel();
+				return false;
+			}
+			reader = response.body.getReader();
+			const decoder = new TextDecoder();
+			const parse = sseFramer((name, data) => {
+				if (settled || name !== "projection") return;
+				let raw: WireProjection & { digest?: unknown };
+				let incoming: SessionProjection;
+				try {
+					raw = JSON.parse(data) as WireProjection & { digest?: unknown };
+					incoming = normalizeProjection(raw);
+				} catch {
+					return;
+				}
+				if (incoming.session_id !== sessionId) return;
+				settled = true;
+				/* A real open may have started while the seed was in flight; it
+				   owns the cache now, so keep nothing. */
+				if (projectionStreams.has(sessionId)) return;
+				if (projections.get(sessionId)?.projection) return;
+				if (typeof raw.digest === "string" && raw.digest) {
+					projectionDigests.set(sessionId, raw.digest);
+				}
+				if (incoming.pid > 0) projectionEpochs.set(incoming, {});
+				touchCachedProjection(sessionId, { projection: incoming, connected: false });
+				rememberPrefetched(sessionId);
+				emitStream();
+				kept = true;
+			});
+			while (!settled) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (value?.length) parse(decoder.decode(value, { stream: true }));
+			}
+			return kept;
+		} catch {
+			/* Aborted, refused or offline: the real open still fetches its seed. */
+			return false;
+		} finally {
+			clearTimeout(timeout);
+			signal?.removeEventListener("abort", abort);
+			if (prefetchInFlight.get(sessionId) === controller) prefetchInFlight.delete(sessionId);
+			if (!controller.signal.aborted) controller.abort();
+			try {
+				await reader?.cancel();
+			} catch {
+				/* the stream may already be gone */
+			}
+		}
+	})();
 }
 
 /* ------------------------------------------------------------------ */
