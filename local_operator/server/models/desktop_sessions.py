@@ -537,6 +537,12 @@ class SessionSearchRow(BaseModel):
     id: str
     name: str
     mtime: float
+    # A Cloud hit can be the only row the renderer has. Keep its two clocks
+    # separate and leave local and peer response shapes untouched.
+    conversation_activity_at: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    created_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
     forked: bool = False
     rank: int
     body_match: bool = False

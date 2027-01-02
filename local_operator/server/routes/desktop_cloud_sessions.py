@@ -42,6 +42,7 @@ from local_operator.remote_compute.cloud_tiers import (
     CLOUD_COPY_EN,
     cloud_refusal_mapping,
 )
+from local_operator.remote_compute.cloud_timestamps import conversation_activity
 from local_operator.remote_compute.errors import InvalidRequest, RemoteComputeError
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
@@ -360,9 +361,27 @@ class PrepareCloudSessionBody(BaseModel):
     client_request_id: str | None = None
 
 
+def _session_clocks(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate the raw paths that bypass CloudSessionSummary, without mutating frames."""
+    value = data.get("conversation_activity_at")
+    if value is None or conversation_activity(value) is not None:
+        return data
+    return {**data, "conversation_activity_at": None}
+
+
+def _stream_clocks(data: dict[str, Any]) -> dict[str, Any]:
+    # Snapshot and projection frames can carry a session, or just a sparse
+    # patch. Never fabricate a clock on an unrelated delta or inspect messages.
+    out = _session_clocks(data)
+    session = data.get("session")
+    if isinstance(session, dict) and (checked := _session_clocks(session)) is not session:
+        out = {**out, "session": checked}
+    return out
+
+
 def _row_dict(summary: CloudSessionSummary | dict[str, Any]) -> dict[str, Any]:
     if isinstance(summary, Mapping):
-        raw = dict(summary)
+        raw = _session_clocks(dict(summary))
     else:
         from local_operator.remote_compute.cloud_client import CloudSessionSummary
 
@@ -706,7 +725,7 @@ async def get_cloud_session(session_id: str) -> JSONResponse:
 
     async def _do(client: CloudComputeClient) -> JSONResponse:
         detail = await client.get_session(bare)
-        out = dict(detail) if isinstance(detail, dict) else {}
+        out = _session_clocks(dict(detail)) if isinstance(detail, dict) else {}
         if "session_id" in out and "title" in out:
             out["canonical_row"] = _row_dict(out)
         return _ok(out)
@@ -976,13 +995,20 @@ async def cloud_session_stream(
                     getattr(item, "data", None) if not isinstance(item, dict) else item.get("data")
                 )
                 if isinstance(ev_data, dict):
+                    projection = ev_data.get("projection")
+                    nested = projection.get("session") if isinstance(projection, dict) else None
                     if any(
                         isinstance(part, Mapping) and part.get("session_id", bare) != bare
-                        for part in (ev_data, ev_data.get("projection"), ev_data.get("session"))
+                        for part in (ev_data, projection, ev_data.get("session"), nested)
                     ):
                         continue
                     if tracker.accept(CloudStreamEvent(ev_name, ev_data)) == "stale":
                         continue
+                    ev_data = _stream_clocks(ev_data)
+                    if isinstance(projection, dict):
+                        checked = _stream_clocks(projection)
+                        if checked is not projection:
+                            ev_data = {**ev_data, "projection": checked}
                 if isinstance(ev_data, dict) and "requests_v1" in ev_data:
                     page = ev_data["requests_v1"]
                     if not isinstance(page, dict):

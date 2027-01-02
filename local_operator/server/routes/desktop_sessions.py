@@ -262,6 +262,14 @@ def _has_radient_login():
     return _cloud_cache().selected_login()
 
 
+async def _search_cloud_login():
+    # Bound both reads: an unavailable identity store must not cost the local hits.
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_has_radient_login), timeout=2.0)
+    except Exception:  # noqa: BLE001 — cannot verify the current selection
+        return None
+
+
 if TYPE_CHECKING:
     from typing import TypedDict
 
@@ -4560,14 +4568,10 @@ async def search_sessions(
         # local rows are already in hand and a departed client is not served cloud
         # work. Bound each step so a slow keyring or upstream read cannot stall search.
         _merged = list(_rows_s)
+        listing_login = None
         if include_cloud and q and not cancel.is_set():
-            try:
-                _logged_in = await asyncio.wait_for(
-                    asyncio.to_thread(_has_radient_login), timeout=2.0
-                )
-            except Exception:  # noqa: BLE001 — cloud merge degrades to local rows
-                _logged_in = False
-            if _logged_in and not cancel.is_set():
+            listing_login = await _search_cloud_login()
+            if listing_login and not cancel.is_set():
                 try:
                     _cs, _cdeg = await asyncio.wait_for(
                         _cloud_cache().alist(query=q, limit=limit),
@@ -4593,6 +4597,8 @@ async def search_sessions(
                                     "id": _cid,
                                     "name": _s.title or "Radient Cloud",
                                     "mtime": _cd["mtime"],
+                                    "conversation_activity_at": _cd["conversation_activity_at"],
+                                    "created_at": _cd["created_at"],
                                     "rank": -1,
                                     "pinned": bool(_cd.get("pinned", False)),
                                     "archived": False,
@@ -4604,7 +4610,6 @@ async def search_sessions(
                             )
                             _existing.add(_cid)
         _capped = _merged[:limit]
-        return reply({"sessions": _capped, "query": q, "limit": limit})
     except asyncio.CancelledError:
         # Client/connection teardown cancelled the handler: signal cooperative
         # cancellation to search_store and exit without a noisy 500 traceback.
@@ -4615,6 +4620,12 @@ async def search_sessions(
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
+
+    # A warm cache hit can outlive its login during filtering or watcher teardown.
+    # Recheck the full incarnation at publication, keeping the local/peer prefix.
+    if len(_capped) > len(_rows_s) and listing_login != await _search_cloud_login():
+        del _capped[len(_rows_s) :]
+    return reply({"sessions": _capped, "query": q, "limit": limit})
 
 
 def _config_run_directory(pool: Any) -> str:

@@ -242,9 +242,10 @@ def cloud_summary_to_desktop_row(
         "observed_pool": str(d.get("observed_pool") or ""),
         "model": d.get("model"),
         "cost": cost_dict,
-        "created_at": timestamp_text(d.get("created_at")),
+        "created_at": timestamp_text(d.get("created_at")) if times.created else None,
         "updated_at": timestamp_text(d.get("updated_at")),
         "last_activity_at": timestamp_text(d.get("last_activity_at")),
+        "conversation_activity_at": times.conversation_activity_at,
     }
     model = DesktopSessionRow(**payload)
     return model.model_dump(mode="json")

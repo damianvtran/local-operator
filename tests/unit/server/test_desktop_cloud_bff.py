@@ -226,6 +226,128 @@ def test_cloud_activity_survives_refresh_and_detail(bff_client):
     assert {method for method, _, _ in fake.calls} == {"list_sessions", "get_session"}
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        True,
+        1798722900,
+        "1798722900",
+        "2027-01-01T00:00:00",
+        "2027-02-30T00:00:00Z",
+        "2027-01-01 00:00:00Z",
+        "2027-01-01T00:00:00+01:60",
+        "0001-01-01T00:00:00Z",
+    ],
+)
+def test_cloud_conversation_clock_never_inferred_from_legacy_fields(invalid):
+    raw = {
+        "session_id": "idle",
+        "status": "running",
+        "last_activity_at": "2027-01-01T10:10:10Z",
+        "created_at": "2026-12-31T12:00:00Z",
+        "conversation_activity_at": invalid,
+    }
+    typed = CloudSessionSummary.from_dict(raw)
+    assert typed.to_dict().get("conversation_activity_at") is None
+    for source in (typed, raw):
+        row = cf.cloud_summary_to_desktop_row(source)
+        assert row["conversation_activity_at"] is None
+        assert row["created_at"] == raw["created_at"]
+        assert row["mtime"] == 1_798_798_210.0  # Legacy order is not proof of activity.
+
+
+def test_cloud_clock_correction_in_list_detail_and_stream(bff_client, monkeypatch):
+    tc, fake = bff_client
+    url = "/v1/desktop/cloud-sessions"
+    proof = "2026-12-31T15:15:00.123456789+02:00"
+    legacy = {
+        "session_id": "idle",
+        "title": "Idle",
+        "status": "running",
+        "created_at": "2026-12-31T12:00:00Z",
+        "last_activity_at": "2027-01-01T10:10:10Z",
+    }
+    corrected = {**legacy, "conversation_activity_at": proof}
+    invalid = {**legacy, "conversation_activity_at": "2027-01-01T10:10:10"}
+    for raw, expected in ((legacy, None), (corrected, proof), (invalid, None)):
+        fake.summaries = [CloudSessionSummary.from_dict(raw)]
+
+        async def get_session(session_id):
+            return raw
+
+        monkeypatch.setattr(fake, "get_session", get_session)
+        page = tc.get(url).json()
+        detail = tc.get(f"{url}/idle").json()
+        row = page["sessions"][0]
+        canonical = detail["canonical_row"]
+        for item in (
+            page["summaries"][0],
+            row,
+            row["cloud"],
+            detail,
+            canonical,
+            canonical["cloud"],
+        ):
+            assert item.get("conversation_activity_at") == expected
+            assert item["created_at"] == legacy["created_at"]
+        assert (
+            row["mtime"]
+            == canonical["mtime"]
+            == (1_798_722_900.123456 if expected else 1_798_798_210.0)
+        )
+
+    async def stream(session_id):
+        yield {"event": "snapshot", "data": {"session": corrected}}
+        other = {**corrected, "session_id": "other"}
+        yield {"event": "delta", "data": {"projection": {"session": other}}}
+        yield {"event": "delta", "data": {"projection": {"session": invalid}}}
+        yield {"event": "session_status", "data": invalid}
+        yield {"event": "delta", "data": {"status": "running"}}
+
+    monkeypatch.setattr(fake, "stream", stream)
+    frames = [
+        json.loads(line[6:])
+        for line in tc.get(f"{url}/idle/stream").text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert len(frames) == 4
+    assert frames[0]["session"] == corrected
+    assert frames[1]["projection"]["session"]["conversation_activity_at"] is None
+    assert frames[2]["conversation_activity_at"] is None
+    assert frames[3] == {"status": "running"}
+    assert invalid["conversation_activity_at"] == "2027-01-01T10:10:10"
+
+
+@pytest.mark.parametrize("shape", ["flat", "nested", "outer", "omitted"])
+def test_detail_binds_explicit_id_before_publishing_clock(bff_client, monkeypatch, shape):
+    from unittest.mock import AsyncMock
+
+    tc, _ = bff_client
+    detail = {"title": "fixture-title", "conversation_activity_at": "2026-12-31T13:15:00Z"}
+    foreign = {**detail, "session_id": "other-session"}
+    payload = {
+        "flat": foreign,
+        "nested": {"session": foreign},
+        "outer": {"session_id": "other-session", "session": detail},
+        "omitted": detail,
+    }[shape]
+    request = AsyncMock(return_value=payload)
+    monkeypatch.setattr(CloudComputeClient, "_request", request)
+    monkeypatch.setattr(
+        cf.CloudLogin, "client", lambda self: CloudComputeClient(base_url=self.api_url)
+    )
+    response = tc.get("/v1/desktop/cloud-sessions/selected")
+    request.assert_awaited_once_with("GET", "/sessions/selected")
+    if shape == "omitted":
+        assert response.status_code == 200 and response.json() == detail
+    else:
+        assert response.status_code == 502
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["error"]["code"] == "cloud_request_failed"
+        assert all(value not in response.text for value in foreign.values())
+
+
 def test_bff_list_keeps_opaque_cursor_and_refuses_late_login(bff_client, monkeypatch):
     tc, fake = bff_client
     calls = []
