@@ -1216,12 +1216,14 @@ export interface Capabilities {
 	/** Creation keys are safe to replay only when this versioned contract is
 	    advertised. Older relays silently ignore unknown start-body fields. */
 	session_start?: { version: number; durable_idempotency: boolean; receipt_capacity: number; accept_starting?: boolean; prewarm?: boolean };
-	/** The relay serves `POST /api/interactions/receipt` and records relay-web
-	    open receipts (`click_ms`/`routed_ms`/`parsed_ms`/`painted_ms`) as
-	    `op:"receipt"` rows in `desktop-interactions.log` with `surface:
-	    "relay-web"`. Absent on an older relay: the store skips the post so no
-	    request is ever sent to a route that would 404. */
-	interaction_receipt?: { available?: boolean; version?: number };
+	/** The relay serves `POST /api/interactions/receipt` and records
+	    conversation-open receipts (`click_ms`/`routed_ms`/`parsed_ms`/
+	    `painted_ms`) as `op:"receipt"` rows in `desktop-interactions.log`.
+	    `surfaces` is the closed allowlist the route stamps (the browser path is
+	    `relay-web`; `native` is derived from the native device credential).
+	    Absent on an older relay: the store skips the post so no request is ever
+	    sent to a route that would 404. */
+	interaction_receipt?: { available?: boolean; version?: number; surfaces?: string[] };
 }
 
 export type CommandOp =
