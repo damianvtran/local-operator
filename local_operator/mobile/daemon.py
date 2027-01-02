@@ -10493,6 +10493,13 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         include_peers: bool = False, include_temporary: bool = False
     ) -> dict[str, Any]:
         """The session-list payload, in ONE place because it goes out two ways."""
+        # Lazy like the other capability builders: the receipt route's allowlist
+        # and capability block live in one module (``open_receipts``), so the
+        # advertised surfaces cannot drift from the ones the route stamps.
+        from local_operator.mobile.open_receipts import (
+            receipt_capability as _receipt_capability,
+        )
+
         # The session-list payload, in ONE place because it goes out two ways.
         # ``/api/sessions`` and the ``sessions`` event frame are the same answer
         # on two transports, and the phone's home screen reads the SECOND — so a
@@ -10761,14 +10768,15 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 "projection_delta": {"available": True, "version": 1},
                 "lazy_tool_details": {"available": True, "version": 1},
                 "list_delta": {"available": True, "version": 1},
-                # Relay-web open receipts: ``POST /api/interactions/receipt``
-                # records the browser's client-clock click -> routed -> parsed
-                # -> painted stamps as an ``op:"receipt"`` row in
-                # ``desktop-interactions.log`` with ``surface: "relay-web"``.
-                # A RELAY capability like ``session_tags``: the web client gates
-                # the fire-and-forget post on this key, so an older relay (no
-                # route) receives no 404 probes at all.
-                "interaction_receipt": {"available": True, "version": 1},
+                # Relay open receipts: ``POST /api/interactions/receipt``
+                # records the relay client's client-clock click -> routed ->
+                # parsed -> painted stamps as an ``op:"receipt"`` row in
+                # ``desktop-interactions.log`` with a route-derived ``surface``
+                # (``relay-web`` for the browser cookie; ``native`` only for the
+                # verified device-custody credential). ``surfaces`` is the closed
+                # allowlist the route accepts, so each client gates on its own
+                # surface instead of probing an older relay (which omits the key).
+                "interaction_receipt": _receipt_capability(),
                 # Conditional because this build may predate the Library module:
                 # the phone's footer shows the destination iff the key is here,
                 # and a missing key means "this relay cannot serve it".
@@ -11336,14 +11344,22 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         return data, None
 
     async def api_interaction_receipt(request: Request) -> Response:
-        """``POST /api/interactions/receipt`` -- the relay web client's ONE
-        bounded, metadata-only open receipt (see :mod:`local_operator.mobile.open_receipts`).
+        """``POST /api/interactions/receipt`` -- the relay's ONE bounded,
+        metadata-only open receipt (see :mod:`local_operator.mobile.open_receipts`).
 
         Auth is the relay's own cookie (``gate``); the body is refused above
         ``RECEIPT_BODY_MAX_BYTES`` before parsing, validated by the same strict
         model discipline as the desktop ``OpenReceipt`` (numbers and ids only,
-        ``extra="forbid"``, no free text), and the closed ``surface`` label
-        ``relay-web`` is fixed HERE -- never taken from the client.
+        ``extra="forbid"``, no free text). The closed ``surface`` label is
+        derived HERE from the authenticated request -- never taken from the
+        body -- and is one of ``ROUTE_SURFACES``: a cookie-only request (the
+        browser) gets ``relay-web``; ``native`` is earned only by the relay's
+        existing device-custody credential (``X-Lop-Device`` +
+        ``X-Lop-Device-Key``, verified against the live device registry, the
+        same proof the location routes require). A request that CLAIMS the
+        device pair without a verifiable one is refused (403
+        ``device_identity_unverified``) and writes nothing, so an unverified
+        claim can never be recorded as either surface.
 
         Cold and loop-only: nothing is awaited on disk. The row is queued on the
         shared bounded off-loop writer (``interaction_timing.record_receipt``),
@@ -11357,11 +11373,21 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         from pydantic import ValidationError
 
         from local_operator.mobile.open_receipts import (
+            CLOSED_SURFACE,
+            NATIVE_SURFACE,
             RECEIPT_BODY_MAX_BYTES,
             RelayOpenReceipt,
         )
+        from local_operator.mobile.push_devices import DEVICE_HEADER, DEVICE_KEY_HEADER
         from local_operator.server import interaction_timing
 
+        # The surface is derived from the authenticated request, never the body:
+        # claiming the device pair without a verifiable one is refused outright.
+        surface = CLOSED_SURFACE
+        if request.headers.get(DEVICE_HEADER) or request.headers.get(DEVICE_KEY_HEADER):
+            if not await asyncio.to_thread(_verify_location_key_sync, request.headers):
+                return JSONResponse({"error": "device_identity_unverified"}, status_code=403)
+            surface = NATIVE_SURFACE
         too_large = JSONResponse({"error": "receipt_too_large"}, status_code=413)
         declared = request.headers.get("content-length")
         if declared is not None and declared.isdigit() and int(declared) > RECEIPT_BODY_MAX_BYTES:
@@ -11383,7 +11409,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
             return JSONResponse(
                 {"error": error.errors()[0].get("msg", "invalid body")}, status_code=422
             )
-        recorded = interaction_timing.record_receipt(receipt.row_fields())
+        recorded = interaction_timing.record_receipt(receipt.row_fields(surface))
         return JSONResponse({"recorded": recorded}, headers={"Cache-Control": "no-store"})
 
     async def api_location_consent_get(request: Request) -> Response:

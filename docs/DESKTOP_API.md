@@ -4792,43 +4792,77 @@ budget. The request body schema is unchanged (`extra="forbid"` refuses both
 keys from a client); when the platform lacks `getloadavg` or sampling raises
 `OSError`, the key is omitted and the receipt records as before.
 
-### Relay web receipts (`POST /api/interactions/receipt`)
+### Relay receipts (`POST /api/interactions/receipt`)
 
-Relay web (`local_operator/mobile/web`) is a renderer too, and its opens are
-timed by the phone-relay daemon rather than the desktop server. The web store
-stamps its own client-clock epoch milliseconds — click (the gesture that
-navigated to the session, stamped in `router.navigate` and consumed once by
-the session screen's stream effect), routed (the store opened
-`/api/sessions/{id}/events`), parsed (first accepted snapshot applied) and
-painted (after the frame it triggers, two animation frames later) — and posts
-them once per open to `POST /api/interactions/receipt` on the relay daemon,
-fire-and-forget: never blocking paint, never retried, every failure swallowed.
-The receipt is opt-in from the conversation screen
-(`retainProjectionStream(id, { receipt: true })`): cross-conversation retains
-(the asks sheet, a bare ask card) keep the default off, so they neither post a
-`relay-web` row for an open the reader never performed nor consume a pending
-click gesture from an unrelated navigation.
+Relay-served clients (`local_operator/mobile/web` and the native app) are
+renderers too, and their opens are timed by the phone-relay daemon rather than
+the desktop server. Each client stamps its own client-clock epoch milliseconds —
+click (the user gesture), routed (the session screen mounted / the store opened
+the stream), parsed (first accepted snapshot applied) and painted (after the
+frame that shows the snapshot rows) — and posts them once per open to
+`POST /api/interactions/receipt` on the relay daemon, fire-and-forget: never
+blocking paint, never retried, every failure swallowed. Both clients send the
+same body shape and neither ever sends `surface` — the route derives it.
+
+**Relay web** stamps click in `router.navigate` (consumed once by the session
+screen's stream effect), routed when the store opened
+`/api/sessions/{id}/events`, parsed when the first accepted snapshot is applied,
+and painted two animation frames after the frame it triggers. The receipt is
+opt-in from the conversation screen (`retainProjectionStream(id, { receipt:
+true })`): cross-conversation retains (the asks sheet, a bare ask card) keep the
+default off, so they neither post a `relay-web` row for an open the reader never
+performed nor consume a pending click gesture from an unrelated navigation.
+
+**Native** (`local-operator-mobile`, `src/features/session/open-receipt.ts`)
+stamps click in the conversations-pane row gesture, routed when the session
+route mounts (`app/(app)/session/[id].tsx`, which consumes the pending click
+stamp in a 5 s window or falls back to its own routed time), parsed when the
+session stream accepts its first snapshot (`use-session.ts`), and painted at the
+first animation frame after the transcript `FlatList` commits a render carrying
+the parsed rows (`transcript-list.tsx`). React Native has no cross-thread
+browser-style paint callback, so "painted" is that earliest JS-observable commit
+point after the snapshot rows are committed — stated plainly rather than
+overclaimed. The open is cancelled when the route unmounts, a new open
+supersedes an older one, and a reused/lingering stream (pool adoption) never
+posts a receipt, matching the web client's opt-in rule. The post carries the
+relay's device-custody credential (`X-Lop-Device` + `X-Lop-Device-Key`, the same
+verified pair the location routes send); with no verified pair available the
+client sends nothing rather than posting a credential-less open that would be
+recorded as `relay-web`.
 
 The route requires the relay's own signed cookie (`gate`), refuses bodies over
 4 KiB before parsing, and validates with the same shape discipline as the
 desktop `OpenReceipt`: `stream_id` (32 lowercase hex), `session_id` (12 or 32
 lowercase hex) and the four bounded epoch-ms stamps only,
-`extra="forbid"`, no free-text field. The closed `surface` label is **fixed by
-the route** to `relay-web` — a body carrying `surface` (even `"relay-web"`) is
-a 422, so a client can never claim another surface.
+`extra="forbid"`, no free-text field. The closed `surface` label is **never
+accepted from the body** — a body carrying `surface` (even a truthful label) is
+a 422 — and is derived by the route from the authenticated request, from a
+closed allowlist (`ROUTE_SURFACES` in
+`local_operator/mobile/open_receipts.py`):
+
+- `relay-web` — the browser path: a cookie-authenticated request with no device
+  credential claim.
+- `native` — only when the request also proves custody of a live device key
+  against the relay's device registry (`push_devices.verify_device_key`, the
+  same proof `POST /api/location-device/enroll` and the location routes use).
+  A request that presents either device header without a verifiable pair
+  (missing half, wrong key, unknown install, revoked/unpaired device) is a
+  `403 {"error": "device_identity_unverified"}` and writes nothing.
 
 Rows go through the same `interaction_timing.record_receipt` off-loop bounded
 writer as desktop receipts, so they land in the **same**
-`desktop-interactions.log` as `op:"receipt"` rows with `surface:"relay-web"`
-(plus the derived `paint_e2e_ms`, `host_load` and `ncpu`); a relay-web row has
-no matching `op:"switch"` row because the relay daemon's own request stream is
-not the desktop interaction log. Nothing awaits disk on the request path: a
-slow disk or full queue drops the receipt, never the request (the daemon
-drains the queue on shutdown).
+`desktop-interactions.log` as `op:"receipt"` rows with `surface:"relay-web"` or
+`surface:"native"` (plus the derived `paint_e2e_ms`, `host_load` and `ncpu`);
+relay rows have no matching `op:"switch"` row because the relay daemon's own
+request stream is not the desktop interaction log. Nothing awaits disk on the
+request path: a slow disk or full queue drops the receipt, never the request
+(the daemon drains the queue on shutdown).
 
 The post is gated on the relay capability `capabilities.interaction_receipt`
-(`{"available": true, "version": 1}` on `GET /api/sessions`): an older relay
-omits the key and the web client sends nothing, so no 404 probe is ever made.
+(`{"available": true, "version": 2, "surfaces": ["relay-web", "native"]}` on
+`GET /api/sessions`): an older relay omits the key and sends nothing, so no 404
+probe is ever made; the web client gates on `available === true` and the native
+client on `surfaces` containing `"native"`.
 
 Group rows by surface (`n`, p50, p90, max, count ≥ 300 ms) with:
 

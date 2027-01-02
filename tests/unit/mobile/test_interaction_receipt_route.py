@@ -1,4 +1,4 @@
-"""Relay-web open receipts: ``POST /api/interactions/receipt`` on the phone relay.
+"""Relay open receipts: ``POST /api/interactions/receipt`` on the phone relay.
 
 Pinned on the real authenticated relay app and the real ``interaction_timing``
 writer:
@@ -8,11 +8,16 @@ writer:
   ONE ``op:"receipt"`` row in ``desktop-interactions.log`` with the
   route-fixed ``surface: "relay-web"`` and the derived ``paint_e2e_ms``, on a
   worker thread rather than the event loop;
-- the client cannot supply ``surface`` (not even the relay-web value) or any
+- a request carrying the relay's verified device-custody credential (the
+  ``X-Lop-Device`` + ``X-Lop-Device-Key`` pair minted at push registration) is
+  stamped ``surface: "native"`` with the exact same row shape; a claim without a
+  verifiable credential is a 403 that writes nothing;
+- the client cannot supply ``surface`` (not even the truthful label) or any
   other key/free text; malformed ids, out-of-range/non-finite/wrong-typed
   stamps, junk JSON and oversized bodies are refused and write nothing;
-- the relay advertises ``capabilities.interaction_receipt`` so the web client
-  can gate the fire-and-forget post on older relays.
+- the relay advertises ``capabilities.interaction_receipt`` (with the closed
+  ``surfaces`` allowlist) so each client can gate its fire-and-forget post on
+  older relays.
 """
 
 import asyncio
@@ -26,6 +31,7 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
+from local_operator.mobile import push_devices
 from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
 from local_operator.mobile.daemon import MobileDaemon, build_app
 from local_operator.mobile.open_receipts import RelayOpenReceipt
@@ -36,6 +42,7 @@ PASSWORD = "synthetic-receipt-password"
 STREAM = "0123456789abcdef0123456789abcdef"
 SESSION = "abcdef123456"
 BASE = 1_700_000_000_000.0
+INSTALL = "9f5d1d6e-6b1a-4c6e-9b3a-7a1c2f3d4e5f"
 
 
 def _reset_interaction_timing_state() -> None:
@@ -101,6 +108,28 @@ def _rows(tmp_path):
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+async def _register_device(api: httpx.AsyncClient, install_id: str = INSTALL) -> dict[str, str]:
+    response = await api.post(
+        "/api/push/register",
+        json={
+            "platform": "ios",
+            "token": f"synthetic-token-{install_id}",
+            "environment": "production",
+            "app_version": "1.0.0 (12)",
+            "install_id": install_id,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _device_headers(device_key: str, install_id: str = INSTALL) -> dict[str, str]:
+    return {
+        push_devices.DEVICE_HEADER: install_id,
+        push_devices.DEVICE_KEY_HEADER: device_key,
+    }
 
 
 @pytest.mark.asyncio
@@ -233,9 +262,98 @@ async def test_junk_free_text_and_bad_ids_are_refused_and_write_nothing(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_a_verified_device_credential_stamps_native_with_the_same_row_shape(
+    tmp_path,
+) -> None:
+    """The native app's custody pair earns ``native``; the cookie alone stays
+    ``relay-web``; the two rows share every key but ``surface``."""
+    async with _client() as api:
+        registered = await _register_device(api)
+        key = registered["device_key"]
+        native = await api.post(URL, json=_body(), headers=_device_headers(key))
+        assert native.status_code == 200, native.text
+        assert native.json() == {"recorded": True}
+        web = await api.post(
+            URL, json=_body(stream_id="b" * 32, click_ms=BASE + 1000, painted_ms=BASE + 1050)
+        )
+        assert web.status_code == 200, web.text
+    await timing.flush()
+    native_row, web_row = _rows(tmp_path)
+    assert native_row["op"] == "receipt"
+    assert native_row["surface"] == "native"
+    assert web_row["surface"] == "relay-web"
+    assert set(native_row) == set(web_row)
+    assert native_row["stream_id"] == STREAM
+    assert native_row["session"] == SESSION
+    assert native_row["click_ms"] == BASE
+    assert native_row["routed_ms"] == BASE + 12.0
+    assert native_row["parsed_ms"] == BASE + 80.0
+    assert native_row["painted_ms"] == BASE + 90.0
+    assert native_row["paint_e2e_ms"] == 90.0
+    assert "e2e_ms" not in native_row
+    assert not any(isinstance(value, str) and " " in value for value in native_row.values())
+    # The derived host diagnostics are stamped identically on both surfaces.
+    assert native_row.get("host_load") == web_row.get("host_load")
+    assert native_row.get("ncpu") == web_row.get("ncpu")
+
+
+@pytest.mark.asyncio
+async def test_a_claim_without_a_verifiable_device_credential_is_refused(
+    tmp_path,
+) -> None:
+    """Presenting either half, a wrong key or a revoked row writes nothing."""
+    async with _client() as api:
+        registered = await _register_device(api)
+        key = registered["device_key"]
+        revoked_install = "11111111-2222-4333-8444-555555555555"
+        revoked = await _register_device(api, install_id=revoked_install)
+        assert (await api.delete(f"/api/push/devices/{revoked['device_id']}")).status_code == 200
+        claims = [
+            {push_devices.DEVICE_HEADER: INSTALL},
+            {push_devices.DEVICE_KEY_HEADER: key},
+            _device_headers("not-the-key"),
+            _device_headers(key, install_id="unknown-install"),
+            _device_headers(revoked["device_key"], install_id=revoked_install),
+        ]
+        for headers in claims:
+            refused = await api.post(URL, json=_body(), headers=headers)
+            assert refused.status_code == 403, (headers, refused.status_code, refused.text)
+            assert refused.json() == {"error": "device_identity_unverified"}
+        # The same cookie without a credential claim is still the browser path.
+        accepted = await api.post(URL, json=_body())
+        assert accepted.status_code == 200, accepted.text
+    await timing.flush()
+    rows = _rows(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["surface"] == "relay-web"
+
+
+@pytest.mark.asyncio
+async def test_a_credentialed_request_cannot_smuggle_surface_or_bad_body(tmp_path) -> None:
+    async with _client() as api:
+        registered = await _register_device(api)
+        headers = _device_headers(registered["device_key"])
+        for bad in (_body(surface="native"), _body(title="free text"), _body(session_id="x")):
+            response = await api.post(URL, json=bad, headers=headers)
+            assert response.status_code == 422, (bad, response.status_code, response.text)
+        oversized = await api.post(
+            URL,
+            content=b'{"stream_id":"' + b"a" * 5000 + b'"}',
+            headers={**headers, "content-type": "application/json"},
+        )
+        assert oversized.status_code == 413
+    await timing.flush()
+    assert _rows(tmp_path) == []
+
+
+@pytest.mark.asyncio
 async def test_the_relay_advertises_the_receipt_capability() -> None:
     async with _client() as api:
         response = await api.get("/api/sessions")
     assert response.status_code == 200, response.text
     capabilities = response.json()["capabilities"]
-    assert capabilities["interaction_receipt"] == {"available": True, "version": 1}
+    assert capabilities["interaction_receipt"] == {
+        "available": True,
+        "version": 2,
+        "surfaces": ["relay-web", "native"],
+    }

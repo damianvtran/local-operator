@@ -19,7 +19,13 @@
 
 /** The daemon capability key this client gates the post on. */
 export type ReceiptCapabilities =
-	| { interaction_receipt?: { available?: boolean; version?: number } }
+	| {
+			interaction_receipt?: {
+				available?: boolean;
+				version?: number;
+				surfaces?: string[];
+			};
+	  }
 	| null
 	| undefined;
 
