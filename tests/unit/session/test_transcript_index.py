@@ -3048,11 +3048,14 @@ async def test_a_running_unpayable_refresh_does_not_pause_for_its_own_open(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_a_running_unpayable_refresh_is_paused_for_another_open_not_its_own(
+async def test_a_running_unpayable_refresh_is_futile_to_await_for_its_own_open_and_another(
     tmp_path,
 ):
-    """``refresh_paused_for_paint`` mirrors the pause: an in-flight unpayable
-    refresh is NOT paused for its own open, and IS paused for another's."""
+    """BLOCKER (PR #6305 round 2): ``refresh_paused_for_paint`` is the
+    "futile to await" gate, NOT the scan-pause predicate. The scan itself is
+    exempt from its own open (``test_the_pause_exempts_its_own_hold...``), but
+    an unpaused unpayable own scan still cannot land inside the first-frame
+    snapshot budget, so the gate is True for the own open too."""
     _big_journal(tmp_path)
     key = ti._key(tmp_path, SID)
     pending = asyncio.create_task(asyncio.Event().wait())
@@ -3061,7 +3064,7 @@ async def test_a_running_unpayable_refresh_is_paused_for_another_open_not_its_ow
     other: Callable[[], None] | None = None
     try:
         assert not ti.refresh_deferred(tmp_path, SID), "already running: not deferred"
-        assert not ti.refresh_paused_for_paint(tmp_path, SID)
+        assert ti.refresh_paused_for_paint(tmp_path, SID), "own open is futile to await"
         other = ti.hold_paint(tmp_path, OTHER)
         assert ti.refresh_paused_for_paint(tmp_path, SID)
     finally:

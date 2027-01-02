@@ -7364,16 +7364,17 @@ def refresh_paused_for_paint(
 ) -> bool:
     """Whether awaiting this session's refresh from inside its own open is futile.
 
-    :func:`refresh_deferred`, plus a refresh ALREADY RUNNING that is paused
-    for ANOTHER conversation's open: its scan cannot land inside the snapshot
-    budget while it pauses, so the open frame's ``asyncio.wait`` would idle the
-    whole remaining budget for the same ``building`` answer.
-
-    Mirrors the pause's own predicate, so the two cannot disagree: an unpayable
-    scan, and either a live young hold for a key OTHER than this session's or
-    another conversation's recent interactive-open window (the scan's own open
-    is exempt -- it never pauses for its own hold). Loop thread; two ``stat``
-    calls, and only while another open is live.
+    :func:`refresh_deferred`, plus a refresh ALREADY RUNNING while an
+    interactive open is being painted: an unpayable scan cannot land inside the
+    snapshot budget, so the open frame's ``asyncio.wait`` would idle the whole
+    remaining budget for the same ``building`` answer. The gate is "futile to
+    await", NOT the scan's pause predicate: the own-session exemption in
+    :func:`_yield_target_token` lets an own scan run unpaused, but an unpayable
+    one still cannot land inside ``OPEN_FRAME_SNAPSHOT_BUDGET_S``, so the
+    frame must answer ``building`` at once instead of awaiting it. Any live
+    young paint hold (this session's own included) or a recent interactive
+    window, then in-flight + :func:`scan_payable_in_budget`. Loop thread; two
+    ``stat`` calls, and only while an open is live.
 
     ``wait_s`` IS THE BUDGET THE CALLER ACTUALLY HAS. It defaults to the
     manifest's ``_FIRST_PAINT_WAIT_S`` (0.2 s); the desktop event stream's
@@ -7388,10 +7389,10 @@ def refresh_paused_for_paint(
     if refresh_deferred(config_dir, session_id):
         return True
     key = _key(config_dir, session_id)
-    # Mirrors the scan pause's predicate (own-session exemption restored): the
-    # scan pauses for ANOTHER conversation's young hold or interactive window,
-    # never for this session's own open.
-    if not (_young_hold_besides(key) or _interactive_open_recent_besides(session_id)):
+    # "Futile to await", not the scan-pause predicate: include this session's
+    # own open here (``None`` exempts nothing) -- an unpaused unpayable own
+    # scan still cannot land inside the frame's snapshot budget.
+    if not (_young_hold_besides(None) or interactive_open_recent()):
         return False
     entry = _IN_FLIGHT.get(key)
     if entry is None or entry[0] is not asyncio.get_running_loop() or entry[1].done():
