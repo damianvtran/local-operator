@@ -3040,15 +3040,27 @@ async def _answer_noting_surface(
     ``ValueError`` in the queue's own words) and undoes the note before it
     propagates; the undo itself never costs the refusal its error.
     """
-    undo = _note_answer_surface(handle, ask_id, authority)
+    from local_operator.session.inline_ui import direct_answer_decision
+
+    decision: Future[bool] | None = Future() if not ask_id else None
+    token = direct_answer_decision.set(decision)
     try:
-        return await answer
+        undo = _note_answer_surface(handle, ask_id, authority)
+    finally:
+        direct_answer_decision.reset(token)
+    try:
+        result = await answer
     except BaseException:
         try:
             undo()
         except Exception:  # noqa: BLE001 — routing must never mask the refusal
             logger.debug("origin: could not undo the answer surface", exc_info=True)
+        if decision is not None:
+            decision.set_result(False)
         raise
+    if decision is not None:
+        decision.set_result(True)
+    return result
 
 
 def _ask_answer_stamp(

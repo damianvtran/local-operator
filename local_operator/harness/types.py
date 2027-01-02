@@ -1228,8 +1228,9 @@ class Message(BaseModel):
     # Stable id for transcript entries and cache memoization.
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
 
-    # Admitted input intent only; replay must not reauthorize a future run.
-    _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # None distinguishes a row with no admission from an explicit opt-out.
+    # Replay must never restore this live intent from a journal declaration.
+    _inline_ui_viewer_capable: bool | None = PrivateAttr(default=None)
     # Only the live driver's own prompt may self-stop. The durable harness
     # injection stamp also covers unrelated continuations and replayed rows.
     _loop_iteration: bool = PrivateAttr(default=False)
@@ -1614,6 +1615,8 @@ class CustomMessage(BaseModel):
     # hidden greeting wake (in memory only, never serialized to transcript).
     _aida_greeting_surface: str | None = PrivateAttr(default=None)
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # A queued answer can interrupt desktop presentation, never opt into it.
+    _inline_ui_driver_veto: bool = PrivateAttr(default=False)
 
 
 class StaleAside:

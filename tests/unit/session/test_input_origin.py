@@ -229,6 +229,86 @@ async def test_a_resumed_conversation_rebuilds_its_driver_from_the_transcript(
 
 
 @pytest.mark.asyncio
+async def test_inline_ui_admission_is_durable_but_not_live_intent(tmp_path: Path) -> None:
+    from local_operator.session.transcript import Transcript
+
+    session = make_session(tmp_path, _stream(1))
+    try:
+        await session.prompt("Compare.", input_surface="desktop", inline_ui=True)
+        session.steer("Plain.", input_surface="desktop", inline_ui=False)
+        steer = session._steering_queue.get_nowait()
+        await session._transcript.append_message(steer)
+    finally:
+        await session.dispose()
+    cold = Transcript(tmp_path / "sess")
+    users = [e for e in cold.entries() if e.payload.get("role") == "user"]
+    assert [e.inline_ui_admission for e in users] == [True, False]
+    assert all("inline_ui_admission" not in e.payload for e in users)
+    for message in cold.build_llm_history():
+        assert not getattr(message, "_inline_ui_viewer_capable", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_wins", [False, True])
+async def test_refused_direct_surface_cannot_publish_a_provisional_veto(
+    tmp_path: Path, second_wins: bool
+) -> None:
+    import asyncio
+
+    from local_operator.session.runtime.server import (
+        _answer_noting_surface,
+        _ConnectionAuthority,
+    )
+    from local_operator.session.transcript import INLINE_UI_DRIVER_VETO
+
+    session = make_session(tmp_path, _stream(0))
+    session._is_streaming = True
+    session._run_input_surface = "desktop"
+    session._run_inline_ui_viewer_capable = True
+    pending = asyncio.Event()
+    refuse = asyncio.Event()
+
+    async def stale_tap():
+        pending.set()
+        await refuse.wait()
+        raise ValueError("already settled")
+
+    try:
+        tap = asyncio.create_task(
+            _answer_noting_surface(
+                session,
+                None,
+                _ConnectionAuthority(input_surface="mobile"),
+                stale_tap(),
+            )
+        )
+        await pending.wait()
+        # Two clients may answer from the same surface. The first caller's
+        # refusal must neither publish its note nor undo a different winner.
+        if second_wins:
+
+            async def accept():
+                return True
+
+            await _answer_noting_surface(
+                session, None, _ConnectionAuthority(input_surface="mobile"), accept()
+            )
+        boundary = asyncio.create_task(session._prepare_system_blocks())
+        asyncio.get_running_loop().call_soon(refuse.set)
+        with pytest.raises(ValueError, match="already settled"):
+            await tap
+        await boundary
+        if not second_wins:
+            assert session._run_input_surface == "desktop"
+        assert (
+            session._transcript.latest_custom_entry(INLINE_UI_DRIVER_VETO) is not None
+        ) is second_wins
+    finally:
+        session._is_streaming = False
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_steer_is_stamped_with_its_own_surface(tmp_path: Path) -> None:
     """A phone steer into a desk-started run flips that run (``_note_run_input``
     reads the stamp off the drained steering row)."""

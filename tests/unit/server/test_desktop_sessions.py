@@ -12941,6 +12941,546 @@ async def test_desktop_legacy_recovery_rechecks_steer_admission_and_fold(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_desktop_presentation_follows_admission_not_previous_widgets(move_api):
+    """Cold pages start after the prompt, possibly several answer-led runs later."""
+    from local_operator.asks.queue import AskQueue
+    from local_operator.harness.types import CustomMessage, ImageContent
+    from local_operator.server.routes.desktop_sessions import PromptImage
+    from local_operator.session.attachments import AttachmentStore
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    receipts = DesktopReceipts(root)
+    store = AttachmentStore(root / "attachments")
+    raw = b"image input"
+    ref = store.put_bytes(raw, "image/png")
+    assert ref
+    image = ImageContent(
+        data=base64.b64encode(raw).decode(), mime_type="image/png", digest=ref.digest
+    )
+    grid = '```lop-ui\n{"type":"image_grid","title":"Pair","images":[{"src":"/tmp/a.png"}]}\n```'
+    tail = "\n\n![Another](/tmp/b.png)"
+
+    async def driver(*, media=False, enabled=True):
+        async def admit(enabled):
+            return {"accepted": True}
+
+        request = Prompt(
+            request_id=str(uuid.uuid4()),
+            text="" if media else "Compare.",
+            images=(
+                [PromptImage(digest=ref.digest, mime_type="image/png", bytes=ref.bytes)]
+                if media
+                else []
+            ),
+            mode="steer",
+            inline_ui=enabled,
+        )
+        await receipts.run_prompt(sid + ":" + request.request_id, request.model_dump(), admit)
+        await journal.append_message(
+            Message.user(
+                request.text,
+                [image] if media else [],
+                provider_payload={"lop_input_surface": "desktop"},
+            ),
+            producer_command_id=request.request_id,
+        )
+
+    async def answer(*, opened=False, surface="desktop"):
+        if opened:
+            await journal.append_custom(
+                "completion_attention", {"kind": "complete", "origin": "desktop"}
+            )
+            await journal.append_custom("attention_started", {"opener": "ask"})
+        answer = AskQueue(None, config_dir=root, session_id=sid)._response_message(
+            {
+                "ask_id": str(uuid.uuid4()),
+                "status": "answered",
+                "answered_by": {"surface": surface},
+                "questions": [],
+                "answers": {},
+            }
+        )
+        assert "answered_by" not in answer.details  # never grant unrelated profile consent
+        await journal.append_message(answer)
+
+    await driver()
+    first = _legacy_widget_answer(grid, progress=True)
+    await journal.append_message(first)
+    await driver(media=True)
+    await answer()
+    pair = _legacy_widget_answer(grid + "\n\n" + grid)
+    await journal.append_message(pair)
+    await driver()
+    await answer()
+    after_answer = _legacy_widget_answer(grid, progress=True)
+    await journal.append_message(after_answer)
+    for _ in range(3):
+        await answer(opened=True)
+    final = _legacy_widget_answer("Done.\n\n" + grid + tail)
+    await journal.append_message(final)
+    await answer(opened=True, surface="mobile")
+    other = _legacy_widget_answer(grid)
+    await journal.append_message(other)
+    await driver(media=True, enabled=False)
+    await answer()
+    disabled = _legacy_widget_answer(grid)
+    await journal.append_message(disabled)
+    await driver()
+    await journal.append_message(
+        CustomMessage(
+            custom_type="ask_response",
+            attribution="user",
+            details={"status": "withdrawn"},
+        )
+    )
+    withdrawn = _legacy_widget_answer(grid)
+    await journal.append_message(withdrawn)
+    receipts.close()
+    url = f"/v1/desktop/sessions/{sid}/history"
+    opts = {"inline_ui": 1, "inline_ui_image_grid": 1, "open_frame": 1}
+    for row, count in (
+        (first, 1),
+        (pair, 2),
+        (after_answer, 1),
+        (final, 1),
+        (other, 0),
+        (disabled, 0),
+        (withdrawn, 0),
+    ):
+        response = await client.get(
+            url, params={**opts, "around_id": row.id, "before": 0, "after": 0}
+        )
+        assert response.status_code == 200
+        page = response.json()["result"]
+        body = page["entries"][0]["payload"]["content"][0]["text"]
+        overlay = page.get("inline_ui", {}).get("messages", {}).get(row.id, {})
+        assert len(overlay.get("widgets", [])) == count
+        if count:
+            assert "lop-ui" not in body and overlay["text"] == body
+            if row is final:
+                assert body.endswith(tail)
+        else:
+            assert body == row.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["drop", "file", "queued", "mixed"])
+async def test_legacy_desktop_identity_includes_provenance_and_busy_delivery(move_api, kind):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.routes.desktop_sessions import FileRef, PromptImage
+    from local_operator.session.attachments import AttachmentStore
+    from local_operator.session.runtime.server import document_blocks, image_blocks
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    receipts = DesktopReceipts(root)
+    store = AttachmentStore()
+    image = store.put_bytes(b"\x89PNG\r\n\x1a\n" + bytes(32), "image/png")
+    doc = store.put_bytes(b"test document" * 1024, "text/plain")
+    assert image and doc
+    origin = str(root / "nonexistent.png")
+    images = (
+        [
+            PromptImage(
+                digest=image.digest, mime_type="image/png", bytes=image.bytes, origin_path=origin
+            )
+        ]
+        if kind in ("drop", "mixed")
+        else []
+    )
+    files = (
+        [
+            FileRef(
+                digest=doc.digest,
+                name="report.txt",
+                path=str(root / "report.txt"),
+                mime_type=doc.mime_type,
+                bytes=doc.bytes,
+            )
+        ]
+        if kind in ("file", "mixed")
+        else []
+    )
+    grid = '```lop-ui\n{"type":"image_grid","title":"Pair","images":[{"src":"/tmp/a.png"}]}\n```'
+    expected = []
+
+    async def admit(enabled):
+        return {"accepted": True}
+
+    for enabled in (False, True):
+        request = Prompt(
+            request_id=str(uuid.uuid4()),
+            text="Compare.",
+            mode="steer",
+            images=images,
+            files=files,
+            inline_ui=enabled,
+            delivery="queue" if kind in ("queued", "mixed") else None,
+        )
+        key = sid + ":" + request.request_id
+        await receipts.run_prompt(key, request.model_dump(), admit)
+        await receipts.run_prompt(
+            key, request.model_copy(update={"inline_ui": not enabled}).model_dump(), admit
+        )
+        driver = Message.user(
+            request.text,
+            image_blocks([i.model_dump() for i in images]),
+            documents=document_blocks([f.model_dump() for f in files]),
+            provider_payload={"lop_input_surface": "desktop"},
+        )
+        await journal.append_message(driver, producer_command_id=request.request_id)
+        marked = Message.assistant(grid)
+        marked._inline_ui_source_version = 1
+        answer = CustomMessage(
+            custom_type="ask_response", attribution="user", details={"status": "answered"}
+        )
+        reply = _legacy_widget_answer(grid + "\n\n" + grid)
+        await journal.append_messages([marked, answer, reply])
+        expected.append((reply, enabled))
+    receipts.close()
+    for row, enabled in expected:
+        response = await client.get(
+            f"/v1/desktop/sessions/{sid}/history",
+            params={
+                "around_id": row.id,
+                "before": 0,
+                "after": 0,
+                "inline_ui": 1,
+                "inline_ui_image_grid": 1,
+            },
+        )
+        assert response.status_code == 200
+        result = response.json()["result"]
+        overlay = result.get("inline_ui", {}).get("messages", {}).get(row.id, {})
+        assert len(overlay.get("widgets", [])) == (2 if enabled else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "surface,refused,expected",
+    [("mobile", False, False), ("desktop", False, True), ("mobile", True, True)],
+)
+async def test_direct_answer_surface_at_next_desktop_end(move_api, surface, refused, expected):
+    from local_operator.harness.types import (
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+    )
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+    from local_operator.session.runtime.server import (
+        _answer_noting_surface,
+        _ConnectionAuthority,
+    )
+    from local_operator.session.session import Session
+    from tests.unit.session.test_session import MODEL, ScriptedStream, echo_tool
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    reply = _legacy_widget_answer(bar)
+    stream = ScriptedStream(
+        [
+            [
+                StreamToolCallDelta(index=0, id="first", name="echo", argument_delta="{}"),
+                StreamEndEvent(stop_reason="toolUse"),
+            ],
+            [
+                StreamTextDelta(delta=bar),
+                StreamEndEvent(
+                    stop_reason="stop", provider_payload=reply.provider_payload, usage=reply.usage
+                ),
+            ],
+        ]
+    )
+    tool = echo_tool([])
+    execute = tool.execute
+
+    async def answer():
+        if refused:
+            raise ValueError("refused")
+        return True
+
+    async def run(*args, **kwargs):
+        try:
+            await _answer_noting_surface(
+                session, None, _ConnectionAuthority(input_surface=surface), answer()
+            )
+        except ValueError:
+            assert refused
+        return await execute(*args, **kwargs)
+
+    tool.execute = run
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=[tool],
+        transcript=journal,
+        session_id=sid,
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    events = []
+    session.subscribe(events.append)
+    try:
+        await session.prompt("Work", input_surface="desktop", inline_ui=True)
+        final = next(e for e in events if e.type == "message_end" and e.message.text == bar)
+        assert next(e.origin for e in events if e.type == "agent_end") == (
+            "desktop" if expected else "mobile"
+        )
+        data = InlineUiEvents(sidecars=True, image_grid=True).dump(final)
+        live = await recover_widgets(
+            journal.directory, data, image_grid=True, budget=65536, live=True
+        )
+        response = await client.get(f"/v1/desktop/sessions/{sid}/history", params={"inline_ui": 1})
+        assert response.status_code == 200
+        for view in (live, response.json()["result"]):
+            assert (final.message.id in view.get("inline_ui", {}).get("messages", {})) is expected
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress", [False, True])
+async def test_legacy_peer_requires_renewal_after_not_before_delivery(move_api, progress):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    user = Message.user("Review", provider_payload={"lop_input_surface": "desktop"})
+    user._inline_ui_viewer_capable = True
+    answer = CustomMessage(
+        custom_type="ask_response", attribution="user", details={"status": "answered"}
+    )
+    peer = CustomMessage(
+        custom_type="peer_message", attribution="user", details={"text": "Redirect"}
+    )
+    await journal.append_messages([user, answer, peer])
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    reply = _legacy_widget_answer(bar, progress=progress)
+    assert reply.usage
+    reply.usage.at_ms = int(time.time() * 1000) + 1
+    event = {"type": "message_end", "message": reply.model_dump()}
+    for live in (True, False):
+        view = await recover_widgets(
+            journal.directory, event, image_grid=True, budget=65536, live=live
+        )
+        assert "inline_ui" not in view
+        if live:
+            await journal.append_message(reply)
+    renewed = _legacy_widget_answer(bar)
+    await journal.append_messages([answer.model_copy(update={"id": "fresh"}), renewed])
+    response = await client.get(f"/v1/desktop/sessions/{sid}/history", params={"inline_ui": 1})
+    assert response.status_code == 200
+    assert set(response.json()["result"]["inline_ui"]["messages"]) == {renewed.id}
+
+
+@pytest.mark.asyncio
+async def test_original_marker_answer_protocol_is_separate_from_driver_admission(tmp_path):
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils.desktop_widget_recovery import _eligible
+    from local_operator.session.transcript import _fold_pre_cut_message_entry
+
+    sid = "a123456789ab"
+    directory = tmp_path / "sessions" / sid
+    journal = Transcript(directory)
+    receipts = DesktopReceipts(tmp_path)
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    wanted = {}
+    expected = set()
+    folded = set()
+
+    async def admit(enabled):
+        return {"accepted": True}
+
+    for case in (
+        "same",
+        "original",
+        "steer",
+        "prompt",
+        "modern",
+        "explicit",
+        "off",
+        "new-run",
+        "queued",
+    ):
+        prior = Message.user("Start.", provider_payload={"lop_input_surface": "desktop"})
+        mark = Message.assistant(bar)
+        mark._inline_ui_source_version = 1
+        # The original v1 marker remains a historical fact if the old
+        # media is gone. Only the *new* steer must prove its admission.
+        command_id = str(uuid.uuid4()) if case in ("original", "steer") else None
+        if case == "original":
+            # A verified opening prompt predates the marker. It is not the
+            # marker-carrying steer required when the native witness is folded.
+            assert command_id
+            opening = Prompt(request_id=command_id, text=prior.text, inline_ui=True)
+            await receipts.run_prompt(f"{sid}:{command_id}", opening.model_dump(), admit)
+        await journal.append_message(prior, producer_command_id=command_id)
+        await journal.append_message(mark)
+        if case not in ("same", "original"):
+            request = Prompt(
+                request_id=str(uuid.uuid4()),
+                text="Continue.",
+                mode="prompt" if case == "prompt" else "steer",
+                inline_ui=case != "off",
+                delivery="queue" if case == "queued" else None,
+            )
+            await receipts.run_prompt(f"{sid}:{request.request_id}", request.model_dump(), admit)
+            driver = Message.user(request.text, provider_payload={"lop_input_surface": "desktop"})
+            if case == "modern":
+                driver._inline_ui_viewer_capable = True
+            await journal.append_message(driver, producer_command_id=request.request_id)
+        if case == "new-run":
+            await journal.append_custom("attention_started", {"opener": "ask"})
+        answer = CustomMessage(
+            custom_type="ask_response", attribution="user", details={"status": "answered"}
+        )
+        peer = CustomMessage(
+            custom_type="peer_message",
+            attribution="user",
+            details={"peer_delivery": "steer"} if case == "explicit" else {},
+        )
+        reply = _legacy_widget_answer(bar)
+        assert reply.provider_payload is not None and reply.usage is not None
+        reply.provider_payload["id"] = "response-" + reply.id
+        reply.usage.at_ms = int(time.time() * 1000) + 1
+        await journal.append_messages([answer, peer, reply])
+        wanted[reply.id] = bar
+        if case in ("same", "original", "steer"):
+            expected.add(reply.id)
+        if case == "steer":
+            folded.add(reply.id)
+    receipts.close()
+    assert _eligible(directory, wanted, None) == expected
+    # The original marker-only path never substitutes a fold for a missing
+    # receipt. A previously withheld driver cannot gain authority by folding.
+    archive = [_fold_pre_cut_message_entry(e)[0] for e in journal.entries()]
+    archive.append(TranscriptEntry("cut", time.time(), "compaction", {"first_kept_entry_id": None}))
+    (directory / TRANSCRIPT_FILENAME).write_text("".join(e.to_json() + "\n" for e in archive))
+    assert _eligible(directory, wanted, None) == folded
+
+
+@pytest.mark.asyncio
+async def test_desktop_passive_declaration_survives_without_receipts_or_attachments(tmp_path):
+    from local_operator.harness.types import CustomMessage, ImageContent
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.attachments import AttachmentStore
+    from local_operator.session.session import _stamp_input_surface
+
+    directory = tmp_path / "sessions" / "a123456789ab"
+    journal = Transcript(directory)
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    code = "````markdown\n" + bar + "\n````\n\n" + bar.replace("lop-ui", "json")
+    ref = AttachmentStore().put_bytes(b"image", "image/png")
+    assert ref
+    image = ImageContent(
+        data=base64.b64encode(b"image").decode(), mime_type="image/png", digest=ref.digest
+    )
+    results = []
+    for enabled, extra in (
+        (True, {}),
+        (False, {}),
+        (True, {"lop_remote_prompt": True}),
+        (True, {"lop_mesh_origin": {"source": "remote"}}),
+    ):
+        user = Message.user("Review", [image], provider_payload=extra)
+        _stamp_input_surface(user, "desktop")
+        user._inline_ui_viewer_capable = enabled
+        result = _legacy_widget_answer(code + "\n\n" + bar)
+        await journal.append_message(user, producer_command_id=str(uuid.uuid4()))
+        await journal.append_custom("attention_started", {"opener": "ask"})
+        await journal.append_messages(
+            [
+                CustomMessage(
+                    custom_type="ask_response", attribution="user", details={"status": "answered"}
+                ),
+                result,
+            ]
+        )
+        results.append(result)
+
+    # Only the journal travels. Neither live authoring intent nor attachment
+    # data can be recovered by replaying the recorded presentation declaration.
+    cold = tmp_path / "cold" / "sessions" / directory.name
+    cold.mkdir(parents=True)
+    rows = [e.to_json() for e in Transcript(directory).entries()]
+    assert ref.digest in rows[0] and not (cold.parent.parent / "attachments").exists()
+    (cold / TRANSCRIPT_FILENAME).write_text("\n".join(rows) + "\n")
+    messages = [m for m in Transcript(cold).build_llm_history() if isinstance(m, Message)]
+    assert not any(m._inline_ui_viewer_capable for m in messages)
+    event = {"type": "history_delta", "messages": [r.model_dump() for r in results]}
+    recovered = await recover_widgets(cold, event, image_grid=True, budget=65_536)
+    assert list(recovered.get("inline_ui", {}).get("messages", {})) == [results[0].id]
+    overlay = recovered["inline_ui"]["messages"][results[0].id]
+    assert len(overlay["widgets"]) == 1 and overlay["text"].startswith(code)
+    assert event["messages"][0]["content"][0]["text"] == results[0].text
+
+
+@pytest.mark.asyncio
+async def test_desktop_presentation_requires_local_provenance_envelopes(tmp_path):
+    """A desktop label alone cannot override extra or contradictory origin facts."""
+    from local_operator.asks.queue import AskQueue
+    from local_operator.asks.surfaces import (
+        APP_SIGNATURE_PROOF,
+        ProvenSurface,
+        by_record,
+    )
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.session import (
+        _stamp_input_surface,
+        _stamp_on_screen_turn,
+    )
+
+    sid = "a123456789ab"
+    directory = tmp_path / "sessions" / sid
+    journal = Transcript(directory)
+    queue = AskQueue(None, config_dir=tmp_path, session_id=sid)
+    signed = by_record(ProvenSurface("desktop", APP_SIGNATURE_PROOF))
+    results = []
+    expected = set()
+    for extra, by, local in (
+        ({}, signed, True),
+        ({}, {**signed, "message_id": "quoted"}, True),
+        ({"other_origin": {}}, signed, False),
+        ({"lop_remote_prompt": True}, signed, False),
+        ({}, {"surface": "remote"}, False),
+        ({}, {**signed, "other_origin": {}}, False),
+        ({}, {**signed, "mesh_origin": {}}, False),
+    ):
+        for queued in (False, True):
+            user = Message.user("Review", provider_payload=extra)
+            _stamp_input_surface(user, "desktop")
+            _stamp_on_screen_turn(user)
+            user._inline_ui_viewer_capable = True
+            await journal.append_message(user)
+            details = {"status": "answered", "answered_by": by}
+            answer = (
+                queue._response_message(
+                    {**details, "ask_id": str(uuid.uuid4()), "questions": [], "answers": {}}
+                )
+                if queued
+                else CustomMessage(custom_type="ask_response", attribution="user", details=details)
+            )
+            result = _legacy_widget_answer(
+                '```lop-ui\n{"type":"bar","title":"A","data":[["A",1]]}\n```'
+            )
+            await journal.append_messages([answer, result])
+            results.append(result.model_dump())
+            if local:
+                expected.add(result.id)
+    event = {"type": "history_delta", "messages": results}
+    page = await recover_widgets(directory, event, image_grid=True, budget=65_536)
+    assert set(page["inline_ui"]["messages"]) == expected
+
+
+@pytest.mark.asyncio
 async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api):
     from local_operator.harness.types import CustomMessage
     from local_operator.session.transcript import _fold_pre_cut_message_entry

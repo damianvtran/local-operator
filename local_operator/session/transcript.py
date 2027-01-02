@@ -133,6 +133,9 @@ PROFILE_TRUST_CUSTOM_TYPE = "profile_trust"
 #: same reason as :data:`PROFILE_TRUST_CUSTOM_TYPE`: a fork cut must drop the
 #: rows decided under compactions the child does not keep (``fork_snapshot``).
 INLINE_UI_HEAD_LATCH_CUSTOM_TYPE = "inline_ui_head_latch_v1"
+#: A live picker or approval has no answer Message. This journal-only cut
+#: records a change away from desktop, never an opt-in or an answer value.
+INLINE_UI_DRIVER_VETO = "inline_ui_driver_veto_v1"
 ENTRY_COMPACTION = "compaction"
 ENTRY_CUSTOM = "custom"
 
@@ -1602,6 +1605,7 @@ def _entry_from_raw_bytes(
             payload=_decoded_payload(raw),
             inline_ui_source_version=_parse_inline_ui_version(raw.get("inline_ui_source_version")),
             inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
+            inline_ui_admission=_inline_ui_admission(raw),
         )
     except (KeyError, TypeError, ValueError):
         if warn_malformed:
@@ -1776,6 +1780,10 @@ class TranscriptEntry:
     # readers cannot accidentally display component JSON.
     inline_ui_source_version: int | None = None
     inline_ui_source_blocks: tuple[tuple[int, str], ...] = ()
+    # The original desktop driver's passive presentation choice. This stays
+    # on the envelope, never in model context or in a replayed Message's live
+    # hint. Absence (pre-contract) is distinct from an explicit opt-out.
+    inline_ui_admission: bool | None = None
 
     def to_json(self) -> str:
         row: dict[str, Any] = {
@@ -1788,6 +1796,8 @@ class TranscriptEntry:
             payload = dict(self.payload)
             row["spend_session_id"] = payload.pop("spend_session_id")
             row["payload"] = payload
+        if self.inline_ui_admission is not None:
+            row["inline_ui_admission"] = self.inline_ui_admission is True
         if self.inline_ui_source_version is not None:
             row["inline_ui_source_version"] = self.inline_ui_source_version
             if self.inline_ui_source_blocks:
@@ -1813,6 +1823,7 @@ class TranscriptEntry:
                     raw.get("inline_ui_source_version")
                 ),
                 inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
+                inline_ui_admission=_inline_ui_admission(raw),
             )
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             if warn_malformed:
@@ -1872,6 +1883,7 @@ class TranscriptEntry:
                 inline_ui_source_blocks=(
                     _read_inline_ui_blocks(raw_blocks) if raw_blocks is not None else ()
                 ),
+                inline_ui_admission=_inline_ui_admission(parsed),
             )
         except (KeyError, TypeError, ValueError):
             if warn_malformed:
@@ -1896,6 +1908,12 @@ def _get_rust_from_json() -> Callable[[bytes | str], Any] | None:
         except ImportError:
             _RUST_FROM_JSON = False
     return _RUST_FROM_JSON if _RUST_FROM_JSON is not False else None
+
+
+def _inline_ui_admission(row: dict[str, Any]) -> bool | None:
+    # Invalid declarations must not become absent (eligible for legacy proof)
+    # when an archive fold rewrites the journal.
+    return row["inline_ui_admission"] is True if "inline_ui_admission" in row else None
 
 
 def _parse_inline_ui_version(value: object) -> int | None:
@@ -2000,9 +2018,16 @@ def _message_entry(
     cwd: str = "",
 ) -> TranscriptEntry:
     entry = TranscriptEntry(id_, ts, type_, payload)
-    if not isinstance(message, Message) or message.role != "assistant":
+    if not isinstance(message, Message):
+        if message._inline_ui_driver_veto:
+            entry.inline_ui_admission = False
         return entry
-    if message._inline_ui_source_version != 1:
+    if message.role == "user" and message._inline_ui_viewer_capable is not None:
+        from local_operator.session.input_classifiers import _input_surface_of
+
+        if _input_surface_of(message) == "desktop":
+            entry.inline_ui_admission = message._inline_ui_viewer_capable
+    if message.role != "assistant" or message._inline_ui_source_version != 1:
         return entry
     from local_operator.session.inline_ui_text import project_inline_ui
     from local_operator.session.runtime.inline_ui_egress import (

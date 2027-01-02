@@ -66,6 +66,7 @@ from local_operator.asks.surfaces import (
     VERIFIED_CHAT_SURFACES,
     by_record,
     forget_minted,
+    is_desktop_answer,
     minted_here,
     note_minted,
     weakest_surface,
@@ -2808,7 +2809,7 @@ class AskQueue:
                 for block in group
             ]
         details_attachments = record.get("attachments")
-        return CustomMessage(
+        message = CustomMessage(
             custom_type=ASK_RESPONSE_MESSAGE_TYPE,
             attribution="user",
             id=store.response_row_id(str(record["ask_id"])),
@@ -2864,6 +2865,12 @@ class AskQueue:
                 ),
             },
         )
+
+        # Only the queue sees the receiving runtime's surface stamp. Keep a
+        # presentation-only veto out of details: publishing answered_by there
+        # would change unrelated profile-consent and provider semantics.
+        message._inline_ui_driver_veto = not is_desktop_answer(record.get("answered_by"))
+        return message
 
     def _secret_answer_lost(self, record: Mapping[str, Any]) -> bool:
         """Whether a secret this response announces is GONE from the session store.

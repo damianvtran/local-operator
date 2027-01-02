@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+from contextvars import ContextVar
 from typing import TypedDict
+
+# The runtime notes a picker's surface *before* answering it. The tool can
+# resume on another loop before the handle returns, so a racing provider
+# boundary needs the outcome, not the provisional surface or the answer value.
+# Scope the decision only to the synchronous note, never to the tool itself.
+direct_answer_decision: ContextVar[Future[bool] | None] = ContextVar(
+    "inline_ui_direct_answer_decision", default=None
+)
 
 # Request-only discovery pointer. Full schemas stay in the packaged guide; the
 # canonical one-line examples here keep a model from guessing a shape the closed

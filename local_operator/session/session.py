@@ -67,6 +67,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -351,6 +352,7 @@ from local_operator.session.credential_binding import (
     CredentialBinding,
 )
 from local_operator.session.goal import GoalHistoryEntry, GoalJudgeState, GoalState
+from local_operator.session.inline_ui import direct_answer_decision
 from local_operator.session.inline_ui import instructions_for as inline_ui_instructions
 from local_operator.session.input_classifiers import (  # noqa: F401 — re-exported
     _PROFILE_BENIGN_INPUTS,
@@ -420,6 +422,7 @@ from local_operator.session.transcript import (
     ENTRY_MESSAGE,
     HELD_JOB_RESULT_RETIRED,
     HELD_JOB_RESULT_SEEN,
+    INLINE_UI_DRIVER_VETO,
     INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
     PROFILE_TRUST_CUSTOM_TYPE,
     Transcript,
@@ -7528,6 +7531,7 @@ class Session:
         self._run_input_surface: str | None = None
         self._run_location_device_id: str | None = None
         self._run_inline_ui_viewer_capable = False
+        self._inline_ui_vetoes: list[Future[bool]] = []
         #: The conversation's LAST DRIVER, which a run with no human input (a
         #: wake, a job result, a peer or channel message) inherits. ``None`` means
         #: "not rebuilt yet"; the first run end rebuilds it from the transcript
@@ -12881,6 +12885,25 @@ class Session:
         The raw provider remains available for read-only inspection and legacy
         embedders; only production builders opt into this protocol.
         """
+        # Unlike queued asks, direct pickers and approvals have no Message.
+        # Persist their accepted change of driver before the next call can
+        # emit even a pre-commit message_end. A gate may wake this loop before
+        # the control loop has confirmed which of two concurrent taps won.
+        while self._inline_ui_vetoes:
+            pending = self._inline_ui_vetoes
+            decision = pending[0]
+            accepted = (
+                decision.result()
+                if decision.done()
+                else await asyncio.shield(asyncio.wrap_future(decision))
+            )
+            if pending is not self._inline_ui_vetoes:
+                continue  # superseded by a prompt or steer
+            if accepted:
+                await self._transcript.append_custom(INLINE_UI_DRIVER_VETO, {})
+                self._inline_ui_vetoes = []
+            else:
+                pending.pop(0)
         # A warm runtime's Session is CONSTRUCTED BEFORE its sidecar exists
         # (the desktop's draft pre-engage warms on the first keystroke, while
         # ``create`` writes ``attachment.json`` only on send), so this is the
@@ -18374,8 +18397,9 @@ class Session:
                     and effective_surface in {"desktop", "tui"}
                     and not (images or audio or documents)
                 )
-                if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
-                    user._inline_ui_viewer_capable = True
+                user._inline_ui_viewer_capable = inline_ui is True or (
+                    inline_ui is None and effective_surface == "tui"
+                )
             if harness_injected:
                 user._loop_iteration = _loop_iteration
                 # The stamp goes on the row THIS call mints, at the one place
@@ -18643,8 +18667,9 @@ class Session:
                 and effective_surface in {"desktop", "tui"}
                 and not (images or audio or documents)
             )
-            if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
-                message._inline_ui_viewer_capable = True
+            message._inline_ui_viewer_capable = inline_ui is True or (
+                inline_ui is None and effective_surface == "tui"
+            )
         if harness_injected:
             # The stamp goes on the row THIS call mints, at the one place the
             # row is born — the same contract ``prompt`` documents one method
@@ -19927,6 +19952,7 @@ class Session:
         stamped = _input_surface_of(message)
         if stamped is not None and getattr(message, "role", None) == "user":
             self._run_input_surface = stamped
+            self._inline_ui_vetoes = []  # superseded by this driver's own declaration
             self._run_location_device_id = _location_device_id_of(message)
             self._location_turn_seq = getattr(self, "_location_turn_seq", 0) + 1
             broker = getattr(self, "_places_broker", None)
@@ -19993,6 +20019,12 @@ class Session:
                     self._ask_answer_surfaces[ask_id] = previous
 
             return undo_queued
+        # Record each outcome independently: two requests from the same
+        # surface can race, and the earlier note need not belong to the winner.
+        if self._is_streaming and clamped != "desktop":
+            decision = direct_answer_decision.get()
+            if decision is not None:
+                self._inline_ui_vetoes.append(decision)
         # As for a queued answer, a same-surface reply changes nothing, so
         # a refusal must not undo a later steer from that surface either.
         if self._is_streaming and clamped != self._run_input_surface:

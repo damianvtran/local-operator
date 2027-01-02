@@ -301,6 +301,22 @@ def by_record(by: str) -> dict[str, str]:
     return record
 
 
+def is_desktop_answer(by: object) -> bool:
+    """Recognize only the local ``by_record`` shape for desktop presentation.
+
+    A signed answer can carry the app proof, and a verified chat quote can
+    name its message. Other origin envelopes are not local evidence, even
+    beside a desktop label. Neither optional field establishes authority.
+    """
+    return (
+        isinstance(by, dict)
+        and by.get("surface") == "desktop"
+        and by.keys() <= {"surface", "proof", "message_id"}
+        and ("proof" not in by or by["proof"] == APP_SIGNATURE_PROOF)
+        and ("message_id" not in by or isinstance(by["message_id"], str))
+    )
+
+
 def stamp_answer_surface(
     *,
     proved: bool,
