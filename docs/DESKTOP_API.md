@@ -2235,17 +2235,25 @@ frame: `jobs` (the roster, ~105 KB on a manager session) and
 `usage_components` (the per-call receipts, ~68 KB). Immediately after the
 snapshot the stream yields one follow-up `frontend.update` frame to the same
 subscriber: `{epoch, sequence, changes: {epoch, jobs, usage_components,
-live_events}}` at the snapshot's OWN owner epoch/sequence — the equal-sequence
-full-state merge (the shed-body `replace_and_notify` shape the renderer accepts
-when `changes.epoch === update.epoch`) — so the roster lands without touching
-turn state, history, or cursor, and a live delta that moved the owner's
-sequence first supersedes it as stale. The follow-up is live-only (not
-replayed by outer seq; a reconnect gets a fresh snapshot and its own
-follow-up). Non-paint opens — `GET .../{id}` without `open_frame`/`condensed`,
-or a bare SSE subscription with neither flag — keep both fields in
-`payload.frontend.snapshot` byte-for-byte as before. Clients that predate this
-already tolerate their absence (`frontend.jobs ?? []`; the renderer never reads
-`usage_components`), so no capability key is needed.
+live_events}}` — the full-state merge shape (the shed-body `replace_and_notify`
+form the renderer accepts when `changes.epoch === update.epoch`, including at
+the same owner sequence) — so the roster lands without touching turn state,
+history, or cursor. Only a NON-EMPTY list is deferred: an empty `jobs` /
+`usage_components` costs a few bytes and stays on the mount frame unchanged (so
+nothing is popped without being restored, and a session with neither list gets
+no follow-up frame). The follow-up carries
+the owner's CURRENT fields and epoch/sequence at publish time: any live delta
+published while the snapshot was being built is delivered BEFORE the follow-up,
+so the follow-up restates the current roster/receipts at the owner's current
+sequence (equal to the last applied delta, hence an accepted full-state merge)
+instead of the snapshot's older copy. If the owner epoch rolled over during the
+build no follow-up is sent — the pending rollover update already carries the
+full state. The follow-up is live-only (not replayed by outer seq; a reconnect
+gets a fresh snapshot and its own follow-up). Non-paint opens — `GET .../{id}`
+without `open_frame`/`condensed`, or a bare SSE subscription with neither flag —
+keep both fields in `payload.frontend.snapshot` byte-for-byte as before.
+Clients that predate this already tolerate their absence (`frontend.jobs ?? []`;
+the renderer never reads `usage_components`), so no capability key is needed.
 
 **Fail-safe & live tail invariants.** Unknown future entry types and legacy
 inline-base64 media rows stay verbatim in `entries`. Active or unsettled tail

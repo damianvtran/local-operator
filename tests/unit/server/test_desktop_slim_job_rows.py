@@ -19,6 +19,7 @@ plus the byte guards: bytes per job, and 10,000 jobs inside 8 MiB.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import time
@@ -515,13 +516,16 @@ async def _open_record_bytes(tmp_path: Path, monkeypatch, jobs: int) -> tuple[in
         await pool.close()
     payload = frame["payload"]
     assert "jobs" not in payload["frontend"]["snapshot"], "the mount frame drops the roster"
-    assert "usage_components" not in payload["frontend"]["snapshot"]
+    # An EMPTY list stays on the mount frame (nothing was popped to restore):
+    # this cold fixture has no receipts, so its key is served as-is.
+    assert payload["frontend"]["snapshot"]["usage_components"] == []
     assert payload["history"]["entries"], "the guard must measure a page with rows on it"
     update = follow_up["payload"]
     assert update["epoch"] == payload["frontend"]["epoch"]
     assert update["sequence"] == payload["frontend"]["sequence"]
     assert update["changes"]["epoch"] == update["epoch"]
     assert len(update["changes"]["jobs"]) == jobs, "the roster must be restored"
+    assert "usage_components" not in update["changes"], "an empty list was never popped"
     record = _record_bytes(frame)
     page = len(json.dumps(payload["history"], separators=(",", ":")))
     return record, page, jobs, _record_bytes(follow_up)
@@ -653,3 +657,88 @@ async def test_the_mount_frame_drops_jobs_and_usage_components_and_restores_them
     assert update["changes"]["jobs"] == deferred["jobs"]
     assert update["changes"]["usage_components"] == deferred["usage_components"]
     assert update["changes"]["live_events"] == snap["live_events"]
+
+
+@pytest.mark.asyncio
+async def test_a_delta_published_during_the_snapshot_build_does_not_stale_the_follow_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """MAJOR-1 regression: a live delta during the snapshot build wins the queue
+    order, so the deferred roster follow-up must be stamped at the owner's
+    CURRENT epoch/sequence with the CURRENT fields -- otherwise the renderer's
+    full-state gate drops it as stale (snapshot sequence < delta sequence) and
+    the roster stays empty until the next snapshot."""
+    base_state = _state(2, cwd=str(tmp_path))
+    state = FrontendSessionState.model_validate(
+        {
+            **base_state.model_dump(mode="json"),
+            "usage_components": [_usage(i) for i in range(2)],
+        }
+    )
+    bridge = _bridge(tmp_path, state)
+    store, _ = bridge.remote.frontend_state_reference()
+    original_snapshot = bridge.snapshot
+    published: dict[str, Any] = {}
+
+    async def snapshot_then_live_delta(*args: Any, **kwargs: Any) -> Any:
+        frame = await original_snapshot(*args, **kwargs)
+        if kwargs.get("deferred_mount") is not None and not published:
+            current = store.state_reference()
+            ticked = _job(
+                0,
+                status="running",
+                latest_details={"progress": "tick during build"},
+            )
+            update = FrontendUpdate(
+                epoch=current.epoch,
+                sequence=current.sequence + 1,
+                changes={"conversation_title": "Changed during build"},
+                job_deltas={"upserted": [ticked], "roster_size": len(current.jobs)},
+            )
+            store.apply_update(update)
+            published["sequence"] = update.sequence
+            # What the runtime socket does for that update: the bridge relays it
+            # to its subscribers, where it lands ABOVE the snapshot watermark.
+            bridge._frontend(update)
+        return frame
+
+    monkeypatch.setattr(bridge, "snapshot", snapshot_then_live_delta)
+    sub = bridge.subscribe()
+    stream = bridge.events(sub, epoch=None, after_seq=0, open_frame=True, condensed=True)
+    frames: list[dict[str, Any]] = []
+
+    async def _collect() -> None:
+        async for candidate in stream:
+            frames.append(candidate)
+            if sum(1 for item in frames if item.get("type") == "frontend.update") >= 2:
+                return
+
+    try:
+        await asyncio.wait_for(_collect(), timeout=10)
+    finally:
+        await stream.aclose()
+
+    snapshot = next(item for item in frames if item.get("type") == "snapshot")
+    updates = [item for item in frames if item.get("type") == "frontend.update"]
+    assert len(updates) == 2, [item.get("type") for item in frames]
+    delta, follow_up = updates
+    assert delta["payload"]["changes"].get("conversation_title") == "Changed during build"
+    assert "jobs" not in delta["payload"]["changes"], "the racing delta is an ordinary one"
+    assert delta["payload"]["sequence"] == published["sequence"] == 1
+    assert follow_up["seq"] > delta["seq"], "the follow-up is delivered after the racing delta"
+    # The renderer's gate: after folding the delta (owner sequence 1), the
+    # follow-up is accepted at the EQUAL sequence only because changes.epoch
+    # marks it a full-state merge.
+    snapshot_frontend = snapshot["payload"]["frontend"]["snapshot"]
+    assert snapshot_frontend["sequence"] == 0
+    assert delta["payload"]["sequence"] > snapshot_frontend["sequence"]
+    assert follow_up["payload"]["epoch"] == follow_up["payload"]["changes"]["epoch"] == "e1"
+    assert follow_up["payload"]["sequence"] == delta["payload"]["sequence"]
+    # ... and it carries the CURRENT roster (the job tick landed), not the
+    # snapshot's older copy.
+    jobs = follow_up["payload"]["changes"]["jobs"]
+    assert len(jobs) == 2
+    ticked = next(row for row in jobs if row["id"] == "job-00000")
+    assert ticked["latest_details"]["progress"] == "tick during build"
+    assert len(follow_up["payload"]["changes"]["usage_components"]) == 2
+    assert "live_events" in follow_up["payload"]["changes"]

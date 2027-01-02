@@ -189,6 +189,7 @@ from local_operator.session.frontend_state import (
     _bound_model_catalogue_in_place,
     _bound_peer_cycle_display_in_place,
     _bound_usage_diagnostics_in_place,
+    _capped_components,
     _elide_derivable_launch_id_in_place,
     _elide_row_facts_in_place,
     _frame_line_bytes,
@@ -6069,6 +6070,46 @@ class DesktopSessionBridge:
         sub.queued_bytes += size
         sub.resync_pending = True
 
+    def _mount_follow_up_owner(self) -> tuple[Any, str, int] | None:
+        """The owner's CURRENT epoch and sequence, read cheaply.
+
+        See ``_publish_snapshot_mount_follow_up`` for why the follow-up is
+        stamped from here and not from the snapshot's own owner state.
+        """
+        try:
+            state = self._canonical_state()
+            epoch = getattr(state, "epoch", None)
+            sequence = getattr(state, "sequence", None)
+        except Exception:  # noqa: BLE001 -- a test double without a state keeps the snapshot stamp
+            return None
+        if not isinstance(epoch, str) or not epoch or not isinstance(sequence, int):
+            return None
+        return state, epoch, sequence
+
+    @staticmethod
+    def _mount_deferred_changes(state: Any, keys: frozenset[str]) -> dict[str, Any]:
+        """The deferred mount fields rebuilt from the owner's CURRENT state.
+
+        Only called when the owner advanced past the snapshot while the frame
+        was built: the earlier roster/receipts are stale against the deltas the
+        client has already folded, and the follow-up must restate the current
+        values at the current sequence (the equal-sequence full-state merge).
+        """
+        epoch = getattr(state, "epoch", None)
+        changes: dict[str, Any] = {"epoch": epoch}
+        if "jobs" in keys:
+            raw_jobs = list(getattr(state, "jobs", ()) or ())
+            changes["jobs"] = _project_desktop_slim_jobs(raw_jobs) if raw_jobs else []
+        if "usage_components" in keys:
+            components = list(getattr(state, "usage_components", ()) or ())
+            changes["usage_components"] = [
+                item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+                for item in _capped_components(components)
+            ]
+        live_events = getattr(state, "live_events", None)
+        changes["live_events"] = list(live_events) if isinstance(live_events, (list, tuple)) else []
+        return changes
+
     def _publish_snapshot_mount_follow_up(
         self,
         sub: DesktopSubscription,
@@ -6085,18 +6126,25 @@ class DesktopSessionBridge:
         panel would sit empty on a settled conversation until a job changed.
 
         WHY THIS SHAPE. The frame is an ordinary ``frontend.update`` at the
-        snapshot's OWN owner epoch and sequence, carrying ``changes.epoch``:
-        that is the backend's existing equal-sequence full-state merge (the
-        shed-body ``replace_and_notify`` shape the renderer accepts at the same
-        sequence, ``use-canonical-session``'s ``fullState`` rule) — so it applies
-        over the seed without consuming a fake sequence or touching turn state
-        (the same projection is an early return in ``observeFrontendTurn``).
-        It rides ``publish_to_subscription``: LIVE-ONLY on this subscriber, which
-        advances the bridge's outer sequence past the snapshot watermark and is
-        never replayed (a later reconnect gets its own fresh snapshot and
-        follow-up). If a real delta moved the owner's sequence before this frame
-        is folded, the renderer drops it as stale — safe, since that delta's
-        state is newer than this snapshot's roster.
+        owner's epoch and sequence, carrying ``changes.epoch``: that is the
+        backend's existing equal-sequence full-state merge (the shed-body
+        ``replace_and_notify`` shape the renderer accepts at the same sequence,
+        ``use-canonical-session``'s ``fullState`` rule) — so it applies over the
+        seed without consuming a fake sequence or touching turn state (the same
+        projection is an early return in ``observeFrontendTurn``). It rides
+        ``publish_to_subscription``: LIVE-ONLY on this subscriber, which advances
+        the bridge's outer sequence past the snapshot watermark and is never
+        replayed (a later reconnect gets its own fresh snapshot and follow-up).
+
+        STAMPED FROM THE OWNER'S CURRENT STATE, NOT THE SNAPSHOT'S. Any frames
+        published during the snapshot build are delivered before this one (see
+        ``_mount_follow_up_fields``): stamping the snapshot's older owner
+        sequence would make the renderer drop the follow-up as stale, and
+        carrying the snapshot's older roster over a newer delta could overwrite
+        what that delta changed. Re-reading the current fields and stamping its
+        epoch/sequence keeps the follow-up consistent with whatever the client
+        has applied when it arrives; an epoch rollover during the build needs no
+        follow-up at all (the pending rollover update carries the full state).
         """
         if not deferred or not isinstance(snapshot, dict):
             return False
@@ -6111,7 +6159,21 @@ class DesktopSessionBridge:
         sequence = frontend.get("sequence")
         if not isinstance(epoch, str) or not epoch or not isinstance(sequence, int):
             return False
-        changes: dict[str, Any] = {"epoch": epoch, **deferred}
+        keys = frozenset(deferred) - {"live_events"}
+        owner = self._mount_follow_up_owner()
+        if owner is not None:
+            current_state, current_epoch, current_sequence = owner
+            if current_epoch != epoch:
+                # Owner rollover raced the build: the pending rollover update
+                # already carries the full state (jobs/usage included).
+                return False
+            if current_sequence > sequence:
+                epoch, sequence = current_epoch, current_sequence
+                changes = self._mount_deferred_changes(current_state, keys)
+            else:
+                changes = {"epoch": epoch, **deferred}
+        else:
+            changes = {"epoch": epoch, **deferred}
         update_payload = {"epoch": epoch, "sequence": sequence, "changes": changes}
         return self.publish_to_subscription(
             "frontend.update", update_payload, subscription_id=sub.id
@@ -8104,10 +8166,15 @@ class DesktopSessionBridge:
             if isinstance(snapshot_state, dict):
                 deferred: dict[str, Any] = {}
                 for key in MOUNT_DEFERRED_FRONTEND_FIELDS:
-                    if key in snapshot_state:
-                        value = snapshot_state.pop(key)
-                        if value:
-                            deferred[key] = value
+                    value = snapshot_state.get(key)
+                    if value:
+                        # Only a NON-EMPTY list is worth deferring (round-1
+                        # MINOR-2): an empty list costs a few bytes and stays on
+                        # the mount frame, so nothing is popped without being
+                        # restored and a session with neither list pays no
+                        # follow-up frame at all.
+                        snapshot_state.pop(key)
+                        deferred[key] = value
                 if deferred:
                     # The client's full-state merge clears live_events when the
                     # update omits it; carry the snapshot's own copy so the
@@ -9615,7 +9682,10 @@ class DesktopSessionBridge:
                     # page costs nothing when the hunt is unnecessary (the page
                     # still serves ``limit`` rows) and makes the bound the same
                     # number the hunt is allowed to spend.
-                    limit=limit + OPEN_FRAME_MAX_EXTRA_ROWS,
+                    # A snapshot's page is the mount window (``extra_rows=0``
+                    # below): the head hunt's extra raw rows are rows the cut
+                    # drops, so it asks for the window only.
+                    limit=limit if snapshot_budget else limit + OPEN_FRAME_MAX_EXTRA_ROWS,
                     visible_only=True,
                 )
             except FileNotFoundError:
@@ -9655,6 +9725,12 @@ class DesktopSessionBridge:
             paintable_rows = paintable(
                 collected, supplements=supplements, memo=strip_memo, diff_bindings=binding_view
             )
+            if snapshot_budget and len(paintable_rows) >= limit:
+                # The mount window is EXACTLY ``limit`` rows: rows above it are
+                # dropped by the final cut, so the user-row hunt and the index
+                # reachability test below would only spend extra reads for a
+                # cut that cannot be served.
+                break
             if (
                 reached
                 and len(
