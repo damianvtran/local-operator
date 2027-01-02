@@ -652,3 +652,141 @@ def test_schedules_jsonl_round_trip(registry):
     assert loaded.start_time_utc is not None and loaded.start_time_utc.tzinfo == timezone.utc
     assert loaded.last_run_at is not None and loaded.last_run_at.tzinfo == timezone.utc
     assert loaded.start_time_utc.replace(tzinfo=None) == start.replace(tzinfo=None)
+
+
+@pytest.mark.asyncio
+async def test_load_all_agent_schedules_offloads_disk_io_and_isolates_errors(
+    registry, monkeypatch, caplog
+):
+    """Disk I/O runs off-loop; APScheduler mutations & spawns run on-loop; errors stay isolated."""
+    import logging
+    import threading
+
+    factory = FakeSessionFactory()
+    monkeypatch.setattr(session_factory, "create_session", factory)
+    service = _make_service(registry)
+
+    agent_ok = _make_agent(registry, name="agent-ok")
+    agent_broken = _make_agent(registry, name="agent-broken")
+    agent_past = _make_agent(registry, name="agent-past")
+
+    now = datetime.now(timezone.utc)
+    active_sched = _add_schedule(
+        registry,
+        agent_ok.id,
+        one_time=False,
+        interval=15,
+        unit=ScheduleUnit.MINUTES,
+        start_time_utc=now + timedelta(minutes=10),
+        is_active=True,
+    )
+    ended_sched = _add_schedule(
+        registry,
+        agent_ok.id,
+        one_time=False,
+        interval=5,
+        unit=ScheduleUnit.MINUTES,
+        start_time_utc=now - timedelta(hours=2),
+        end_time_utc=now - timedelta(minutes=5),
+        is_active=True,
+    )
+    inactive_sched = _add_schedule(
+        registry,
+        agent_ok.id,
+        one_time=False,
+        interval=5,
+        unit=ScheduleUnit.MINUTES,
+        start_time_utc=now + timedelta(minutes=5),
+        is_active=False,
+    )
+    past_one_time = _add_schedule(
+        registry,
+        agent_past.id,
+        one_time=True,
+        interval=0,
+        start_time_utc=now - timedelta(minutes=1),
+        is_active=True,
+    )
+
+    loop_thread = threading.get_ident()
+    io_threads: dict[str, list[int]] = {"list": [], "load": [], "save": []}
+    loop_calls: dict[str, list[int]] = {"add": [], "remove": [], "spawn": []}
+
+    orig_list = registry.list_agents
+    orig_load = registry.load_agent_state
+    orig_save = registry.save_agent_state
+
+    def _spy_list():
+        io_threads["list"].append(threading.get_ident())
+        return orig_list()
+
+    def _spy_load(agent_id: str):
+        io_threads["load"].append(threading.get_ident())
+        if agent_id == agent_broken.id:
+            raise RuntimeError("corrupt agent state")
+        return orig_load(agent_id)
+
+    def _spy_save(agent_id: str, state: Any):
+        io_threads["save"].append(threading.get_ident())
+        return orig_save(agent_id, state)
+
+    monkeypatch.setattr(registry, "list_agents", _spy_list)
+    monkeypatch.setattr(registry, "load_agent_state", _spy_load)
+    monkeypatch.setattr(registry, "save_agent_state", _spy_save)
+
+    orig_add = service.add_or_update_job
+    orig_remove = service.remove_job
+    orig_spawn = service._spawn_trigger
+
+    def _spy_add(sched: Schedule) -> None:
+        loop_calls["add"].append(threading.get_ident())
+        orig_add(sched)
+
+    def _spy_remove(schedule_id: uuid.UUID) -> None:
+        loop_calls["remove"].append(threading.get_ident())
+        orig_remove(schedule_id)
+
+    def _spy_spawn(agent_id_str: str, schedule_id_str: str, prompt: str) -> None:
+        loop_calls["spawn"].append(threading.get_ident())
+        orig_spawn(agent_id_str, schedule_id_str, prompt)
+
+    monkeypatch.setattr(service, "add_or_update_job", _spy_add)
+    monkeypatch.setattr(service, "remove_job", _spy_remove)
+    monkeypatch.setattr(service, "_spawn_trigger", _spy_spawn)
+
+    with caplog.at_level(logging.ERROR, logger="local_operator.scheduler_service"):
+        await service.start()
+    try:
+        # All registry disk I/O happened off the event loop thread.
+        assert io_threads["list"] and all(tid != loop_thread for tid in io_threads["list"])
+        assert len(io_threads["load"]) == 3 and all(
+            tid != loop_thread for tid in io_threads["load"]
+        )
+        assert io_threads["save"] and all(tid != loop_thread for tid in io_threads["save"])
+
+        # All APScheduler mutations & task spawns stayed on the event loop thread.
+        assert loop_calls["add"] and all(tid == loop_thread for tid in loop_calls["add"])
+        assert loop_calls["remove"] and all(tid == loop_thread for tid in loop_calls["remove"])
+        assert loop_calls["spawn"] and all(tid == loop_thread for tid in loop_calls["spawn"])
+
+        # Broken agent logged error without aborting the other agents.
+        assert any(
+            agent_broken.id in rec.getMessage() and "corrupt agent state" in rec.getMessage()
+            for rec in caplog.records
+        )
+        assert service.scheduler.get_job(str(active_sched.id)) is not None
+        assert service.scheduler.get_job(str(ended_sched.id)) is None
+        assert service.scheduler.get_job(str(inactive_sched.id)) is None
+
+        # Inactive and ended schedules were pruned from disk persistence.
+        persisted = orig_load(agent_ok.id)
+        assert [s.id for s in persisted.schedules] == [active_sched.id]
+
+        # Past-due one-time schedule on the third agent still replayed cleanly.
+        await _wait_for(
+            lambda: str(past_one_time.id) in service.job_manager.jobs
+            and service.job_manager.jobs[str(past_one_time.id)].status == JobStatus.COMPLETED,
+            timeout=10.0,
+        )
+    finally:
+        await service.shutdown()

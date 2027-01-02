@@ -394,8 +394,32 @@ class SchedulerService:
     # Loading schedules from disk
     # ------------------------------------------------------------------
 
+    def _read_all_agent_states(
+        self,
+    ) -> list[tuple[str, Any | None, Exception | None]]:
+        """Read all agents and their persisted states off the event loop.
+
+        Returns ``(agent_id, agent_state, exc)`` per agent so a corrupt or
+        unreadable agent state is logged identically per agent without aborting
+        the remaining agents.
+        """
+        loaded: list[tuple[str, Any | None, Exception | None]] = []
+        all_agents = self.agent_registry.list_agents()
+        for agent_data in all_agents:
+            try:
+                agent_state = self.agent_registry.load_agent_state(agent_data.id)
+                loaded.append((agent_data.id, agent_state, None))
+            except Exception as exc:  # noqa: BLE001 — isolated per agent
+                loaded.append((agent_data.id, None, exc))
+        return loaded
+
     async def load_all_agent_schedules(self) -> None:
         """Load all active schedules for all agents into the scheduler.
+
+        Offloads agent listing, per-agent state reads, and pruned state writes
+        to a worker thread via ``asyncio.to_thread`` so scanning dozens of
+        agent state files never blocks the asyncio event loop, while keeping
+        all APScheduler mutations and trigger task spawns on the event loop.
 
         Handles past-due one-time jobs by triggering them immediately, and
         replays missed recurring runs inside the legacy grace window. Ended
@@ -403,14 +427,15 @@ class SchedulerService:
         (legacy semantics).
         """
         logger.debug("Loading all agent schedules into APScheduler...")
-        now_utc = datetime.now(timezone.utc)
         try:
-            all_agents = self.agent_registry.list_agents()
-            for agent_data in all_agents:
+            loaded_states = await asyncio.to_thread(self._read_all_agent_states)
+            now_utc = datetime.now(timezone.utc)
+            for agent_id, agent_state, load_exc in loaded_states:
                 agent_state_needs_saving = False
                 try:
-                    agent_state = self.agent_registry.load_agent_state(agent_data.id)
-                    if not agent_state.schedules:
+                    if load_exc is not None:
+                        raise load_exc
+                    if agent_state is None or not agent_state.schedules:
                         continue
 
                     for schedule_item in list(agent_state.schedules):
@@ -518,12 +543,13 @@ class SchedulerService:
                         agent_state.schedules = [
                             sched for sched in agent_state.schedules if sched.is_active
                         ]
-                        self.agent_registry.save_agent_state(agent_data.id, agent_state)
+                        await asyncio.to_thread(
+                            self.agent_registry.save_agent_state, agent_id, agent_state
+                        )
 
                 except Exception as e:
                     logger.error(
-                        f"Error loading or processing schedules for "
-                        f"agent {agent_data.id}: {str(e)}",
+                        f"Error loading or processing schedules for " f"agent {agent_id}: {str(e)}",
                         exc_info=True,
                     )
             logger.debug("Finished loading and processing agent schedules.")

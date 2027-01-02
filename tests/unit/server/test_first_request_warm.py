@@ -1114,3 +1114,269 @@ async def test_a_failing_cold_open_chunk_does_not_abort_the_warm(
     finally:
         cancelled.set()
         executors.shutdown(wait=True, cancel_futures=True)
+
+
+# ---------------------------------------------------------------------------
+# Phase 23: Pre-READY ready-successor warm-boot gate & post-cutover skip
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_prewarm_ready_successor_warms_off_loop_and_coordinator_skips_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_prewarm_ready_successor`` runs read-only warmups off-loop and skips duplicates later."""
+    from local_operator import agent_avatar, async_http
+    from local_operator.compaction import tokens
+    from local_operator.session import catalog as session_catalog
+
+    loop_thread = threading.get_ident()
+    seen: list[tuple[str, int]] = []
+
+    async def _noop_resolve(_app: Any) -> Any:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        app_module, "desktop_settings_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(
+        app_module, "desktop_answer_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(
+        session_catalog,
+        "hydrate_binding_cache",
+        lambda root: seen.append(("binding_cache", threading.get_ident())),
+    )
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_first_request_dispatch",
+        lambda app, cancelled=None: seen.append(("dispatch", threading.get_ident())),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "_legacy_gate_matchers",
+        lambda: seen.append(("legacy_gate", threading.get_ident())) or (),
+    )
+    monkeypatch.setattr(first_request_warm, "cold_open_import_roots", lambda: ("root_a", "root_b"))
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_cold_open_import",
+        lambda name, cancelled=None: seen.append((f"cold:{name}", threading.get_ident())) or 1,
+    )
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_cold_open_model_catalogue",
+        lambda root, cancelled=None: seen.append(("model_catalogue", threading.get_ident())) or 1,
+    )
+    monkeypatch.setattr(
+        async_http,
+        "bundled_ssl_context",
+        lambda: seen.append(("ssl", threading.get_ident())),
+    )
+    monkeypatch.setattr(tokens, "_ENCODING", None)
+    monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
+    monkeypatch.setattr(
+        tokens,
+        "warm_tokenizer",
+        lambda: seen.append(("tokenizer", threading.get_ident())),
+    )
+    monkeypatch.setattr(
+        agent_avatar,
+        "agent_index",
+        lambda root: seen.append(("agent_avatar", threading.get_ident())) or {},
+    )
+
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    try:
+        done = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert done == frozenset(
+            {
+                "binding_cache",
+                "dispatch",
+                "cold_open_imports",
+                "model_catalogue",
+                "ssl",
+                "tokenizer",
+                "agent_avatar",
+            }
+        )
+        assert [step for step, _ in seen] == [
+            "binding_cache",
+            "dispatch",
+            "legacy_gate",
+            "cold:root_a",
+            "cold:root_b",
+            "model_catalogue",
+            "ssl",
+            "tokenizer",
+            "agent_avatar",
+        ]
+        assert all(tid != loop_thread for _, tid in seen), "all pre-READY warmups must run off-loop"
+
+        # Now run _boot_warmup_coordinator with pre_ready_done=done: NONE of the
+        # completed warmups (dispatch, tokenizer, agent_avatar) may execute again.
+        seen.clear()
+        dispatch_invoked: list[bool] = []
+        monkeypatch.setattr(
+            app_module,
+            "_first_request_dispatch_warm",
+            lambda *a, **kw: dispatch_invoked.append(True),
+        )
+        monkeypatch.setattr(app_module, "_invoke_start_index_prewarm", lambda *a, **kw: None)
+        from local_operator.bytecode import warm_bytecode_cache_in_background
+        from local_operator.library import indexer as lib_indexer
+        from local_operator.notifications import items as notif_items
+
+        _ = warm_bytecode_cache_in_background
+        monkeypatch.setattr(
+            "local_operator.bytecode.warm_bytecode_cache_in_background", lambda: None
+        )
+        monkeypatch.setattr(notif_items, "warm_shared_project_registry", lambda root: None)
+        monkeypatch.setattr(lib_indexer, "is_running", lambda root: True)
+        monkeypatch.setattr(lib_indexer, "ensure_started", lambda root: None)
+
+        await asyncio.wait_for(
+            app_module._boot_warmup_coordinator(
+                FastAPI(),
+                tmp_path,
+                executors,
+                stagger_all=True,
+                cancelled=cancelled,
+                owned_library_indexer=[None],
+                wave1_delay_s=0.0,
+                wave2_delay_s=0.0,
+                paint_wait_cap_s=0.0,
+                handoff_warm_wait_s=0.0,
+                pre_ready_done=done,
+            ),
+            timeout=5.0,
+        )
+        assert dispatch_invoked == [], "dispatch_warm task must be skipped when all 4 keys are done"
+        assert seen == [], f"completed pre-READY warmups ran again post-cutover: {seen}"
+    finally:
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_ready_successor_respects_budget_and_cancellation_and_leaves_remainder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Budget expiry or cancellation returns promptly and post-cutover finishes unfinished keys."""
+    from local_operator import agent_avatar, async_http
+    from local_operator.compaction import tokens
+    from local_operator.session import catalog as session_catalog
+
+    async def _noop_resolve(_app: Any) -> Any:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        app_module, "desktop_settings_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(
+        app_module, "desktop_answer_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+
+    seen: list[str] = []
+    release_slow = threading.Event()
+
+    monkeypatch.setattr(
+        session_catalog, "hydrate_binding_cache", lambda root: seen.append("binding_cache")
+    )
+    monkeypatch.setattr(
+        first_request_warm, "warm_threadpool_backend", lambda: seen.append("threadpool")
+    )
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_first_request_dispatch",
+        lambda app, cancelled=None: seen.append("dispatch"),
+    )
+    monkeypatch.setattr(app_module, "_legacy_gate_matchers", lambda: seen.append("gate") or ())
+    monkeypatch.setattr(first_request_warm, "cold_open_import_roots", lambda: ("r1", "r2"))
+
+    def _slow_cold_import(name: str, cancelled: threading.Event | None = None) -> int:
+        seen.append(f"cold:{name}")
+        if name == "r1":
+            release_slow.wait(timeout=2.0)
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", _slow_cold_import)
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_cold_open_model_catalogue",
+        lambda root, cancelled=None: seen.append("model_catalogue") or 1,
+    )
+    monkeypatch.setattr(async_http, "bundled_ssl_context", lambda: seen.append("ssl"))
+    monkeypatch.setattr(tokens, "_ENCODING", None)
+    monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
+    monkeypatch.setattr(tokens, "warm_tokenizer", lambda: seen.append("tokenizer"))
+    monkeypatch.setattr(agent_avatar, "agent_index", lambda root: seen.append("agent_avatar") or {})
+
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    try:
+        # Case A: Tight budget expires inside cold_open_imports -> returns promptly
+        # with binding_cache + dispatch done, leaving cold_open_imports and later steps.
+        t0 = asyncio.get_running_loop().time()
+        partial = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=0.08,
+        )
+        elapsed = asyncio.get_running_loop().time() - t0
+        release_slow.set()
+        assert elapsed < 1.0, f"prewarm did not stop promptly on budget expiry: {elapsed:.2f}s"
+        assert "binding_cache" in partial
+        assert "dispatch" in partial
+        assert "cold_open_imports" not in partial
+        assert "model_catalogue" not in partial
+        assert "ssl" not in partial
+
+        # Post-cutover _first_request_dispatch_warm with partial pre_ready_done skips
+        # binding_cache + dispatch and finishes only cold_open_imports + model_catalogue.
+        seen.clear()
+        await asyncio.wait_for(
+            app_module._first_request_dispatch_warm(
+                FastAPI(),
+                tmp_path,
+                executors,
+                cancelled,
+                paint_cap=0.0,
+                pre_ready_done=partial,
+            ),
+            timeout=5.0,
+        )
+        assert "binding_cache" not in seen
+        assert "threadpool" not in seen
+        assert "dispatch" not in seen
+        assert "gate" not in seen
+        assert seen == ["cold:r1", "cold:r2", "model_catalogue"]
+
+        # Case B: Already-cancelled event returns immediately with empty frozenset.
+        seen.clear()
+        cancelled.set()
+        empty = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert empty == frozenset()
+        assert seen == []
+    finally:
+        release_slow.set()
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)

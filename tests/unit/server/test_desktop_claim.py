@@ -1022,3 +1022,107 @@ def an_honest_read():
     # The module constants and the prose mention are not reads, or the walk
     # would report every file that merely names the variable.
     assert all(function != "<module>" for function, _ in reads)
+
+
+# --------------------------------------------------------------------------- #
+# Claimed desktop plane handoff helpers (ready-successor rollover)
+# --------------------------------------------------------------------------- #
+
+
+async def test_claimed_handoff_payload_and_restore_roundtrip(plane, caplog) -> None:
+    """Claimed plane serializes cleanly, restores fail-closed, and never logs the key."""
+    client, _ = plane
+    # Unclaimed: nothing to hand off and no adopted claim key.
+    assert desktop.claimed_handoff_payload() is None
+    assert desktop.adopted_claim_key() == ""
+
+    declared = ["https://renderer.example", APP_ORIGIN]
+    assert (await claim(client, body={"origins": declared})).status_code == 200
+    payload = desktop.claimed_handoff_payload()
+    assert payload is not None
+    assert payload == {"key": CLAIM_KEY, "origins": sorted(declared)}
+    assert desktop.adopted_claim_key() == CLAIM_KEY
+
+    # Simulate successor process starting unclaimed and restoring from COMMIT payload.
+    desktop._CLAIMED = None
+    probe = "claim-restore-log-probe"
+    with caplog.at_level(logging.DEBUG):
+        logging.getLogger("local_operator.server.desktop").debug("capture %s", probe)
+        assert desktop.restore_claimed_handoff(payload["key"], payload["origins"]) is True
+        # One-way latch: a second restore attempt is refused without altering state.
+        assert desktop.restore_claimed_handoff("second-valid-key-1234567890", []) is False
+
+    assert desktop.desktop_posture() == desktop.DesktopPosture(CLAIM_KEY, frozenset(declared))
+    assert desktop.adopted_claim_key() == CLAIM_KEY
+    assert (
+        await client.get("/v1/settings", headers={**bearer(CLAIM_KEY), "Origin": APP_ORIGIN})
+    ).status_code == 200
+    assert (await claim(client)).status_code == 409
+
+    messages = "\n".join(r.getMessage() for r in caplog.records) + caplog.text
+    assert probe in messages
+    assert CLAIM_KEY not in messages
+    assert "second-valid-key-1234567890" not in messages
+
+
+async def test_restore_claimed_handoff_is_fail_closed_on_invalid_inputs(
+    plane, monkeypatch, caplog
+) -> None:
+    """Malformed keys, invalid origins, and env-governed daemons all fail closed."""
+    _client, _ = plane
+    bad_keys: tuple[Any, ...] = (
+        "",
+        "   ",
+        "short-key",
+        " leading-space-claim-key",
+        "trailing-space-claim-key ",
+        "contains space in claim key",
+        "contains\nnewline-claim-key",
+        "k" * 513,
+        12345,
+        None,
+    )
+    with caplog.at_level(logging.WARNING, logger="local_operator.server.desktop"):
+        for bad in bad_keys:
+            assert desktop.restore_claimed_handoff(bad, ()) is False, repr(bad)
+            assert desktop._CLAIMED is None
+
+        bad_origins: tuple[Any, ...] = (
+            ["null"],
+            ["*"],
+            ["http://localhost:5173/path"],
+            ["file://localhost"],
+            ["not-a-url"],
+            [42],
+            "http://localhost:5173",  # string instead of sequence of strings
+            b"http://localhost:5173",
+            123,
+        )
+        secret_key = "secret-handoff-key-that-must-not-log"
+        for bad_orig in bad_origins:
+            assert desktop.restore_claimed_handoff(secret_key, bad_orig) is False, repr(bad_orig)
+            assert desktop._CLAIMED is None
+
+        # Operator ORIGINS_ENV narrowing is enforced on restore too.
+        monkeypatch.setenv(desktop.ORIGINS_ENV, APP_ORIGIN)
+        assert desktop.restore_claimed_handoff(secret_key, [PAGE_ORIGIN]) is False
+        assert desktop._CLAIMED is None
+        monkeypatch.delenv(desktop.ORIGINS_ENV, raising=False)
+
+        # Env-governed or spawn-bearer-governed daemon ignores claimed_desktop.
+        monkeypatch.setenv(desktop.TOKEN_ENV, "env-token-0123456789")
+        assert desktop.restore_claimed_handoff(secret_key, [APP_ORIGIN]) is False
+        assert desktop._CLAIMED is None
+        assert desktop.claimed_handoff_payload() is None
+        assert desktop.adopted_claim_key() == ""
+        monkeypatch.delenv(desktop.TOKEN_ENV, raising=False)
+
+        monkeypatch.setattr(desktop, "_SPAWN_BEARER", "spawn-token-0123456789")
+        assert desktop.restore_claimed_handoff(secret_key, [APP_ORIGIN]) is False
+        assert desktop._CLAIMED is None
+        assert desktop.claimed_handoff_payload() is None
+        assert desktop.adopted_claim_key() == ""
+
+    messages = "\n".join(r.getMessage() for r in caplog.records) + caplog.text
+    assert secret_key not in messages
+    assert "contains\nnewline-claim-key" not in messages

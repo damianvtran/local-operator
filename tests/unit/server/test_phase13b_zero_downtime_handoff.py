@@ -1904,3 +1904,607 @@ def test_ready_successor_spawns_off_main_thread_and_protects_bearer_fd_on_cancel
     # bearer_fd must be closed once the worker exits.
     with pytest.raises(OSError):
         os.fstat(r_fd)
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 23: Claimed desktop plane handoff, pre-READY warm gate & ordering
+# ---------------------------------------------------------------------------
+
+
+def _http_request_json(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        req_headers = dict(headers or {})
+        raw_body: bytes | None = None
+        if body is not None:
+            raw_body = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw_body, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+        return resp.status, data if isinstance(data, dict) else {}
+    finally:
+        conn.close()
+
+
+@POSIX_ONLY
+def test_ready_successor_claimed_desktop_handoff_commit_negative_and_compat_cases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """COMMIT ``claimed_desktop`` restores the plane fail-closed, never logs key, keeps compat."""
+    import logging
+
+    import httpx
+
+    from local_operator.config import ConfigManager
+    from local_operator.server.routes import desktop_claim
+    from local_operator.server.routes import settings as settings_routes
+
+    monkeypatch.delenv(desktop.TOKEN_ENV, raising=False)
+    monkeypatch.delenv(desktop.ORIGINS_ENV, raising=False)
+    monkeypatch.setattr(desktop, "_SPAWN_BEARER", None)
+
+    async def _run_commit(
+        commit_extra: dict[str, Any], *, abort: bool = False
+    ) -> serve_reload.HandoffCommitHandle | None:
+        raw_dir = tempfile.mkdtemp(prefix="lop-ho-")
+        sock_path = Path(raw_dir) / "c.sock"
+        if len(os.fsencode(str(sock_path))) > 96:
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+            raw_dir = tempfile.mkdtemp(prefix="lop-ho-", dir="/tmp")  # noqa: S108
+            sock_path = Path(raw_dir) / "c.sock"
+        ctrl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        master = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bootstrap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            ctrl.bind(str(sock_path))
+            ctrl.listen(2)
+            master.bind(("127.0.0.1", 0))
+            master.listen(4)
+            port = int(master.getsockname()[1])
+            bootstrap.bind(("127.0.0.1", 0))
+            bootstrap.listen(4)
+            inc_owner = handoff.ListenerOwner(object(), servers=[], listener=master)
+            succ_owner = handoff.ListenerOwner(object(), servers=[], listener=bootstrap)
+            token = "claimed-commit-token"
+
+            def _predecessor() -> None:
+                conn, _ = ctrl.accept()
+                try:
+                    raw = handoff.recv_control_frame(conn)
+                    assert json.loads(raw.decode())["op"] == "ready"
+                    if abort:
+                        handoff.send_control_frame(
+                            conn, json.dumps({"op": "abort", "reason": "pre-commit abort"}).encode()
+                        )
+                        return
+                    handoff.send_control_frame(
+                        conn, json.dumps({"op": "commit_fd", "token": token}).encode()
+                    )
+                    frame = {
+                        "op": "commit",
+                        "token": token,
+                        "listener_ino": inc_owner.listener_ino,
+                        "host": "127.0.0.1",
+                        "port": port,
+                        "from_pid": os.getpid(),
+                        **commit_extra,
+                    }
+                    inc_owner.pass_control(conn, json.dumps(frame).encode())
+                    ack = json.loads(handoff.recv_control_frame(conn).decode())
+                    assert ack["op"] == "ack"
+                finally:
+                    conn.close()
+
+            pred = threading.Thread(target=_predecessor, daemon=True)
+            pred.start()
+            succ_app = SimpleNamespace(
+                state=SimpleNamespace(listener_owner=succ_owner, instance_id="succ-claimed")
+            )
+            env = serve_reload.SuccessorHandoffEnv(
+                socket_path=sock_path,
+                token=token,
+                host="127.0.0.1",
+                port=port,
+                listener_ino=inc_owner.listener_ino,
+                predecessor_pid=os.getpid(),
+            )
+            try:
+                if abort:
+                    with pytest.raises(serve_reload.HandoffAborted, match="pre-commit abort"):
+                        await serve_reload.await_successor_handoff_commit(succ_app, env)
+                    pred.join(timeout=3.0)
+                    return None
+                handle = await serve_reload.await_successor_handoff_commit(succ_app, env)
+                handle.send_ack()
+                pred.join(timeout=3.0)
+                return handle
+            finally:
+                inc_owner.close_master()
+                succ_owner.close_master()
+        finally:
+            ctrl.close()
+            master.close()
+            bootstrap.close()
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+
+    async def scenario() -> None:
+        secret_key = "incumbent-secret-claim-key-0123456789abcdef"
+        app_origin = "http://localhost:5187"
+
+        # 1. Pre-COMMIT abort leaves _CLAIMED unset.
+        monkeypatch.setattr(desktop, "_CLAIMED", None)
+        assert await _run_commit({}, abort=True) is None
+        assert desktop._CLAIMED is None
+
+        # 2. Backward compatibility: omitted claimed_desktop leaves plane unclaimed.
+        monkeypatch.setattr(desktop, "_CLAIMED", None)
+        handle_compat = await _run_commit({})
+        assert handle_compat is not None
+        assert handle_compat.claimed_desktop_restored is False
+        assert desktop._CLAIMED is None
+
+        # 3. Fail-closed negative payloads (never log secret key).
+        bad_payloads: tuple[Any, ...] = (
+            "not-a-dict",
+            {"key": "", "origins": []},
+            {"key": "has space in key 12345", "origins": []},
+            {"key": "short", "origins": []},
+            {"key": secret_key, "origins": ["null"]},
+            {"key": secret_key, "origins": ["*"]},
+            {"key": secret_key, "origins": "http://localhost:5187"},
+            {"key": secret_key, "origins": None},
+        )
+        with caplog.at_level(logging.DEBUG):
+            for bad in bad_payloads:
+                monkeypatch.setattr(desktop, "_CLAIMED", None)
+                handle_bad = await _run_commit({"claimed_desktop": bad})
+                assert handle_bad is not None
+                assert handle_bad.claimed_desktop_restored is False, f"accepted {bad!r}"
+                assert desktop._CLAIMED is None
+
+            # 4. Env-governed successor ignores claimed_desktop.
+            monkeypatch.setattr(desktop, "_CLAIMED", None)
+            monkeypatch.setenv(desktop.TOKEN_ENV, "env-bearer-0123456789abcdef")
+            handle_env = await _run_commit(
+                {"claimed_desktop": {"key": secret_key, "origins": [app_origin]}}
+            )
+            assert handle_env is not None
+            assert handle_env.claimed_desktop_restored is False
+            assert desktop._CLAIMED is None
+            assert desktop.desktop_posture().token == "env-bearer-0123456789abcdef"
+            monkeypatch.delenv(desktop.TOKEN_ENV, raising=False)
+
+            # 5. Happy path: restores _CLAIMED, no secret on handle, real HTTP 200 & 409,
+            #    record publishes desktop=True + incumbent claim_key, secret never logged.
+            monkeypatch.setattr(desktop, "_CLAIMED", None)
+            handle_ok = await _run_commit(
+                {"claimed_desktop": {"key": secret_key, "origins": [app_origin]}}
+            )
+            assert handle_ok is not None
+            assert handle_ok.claimed_desktop_restored is True
+            assert secret_key not in repr(handle_ok)
+            assert secret_key not in repr(vars(handle_ok))
+
+            record = serve_registry.build_record(
+                instance_id="succ-claimed",
+                announced=("127.0.0.1", 1111),
+                handoff_from_pid=os.getpid(),
+            )
+            assert record.desktop is True
+            assert record.claim_key == secret_key
+
+            http_app = FastAPI()
+            http_app.include_router(settings_routes.router)
+            http_app.include_router(desktop_claim.router)
+            http_app.state.config_manager = ConfigManager(tmp_path)
+            http_app.state.instance_id = "succ-claimed"
+            http_app.state.serve_record = record
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=http_app), base_url="http://localhost"
+            ) as client:
+                ok_resp = await client.get(
+                    "/v1/settings",
+                    headers={"Authorization": f"Bearer {secret_key}", "Origin": app_origin},
+                )
+                assert ok_resp.status_code == 200
+                second_claim = await client.post(
+                    "/v1/desktop/claim",
+                    headers={"Authorization": f"Bearer {secret_key}"},
+                )
+                assert second_claim.status_code == 409
+
+        messages = "\n".join(r.getMessage() for r in caplog.records) + caplog.text
+        assert secret_key not in messages
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        monkeypatch.setattr(desktop, "_CLAIMED", None)
+
+
+@POSIX_ONLY
+def test_live_claimed_daemon_ready_successor_handoff_preserves_bearer_with_zero_503s(
+    tmp_path: Path,
+) -> None:
+    """Real multi-process TCP rollover of a CLAIMED standalone daemon: zero 503/401s."""
+    port = _free_loopback_port()
+    gen_b = tmp_path / "gen-b"
+    _write_generation_wrapper(gen_b, python_exe=sys.executable)
+
+    env = _isolated_serve_env(tmp_path, install_root=gen_b)
+    cfg = Path(env["LOCAL_OPERATOR_CONFIG_DIR"])
+    app_origin = "http://localhost:5187"
+    tracked_pids: set[int] = set()
+    proc_a = subprocess.Popen(
+        [
+            sys.executable,
+            "-P",
+            "-m",
+            "local_operator.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    tracked_pids.add(proc_a.pid)
+
+    stop_hammer = threading.Event()
+    auth_probes: list[tuple[str, int | None, str]] = []
+    lock = threading.Lock()
+    hammer_thread: threading.Thread | None = None
+    try:
+        health_a = _wait_health(
+            port,
+            predicate=lambda r: (
+                r.get("pid") == proc_a.pid
+                and r.get("rolling_reload_contract") == serve_reload.ROLLING_CONTRACT
+            ),
+            timeout_s=45.0,
+        )
+        instance_a = str(health_a["instance_id"])
+
+        # Read incumbent's serve record and claim it like Desktop does.
+        recs_a = [r for r, st in serve_registry.scan(cfg, reap=False) if st == "live"]
+        assert len(recs_a) == 1 and recs_a[0].pid == proc_a.pid
+        assert recs_a[0].desktop is False
+        incumbent_key = recs_a[0].claim_key
+        assert len(incumbent_key) >= 32
+
+        claim_status, claim_body = _http_request_json(
+            port,
+            "POST",
+            "/v1/desktop/claim",
+            headers={"Authorization": f"Bearer {incumbent_key}"},
+            body={"origins": [app_origin]},
+        )
+        assert claim_status == 200, claim_body
+
+        auth_headers = {"Authorization": f"Bearer {incumbent_key}", "Origin": app_origin}
+        st_before, _ = _http_request_json(port, "GET", "/v1/settings", headers=auth_headers)
+        assert st_before == 200
+
+        # Hammer authenticated /v1/settings at 20 Hz across the real SIGUSR1 rollover.
+        def _hammer() -> None:
+            while not stop_hammer.is_set():
+                try:
+                    status, _ = _http_request_json(
+                        port, "GET", "/v1/settings", headers=auth_headers, timeout=5.0
+                    )
+                    with lock:
+                        auth_probes.append(("/v1/settings", status, ""))
+                except Exception as exc:  # noqa: BLE001
+                    with lock:
+                        auth_probes.append(("/v1/settings", None, repr(exc)))
+                stop_hammer.wait(0.05)
+
+        hammer_thread = threading.Thread(target=_hammer, name="claimed-20hz-hammer", daemon=True)
+        hammer_thread.start()
+        time.sleep(0.25)
+
+        os.kill(proc_a.pid, cast(int, serve_reload.RELOAD_SIGNAL))
+        health_b = _wait_health(
+            port,
+            predicate=lambda r: (
+                isinstance(r.get("pid"), int)
+                and r.get("pid") != proc_a.pid
+                and r.get("instance_id") != instance_a
+            ),
+            timeout_s=45.0,
+        )
+        pid_b = int(health_b["pid"])
+        tracked_pids.add(pid_b)
+        assert proc_a.wait(timeout=15.0) == 0
+
+        # Give the hammer several post-cutover requests against successor B.
+        time.sleep(0.35)
+        stop_hammer.set()
+        hammer_thread.join(timeout=5.0)
+
+        with lock:
+            snapshot = list(auth_probes)
+        assert len(snapshot) >= 10
+        bad = [row for row in snapshot if row[1] != 200]
+        assert bad == [], f"authenticated desktop requests failed during rollover: {bad[:5]}"
+
+        # Successor record publishes desktop=True + incumbent claim_key + handoff_from_pid.
+        recs_b = [r for r, st in serve_registry.scan(cfg, reap=False) if st == "live"]
+        assert [r.pid for r in recs_b] == [pid_b]
+        assert recs_b[0].desktop is True
+        assert recs_b[0].claim_key == incumbent_key
+        assert recs_b[0].handoff_from_pid == proc_a.pid
+
+        # Second claim on successor B is refused with 409 (one-way latch preserved).
+        second_status, _ = _http_request_json(
+            port,
+            "POST",
+            "/v1/desktop/claim",
+            headers={"Authorization": f"Bearer {incumbent_key}"},
+        )
+        assert second_status == 409
+    finally:
+        stop_hammer.set()
+        if hammer_thread is not None and hammer_thread.is_alive():
+            hammer_thread.join(timeout=3.0)
+        try:
+            for rec, _ in serve_registry.scan(cfg, reap=False):
+                tracked_pids.add(rec.pid)
+        except Exception:  # noqa: BLE001
+            pass
+        _reap_pids(tracked_pids)
+        for stream in (proc_a.stdout, proc_a.stderr):
+            if stream is not None:
+                stream.close()
+
+
+@POSIX_ONLY
+def test_ready_successor_prewarm_before_ready_post_cutover_ordering_and_gate_preservation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pre-READY warm runs before READY; post-cutover seeds hot IDs first, refreshes off-loop,
+    and holds ``boot_side_tasks_gate`` until ``await_handoff_warm_settled`` settles."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
+
+    orig_resolved = serve_app_mod.desktop_sessions.resolved_off_loop
+
+    async def scenario(*, fail_activation_before_coordinator: bool) -> None:
+        raw_dir = tempfile.mkdtemp(prefix="lop-ho-")
+        sock_path = Path(raw_dir) / "c.sock"
+        if len(os.fsencode(str(sock_path))) > 96:
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+            raw_dir = tempfile.mkdtemp(prefix="lop-ho-", dir="/tmp")  # noqa: S108
+            sock_path = Path(raw_dir) / "c.sock"
+        ctrl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        master = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bootstrap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        events: list[str] = []
+        refresh_threads: list[int] = []
+        handoff_settle_release = asyncio.Event()
+        handoff_wait_entered = asyncio.Event()
+        side_task_entered = asyncio.Event()
+        loop_thread = threading.get_ident()
+        try:
+            ctrl.bind(str(sock_path))
+            ctrl.listen(2)
+            master.bind(("127.0.0.1", 0))
+            master.listen(4)
+            port = int(master.getsockname()[1])
+            bootstrap.bind(("127.0.0.1", 0))
+            bootstrap.listen(4)
+            inc_owner = handoff.ListenerOwner(object(), servers=[], listener=master)
+            succ_owner = handoff.ListenerOwner(object(), servers=[], listener=bootstrap)
+            token = f"order-tok-{fail_activation_before_coordinator}"
+
+            def _predecessor() -> None:
+                conn, _ = ctrl.accept()
+                try:
+                    raw = handoff.recv_control_frame(conn)
+                    assert json.loads(raw.decode())["op"] == "ready"
+                    events.append("ready_received")
+                    handoff.send_control_frame(
+                        conn, json.dumps({"op": "commit_fd", "token": token}).encode()
+                    )
+                    commit_frame = json.dumps(
+                        {
+                            "op": "commit",
+                            "token": token,
+                            "listener_ino": inc_owner.listener_ino,
+                            "host": "127.0.0.1",
+                            "port": port,
+                            "from_pid": os.getpid(),
+                            "hot_session_ids": ["22222222-2222-2222-2222-222222222222"],
+                        }
+                    ).encode()
+                    inc_owner.pass_control(conn, commit_frame)
+                    ack = json.loads(handoff.recv_control_frame(conn).decode())
+                    assert ack["op"] == "ack"
+                finally:
+                    conn.close()
+
+            pred = threading.Thread(target=_predecessor, daemon=True)
+            pred.start()
+
+            monkeypatch.setenv(serve_reload.HANDOFF_SOCKET_ENV, str(sock_path))
+            monkeypatch.setenv(serve_reload.HANDOFF_TOKEN_ENV, token)
+            monkeypatch.setenv(serve_reload.HANDOFF_HOST_ENV, "127.0.0.1")
+            monkeypatch.setenv(serve_reload.HANDOFF_PORT_ENV, str(port))
+            monkeypatch.setenv(serve_reload.HANDOFF_INO_ENV, inc_owner.listener_ino)
+            monkeypatch.setenv(serve_reload.HANDOFF_PREDECESSOR_PID_ENV, str(os.getpid()))
+
+            # Spy on _prewarm_ready_successor to assert it completes BEFORE READY.
+            async def _spy_prewarm(*_a: Any, **_kw: Any) -> frozenset[str]:
+                events.append("pre_ready_warm")
+                return frozenset(
+                    {
+                        "binding_cache",
+                        "dispatch",
+                        "cold_open_imports",
+                        "model_catalogue",
+                        "ssl",
+                        "tokenizer",
+                        "agent_avatar",
+                    }
+                )
+
+            monkeypatch.setattr(serve_app_mod, "_prewarm_ready_successor", _spy_prewarm)
+
+            # Observe when aida_boot_task passes boot_side_tasks_gate.
+            from local_operator.aida import activation as aida_activation
+
+            def _spy_human_surface() -> bool:
+                events.append("aida_past_gate")
+                side_task_entered.set()
+                return False
+
+            monkeypatch.setattr(aida_activation, "human_surface_present", _spy_human_surface)
+
+            # Spy on AgentRegistry.refresh_now and SchedulerService.load_all_agent_schedules.
+            orig_refresh = AgentRegistry.refresh_now
+
+            def _spy_refresh(self_reg: Any) -> None:
+                refresh_threads.append(threading.get_ident())
+                events.append("refresh_now")
+                orig_refresh(self_reg)
+
+            monkeypatch.setattr(AgentRegistry, "refresh_now", _spy_refresh)
+
+            from local_operator.scheduler_service import SchedulerService
+
+            orig_load_sched = SchedulerService.load_all_agent_schedules
+
+            async def _spy_load_sched(self_sched: Any) -> None:
+                events.append("load_all_agent_schedules")
+                await orig_load_sched(self_sched)
+
+            monkeypatch.setattr(SchedulerService, "load_all_agent_schedules", _spy_load_sched)
+
+            async def _spy_desktop_sessions(app_arg: Any) -> Any:
+                await orig_resolved(app_arg)
+
+                class _PoolStub:
+                    def seed_prewarm_handoff(self, ids: Any) -> int:
+                        events.append("seed_prewarm_handoff")
+                        return len(tuple(ids))
+
+                    async def await_handoff_warm_settled(
+                        self, timeout: float | None = None
+                    ) -> bool:
+                        events.append("await_handoff_warm_settled")
+                        handoff_wait_entered.set()
+                        try:
+                            await asyncio.wait_for(
+                                handoff_settle_release.wait(), timeout=timeout or 5.0
+                            )
+                            return True
+                        except asyncio.TimeoutError:
+                            return False
+
+                    async def close(self) -> None:
+                        pass
+
+                def _pool_for(a: Any) -> Any:
+                    pool = getattr(a.state, "desktop_sessions", None)
+                    if pool is None:
+                        pool = _PoolStub()
+                        a.state.desktop_sessions = pool
+                    return pool
+
+                return SimpleNamespace(
+                    pool_for=_pool_for,
+                    arm_boot_handoff_prewarm=lambda _a: (),
+                    arm_boot_listed_facade_prewarm=lambda *_a, **_kw: asyncio.sleep(0, result=0),
+                )
+
+            monkeypatch.setattr(
+                serve_app_mod,
+                "desktop_sessions",
+                SimpleNamespace(resolved_off_loop=_spy_desktop_sessions),
+            )
+
+            test_app = FastAPI(lifespan=serve_app_mod.lifespan)
+            test_app.state.listener_owner = succ_owner
+            cm = test_app.router.lifespan_context(test_app)
+            await cm.__aenter__()
+            try:
+                if fail_activation_before_coordinator and test_app.state.hub_sync is not None:
+
+                    def _boom_hub_end() -> None:
+                        raise RuntimeError("simulated hub end_reload failure")
+
+                    monkeypatch.setattr(test_app.state.hub_sync, "end_reload", _boom_hub_end)
+
+                loop = asyncio.get_running_loop()
+                srv = await loop.create_server(asyncio.Protocol, sock=bootstrap)
+                try:
+                    pred.join(timeout=3.0)
+                    if fail_activation_before_coordinator:
+                        # Gate MUST still be released via finally fallback when activation
+                        # fails before boot_warmup_task is created (no deadlock).
+                        await asyncio.wait_for(side_task_entered.wait(), timeout=5.0)
+                        assert "seed_prewarm_handoff" in events
+                        assert test_app.state.boot_warmup_task is None
+                    else:
+                        # Wait until _boot_warmup_coordinator reaches await_handoff_warm_settled.
+                        await asyncio.wait_for(handoff_wait_entered.wait(), timeout=5.0)
+                        # Give loop turns to prove boot_side_tasks_gate is STILL held!
+                        await asyncio.sleep(0.05)
+                        assert (
+                            not side_task_entered.is_set()
+                        ), "boot_side_tasks_gate released prematurely before handoff warm settled"
+                        # SSL prewarm task was skipped because "ssl" completed pre-READY.
+                        assert test_app.state.boot_ssl_prewarm_task is None
+
+                        # Release handoff warm -> boot_side_tasks_gate now opens.
+                        handoff_settle_release.set()
+                        await asyncio.wait_for(side_task_entered.wait(), timeout=5.0)
+
+                        # Verify exact ordering:
+                        # pre_ready_warm < ready_received < seed_prewarm_handoff
+                        # < refresh_now < load_all_agent_schedules < await_handoff_warm_settled
+                        # < aida_past_gate
+                        assert events.index("pre_ready_warm") < events.index("ready_received")
+                        assert events.index("seed_prewarm_handoff") < events.index("refresh_now")
+                        assert events.index("refresh_now") < events.index(
+                            "load_all_agent_schedules"
+                        )
+                        assert events.index("await_handoff_warm_settled") < events.index(
+                            "aida_past_gate"
+                        )
+                        assert refresh_threads and all(
+                            tid != loop_thread for tid in refresh_threads
+                        ), "AgentRegistry.refresh_now must run off the event loop thread"
+                finally:
+                    handoff_settle_release.set()
+                    srv.close()
+                    await srv.wait_closed()
+            finally:
+                handoff_settle_release.set()
+                await cm.__aexit__(None, None, None)
+                inc_owner.close_master()
+                succ_owner.close_master()
+        finally:
+            ctrl.close()
+            master.close()
+            bootstrap.close()
+            serve_reload._remove_handoff_control_dir(Path(raw_dir))
+
+    asyncio.run(scenario(fail_activation_before_coordinator=False))
+    asyncio.run(scenario(fail_activation_before_coordinator=True))
