@@ -287,3 +287,143 @@ async def test_abandoning_a_running_read_finishes_quietly_without_a_full_lane() 
     finally:
         release.set()
         loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+async def test_solo_abandoned_flight_signals_cancel_and_aborts_running_worker_cleanly() -> None:
+    """Cancelling the sole waiter sets the worker's cancel event and logs no unhandled errors."""
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    started = threading.Event()
+    aborted = threading.Event()
+    observed_events: list[threading.Event | None] = []
+    try:
+
+        def cooperative_read() -> str:
+            ev = open_io.current_cancel_event()
+            observed_events.append(ev)
+            assert ev is not None and not open_io.is_cancelled()
+            started.set()
+            # Block directly on the cooperative cancel event so abandonment wakes
+            # this thread immediately instead of running to completion.
+            if ev.wait(_WAIT):
+                assert open_io.is_cancelled()
+                aborted.set()
+                open_io.check_cancelled()
+            return "should-not-finish"
+
+        task = asyncio.create_task(open_io.offload_coalesced("solo-cancel", cooperative_read))
+        await _until(started.is_set, "the cooperative worker to start")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _until(aborted.is_set, "the worker to wake on cooperative cancel")
+        assert observed_events and observed_events[0] is not None and observed_events[0].is_set()
+        assert _flights() == {}
+        # Give the worker's FlightCancelled completion a moment to settle and GC.
+        await asyncio.sleep(0.05)
+        gc.collect()
+        await asyncio.sleep(0)
+        assert unhandled == []
+        # ContextVar outside a flight remains unset.
+        assert open_io.current_cancel_event() is None
+        assert open_io.is_cancelled() is False
+        open_io.check_cancelled()
+    finally:
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+async def test_leader_cancel_with_remaining_joiner_does_not_set_cancel_event() -> None:
+    """Coalescing safety: cancelling leader while a joiner waits leaves flight.cancel unset."""
+    lane = _OneWorkerLane()
+    started = threading.Event()
+    release = threading.Event()
+    observed_cancel_states: list[bool] = []
+    try:
+
+        def read() -> str:
+            ev = open_io.current_cancel_event()
+            assert ev is not None
+            started.set()
+            assert release.wait(_WAIT)
+            observed_cancel_states.append(ev.is_set())
+            open_io.check_cancelled(ev)
+            return "full-result"
+
+        with open_io.use_worker(lane):
+            leader = asyncio.create_task(open_io.offload_coalesced("shared-key", read))
+            await _until(started.is_set, "the shared worker to start")
+            joiner = asyncio.create_task(open_io.offload_coalesced("shared-key", read))
+            await _until(lambda: _flight_waiters() == 2, "joiner to attach")
+            flight = _flights()["shared-key"]
+            leader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leader
+            assert _flight_waiters() == 1
+            assert not flight.cancel.is_set(), "flight.cancel must stay unset while joiner awaits"
+            release.set()
+            assert await joiner == "full-result"
+        assert observed_cancel_states == [False]
+        assert _flights() == {}
+    finally:
+        release.set()
+        lane.pool.shutdown(wait=True)
+
+
+def test_abandoned_before_start_worker_skips_fn_immediately() -> None:
+    """If cancel is already set when a worker dequeues the job, fn is never invoked."""
+    called: list[str] = []
+    cancel = threading.Event()
+    cancel.set()
+
+    def fn() -> str:
+        called.append("ran")
+        return "value"
+
+    with pytest.raises(open_io.FlightCancelled):
+        open_io._run_cancellable(cancel, fn, (), {})
+    assert called == []
+    assert open_io.current_cancel_event() is None
+
+
+@pytest.mark.asyncio
+async def test_fresh_flight_after_abandonment_gets_brand_new_unset_cancel_event() -> None:
+    """Re-requesting the same key after abandonment gets a fresh, unset cancel event."""
+    first_started = threading.Event()
+    first_exited = threading.Event()
+    seen_events: list[threading.Event] = []
+
+    def first_read() -> str:
+        ev = open_io.current_cancel_event()
+        assert ev is not None
+        seen_events.append(ev)
+        first_started.set()
+        assert ev.wait(_WAIT)
+        first_exited.set()
+        raise open_io.FlightCancelled()
+
+    def second_read() -> str:
+        ev = open_io.current_cancel_event()
+        assert ev is not None
+        seen_events.append(ev)
+        assert not ev.is_set()
+        open_io.check_cancelled()
+        return "fresh-page"
+
+    first = asyncio.create_task(open_io.offload_coalesced("reuse-key", first_read))
+    await _until(first_started.is_set, "first flight to enter worker")
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # Immediately launch a fresh flight on the exact same key (even before first finishes).
+    result = await open_io.offload_coalesced("reuse-key", second_read)
+    assert result == "fresh-page"
+    await _until(first_exited.is_set, "first abandoned worker to exit")
+    assert len(seen_events) == 2
+    assert seen_events[0] is not seen_events[1]
+    assert seen_events[0].is_set() is True
+    assert seen_events[1].is_set() is False
+    assert _flights() == {}
