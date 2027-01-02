@@ -1038,3 +1038,49 @@ async def test_client_stream_joins_only_its_first_authoritative_snapshot(early, 
         if status in (401, 422):
             assert not read_rows()[before:]
     assert bridge.users == 0 and ti._PAINT_HOLDS == {}
+
+
+@pytest.mark.asyncio
+async def test_a_paint_open_restamps_the_interactive_window_for_its_own_session(
+    api, monkeypatch
+) -> None:
+    """The /events route calls ``note_interactive_open(session_id)`` right before
+    the cold facade build (after the paint hold), so the opening conversation's
+    own cold build returns on its first compare of ``defer_to_interactive_open_async``
+    instead of sleeping out a window its own click started."""
+    client, _app, root = api
+    _write_session(root)
+    seen: dict[str, Any] = {}
+
+    async def frames(self, *_args: Any, **_kwargs: Any):
+        seen["session"] = ti._INTERACTIVE_SESSION
+        seen["key"] = ti._INTERACTIVE_KEY
+        seen["recent"] = ti.interactive_open_recent()
+        seen["hold_remaining"] = ti.interactive_open_remaining(window_s=0.0)
+        yielded.set()
+        yield {"type": "snapshot", "session_id": self.session_id, "payload": {}}
+        await asyncio.Event().wait()
+
+    yielded = asyncio.Event()
+    monkeypatch.setattr(module.DesktopSessionBridge, "events", frames)
+
+    async def consume() -> None:
+        async with client.stream(
+            "GET", f"/v1/desktop/sessions/{SID}/events?open_frame=1"
+        ) as response:
+            async for _line in response.aiter_lines():
+                break
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(yielded.wait(), 15)
+        assert seen["session"] == SID
+        assert seen["recent"] is True
+        assert seen["key"] == ti._key(root, SID), "the restamp dropped the live hold binding"
+        assert seen["hold_remaining"] > 0.0, "the live hold stopped covering the whole open"
+    finally:
+        consumer.cancel()
+        with pytest.raises((asyncio.CancelledError, Exception)):
+            await consumer
+        await asyncio.sleep(0)
+    assert ti._PAINT_HOLDS == {}
