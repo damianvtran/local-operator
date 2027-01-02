@@ -208,8 +208,8 @@ async def test_slow_idle_probe_preserves_late_approval(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["reserve", "seal", "release"])
-async def test_late_idle_frame_is_consumed_and_gate_reopens(tmp_path, monkeypatch, action):
+@pytest.mark.parametrize("action", ["reserve", "publish", "release"])
+async def test_late_unpublished_frame_is_consumed_and_gate_reopens(tmp_path, monkeypatch, action):
     async with owner(tmp_path, monkeypatch) as (sup, h):
         relay = sup._daemon.cloud_requests
         channel = relay._channels[DAEMON]
@@ -605,7 +605,12 @@ async def checkpoint(
                 if not roll:
                     assert body["idle_offer"] == OFFER
             if path == "sync" and "latest_snapshot" in body:
-                assert len(saved) == 2
+                pair = body["latest_snapshot"]
+                if pair:
+                    for part in ("workspace", "session"):
+                        assert saved[pair[f"{part}_snapshot_id"]] == pair[f"{part}_sha256"]
+                if not roll:
+                    assert len(saved) == 2
                 if failure == "pair":
                     return 200, {"accepted": False}, None
                 if failure == "lost":
@@ -623,7 +628,7 @@ async def checkpoint(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loss", ["", "stale", "socket", "exit"])
+@pytest.mark.parametrize("loss", ["", "stale", "socket", "exit", "superseded", "seal-refused"])
 async def test_roll_requires_owner_through_checkpoint(tmp_path, monkeypatch, loss):
     async with checkpoint(tmp_path, monkeypatch, [], roll=True, matched=loss != "exit") as (
         sup,
@@ -645,7 +650,14 @@ async def test_roll_requires_owner_through_checkpoint(tmp_path, monkeypatch, los
                         entry.record = replace(entry.record, heartbeat_at=0)
                     elif loss == "socket":
                         relay._channels[DAEMON].sock.close()
-                return await original(path, body, timeout=timeout)
+                result = await original(path, body, timeout=timeout)
+                if path == "sync" and body.get("status") == "drain-complete":
+                    if loss == "superseded":
+                        # Even a writer changing just one hash must revoke the vote.
+                        sup.state.latest_snapshot_pair["session_sha256"] = "a" * 64
+                    elif loss == "seal-refused":
+                        return 200, {"ok": True, "accepted": False, "mirror_committed": True}, None
+                return result
 
             monkeypatch.setattr(sup.control, "post", during_pair)
             # The ordinary request cutoff has passed; the private liveness
@@ -661,7 +673,87 @@ async def test_roll_requires_owner_through_checkpoint(tmp_path, monkeypatch, los
             endpoint, receipt = posts[-1]
             assert endpoint == "drain-complete" and receipt["snapshot_committed"]
             assert receipt["roll_ready"] is (not loss)
+            assert ("latest_snapshot" in receipt) is (not loss)
+            if not loss:
+                assert (
+                    receipt["latest_snapshot"]
+                    == posts[-2][1]["latest_snapshot"]
+                    == posts[-3][1]["latest_snapshot"]
+                )
+                assert set(receipt) == {
+                    "cloud_session_id",
+                    "active_generation",
+                    "daemon_session_id",
+                    "roll_ready",
+                    "mirror_committed",
+                    "snapshot_committed",
+                    "latest_snapshot",
+                }
             assert not relay.owns(DAEMON, sup._idle.pid) and not h._retiring_cause
+
+
+@pytest.mark.asyncio
+async def test_roll_joins_dirty_writer_before_minting_final_pair(tmp_path, monkeypatch):
+    from local_operator.remote_compute import runner
+
+    async with checkpoint(tmp_path, monkeypatch, [], roll=True) as (sup, _, posts):
+        assert sup.control and sup._idle
+        post = sup.control.post
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_dirty(path, body, *, timeout):
+            if path == "sync" and body.get("latest_snapshot") and not held.is_set():
+                held.set()
+                await release.wait()
+            return await post(path, body, timeout=timeout)
+
+        monkeypatch.setattr(sup.control, "post", hold_dirty)
+        monkeypatch.setattr(runner, "DIRTY_SNAPSHOT_INTERVAL_S", 0)
+        (sup.workspace_root / "dirty").write_text("updated")
+        dirty = asyncio.create_task(sup._snapshot_loop())
+        try:
+            await asyncio.wait_for(held.wait(), 5)
+            sup.state.begin_drain("segment_roll")
+            drain = asyncio.create_task(sup._perform_drain())
+            await asyncio.sleep(0)
+            assert not drain.done() and sup._idle.checkpoint.locked()
+        finally:
+            release.set()
+            await asyncio.wait_for(dirty, 5)
+        assert await asyncio.wait_for(drain, 10) == 0
+        draining = next(i for i, (_, b) in enumerate(posts) if b.get("status") == "draining")
+        assert sum(p == "snapshot-url" for p, _ in posts[:draining]) == 2
+        assert sum(p == "snapshot-url" for p, _ in posts[draining:]) == 2
+        assert posts[draining - 2][0] == "sync" and posts[draining - 1][0] == "heartbeat"
+        first = posts[draining - 2][1]["latest_snapshot"]
+        pair = posts[-3][1]["latest_snapshot"]
+        for part in ("workspace", "session"):
+            assert first[f"{part}_snapshot_id"] != pair[f"{part}_snapshot_id"]
+        assert posts[-2][1]["status"] == "drain-complete" and posts[-1][1]["roll_ready"]
+        assert (
+            sup.state.latest_snapshot_pair
+            == pair
+            == posts[-2][1]["latest_snapshot"]
+            == posts[-1][1]["latest_snapshot"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_refused_drain_cannot_mint_roll_pair(tmp_path, monkeypatch):
+    async with checkpoint(tmp_path, monkeypatch, [], roll=True) as (sup, _, posts):
+        assert sup.control
+        post = sup.control.post
+
+        async def refuse(path, body, *, timeout):
+            result = await post(path, body, timeout=timeout)
+            if body.get("status") == "draining":
+                return 200, {"ok": True, "accepted": False}, None
+            return result
+
+        monkeypatch.setattr(sup.control, "post", refuse)
+        sup.state.begin_drain("server_roll")
+        assert await sup._perform_drain() == 1
+        assert [p for p, _ in posts] == ["heartbeat", "sync"]
 
 
 @pytest.mark.asyncio
@@ -691,6 +783,66 @@ async def test_changed_owner_or_bad_pair_cannot_commit(tmp_path, monkeypatch, fa
                 assert "idle_snapshot_id" not in abort
         assert not h._retiring_cause and not sup.state.drain_event.is_set()
         assert sup._idle.released.is_set() and not sup._idle.offer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["late-seal", "eof-at-pair"])
+async def test_lost_abort_preserves_owner_fence(tmp_path, monkeypatch, failure):
+    async with checkpoint(tmp_path, monkeypatch, [None, ABORTED]) as (sup, h, posts):
+        assert sup.control and sup._idle
+        relay = sup._daemon.cloud_requests
+        channel = relay._channels[DAEMON]
+        resume, split = asyncio.Event(), asyncio.Event()
+        original_send, original_post = _Channel.send, sup.control.post
+
+        async def send(self, data):
+            if h._cloud_requests.idle._sealed and data.get("result", {}).get("offer") == OFFER:
+                frame = self.frame(data)
+                await asyncio.get_running_loop().sock_sendall(self.sock, frame[:2])
+                split.set()
+                await resume.wait()
+                await asyncio.get_running_loop().sock_sendall(self.sock, frame[2:])
+                return
+            await original_send(self, data)
+
+        async def post(path, body, *, timeout):
+            result = await original_post(path, body, timeout=timeout)
+            if path == "sync" and "latest_snapshot" in body:
+                assert h._cloud_requests.idle._publishing
+                if failure == "eof-at-pair":
+                    assert h._cloud_request_task is not None
+                    channel.sock.close()
+                    await asyncio.wait_for(asyncio.shield(h._cloud_request_task), 3)
+                    return 0, None, None
+            return result
+
+        monkeypatch.setattr(sup.control, "post", post)
+        monkeypatch.setattr(_Channel, "send", send)
+        monkeypatch.setattr(wire, "RPC_SECONDS", 0.25)
+        try:
+            await sup._heartbeat_once()
+        finally:
+            resume.set()
+        if failure == "late-seal":
+            assert split.is_set() and channel.idle_reader
+            await asyncio.wait_for(asyncio.shield(channel.idle_reader), 3)
+            assert not await relay.idle(DAEMON, os.getpid(), "release", offer=OFFER)
+        assert posts[-1][1]["idle_action"] == "abort" and sup._idle.committing
+        assert h._retiring_cause == "cloud-idle" and not sup._idle.released.is_set()
+        command = str(uuid.uuid4())
+        before = h._session._owner_turn_admission
+        with pytest.raises(RuntimeRetiring):
+            await h.prompt("retry", command_id=command, wait_complete=True)
+        assert h._session._owner_turn_admission == before
+        await sup._heartbeat_once()
+        assert posts[-1][1]["idle_action"] == "abort" and posts[-1][1]["idle_seq"] == 3
+        if failure == "eof-at-pair":
+            assert sup._idle.committing and h._retiring_cause == "cloud-idle"
+        else:
+            assert sup._idle.released.is_set() and not h._retiring_cause
+            await h.prompt("retry", command_id=command, wait_complete=True)
+            assert await h.prompt("retry", command_id=command) == "already admitted"
+            assert h._session._owner_turn_admission == before + 1
 
 
 @pytest.mark.asyncio
@@ -783,6 +935,7 @@ async def test_known_checkpoint_only_and_lost_commit(tmp_path, monkeypatch, resu
             assert sup.state.drain_kind == "idle_hibernate"
             assert await sup._perform_drain() == 0
             assert posts[-1][0] == "drain-complete" and posts[-1][1]["roll_ready"] is False
+            assert "latest_snapshot" not in posts[-1][1]
             assert all(body.get("status") != "draining" for _, body in posts)
         else:
             assert not h._retiring_cause and not sup.state.drain_event.is_set()

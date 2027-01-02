@@ -369,10 +369,11 @@ class RunnerRequests:
                 try:
                     await channel.send(request)
                     frame = await channel.read()
-                    if abandoned.is_set() and action in ("reserve", "seal"):
-                        # No proof reached the caller, so no commit could have
-                        # been sent. Undo before anyone can reuse the channel.
-                        await channel.send({**request, "idle": "release"})
+                    if abandoned.is_set() and action in ("reserve", "publish"):
+                        # Neither acknowledgement reached the supervisor, so
+                        # it cannot have dispatched the pair. A late SEAL is
+                        # different: consume its frame, never undo its fence.
+                        await channel.send({**request, "idle": "release", "outcome": "unpublished"})
                         await channel.read()
                         return {}
                     result = frame.get("result")

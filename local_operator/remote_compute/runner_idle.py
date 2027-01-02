@@ -35,7 +35,7 @@ class RunnerIdle:
         self.released = asyncio.Event()
         self.released.set()
 
-    def _clear(self) -> bool:
+    def _clear(self, *, checkpointing: bool = False) -> bool:
         s = self.runner.state
         return (
             s.session_status == "running"
@@ -46,7 +46,7 @@ class RunnerIdle:
             and not s.supervisor_stopping
             and not s.drain_event.is_set()
             and not s.terminal
-            and not self.checkpoint.locked()
+            and (checkpointing or not self.checkpoint.locked())
         )
 
     def _matched(self, *, quiet: bool) -> bool:
@@ -73,7 +73,7 @@ class RunnerIdle:
             relay = self.runner._daemon.cloud_requests
             if relay.session_id != s.cloud_session_id or relay.generation != s.active_generation:
                 return {}
-            quiet = action in ("reserve", "seal")
+            quiet = action in ("reserve", "publish", "seal")
             if action != "release" and not self._matched(quiet=quiet):
                 return {}
             clear = action == "probe" and self._matched(quiet=True)
@@ -132,6 +132,19 @@ class RunnerIdle:
             and not self._exited()
         )
 
+    async def fence_publication(self, offer: str) -> bool:
+        # The final checkpoint holds the writer lock. Don't dispatch unless
+        # the same owner has fenced EOF first. Mark uncertainty synchronously
+        # with accepting that receipt, before yielding to the HTTP transport.
+        if not self._clear(checkpointing=True) or await self._owner("publish", offer=offer) != {
+            "publishing": offer
+        }:
+            return False
+        if not self._clear(checkpointing=True) or self.offer != offer:
+            return False
+        self.committing = True
+        return True
+
     async def heartbeat(self, body: dict[str, Any]) -> None:
         r, s = self.runner, self.runner.state
         body["idle_quiet"] = False
@@ -178,18 +191,19 @@ class RunnerIdle:
                 return
             # Do not extend a reservation to get a checkpoint. Normal Stop,
             # cancellation and provider revocation keep their existing priority.
-            async with asyncio.timeout(35):
+            async with asyncio.timeout(35), self.checkpoint:
                 if not await r._post_turn_mirror(final=True, idle_offer=offer):
                     return
-                if not self._clear() or not await r._upload_snapshot_pair(
-                    force=True, idle_offer=offer
-                ):
+                if not self._clear(checkpointing=True):
+                    return
+                pair = await r._upload_snapshot_pair(force=True, idle_offer=offer)
+                if not pair:
                     return
             if not self._clear() or await self._owner("seal", **proof) != proof:
                 return
             if not self._clear() or s.turn_counter != turn:
                 return
-            snapshot = s.latest_snapshot_pair["session_snapshot_id"]
+            snapshot = pair["session_snapshot_id"]
         except TimeoutError:
             # A timeout can lose the receipt even after durable publication.
             pass
@@ -201,7 +215,7 @@ class RunnerIdle:
                     await self._decide(body, snapshot=snapshot)
             elif self.offer:
                 # Before pair dispatch no server decision can be outstanding.
-                await self._owner("release", offer=offer)
+                await self._owner("release", offer=offer, outcome="unpublished")
                 self.offer = ""
                 self.released.set()
 
@@ -247,7 +261,7 @@ class RunnerIdle:
             # The exact reaped child has no latch to reopen. Socket loss
             # without reaping is different: continue replaying the receipt.
             if decision["idle_owner"] == "exited" or await self._owner(
-                "release", offer=self.offer
+                "release", offer=self.offer, outcome="aborted"
             ) == {"released": self.offer}:
                 self.offer = ""
                 self.committing = False
