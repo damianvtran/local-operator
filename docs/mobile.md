@@ -1019,6 +1019,7 @@ order.
 | `capabilities.projection_delta = {"available": true, "version": 1}` | `?delta=1` emits `event: projection_delta` (`trim_head` / `append_text` / `upsert` / `meta` / `remove_meta`) on `GET /api/sessions/{id}/events` |
 | `capabilities.lazy_tool_details = {"available": true, "version": 1}` | `?tail=<N>` (clamped `20..80`), `?details=lazy` (stamps `details_lazy: true`), and `GET /api/sessions/{id}/entries/{entry_id}/details` |
 | `capabilities.list_delta = {"available": true, "version": 1}` | `?delta=1` emits `event: sessions_delta` (`base_digest`, `digest`, `upsert`, `remove`, optional `order`/`fields`/`remove_fields`) on `GET /api/sessions/events` |
+| `capabilities.interaction_receipt = {"available": true, "version": 1}` | `POST /api/interactions/receipt` records the relay web client's bounded click/routed/parsed/painted stamps as `op:"receipt"` rows (`surface: "relay-web"`) in `desktop-interactions.log`; absent on an older relay, whose web client sends nothing |
 
 All three are additive and opt-in per stream; clients that omit the query
 parameters receive legacy full snapshots. Both delta streams fall back to full

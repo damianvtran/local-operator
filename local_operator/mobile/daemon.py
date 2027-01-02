@@ -10748,6 +10748,14 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 "projection_delta": {"available": True, "version": 1},
                 "lazy_tool_details": {"available": True, "version": 1},
                 "list_delta": {"available": True, "version": 1},
+                # Relay-web open receipts: ``POST /api/interactions/receipt``
+                # records the browser's client-clock click -> routed -> parsed
+                # -> painted stamps as an ``op:"receipt"`` row in
+                # ``desktop-interactions.log`` with ``surface: "relay-web"``.
+                # A RELAY capability like ``session_tags``: the web client gates
+                # the fire-and-forget post on this key, so an older relay (no
+                # route) receives no 404 probes at all.
+                "interaction_receipt": {"available": True, "version": 1},
                 # Conditional because this build may predate the Library module:
                 # the phone's footer shows the destination iff the key is here,
                 # and a missing key means "this relay cannot serve it".
@@ -11313,6 +11321,57 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         except (ValueError, UnicodeDecodeError):
             return None, JSONResponse({"error": "invalid_fields"}, status_code=422)
         return data, None
+
+    async def api_interaction_receipt(request: Request) -> Response:
+        """``POST /api/interactions/receipt`` -- the relay web client's ONE
+        bounded, metadata-only open receipt (see :mod:`local_operator.mobile.open_receipts`).
+
+        Auth is the relay's own cookie (``gate``); the body is refused above
+        ``RECEIPT_BODY_MAX_BYTES`` before parsing, validated by the same strict
+        model discipline as the desktop ``OpenReceipt`` (numbers and ids only,
+        ``extra="forbid"``, no free text), and the closed ``surface`` label
+        ``relay-web`` is fixed HERE -- never taken from the client.
+
+        Cold and loop-only: nothing is awaited on disk. The row is queued on the
+        shared bounded off-loop writer (``interaction_timing.record_receipt``),
+        so a slow disk or a full queue drops a receipt, never the request, and
+        it lands in ``desktop-interactions.log`` as an ``op:"receipt"`` row
+        beside the desktop renderer's rows, grouped by ``surface``.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from pydantic import ValidationError
+
+        from local_operator.mobile.open_receipts import (
+            RECEIPT_BODY_MAX_BYTES,
+            RelayOpenReceipt,
+        )
+        from local_operator.server import interaction_timing
+
+        too_large = JSONResponse({"error": "receipt_too_large"}, status_code=413)
+        declared = request.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > RECEIPT_BODY_MAX_BYTES:
+            return too_large
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw += chunk
+            if len(raw) > RECEIPT_BODY_MAX_BYTES:
+                return too_large
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return JSONResponse({"error": "a JSON body is required"}, status_code=422)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "a JSON object is required"}, status_code=422)
+        try:
+            receipt = RelayOpenReceipt.model_validate(body)
+        except ValidationError as error:
+            return JSONResponse(
+                {"error": error.errors()[0].get("msg", "invalid body")}, status_code=422
+            )
+        recorded = interaction_timing.record_receipt(receipt.row_fields())
+        return JSONResponse({"recorded": recorded}, headers={"Cache-Control": "no-store"})
 
     async def api_location_consent_get(request: Request) -> Response:
         denied = gate(request)
@@ -18134,6 +18193,11 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
         # ``POST /v1/desktop/attention/seen`` -- rendered receipts in, per-item
         # verdict buckets out, a no-op batch still 2xx.
         Route("/api/attention/seen", api_attention_seen_many, methods=["POST"]),
+        # Relay-web open receipts: bounded timing stamps (click -> routed ->
+        # parsed -> painted) recorded as ``op:"receipt"`` rows in
+        # ``desktop-interactions.log`` with the route-fixed ``surface``
+        # ``relay-web``. Gated on ``capabilities.interaction_receipt``.
+        Route("/api/interactions/receipt", api_interaction_receipt, methods=["POST"]),
         Route("/api/sessions/{session_id:str}/pin", api_session_pin, methods=["POST"]),
         Route("/api/sessions/{session_id:str}/temporary", api_session_temporary, methods=["POST"]),
         # Read-only catalogue + per-conversation desired-state assignment; see
@@ -18498,6 +18562,14 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 from local_operator.session.cleanup import stop_temporary_sweeper
 
                 stop_temporary_sweeper()
+            # Relay-web open receipts ride the interaction_timing off-loop writer
+            # when a receipt was posted this run; drain anything still queued
+            # before the loop closes (imported only if a receipt actually loaded it).
+            if "local_operator.server.interaction_timing" in sys.modules:
+                with contextlib.suppress(Exception):
+                    from local_operator.server import interaction_timing
+
+                    await interaction_timing.flush()
             await asyncio.to_thread(daemon._standby.close)
             await daemon.close_phone_views()
 

@@ -2,6 +2,7 @@
 
     .venv/bin/python -m scripts.bench_interactions --hours 24
     .venv/bin/python -m scripts.bench_interactions --probe 5
+    .venv/bin/python -m scripts.bench_interactions --receipts --hours 24
 
 Passive mode reads only rotated timing logs. Desktop timings run from ASGI entry
 through acknowledgement or first authoritative SSE frame, NOT rendering. Mobile
@@ -11,6 +12,9 @@ on a disposable test-provider server, and exercises model/effort RPCs during rea
 scripted turns. Never point it at an existing server. Run periodically, not in a
 hot loop. Compare like modes and loads. Exit 0 OK, 1 regression, 2 insufficient;
 alert on the stable `regressions` list, not on changes to timestamps or counts.
+Receipts mode groups client-clock `op:"receipt"` rows' `paint_e2e_ms`
+(click -> painted) by `surface` (desktop, relay-web, native) as n / p50 /
+p90 / max / count >= 300 ms; relay-web rows share `desktop-interactions.log`.
 """
 
 from __future__ import annotations
@@ -56,6 +60,66 @@ BUDGET = {
     "model": 1_000,
 }
 Samples = dict[str, list[tuple[float, int]]]
+#: Client-clock click -> painted budget (the <300 ms conversation-switch goal)
+#: and the closed surface vocabulary of ``op:"receipt"`` rows. Relay-web rows
+#: share ``desktop-interactions.log`` (posted to the relay daemon's
+#: ``/api/interactions/receipt`` with the route-fixed surface ``relay-web``).
+RECEIPT_BUDGET_MS = 300
+RECEIPT_SURFACES = ("desktop", "relay-web", "native")
+UNLABELLED_SURFACE = "unlabelled"
+
+
+def receipts(now: float, hours: float, directories: tuple[Path, ...]) -> dict[str, list[float]]:
+    """Group ``op:"receipt"`` rows' ``paint_e2e_ms`` (click -> painted) by surface.
+
+    Reads the same bounded tail of ``desktop-interactions.log`` (+ one rotated
+    backup) passive mode reads. A row without a known ``surface`` label (an
+    older client) is grouped as ``unlabelled`` rather than guessed; a row with
+    no derived ``paint_e2e_ms`` (missing click or painted stamp) is skipped
+    like any other malformed row.
+    """
+    grouped: dict[str, list[float]] = {}
+    for directory in directories:
+        for suffix in (".1", ""):
+            try:
+                with (directory / ("desktop-interactions.log" + suffix)).open("rb") as f:
+                    data = f.read(FILE_MAX_BYTES)
+            except OSError:
+                continue
+            for line in data.splitlines():
+                try:
+                    row = json.loads(line)
+                    if row.get("op") != "receipt":
+                        continue
+                    if not now - hours * 3600 <= row["at"] <= now:
+                        continue
+                    ms = row["paint_e2e_ms"]
+                except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                    continue  # concurrent append, partial rotation or invalid row
+                if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+                    continue
+                if not math.isfinite(ms) or ms < 0:
+                    continue
+                surface = row.get("surface")
+                label = surface if surface in RECEIPT_SURFACES else UNLABELLED_SURFACE
+                grouped.setdefault(label, []).append(float(ms))
+    return grouped
+
+
+def receipt_report(grouped: dict[str, list[float]]) -> dict[str, Any]:
+    """n / p50 / p90 / max and the count at or over the 300 ms budget per surface."""
+    surfaces: dict[str, Any] = {}
+    for label in sorted(grouped):
+        times = sorted(grouped[label])
+        n = len(times)
+        surfaces[label] = {
+            "n": n,
+            "p50_ms": round(statistics.median(times), 1),
+            "p90_ms": round(times[math.ceil(n * 0.9) - 1], 1),
+            "max_ms": round(times[-1], 1),
+            "at_least_300_ms": sum(ms >= RECEIPT_BUDGET_MS for ms in times),
+        }
+    return surfaces
 
 
 def passive(now: float, hours: float, directories: tuple[Path, ...]) -> Samples:
@@ -345,10 +409,25 @@ def main() -> int:
     parser.add_argument("--hours", type=float, default=24)
     parser.add_argument("--minimum", type=int, default=5)
     parser.add_argument("--probe", type=int, default=0, metavar="N")
+    parser.add_argument(
+        "--receipts",
+        action="store_true",
+        help='group op:"receipt" paint_e2e_ms rows by surface (n/p50/p90/>=300) and exit',
+    )
     parser.add_argument("--signal", action="store_true", help="stable status and flags only")
     args = parser.parse_args()
     if not 0 < args.hours <= 24 * 365 or not 0 <= args.probe <= 30 or args.minimum < 1:
         parser.error("expected 0 < hours <= 8760, 0 <= probe <= 30 and minimum >= 1")
+    if args.receipts:
+        now = time.time()
+        result = {
+            "mode": "receipts",
+            "at": int(now),
+            "budget_ms": RECEIPT_BUDGET_MS,
+            "surfaces": receipt_report(receipts(now, args.hours, log_dirs())),
+        }
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
+        return 0
     if args.probe:
         from unittest.mock import patch
 

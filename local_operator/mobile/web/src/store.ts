@@ -11,6 +11,7 @@ import { handleUnauthorized } from "./api";
 import { readInlineUiMessages } from "./inline-ui-parts";
 import { SESSION_TEMPORARY_DELETED_CODE, temporaryChatsEnabled } from "./lib/temporary";
 import { supplementsFromWire } from "./lib/supplement";
+import { afterPaint, newStreamId, postOpenReceipt, receiptEnabled, takeSessionOpenClick } from "./open-receipt";
 import { createMessageRuntime, directionFor, isResolvedLocale, type LocaleSnapshot } from "./i18n/runtime";
 import { createWireLoader } from "./i18n/wire-cache";
 import { BUNDLED_OWNED } from "./i18n/bundled.gen";
@@ -1218,6 +1219,22 @@ export function retainProjectionStream(sessionId: string): () => void {
 		if (existing.linger !== null) clearTimeout(existing.linger);
 		existing.linger = null;
 	} else {
+		/* Relay-web open receipt (`capabilities.interaction_receipt`): one
+		   fire-and-forget timing receipt per fresh stream open, stamped
+		   click (the gesture that navigated here, or this open when the route
+		   was not reached by an in-app click) -> routed (this store entry) ->
+		   parsed (first accepted snapshot applied) -> painted (after the
+		   frame it triggers). Stamps are clamped monotonic so a client clock
+		   step can never make the server drop the derived paint total. */
+		const openedMs = Date.now();
+		const clickMs = takeSessionOpenClick(openedMs) ?? openedMs;
+		const receipt = {
+			streamId: newStreamId(),
+			clickMs,
+			routedMs: Math.max(clickMs, openedMs),
+			parsedMs: null as number | null,
+			posted: false,
+		};
 		const cached = projections.get(sessionId);
 		touchCachedProjection(sessionId, cached ? { ...cached, connected: false } : { projection: null, connected: false });
 		let awaitingSnapshot = true;
@@ -1272,6 +1289,23 @@ export function retainProjectionStream(sessionId: string): () => void {
 				if (incoming.pid > 0) projectionEpochs.set(incoming, revealEpoch);
 				touchCachedProjection(sessionId, { projection: incoming, connected });
 				emitStream();
+				if (receipt.parsedMs === null) {
+					const parsedMs = Math.max(receipt.routedMs, Date.now());
+					receipt.parsedMs = parsedMs;
+					afterPaint(() => {
+						if (receipt.posted) return;
+						receipt.posted = true;
+						if (!receiptEnabled(capabilities)) return;
+						postOpenReceipt({
+							streamId: receipt.streamId,
+							sessionId,
+							clickMs: receipt.clickMs,
+							routedMs: receipt.routedMs,
+							parsedMs,
+							paintedMs: Math.max(parsedMs, Date.now()),
+						});
+					});
+				}
 				return true;
 			},
 			() => {

@@ -11,6 +11,7 @@
  * list, exactly like an unknown path.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { clearSessionOpenClick, noteSessionOpenClick } from "./open-receipt";
 
 /** Delivery belongs to the original session; focus/navigation belongs only
  * to the screen that requested it. Hash changes precede React's unmount. */
@@ -90,6 +91,13 @@ export function navigate(
 	to: string,
 	options: { replace?: boolean; hasInAppPredecessor?: boolean } = {},
 ): void {
+	/* Relay-web open receipt: an in-app navigation to a session is the user
+	   gesture that opens it (click/tap/keyboard activation all run this
+	   synchronously). Stamp the gesture time so the session screen's stream
+	   effect can report click -> routed without guessing; any other route
+	   clears it so a stale gesture never labels a later open. */
+	if (parseHash(`#${to}`).name === "session") noteSessionOpenClick();
+	else clearSessionOpenClick();
 	const method = options.replace ? "replaceState" : "pushState";
 	/* A pushed route has a chronological in-app predecessor. A replacement must
 	   opt into that claim: hierarchy fallback replaces an untrusted external
@@ -103,6 +111,9 @@ export function navigate(
 
 export function navigateUp(fallback: string): void {
 	if (history.state?.[ROUTE_STATE_KEY]) {
+		/* A browser Back gesture lands on an unknown predecessor; do not let an
+		   older click stamp label it (the opened screen uses its routed time). */
+		clearSessionOpenClick();
 		history.back();
 		return;
 	}
