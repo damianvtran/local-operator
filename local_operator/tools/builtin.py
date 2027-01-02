@@ -44007,6 +44007,13 @@ class AskParams(BaseModel):
         description="True when user must act in your already-open tab; verify hold in receipt.",
     )
 
+    console_handoff: str | None = Field(
+        default=None,
+        description=(
+            "Live con: handle for user input there, never in chat. One choice: Done / Can't finish."
+        ),
+    )
+
     @model_validator(mode="after")
     def _exactly_one_source(self) -> "AskParams":
         """EXACTLY ONE of `questions` / `relay` (#2520).
@@ -44368,6 +44375,38 @@ def build_ask_tool(context: ToolContext) -> AgentTool | None:
     )
 
 
+async def _verified_console_handoff(surface: str, session_id: str) -> str | None:
+    """Check the current owner's live listing without reading or touching the pty."""
+    from local_operator.browser_bridge.backend import BridgeError, BridgeUnreachable
+    from local_operator.ui_console.backend import ConsoleHostClient
+    from local_operator.ui_console.state import Liveness
+
+    if not session_id.strip() or not re.fullmatch(r"con:[0-9]+:[A-Za-z0-9_-]+", surface):
+        return None
+    status, current = _ui_console_liveness()
+    if current is None or not current.console or status is Liveness.ABSENT:
+        return None
+    try:
+        result = await ConsoleHostClient().call_once(
+            current, "console_list", {"session_id": session_id}
+        )
+    except (BridgeError, BridgeUnreachable):
+        return None
+    rows = result.get("surfaces") if isinstance(result, dict) else None
+    if isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and row.get("session_id") == session_id
+        and row.get("surface") == surface
+        and row.get("running") is True
+        and row.get("live") is True
+        for row in rows
+    ):
+        # Legacy hosts treat the nonce as authority. Only a matching desktop
+        # with its own current listing can resolve this public shortcut.
+        return "sha256:" + hashlib.sha256(surface.encode()).hexdigest()
+    return None
+
+
 async def _queue_ask_receipt(
     tool_call_id: str,
     questions: list[AskQuestion],
@@ -44376,6 +44415,7 @@ async def _queue_ask_receipt(
     context: ToolContext | None,
     *,
     handoff_surface: str = "",
+    console_handoff: str | None = None,
 ) -> ToolResult:
     """Keep Ask wire metadata separate from the owner-local retention receipt."""
     from local_operator.browser_bridge.resources import BrowserResource
@@ -44395,7 +44435,7 @@ async def _queue_ask_receipt(
     surface_now = getattr(browser_now, "surface_id", "")
     browser_ref: dict[str, Any] | None = None
     handoff = None
-    if ref_resource is not None and str(surface_now or ""):
+    if console_handoff is None and ref_resource is not None and str(surface_now or ""):
         try:
             ref_resource.initialize()
             if isinstance(ref_resource, BrowserResource):
@@ -44419,11 +44459,12 @@ async def _queue_ask_receipt(
                 browser_ref = {k: ref.get(k, "") for k in ("origin", "surface")}
         except Exception:  # noqa: BLE001 - a reference must never cost the ask
             logger.warning("ask handoff reference not computed")
-    outcome: Any = (
-        enqueue(questions, timeout, tool_call_id=tool_call_id, browser_ref=browser_ref)
-        if browser_ref
-        else enqueue(questions, timeout, tool_call_id=tool_call_id)
-    )
+    metadata: dict[str, Any] = {}
+    if browser_ref:
+        metadata["browser_ref"] = browser_ref
+    if console_handoff:
+        metadata["console_handoff"] = console_handoff
+    outcome: Any = enqueue(questions, timeout, tool_call_id=tool_call_id, **metadata)
     # `ref_resource` is re-checked: pyright cannot see that a non-empty
     # `browser_ref` implies the resource that produced it exists.
     if outcome.get("ok") and browser_ref and ref_resource is not None:
@@ -44439,6 +44480,8 @@ async def _queue_ask_receipt(
         )
     details = dict(outcome.get("details") or {})
     text = str(outcome.get("text") or "")
+    if console_handoff:
+        text += "\n\nConsole linked. Leave the prompt untouched until the user answers."
     if handoff_surface:
         from local_operator.browser_bridge.resources import BrowserOwnershipError
 
@@ -44568,6 +44611,34 @@ async def execute_ask(
     enqueue: Any = getattr(context, "enqueue_ask", None) if context is not None else None
     handoff_surface = ""
     handoff_resource = None
+    console_handoff = None
+    if params.console_handoff is not None:
+        if (
+            not callable(enqueue)
+            or context is None
+            or confinement_of(context) is not None
+            or params.browser_handoff
+            or not params.questions
+            or len(params.questions) != 1
+            or params.questions[0].secret
+            or params.questions[0].multi
+            or params.questions[0].command
+        ):
+            return _error(
+                tool_call_id,
+                "ask",
+                "console_handoff requires a queued, single-choice question without a secret, "
+                "command, relay, confinement or browser handoff.",
+            )
+        console_handoff = await _verified_console_handoff(
+            params.console_handoff, context.session_id or ""
+        )
+        if console_handoff is None:
+            return _error(
+                tool_call_id,
+                "ask",
+                "Cannot verify that live Console in this session. Check console 'list' first.",
+            )
     if params.browser_handoff:
         from local_operator.browser_bridge.resources import BrowserResource
 
@@ -44634,6 +44705,7 @@ async def execute_ask(
                 enqueue,
                 context,
                 handoff_surface=handoff_surface,
+                console_handoff=console_handoff,
             )
         if not queued_res.is_error and "local_operator.guard.work_runtime" in sys.modules:
             _guard_rt = sys.modules.get("local_operator.guard.work_runtime")

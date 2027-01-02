@@ -325,6 +325,7 @@ class LiveRequests:
                 or record.get("consent")
                 or record.get("attachments")
                 or record.get("browser_handoff")
+                or record.get("console_handoff")
                 or not questions
                 or protected_questions(questions)
             )

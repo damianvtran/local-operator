@@ -577,6 +577,7 @@ class AskQueue:
         tool_call_id: str = "",
         consent: Mapping[str, Any] | None = None,
         browser_ref: Mapping[str, Any] | None = None,
+        console_handoff: str | None = None,
     ) -> dict[str, Any]:
         """Validate, cap, append ``queued``, arm the timer; return a receipt.
 
@@ -671,6 +672,10 @@ class AskQueue:
             )
             if handoff is not None:
                 record["browser_handoff"] = handoff
+        if console_handoff is not None:
+            record["console_handoff"] = console_handoff
+            if not store.console_handoff_hint(record):
+                return {"ok": False, "error": "Invalid Console handoff or confirmation question."}
         event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
         # EVERY in-memory fact an answer's trusted handling depends on is
         # recorded BEFORE the append makes the queued row visible (issue #6215
@@ -1484,6 +1489,8 @@ class AskQueue:
         answer may carry.
         """
         questions = {str(q.get("id")): q for q in (record.get("questions") or ())}
+        if record.get("console_handoff") and any(attachments.values()):
+            return "Console confirmation accepts only the selected option."
         total = 0
         for qid, images in attachments.items():
             count = len(images or ())
@@ -1720,6 +1727,12 @@ class AskQueue:
         unanswered = [qid for qid in ids if qid not in cleaned]
         if unanswered:
             return None, _partial_answer_error(unanswered)
+        if record.get("console_handoff"):
+            # Older clients may offer free text. Never journal it as confirmation.
+            values = cleaned[ids[0]]
+            options = record["questions"][0]["options"]
+            if len(values) != 1 or not any(values[0] == option["label"] for option in options):
+                return None, "Choose one Console confirmation option. Never enter credentials here."
         return _guard_secret_cells(record, cleaned), ""
 
     def answer_one(

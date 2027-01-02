@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -1225,6 +1226,10 @@ def fold(
                 response_required=bool(dismissed_at and expires_at and dismissed_at < expires_at),
             ),
         }
+        # Keep the answer constraint even for late replies and revisions.
+        # Only pending_row exports a shortcut, and only while still open.
+        if hint := console_handoff_hint(queued):
+            record["console_handoff"] = hint
         handoff = _pending_browser_handoff(queued, status)
         if handoff is not None:
             record["browser_handoff"] = handoff
@@ -1634,6 +1639,44 @@ def browser_handoff_for_questions(value: object, questions: object) -> dict[str,
     return browser_handoff_shape(value)
 
 
+def console_handoff_hint(row: Mapping[str, Any]) -> str | None:
+    """Only the owner's choice prompt may refer to a Console, never by raw handle."""
+    value = row.get("console_handoff")
+    if not isinstance(value, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+        return None
+    questions = row.get("questions")
+    if (
+        "relay" in row
+        or "browser_handoff" in row
+        or "consent" in row
+        or not row.get("expires_at")
+        or not isinstance(questions, list)
+        or len(questions) != 1
+    ):
+        return None
+    question = questions[0]
+    if (
+        not isinstance(question, Mapping)
+        or any(
+            question.get(key) for key in ("question_id", "secret", "multi", "command", "persist")
+        )
+        or "bridge" in question
+        or "site" in question
+    ):
+        return None
+    options = question.get("options")
+    if (
+        not isinstance(options, list)
+        or len(options) < 2
+        or not all(
+            isinstance(option, Mapping) and isinstance(option.get("label"), str) and option["label"]
+            for option in options
+        )
+    ):
+        return None
+    return value
+
+
 def _pending_browser_handoff(row: Mapping[str, Any], status: str) -> dict[str, str] | None:
     if status != STATUS_OPEN or "relay" in row or not row.get("expires_at"):
         return None
@@ -1673,6 +1716,8 @@ def pending_row(
         "delivered": bool(record.get("delivered")),
         "questions": [dict(q) for q in (record.get("questions") or ())],
     }
+    if row["status"] == STATUS_OPEN and (hint := console_handoff_hint(record)):
+        row["console_handoff"] = hint
     handoff = _pending_browser_handoff(record, row["status"])
     if handoff is not None:
         row["browser_handoff"] = handoff
@@ -2370,6 +2415,10 @@ def _shown_rows(
         # rows, which a deadline does not change.
         if effective_status != status:
             row["status"] = effective_status
+        if "console_handoff" in row and (
+            effective_status != STATUS_OPEN or not console_handoff_hint(row)
+        ):
+            del row["console_handoff"]
         if "browser_handoff" in row:
             # An index row may be stale (the runtime need not be present to
             # time out an ask). Recheck status and redaction on this wire too.

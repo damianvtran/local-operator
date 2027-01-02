@@ -996,8 +996,9 @@ def _is_legitimate_gate(
 ) -> bool:
     """True when an ask is a legitimate human/security/RFC gate that must NOT count as friction."""
 
-    if record.get("browser_handoff") or (
-        isinstance(queued_event, Mapping) and queued_event.get("browser_handoff")
+    if any(
+        record.get(key) or (isinstance(queued_event, Mapping) and queued_event.get(key))
+        for key in ("browser_handoff", "console_handoff")
     ):
         return True
     if record.get("consent") or (isinstance(queued_event, Mapping) and queued_event.get("consent")):

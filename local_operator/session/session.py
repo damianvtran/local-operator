@@ -22634,6 +22634,7 @@ class Session:
         tool_call_id: str = "",
         relay: str | None = None,
         browser_ref: Mapping[str, Any] | None = None,
+        console_handoff: str | None = None,
     ) -> dict[str, Any]:
         """Queue one ask and return the tool's receipt (or a refusal).
 
@@ -22655,7 +22656,11 @@ class Session:
         if relay is not None:
             return queue.enqueue_relay(relay, tool_call_id=tool_call_id)
         outcome = queue.enqueue(
-            questions, timeout, tool_call_id=tool_call_id, browser_ref=browser_ref
+            questions,
+            timeout,
+            tool_call_id=tool_call_id,
+            browser_ref=browser_ref,
+            console_handoff=console_handoff,
         )
         # The mirror of the notify door's check (``asks/dedupe.py``): a
         # same-topic update raised just before this question leaves Unread and

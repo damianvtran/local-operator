@@ -71,6 +71,19 @@ after an app restart the surface is `live: false` and `read` returns the
 retained history with the pane gone. If the app has *quit*, the surfaces ended
 with it and every call reports that — create a new one instead of retrying.
 
+## When the user must finish a prompt
+
+Once you have verified the prompt on this session’s live surface, use
+`ask(console_handoff="<exact con: handle>", questions=[{"id":"finished",
+"question":"Complete the sign-in in Console, then confirm here.",
+"options":[{"label":"Done"},{"label":"Can’t finish"}]}])`. Use a single
+nonsecret choice, no `command`, relay or browser handoff. The desktop can
+show that exact Console without sending keys. Never ask for a password in
+chat. Credentials belong only in a verified echo-off prompt or the secret
+flow below; this shortcut does not replace sudo approval or secret relay.
+Wait for the answer without typing, closing, or polling sensitive output.
+Done is a signal to check progress, not proof of success or authorization.
+
 ## Named keys
 
 `keys` takes names, not raw escape bytes. The names are written with `+` and no

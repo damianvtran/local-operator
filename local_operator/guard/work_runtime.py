@@ -1551,7 +1551,12 @@ def observe_settled_queued_ask(
             pause_start_ns = last_exit_ns
         questions = record.get("questions") or ()
         is_consent = bool(record.get("consent"))
-        browser_handoff = bool(record.get("browser_handoff") or record.get("browser_ref"))
+        # Both kinds of human interaction are holds, never approval shortcuts.
+        browser_handoff = bool(
+            record.get("browser_handoff")
+            or record.get("browser_ref")
+            or record.get("console_handoff")
+        )
         policy = read_standing_policy_v1(buf.config_dir)
         buf.approval_tracker.observe_ask_pause(
             questions,
