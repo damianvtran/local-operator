@@ -13079,6 +13079,7 @@ async def test_legacy_widget_projection_survives_full_condensed_pages(move_api) 
     from local_operator.session import index_read_model
     from local_operator.session.condensed_reader import (
         CONDENSED_HISTORY_MAX_WIRE_BYTES,
+        CONDENSED_SNAPSHOT_MAX_ITEMS,
         CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
     )
     from local_operator.session.row_clip import wire_size
@@ -13132,7 +13133,16 @@ async def test_legacy_widget_projection_survives_full_condensed_pages(move_api) 
         if endpoint == url:
             page = page["payload"]["history"]
             budget = CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
-        assert budget - 8192 < wire_size(page) <= budget
+            # The switch-mount snapshot is the ~80-item mount window now, not a
+            # byte-budget-filling page: it stays under the wire cap AND the item
+            # cap, with the older rows one has_more/next_before_id page away.
+            assert wire_size(page) <= budget
+            assert (
+                len(page["entries"]) + len(page["collapsed_segments"])
+                <= CONDENSED_SNAPSHOT_MAX_ITEMS
+            )
+        else:
+            assert budget - 8192 < wire_size(page) <= budget
         assert page["has_more"] and page["next_before_id"] == page["entries"][0]["id"]
         assert page["journal_order_state"] == "ready"
         if "order_ids" in params:

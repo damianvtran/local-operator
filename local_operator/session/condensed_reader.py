@@ -136,6 +136,16 @@ _SUFFIX_TAIL_BOUND_THRESHOLD_BYTES: Final = CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
 #: Default and maximum turn limits for condensed pages.
 CONDENSED_DEFAULT_LIMIT = 12
 CONDENSED_MAX_LIMIT = 50
+#: Painted ITEMS (kept entries + collapsed segments) a SNAPSHOT condensed page
+#: serves: the conversation-switch mount window. A snapshot is the first frame a
+#: click paints, so its history page is sized to what that first paint shows
+#: (~60-80 rows), not to the wire byte budget alone (256 KiB of small rows
+#: measured 171-400 rows on the operator's sessions). Older items stay one
+#: ``has_more`` + ``next_before_id`` page away: the client's existing
+#: ``requestOlder`` / ``/history`` backfill continues from the earliest surviving
+#: item with no gap or duplicate. Explicit ``/history`` pages stay bounded only
+#: by their own byte budget and ``limit`` (``max_items`` is None there).
+CONDENSED_SNAPSHOT_MAX_ITEMS: Final = 80
 #: Default and hard bounds for lazy ``/history/span`` expansion.
 SPAN_DEFAULT_LIMIT = 400
 SPAN_MAX_LIMIT = 500
@@ -984,6 +994,7 @@ def _bound_condensed_page(
     inline_ui: bool,
     inline_ui_provider_login: bool = False,
     inline_ui_image_grid: bool = False,
+    max_items: int | None = None,
 ) -> _BoundedCondensedPage:
     """Bound a condensed page's total SSE wire bytes (compact ASCII JSON).
 
@@ -1117,6 +1128,13 @@ def _bound_condensed_page(
 
     if around_id is None:
         while lo > 0:
+            if max_items is not None and (hi - lo + 1) >= max_items:
+                # The mount window bound (snapshot pages): keep the newest
+                # ``max_items`` painted items and let the client's ordinary
+                # ``before_id`` backfill page the rest in (``earliest_item_id``
+                # below anchors ``next_before_id`` on the oldest survivor).
+                capped_older = True
+                break
             if total + item_costs[lo - 1] <= max_wire_bytes:
                 lo -= 1
                 total += item_costs[lo]
@@ -1980,6 +1998,7 @@ def _read_bounded_appended_suffix_page(
     inline_ui: bool,
     inline_ui_provider_login: bool,
     inline_ui_image_grid: bool,
+    max_items: int | None = None,
 ) -> CondensedPageResult | None:
     """Serve a snapshot tail page from the newest rows of a large unindexed suffix.
 
@@ -2099,6 +2118,7 @@ def _read_bounded_appended_suffix_page(
                     inline_ui=inline_ui,
                     inline_ui_provider_login=inline_ui_provider_login,
                     inline_ui_image_grid=inline_ui_image_grid,
+                    max_items=max_items,
                 )
                 if require_capped and not bounded_page.capped_older:
                     return None
@@ -3272,6 +3292,7 @@ def _assemble_indexed_page(
     diff_bindings: bool,
     inline_ui: bool,
     max_wire_bytes: int,
+    max_items: int | None = None,
     inline_ui_provider_login: bool = False,
     inline_ui_image_grid: bool = False,
     append_base: CondensedAppendBase | None = None,
@@ -3389,6 +3410,7 @@ def _assemble_indexed_page(
                                 floor_offset=selection.covered_end,
                                 require_structural=True,
                                 hide_cross_session=hide_cross_session,
+                                max_items=max_items,
                             )
                 except OSError:
                     fast_page = None
@@ -3439,6 +3461,7 @@ def _assemble_indexed_page(
                     inline_ui=inline_ui,
                     inline_ui_provider_login=inline_ui_provider_login,
                     inline_ui_image_grid=inline_ui_image_grid,
+                    max_items=max_items,
                 )
                 if bounded_suffix_page is not None:
                     if append_base_out is not None:
@@ -4818,6 +4841,7 @@ def _assemble_indexed_page(
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
         inline_ui_image_grid=inline_ui_image_grid,
+        max_items=max_items,
     )
 
     capped_older_any = batched_capped_older or bounded.capped_older
@@ -5020,6 +5044,7 @@ def _bounded_raw_tail_snapshot(
     deadline: float | None = None,
     live: bool = True,
     hide_cross_session: bool = False,
+    max_items: int | None = None,
 ) -> CondensedPageResult | None:
     """First-paint page for a live raw (unsettled) tail, bounded by the WIRE budget.
 
@@ -5144,6 +5169,7 @@ def _bounded_raw_tail_snapshot(
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
             inline_ui_image_grid=inline_ui_image_grid,
+            max_items=max_items,
         )
         if require_capped and not bounded.capped_older:
             return None
@@ -5476,6 +5502,7 @@ def _try_streaming_early_wire_stop(
     inline_ui_image_grid: bool,
     wire_budget: int,
     limit_clamped: int,
+    max_items: int | None = None,
 ) -> _BoundedCondensedPage | None:
     """Return a byte-identical bounded page if ``candidate_entries`` already fills ``wire_budget``.
 
@@ -5591,6 +5618,7 @@ def _try_streaming_early_wire_stop(
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
         inline_ui_image_grid=inline_ui_image_grid,
+        max_items=max_items,
     )
     if not bounded.capped_older or bounded.earliest_item_id is None:
         return None
@@ -5615,6 +5643,7 @@ def _try_streaming_early_wire_stop(
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
         inline_ui_image_grid=inline_ui_image_grid,
+        max_items=max_items,
     )
     if not bounded_tight.capped_older or bounded_tight.earliest_item_id != bounded.earliest_item_id:
         return None
@@ -5658,6 +5687,7 @@ def read_condensed_tail_streaming(
     max_bytes: int = CONDENSED_SNAPSHOT_BUDGET_BYTES,
     max_seconds: float = CONDENSED_SNAPSHOT_BUDGET_S,
     max_wire_bytes: int | None = None,
+    max_items: int | None = None,
 ) -> CondensedPageResult:
     """Bounded cold backward streaming fallback when no valid index exists.
 
@@ -5811,6 +5841,7 @@ def read_condensed_tail_streaming(
                 deadline=deadline,
                 live=live,
                 hide_cross_session=hide_cross_session,
+                max_items=max_items,
             )
             if fast is not None:
                 end_stat = os.fstat(handle.fileno())
@@ -5974,6 +6005,7 @@ def read_condensed_tail_streaming(
                                     inline_ui_image_grid=inline_ui_image_grid,
                                     wire_budget=wire_budget,
                                     limit_clamped=limit_clamped,
+                                    max_items=max_items,
                                 )
                                 if has_older_lines
                                 else None
@@ -6183,6 +6215,7 @@ def read_condensed_tail_streaming(
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
         inline_ui_image_grid=inline_ui_image_grid,
+        max_items=max_items,
     )
     if pre_capped_older and not bounded.capped_older:
         # Hidden/stripped rows (e.g. SESSION_BINDING_NOTICE_MESSAGE_TYPE)
@@ -6215,6 +6248,7 @@ def read_condensed_tail_streaming(
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
             inline_ui_image_grid=inline_ui_image_grid,
+            max_items=max_items,
         )
 
     has_more = has_more or bounded.capped_older or pre_capped_older
@@ -6333,6 +6367,10 @@ def read_condensed_page(
             else CONDENSED_HISTORY_MAX_WIRE_BYTES
         )
     )
+    # The snapshot mount window: its page is sized to what the first paint of a
+    # conversation switch shows (~80 painted items), not only to the byte cap.
+    # Explicit /history pages keep max_items=None (only budget/limit bound them).
+    max_items = CONDENSED_SNAPSHOT_MAX_ITEMS if snapshot_budget else None
     coords = _store_coords(session_dir)
 
     def _indexed_attempt(defer_older_runs: bool) -> CondensedPageResult | None:
@@ -6370,6 +6408,7 @@ def read_condensed_page(
                     inline_ui_provider_login=inline_ui_provider_login,
                     inline_ui_image_grid=inline_ui_image_grid,
                     max_wire_bytes=wire_budget,
+                    max_items=max_items,
                     append_base=verified_append,
                     append_base_out=append_base_out,
                 )
@@ -6506,6 +6545,7 @@ def read_condensed_page(
             else (CONDENSED_SNAPSHOT_BUDGET_S if snapshot_budget else CONDENSED_HISTORY_BUDGET_S)
         ),
         max_wire_bytes=wire_budget,
+        max_items=max_items,
     )
     if phases_out is not None:
         _emit_phases(streamed.condensed_state, time.monotonic() - stream_started)
@@ -7105,6 +7145,7 @@ __all__ = [
     "CONDENSED_PREFIX_MAX_BYTES",
     "CONDENSED_SNAPSHOT_BUDGET_BYTES",
     "CONDENSED_SNAPSHOT_BUDGET_S",
+    "CONDENSED_SNAPSHOT_MAX_ITEMS",
     "CONDENSED_SNAPSHOT_MAX_WIRE_BYTES",
     "CONDENSED_STREAM_CHUNK_BYTES",
     "CondensedPageResult",

@@ -1937,7 +1937,12 @@ and two shapes for one page is the defect the capability exists to prevent.
    The hard caps still bound the read itself: `OPEN_FRAME_MAX_ROWS` (400)
    paintable rows or `OPEN_FRAME_MAX_BYTES` (1,572,864) of served entries,
    whichever comes first, so a 600-row run cannot turn a 300 ms open into a
-   mega-payload.
+   mega-payload. A SNAPSHOT's embedded open-frame page (`open_frame=1` on
+   `GET .../{id}` or the SSE `snapshot`) is the conversation-switch mount
+   window instead: it asks for `OPEN_FRAME_SNAPSHOT_MAX_ROWS` (80) paintable
+   rows and skips the head-hunt overshoot, so it serves exactly the newest 80
+   rows with an honest `has_more`/`head_cut`; `/history` keeps the aligned
+   extension.
 4. **Non-painted bytes are stripped.** The strip is built from what each client
    actually reads, checked in all three repositories before anything was
    deleted (the file each read was found in is named below, and the whole list
@@ -2196,7 +2201,12 @@ ASCII JSON with `\uXXXX` escaping) across `entries`, `collapsed_segments`,
   page keeps its newest row and reports `has_more: true` with `next_before_id`
   for the rest, which `/history` (below) pages in. It also keeps the combined
   SSE `snapshot` record far below the desktop renderer's 8 MiB per-record IPC
-  limit.
+  limit. On top of the byte budget the snapshot page admits at most
+  `CONDENSED_SNAPSHOT_MAX_ITEMS` (80) painted items — kept `entries` plus
+  `collapsed_segments` — newest-first: the conversation-switch mount window,
+  sized to what the first paint shows. Older items set `has_more: true` and
+  anchor `next_before_id` on the earliest surviving item; explicit `/history`
+  pages are NOT item-capped (only the byte budget and `limit` bound them).
 - Explicit history pages (`GET /v1/desktop/sessions/{id}/history?condensed=1`,
   `snapshot_budget=False`): **4 MiB** (`CONDENSED_HISTORY_MAX_WIRE_BYTES`,
   matching bare `/history`).
@@ -2214,6 +2224,41 @@ are omitted on that side. `journal_ordinals` is pruned to surviving items plus
 explicitly requested `order_ids`, and `inline_ui` is computed only over
 surviving entries. Backward `before_id` pagination is strictly exclusive
 (`< before_id`) inside both settled and unsettled runs.
+
+**Switch-mount payload (SSE paint opens).** On the conversation-switch mount
+frame — the SSE `snapshot` yielded by `GET .../{id}/events?open_frame=1` or
+`?condensed=1` (initial open and in-band resync) — `payload.frontend.snapshot`
+carries only the fields the first paint reads (title, streaming/asks/gate,
+identity/cursor, model/effort, and the rest of the state minus the two fields
+below). Two non-paint frontend lists are DEFERRED instead of served on that
+frame: `jobs` (the roster, ~105 KB on a manager session) and
+`usage_components` (the per-call receipts, ~68 KB). Immediately after the
+snapshot the stream yields one follow-up `frontend.update` frame to the same
+subscriber: `{epoch, sequence, changes: {epoch, jobs, usage_components,
+live_events}}` — the full-state merge shape (the shed-body `replace_and_notify`
+form the renderer accepts when `changes.epoch === update.epoch`, including at
+the same owner sequence) — so the roster lands without touching turn state,
+history, or cursor. Only a NON-EMPTY list is deferred: an empty `jobs` /
+`usage_components` costs a few bytes and stays on the mount frame unchanged (so
+nothing is popped without being restored, and a session with neither list gets
+no follow-up frame). The follow-up carries
+the owner's CURRENT fields and epoch/sequence at publish time: any live delta
+published while the snapshot was being built is delivered BEFORE the follow-up,
+and a delta that `_frontend` queued off-loop (large roster/collection tick, or
+any update while its drain is running) is chained ahead of the follow-up in the
+same FIFO — the follow-up is never published before a queued update it was
+stamped after. The follow-up then restates the current
+roster/receipts/live_events (live events bounded exactly as on the wire
+snapshot) at the owner's current sequence (equal to the last applied update,
+hence an accepted full-state merge) instead of the snapshot's older copy. If
+the owner epoch rolled over during the build (or before the queued follow-up
+is emitted) no follow-up is sent — the pending rollover update already carries
+the full state. The follow-up is live-only (not replayed by outer seq; a reconnect
+gets a fresh snapshot and its own follow-up). Non-paint opens — `GET .../{id}`
+without `open_frame`/`condensed`, or a bare SSE subscription with neither flag —
+keep both fields in `payload.frontend.snapshot` byte-for-byte as before.
+Clients that predate this already tolerate their absence (`frontend.jobs ?? []`;
+the renderer never reads `usage_components`), so no capability key is needed.
 
 **Fail-safe & live tail invariants.** Unknown future entry types and legacy
 inline-base64 media rows stay verbatim in `entries`. Active or unsettled tail

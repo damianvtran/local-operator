@@ -19,6 +19,7 @@ plus the byte guards: bytes per job, and 10,000 jobs inside 8 MiB.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import time
@@ -468,12 +469,22 @@ async def _seed_cold_session(root: Path, session_id: str, jobs: int) -> None:
     )
 
 
-async def _open_record_bytes(tmp_path: Path, monkeypatch, jobs: int) -> tuple[int, int, int]:
+def _record_bytes(frame: dict[str, Any]) -> int:
+    return len(("data: " + json.dumps(frame, separators=(",", ":")) + "\n\n").encode())
+
+
+async def _open_record_bytes(tmp_path: Path, monkeypatch, jobs: int) -> tuple[int, int, int, int]:
     """The WHOLE open record a negotiating app receives: frontend + open-frame page.
 
     ``open_frame=1`` is what the current app sends on ``/events`` once the core
     advertises ``open_frame`` (``server/features.py``); that page never serves
     the checkpoint row (``open_frame.strip_entry``).
+
+    THE MOUNT FRAME carries only what the first paint shows: the ``jobs`` roster
+    is deferred to the follow-up ``frontend.update`` frame the stream emits right
+    after it (same owner epoch/sequence + ``changes.epoch``, the equal-sequence
+    full-state merge the renderer accepts). Both records are returned so the
+    tests can bound EACH frame the app receives.
     """
     root = tmp_path / "home" / ".local-operator"
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -488,36 +499,53 @@ async def _open_record_bytes(tmp_path: Path, monkeypatch, jobs: int) -> tuple[in
             stream = bridge.events(sub, epoch=None, after_seq=0, open_frame=True)
             try:
                 frame = None
+                follow_up = None
                 async for candidate in stream:
-                    if candidate["type"] == "snapshot":
-                        frame = candidate
+                    if frame is None:
+                        if candidate["type"] == "snapshot":
+                            frame = candidate
+                        continue
+                    if candidate["type"] == "frontend.update":
+                        follow_up = candidate
                         break
             finally:
                 await stream.aclose()
         assert frame is not None, "the stream ended without a snapshot"
+        assert follow_up is not None, "the mount frame must restore its deferred fields"
     finally:
         await pool.close()
     payload = frame["payload"]
-    assert len(payload["frontend"]["snapshot"]["jobs"]) == jobs, "the roster must be restored"
+    assert "jobs" not in payload["frontend"]["snapshot"], "the mount frame drops the roster"
+    # An EMPTY list stays on the mount frame (nothing was popped to restore):
+    # this cold fixture has no receipts, so its key is served as-is.
+    assert payload["frontend"]["snapshot"]["usage_components"] == []
     assert payload["history"]["entries"], "the guard must measure a page with rows on it"
-    record = len(("data: " + json.dumps(frame, separators=(",", ":")) + "\n\n").encode())
+    update = follow_up["payload"]
+    assert update["epoch"] == payload["frontend"]["epoch"]
+    assert update["sequence"] == payload["frontend"]["sequence"]
+    assert update["changes"]["epoch"] == update["epoch"]
+    assert len(update["changes"]["jobs"]) == jobs, "the roster must be restored"
+    assert "usage_components" not in update["changes"], "an empty list was never popped"
+    record = _record_bytes(frame)
     page = len(json.dumps(payload["history"], separators=(",", ":")))
-    return record, page, jobs
+    return record, page, jobs, _record_bytes(follow_up)
 
 
 @pytest.mark.asyncio
 async def test_the_open_record_at_two_thousand_jobs_is_under_two_mib(tmp_path, monkeypatch):
-    record, page, _ = await _open_record_bytes(tmp_path, monkeypatch, 2_000)
+    record, page, _, follow_up = await _open_record_bytes(tmp_path, monkeypatch, 2_000)
 
     assert page < 400_000, f"the fixture's page should be an ordinary one; {page}"
     assert record <= 2 * 1024 * 1024, record
+    assert follow_up <= RELAY_RECORD_CAP, follow_up
 
 
 @pytest.mark.asyncio
 async def test_the_open_record_at_ten_thousand_jobs_fits_the_relay_cap(tmp_path, monkeypatch):
-    record, _, _ = await _open_record_bytes(tmp_path, monkeypatch, 10_000)
+    record, _, _, follow_up = await _open_record_bytes(tmp_path, monkeypatch, 10_000)
 
     assert record <= RELAY_RECORD_CAP, record
+    assert follow_up <= RELAY_RECORD_CAP, follow_up
 
 
 def test_the_slim_row_keeps_the_subagent_composers_four_facts() -> None:
@@ -557,3 +585,285 @@ def test_the_slim_row_keeps_the_subagent_composers_four_facts() -> None:
     slim_paused = module.slim_desktop_job_row(paused.model_dump(mode="json"))
     assert slim_paused["paused"] is True and slim_paused["queued_steers"] == 0
     assert "streaming" not in slim_paused
+
+
+@pytest.mark.asyncio
+async def test_the_mount_frame_drops_jobs_and_usage_components_and_restores_them_on_follow_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The switch-mount snapshot is sized to the first paint: the roster and the
+    usage receipts ride the follow-up frontend.update frame instead, and every
+    paint field (title, streaming/gate, identity/cursor, model/effort) stays."""
+    base_state = _state(4, cwd=str(tmp_path))
+    state = FrontendSessionState.model_validate(
+        {
+            **base_state.model_dump(mode="json"),
+            "conversation_title": "Switch payload",
+            "reasoning_effort": "high",
+            "usage_components": [_usage(i) for i in range(3)],
+        }
+    )
+    bridge = _bridge(tmp_path, state)
+    # Baseline: the non-paint snapshot keeps both fields, exactly today's shape.
+    full_frame = await bridge.snapshot()
+    full_snap = full_frame["payload"]["frontend"]["snapshot"]
+    assert len(full_snap["jobs"]) == 4
+    assert len(full_snap["usage_components"]) == 3
+
+    deferred: dict[str, Any] = {}
+    mount = await bridge.snapshot(open_frame=True, condensed=True, deferred_mount=deferred)
+    snap = mount["payload"]["frontend"]["snapshot"]
+    assert "jobs" not in snap
+    assert "usage_components" not in snap
+    # Nothing else moved: the mount frontend is the full one minus the two
+    # non-paint fields.
+    assert set(snap) == set(full_snap) - {"jobs", "usage_components"}
+    for key in (
+        "conversation_title",
+        "streaming",
+        "pending_gate",
+        "epoch",
+        "sequence",
+        "history_cursor",
+        "selected_model",
+        "effective_model",
+        "reasoning_effort",
+    ):
+        assert snap[key] == full_snap[key], key
+    assert len(deferred["jobs"]) == 4
+    assert len(deferred["usage_components"]) == 3
+    assert "live_events" in deferred
+
+    captured: dict[str, Any] = {}
+
+    def _capture(kind: str, payload: dict[str, Any], *, subscription_id: str) -> bool:
+        captured.update(kind=kind, payload=payload, subscription_id=subscription_id)
+        return True
+
+    monkeypatch.setattr(bridge, "publish_to_subscription", _capture)
+    sub = bridge.subscribe()
+    try:
+        assert bridge._publish_snapshot_mount_follow_up(sub, mount, deferred) is True
+    finally:
+        bridge.subscribers.pop(sub.id, None)
+    assert captured["kind"] == "frontend.update"
+    update = captured["payload"]
+    # The renderer's equal-sequence full-state merge accepts this shape: same
+    # owner epoch/sequence, changes.epoch present, and live_events carried so
+    # the merge's full-state reset cannot wipe the seed.
+    assert update["epoch"] == snap["epoch"]
+    assert update["sequence"] == snap["sequence"]
+    assert update["changes"]["epoch"] == update["epoch"]
+    assert update["changes"]["jobs"] == deferred["jobs"]
+    assert update["changes"]["usage_components"] == deferred["usage_components"]
+    assert update["changes"]["live_events"] == snap["live_events"]
+
+
+@pytest.mark.asyncio
+async def test_a_delta_published_during_the_snapshot_build_does_not_stale_the_follow_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """MAJOR-1 regression: a live delta during the snapshot build wins the queue
+    order, so the deferred roster follow-up must be stamped at the owner's
+    CURRENT epoch/sequence with the CURRENT fields -- otherwise the renderer's
+    full-state gate drops it as stale (snapshot sequence < delta sequence) and
+    the roster stays empty until the next snapshot."""
+    base_state = _state(2, cwd=str(tmp_path))
+    state = FrontendSessionState.model_validate(
+        {
+            **base_state.model_dump(mode="json"),
+            "usage_components": [_usage(i) for i in range(2)],
+        }
+    )
+    bridge = _bridge(tmp_path, state)
+    store, _ = bridge.remote.frontend_state_reference()
+    original_snapshot = bridge.snapshot
+    published: dict[str, Any] = {}
+
+    async def snapshot_then_live_delta(*args: Any, **kwargs: Any) -> Any:
+        frame = await original_snapshot(*args, **kwargs)
+        if kwargs.get("deferred_mount") is not None and not published:
+            current = store.state_reference()
+            ticked = _job(
+                0,
+                status="running",
+                latest_details={"progress": "tick during build"},
+            )
+            update = FrontendUpdate(
+                epoch=current.epoch,
+                sequence=current.sequence + 1,
+                changes={"conversation_title": "Changed during build"},
+                job_deltas={"upserted": [ticked], "roster_size": len(current.jobs)},
+            )
+            store.apply_update(update)
+            published["sequence"] = update.sequence
+            # What the runtime socket does for that update: the bridge relays it
+            # to its subscribers, where it lands ABOVE the snapshot watermark.
+            bridge._frontend(update)
+        return frame
+
+    monkeypatch.setattr(bridge, "snapshot", snapshot_then_live_delta)
+    sub = bridge.subscribe()
+    stream = bridge.events(sub, epoch=None, after_seq=0, open_frame=True, condensed=True)
+    frames: list[dict[str, Any]] = []
+
+    async def _collect() -> None:
+        async for candidate in stream:
+            frames.append(candidate)
+            if sum(1 for item in frames if item.get("type") == "frontend.update") >= 2:
+                return
+
+    try:
+        await asyncio.wait_for(_collect(), timeout=10)
+    finally:
+        await stream.aclose()
+
+    snapshot = next(item for item in frames if item.get("type") == "snapshot")
+    updates = [item for item in frames if item.get("type") == "frontend.update"]
+    assert len(updates) == 2, [item.get("type") for item in frames]
+    delta, follow_up = updates
+    assert delta["payload"]["changes"].get("conversation_title") == "Changed during build"
+    assert "jobs" not in delta["payload"]["changes"], "the racing delta is an ordinary one"
+    assert delta["payload"]["sequence"] == published["sequence"] == 1
+    assert follow_up["seq"] > delta["seq"], "the follow-up is delivered after the racing delta"
+    # The renderer's gate: after folding the delta (owner sequence 1), the
+    # follow-up is accepted at the EQUAL sequence only because changes.epoch
+    # marks it a full-state merge.
+    snapshot_frontend = snapshot["payload"]["frontend"]["snapshot"]
+    assert snapshot_frontend["sequence"] == 0
+    assert delta["payload"]["sequence"] > snapshot_frontend["sequence"]
+    assert follow_up["payload"]["epoch"] == follow_up["payload"]["changes"]["epoch"] == "e1"
+    assert follow_up["payload"]["sequence"] == delta["payload"]["sequence"]
+    # ... and it carries the CURRENT roster (the job tick landed), not the
+    # snapshot's older copy.
+    jobs = follow_up["payload"]["changes"]["jobs"]
+    assert len(jobs) == 2
+    ticked = next(row for row in jobs if row["id"] == "job-00000")
+    assert ticked["latest_details"]["progress"] == "tick during build"
+    assert len(follow_up["payload"]["changes"]["usage_components"]) == 2
+    assert "live_events" in follow_up["payload"]["changes"]
+
+
+@pytest.mark.asyncio
+async def test_a_large_off_loop_delta_during_the_build_is_delivered_before_the_follow_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """MAJOR-2 regression: a delta large enough for ``_frontend``'s off-loop
+    drain is applied to the canonical store before its frame is published.
+    The follow-up must wait behind that queued frame (and every update queued
+    before it), or the renderer applies the later-stamped follow-up first and
+    drops the real delta at the same sequence -- losing title/todos/asks/etc."""
+    base_state = _state(2, cwd=str(tmp_path))
+    state = FrontendSessionState.model_validate(
+        {
+            **base_state.model_dump(mode="json"),
+            "usage_components": [_usage(i) for i in range(2)],
+        }
+    )
+    bridge = _bridge(tmp_path, state)
+    store, _ = bridge.remote.frontend_state_reference()
+    original_snapshot = bridge.snapshot
+    published: dict[str, Any] = {}
+    todos = [
+        {"name": f"Phase {i}", "items": [{"text": f"Task {i}", "status": "pending"}]}
+        for i in range(20)
+    ]
+
+    async def snapshot_then_large_delta(*args: Any, **kwargs: Any) -> Any:
+        frame = await original_snapshot(*args, **kwargs)
+        if kwargs.get("deferred_mount") is not None and not published:
+            current = store.state_reference()
+            update = FrontendUpdate(
+                epoch=current.epoch,
+                sequence=current.sequence + 1,
+                changes={
+                    "conversation_title": "Large tick during build",
+                    "todos": todos,
+                },
+            )
+            store.apply_update(update)
+            published["sequence"] = update.sequence
+            # 20 todos > _FRONTEND_OFFLOAD_COLLECTION_THRESHOLD: the real
+            # _frontend queues it for the off-loop drain and returns.
+            bridge._frontend(update)
+            assert getattr(bridge, "_frontend_pending"), "the delta must be queued off-loop"
+        return frame
+
+    monkeypatch.setattr(bridge, "snapshot", snapshot_then_large_delta)
+    sub = bridge.subscribe()
+    stream = bridge.events(sub, epoch=None, after_seq=0, open_frame=True, condensed=True)
+    frames: list[dict[str, Any]] = []
+
+    async def _collect() -> None:
+        async for candidate in stream:
+            frames.append(candidate)
+            if sum(1 for item in frames if item.get("type") == "frontend.update") >= 2:
+                return
+
+    try:
+        await asyncio.wait_for(_collect(), timeout=10)
+    finally:
+        await stream.aclose()
+        drain_task = getattr(bridge, "_frontend_drain_task", None)
+        if drain_task is not None:
+            await asyncio.wait_for(drain_task, timeout=10)
+
+    snapshot = next(item for item in frames if item.get("type") == "snapshot")
+    updates = [item for item in frames if item.get("type") == "frontend.update"]
+    assert len(updates) == 2, [item.get("type") for item in frames]
+    delta, follow_up = updates
+    # The real delta arrives FIRST and keeps every field it carried.
+    assert delta["payload"]["sequence"] == published["sequence"] == 1
+    assert delta["payload"]["changes"]["conversation_title"] == "Large tick during build"
+    assert len(delta["payload"]["changes"]["todos"]) == 20
+    # The follow-up follows it on the outer stream, same owner sequence.
+    assert follow_up["seq"] > delta["seq"]
+    assert follow_up["payload"]["epoch"] == follow_up["payload"]["changes"]["epoch"] == "e1"
+    assert follow_up["payload"]["sequence"] == delta["payload"]["sequence"]
+    assert len(follow_up["payload"]["changes"]["jobs"]) == 2
+    assert len(follow_up["payload"]["changes"]["usage_components"]) == 2
+
+    # Replay the renderer's sequence gate in delivery order.
+    current_sequence = snapshot["payload"]["frontend"]["snapshot"]["sequence"]
+    for frame in (delta, follow_up):
+        payload = frame["payload"]
+        full_state = payload["changes"].get("epoch") == payload["epoch"]
+        accepted = current_sequence < payload["sequence"] or (
+            current_sequence == payload["sequence"] and full_state
+        )
+        assert accepted, (current_sequence, payload["sequence"], full_state)
+        current_sequence = payload["sequence"]
+    # Had the follow-up overtaken the delta, the delta would be rejected.
+    assert follow_up["payload"]["sequence"] >= delta["payload"]["sequence"]
+
+
+def test_the_advanced_follow_up_bounds_live_events_like_the_wire_snapshot(tmp_path: Path) -> None:
+    """Round-1 MINOR-3: the current-state follow-up path must apply the same
+    live_events wire bound as ``sync_wire_payload`` (retained-end cap + text
+    clip) on a DETACHED copy, never the raw canonical rows."""
+    from local_operator.session.frontend_state import LIVE_EVENT_END_ROWS_MAX
+
+    events = [
+        {
+            "type": "tool_execution_end",
+            "tool_call_id": f"call-{i}",
+            "result": {"content": [{"type": "text", "text": f"row {i} " + "x" * 100_000}]},
+        }
+        for i in range(LIVE_EVENT_END_ROWS_MAX + 30)
+    ]
+    state = FrontendSessionState.model_validate(
+        {
+            **_state(1, cwd=str(tmp_path)).model_dump(mode="json"),
+            "live_events": events,
+        }
+    )
+    changes = module.DesktopSessionBridge._mount_deferred_changes(
+        state, frozenset({"jobs", "usage_components"})
+    )
+    bounded = changes["live_events"]
+    assert len(bounded) == LIVE_EVENT_END_ROWS_MAX
+    assert all(
+        len(row["result"]["content"][0]["text"]) < 100_000 for row in bounded
+    ), "the retained results are clipped to the shared frame budget"
+    assert len(state.live_events) == LIVE_EVENT_END_ROWS_MAX + 30, "the state is not mutated"
+    assert len(state.live_events[0]["result"]["content"][0]["text"]) == 100_006

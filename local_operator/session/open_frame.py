@@ -64,6 +64,13 @@ logger = logging.getLogger(__name__)
 #: extension useful for the ordinary tool-heavy run while the cap, not the run,
 #: decides the worst case.
 OPEN_FRAME_MAX_ROWS = 400
+#: Paintable ROWS a snapshot's embedded open-frame page serves: the
+#: conversation-switch mount window. The snapshot is the first frame a click
+#: paints, so its page is cut to what that paint shows (~60-80 rows) with an
+#: honest ``has_more``/``head_cut``; the client's existing ``/history`` backfill
+#: pages the older rows in on scroll. Explicit ``/history`` pages keep their
+#: caller-chosen ``limit`` (up to #:data:`OPEN_FRAME_MAX_ROWS`).
+OPEN_FRAME_SNAPSHOT_MAX_ROWS = 80
 
 #: The hard cap on the run-extension, in served bytes. The page is measured
 #: AFTER the strip (that is what crosses the IPC hop), so this is the number a
