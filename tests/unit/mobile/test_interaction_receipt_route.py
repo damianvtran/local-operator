@@ -110,7 +110,7 @@ def _rows(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-async def _register_device(api: httpx.AsyncClient, install_id: str = INSTALL) -> dict:
+async def _register_device(api: httpx.AsyncClient, install_id: str = INSTALL) -> dict[str, str]:
     response = await api.post(
         "/api/push/register",
         json={
