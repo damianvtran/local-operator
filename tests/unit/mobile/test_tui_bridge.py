@@ -619,8 +619,13 @@ def test_todo_event_refreshes_selection_and_keeps_owner_under_frame_pressure(
     lazy = lazy_tool_details_frame(wire, enabled=True)
     capped, degraded = cap_projection_frame(projection, cap_bytes=len(json.dumps(wire)) // 2)
     assert degraded
+    # `details=lazy` keeps a todo row whole: the inline todo cards on the web and
+    # the phone replay their phases from `details.args`, so a settled todo call
+    # is rendered content, not an expand payload. The frame-pressure cap is the
+    # separate, harder tier and still reduces it to the op alone.
+    assert lazy["transcript"][-1]["details"] == wire["transcript"][-1]["details"]
+    assert capped["transcript"][-1]["details"] == {"args": {"op": "start"}}
     for frame in (lazy, capped):
-        assert frame["transcript"][-1]["details"] == {"args": {"op": "start"}}
         assert frame["todos"] == wire["todos"]
 
 

@@ -748,14 +748,34 @@ def test_lazy_tool_details_eligibility_and_preserved_fields() -> None:
                 "summary": "foo.py",
                 "details": {"args": small_args, "output": "file contents"},
             },
-            # 3. Eligible settled todo tool with bulky args -> retains args.op only!
+            # 3. Eligible settled jobs/bridge tools with bulky args -> retain args.op only
             {
                 "id": "m1:c3",
+                "kind": "tool",
+                "tool_name": "jobs",
+                "tool_state": "done",
+                "summary": "cancel job",
+                "details": {"args": {"op": "cancel", "job_id": "x" * 300}, "output": "ok"},
+            },
+            # 3b. A todo row is rendered live by the inline todo card (its phases
+            # replay from details.args), so the whole row is never stripped.
+            {
+                "id": "m1:c3b",
                 "kind": "tool",
                 "tool_name": "todo",
                 "tool_state": "done",
                 "summary": "update todos",
                 "details": {"args": {"op": "write", "items": ["x" * 300]}, "output": "ok"},
+            },
+            # 3c. A bridge row keeps args.op: the condensed noun says "team message"
+            # for a post and a generic team action otherwise.
+            {
+                "id": "m1:c3c",
+                "kind": "tool",
+                "tool_name": "bridge",
+                "tool_state": "done",
+                "summary": "sent",
+                "details": {"args": {"op": "channel_post", "text": "x" * 300}, "output": "ok"},
             },
             # 4. Bare/repr summary keeps args intact
             {
@@ -819,10 +839,20 @@ def test_lazy_tool_details_eligibility_and_preserved_fields() -> None:
     assert r2["details_lazy"] is True
     assert r2["details"] == {"args": small_args}
 
-    # 3. todo retains args.op
+    # 3. jobs retains args.op (the condense noun splits on it)
     r3 = by_id["m1:c3"]
     assert r3["details_lazy"] is True
-    assert r3["details"] == {"args": {"op": "write"}}
+    assert r3["details"] == {"args": {"op": "cancel"}}
+
+    # 3b. todo untouched: the inline todo cards replay from its args
+    assert "details_lazy" not in by_id["m1:c3b"]
+    orig_todo = next(r for r in frame["transcript"] if r["id"] == "m1:c3b")
+    assert by_id["m1:c3b"] == orig_todo
+
+    # 3c. bridge keeps args.op, sheds the payload
+    r3c = by_id["m1:c3c"]
+    assert r3c["details_lazy"] is True
+    assert r3c["details"] == {"args": {"op": "channel_post"}}
 
     # 4. Repr summary keeps args, strips output
     r4 = by_id["m1:c4"]

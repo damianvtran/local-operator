@@ -1222,7 +1222,17 @@ export function retainProjectionStream(sessionId: string): () => void {
 		touchCachedProjection(sessionId, cached ? { ...cached, connected: false } : { projection: null, connected: false });
 		let awaitingSnapshot = true;
 		let revealEpoch = {};
-		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1`;
+		/* COMPACT SEED. The relay's seed frame is bounded by `PROJECTION_TRANSCRIPT_LIMIT`
+		   (80 rows, each carrying full tool details up to the 700 KB frame cap), and a
+		   conversation switch pays for every byte of it before the first row paints.
+		   `tail=20` (the daemon's `TAIL_PARAM_MIN`) asks for the newest 20 rows — a
+		   phone viewport plus a screen, with the rest one `transcript_has_older`
+		   history page away, which this client already pages on — and `details=lazy`
+		   strips settled tool rows' expand payloads, which `ToolRow` fetches on
+		   demand (`lib/entry-details.ts`) the first time a row is expanded. Older
+		   relays ignore both parameters; both transforms run before the daemon's
+		   `have=` digest, so the digest and an `unchanged` answer stay consistent. */
+		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy`;
 		const close = openEventStream(
 			/* STEER JOURNAL ORDER (`capabilities.steer_journal_order`, docs/mobile.md):
 			   always pass `&have=` (empty on first open to opt in to daemon digest

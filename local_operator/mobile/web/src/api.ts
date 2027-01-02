@@ -1338,6 +1338,21 @@ export function getBridgeCardBody(sessionId: string, entryId: string, signal?: A
 	);
 }
 
+/** The full `details` payload of one transcript row the compact seed's
+    `?details=lazy` stripped (`GET /api/sessions/{id}/entries/{entry}/details`,
+    `capabilities.lazy_tool_details`). The route matches both the live row id
+    (`tc-<call>`) and the durable one (`<msg>:<call>`); a 404 means neither the
+    live tail nor the durable fold holds the row. */
+export function getEntryDetails(
+	sessionId: string,
+	entryId: string,
+	signal?: AbortSignal,
+): Promise<{ entry_id?: string; details?: unknown }> {
+	return request(`/api/sessions/${encodeURIComponent(sessionId)}/entries/${encodeURIComponent(entryId)}/details`, {
+		signal,
+	});
+}
+
 /** Older transcript entries for lazy loading. ``before`` is the id of the
     oldest entry the client already has; the daemon returns the page
     immediately older than it (chronological within the page) plus whether

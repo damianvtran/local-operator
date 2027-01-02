@@ -252,7 +252,7 @@ describe("live session inline UI negotiation", () => {
 		.map(([, options]) => JSON.parse(String(options?.body)));
 	const replies = { ...projection, inline_ui: overlay([{ offset: 0, payload: actions }, { offset: 0, payload: preferences }]) };
 	const openReplies = async () => {
-		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&have=`);
+		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy&have=`);
 		await emit(replies);
 		return emit;
 	};
@@ -513,7 +513,7 @@ describe("live session inline UI negotiation", () => {
 	});
 
 	it("renders exact overlay text through SSE and returns to source on a full repaint without it", async () => {
-		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&have=`);
+		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy&have=`);
 		await emit({ ...projection, inline_ui: overlay() });
 		const before = screen.getByText("📈 Before");
 		const after = screen.getByText("After");
@@ -585,7 +585,7 @@ describe("live session inline UI negotiation", () => {
 			entries: [historicalAnswer, entry("Duplicate live answer")], has_more: false,
 			inline_ui: { version: 1, messages: { "older-answer": historicalOverlay, answer: historicalOverlay } },
 		} : {}));
-		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&have=`);
+		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy&have=`);
 		const pinned = { ...projection, transcript_head_pinned: true,
 			transcript: [entry("Opener", { kind: "user", id: "opener" }), ...projection.transcript] };
 		await emit({ ...pinned, inline_ui: overlay() });
@@ -604,7 +604,7 @@ describe("live session inline UI negotiation", () => {
 	});
 
 	it("shows server-projected live prose with no widget before a typed overlay arrives", async () => {
-		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&have=`);
+		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1&tail=20&details=lazy&have=`);
 		await emit({ ...projection, streaming: true, transcript: [entry("Partial answer", { final: false })] });
 		expect(screen.getByText("Partial answer")).toBeTruthy();
 		expect(screen.queryByRole("table")).toBeNull();
