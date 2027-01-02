@@ -742,3 +742,128 @@ async def test_a_delta_published_during_the_snapshot_build_does_not_stale_the_fo
     assert ticked["latest_details"]["progress"] == "tick during build"
     assert len(follow_up["payload"]["changes"]["usage_components"]) == 2
     assert "live_events" in follow_up["payload"]["changes"]
+
+
+@pytest.mark.asyncio
+async def test_a_large_off_loop_delta_during_the_build_is_delivered_before_the_follow_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """MAJOR-2 regression: a delta large enough for ``_frontend``'s off-loop
+    drain is applied to the canonical store before its frame is published.
+    The follow-up must wait behind that queued frame (and every update queued
+    before it), or the renderer applies the later-stamped follow-up first and
+    drops the real delta at the same sequence -- losing title/todos/asks/etc."""
+    base_state = _state(2, cwd=str(tmp_path))
+    state = FrontendSessionState.model_validate(
+        {
+            **base_state.model_dump(mode="json"),
+            "usage_components": [_usage(i) for i in range(2)],
+        }
+    )
+    bridge = _bridge(tmp_path, state)
+    store, _ = bridge.remote.frontend_state_reference()
+    original_snapshot = bridge.snapshot
+    published: dict[str, Any] = {}
+    todos = [
+        {"name": f"Phase {i}", "items": [{"text": f"Task {i}", "status": "pending"}]}
+        for i in range(20)
+    ]
+
+    async def snapshot_then_large_delta(*args: Any, **kwargs: Any) -> Any:
+        frame = await original_snapshot(*args, **kwargs)
+        if kwargs.get("deferred_mount") is not None and not published:
+            current = store.state_reference()
+            update = FrontendUpdate(
+                epoch=current.epoch,
+                sequence=current.sequence + 1,
+                changes={
+                    "conversation_title": "Large tick during build",
+                    "todos": todos,
+                },
+            )
+            store.apply_update(update)
+            published["sequence"] = update.sequence
+            # 20 todos > _FRONTEND_OFFLOAD_COLLECTION_THRESHOLD: the real
+            # _frontend queues it for the off-loop drain and returns.
+            bridge._frontend(update)
+            assert getattr(bridge, "_frontend_pending"), "the delta must be queued off-loop"
+        return frame
+
+    monkeypatch.setattr(bridge, "snapshot", snapshot_then_large_delta)
+    sub = bridge.subscribe()
+    stream = bridge.events(sub, epoch=None, after_seq=0, open_frame=True, condensed=True)
+    frames: list[dict[str, Any]] = []
+
+    async def _collect() -> None:
+        async for candidate in stream:
+            frames.append(candidate)
+            if sum(1 for item in frames if item.get("type") == "frontend.update") >= 2:
+                return
+
+    try:
+        await asyncio.wait_for(_collect(), timeout=10)
+    finally:
+        await stream.aclose()
+        drain_task = getattr(bridge, "_frontend_drain_task", None)
+        if drain_task is not None:
+            await asyncio.wait_for(drain_task, timeout=10)
+
+    snapshot = next(item for item in frames if item.get("type") == "snapshot")
+    updates = [item for item in frames if item.get("type") == "frontend.update"]
+    assert len(updates) == 2, [item.get("type") for item in frames]
+    delta, follow_up = updates
+    # The real delta arrives FIRST and keeps every field it carried.
+    assert delta["payload"]["sequence"] == published["sequence"] == 1
+    assert delta["payload"]["changes"]["conversation_title"] == "Large tick during build"
+    assert len(delta["payload"]["changes"]["todos"]) == 20
+    # The follow-up follows it on the outer stream, same owner sequence.
+    assert follow_up["seq"] > delta["seq"]
+    assert follow_up["payload"]["epoch"] == follow_up["payload"]["changes"]["epoch"] == "e1"
+    assert follow_up["payload"]["sequence"] == delta["payload"]["sequence"]
+    assert len(follow_up["payload"]["changes"]["jobs"]) == 2
+    assert len(follow_up["payload"]["changes"]["usage_components"]) == 2
+
+    # Replay the renderer's sequence gate in delivery order.
+    current_sequence = snapshot["payload"]["frontend"]["snapshot"]["sequence"]
+    for frame in (delta, follow_up):
+        payload = frame["payload"]
+        full_state = payload["changes"].get("epoch") == payload["epoch"]
+        accepted = current_sequence < payload["sequence"] or (
+            current_sequence == payload["sequence"] and full_state
+        )
+        assert accepted, (current_sequence, payload["sequence"], full_state)
+        current_sequence = payload["sequence"]
+    # Had the follow-up overtaken the delta, the delta would be rejected.
+    assert follow_up["payload"]["sequence"] >= delta["payload"]["sequence"]
+
+
+def test_the_advanced_follow_up_bounds_live_events_like_the_wire_snapshot(tmp_path: Path) -> None:
+    """Round-1 MINOR-3: the current-state follow-up path must apply the same
+    live_events wire bound as ``sync_wire_payload`` (retained-end cap + text
+    clip) on a DETACHED copy, never the raw canonical rows."""
+    from local_operator.session.frontend_state import LIVE_EVENT_END_ROWS_MAX
+
+    events = [
+        {
+            "type": "tool_execution_end",
+            "tool_call_id": f"call-{i}",
+            "result": {"content": [{"type": "text", "text": f"row {i} " + "x" * 100_000}]},
+        }
+        for i in range(LIVE_EVENT_END_ROWS_MAX + 30)
+    ]
+    state = FrontendSessionState.model_validate(
+        {
+            **_state(1, cwd=str(tmp_path)).model_dump(mode="json"),
+            "live_events": events,
+        }
+    )
+    changes = module.DesktopSessionBridge._mount_deferred_changes(
+        state, frozenset({"jobs", "usage_components"})
+    )
+    bounded = changes["live_events"]
+    assert len(bounded) == LIVE_EVENT_END_ROWS_MAX
+    assert all(
+        len(row["result"]["content"][0]["text"]) < 100_000 for row in bounded
+    ), "the retained results are clipped to the shared frame budget"
+    assert len(state.live_events) == LIVE_EVENT_END_ROWS_MAX + 30, "the state is not mutated"
+    assert len(state.live_events[0]["result"]["content"][0]["text"]) == 100_006

@@ -186,6 +186,7 @@ from local_operator.session.frontend_state import (
     _bound_job_text_in_place,
     _bound_launch_ids_across_jobs,
     _bound_launch_prompts_across_jobs,
+    _bound_live_events_in_place,
     _bound_model_catalogue_in_place,
     _bound_peer_cycle_display_in_place,
     _bound_usage_diagnostics_in_place,
@@ -924,6 +925,29 @@ class _WireBuild:
 #: ``frontend.update`` frame (``_publish_snapshot_mount_follow_up``) so the
 #: opened view still gets them, off the click's critical frame.
 MOUNT_DEFERRED_FRONTEND_FIELDS: Final = ("jobs", "usage_components")
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingMountFollowUp:
+    """A mount follow-up queued behind in-flight frontend updates.
+
+    Updates that ``_frontend`` offloads (large deltas, or anything arriving
+    while a drain is running) are published asynchronously by
+    ``_drain_frontend_updates``. The follow-up must not overtake them: it
+    carries a LATER owner stamp, so the renderer would apply it first and then
+    reject the real delta at the same sequence as stale. This marker occupies
+    its FIFO slot in ``_frontend_pending`` and is emitted by the drain in
+    order, after every update queued before it.
+    """
+
+    epoch: str
+    subscription_id: str
+    payload: dict[str, Any]
+
+
+_PendingFrontendItem = (
+    tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str] | _PendingMountFollowUp
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -6106,8 +6130,27 @@ class DesktopSessionBridge:
                 item.model_dump(mode="json") if hasattr(item, "model_dump") else item
                 for item in _capped_components(components)
             ]
+        # The wire snapshot bounds live_events through ``sync_wire_payload``
+        # (retained-end cap, per-row text clip, notice localization). Rebuild
+        # from a detached wire copy and apply the SAME bound here, never the
+        # raw canonical state (which may be frozen and is shared) — round-1
+        # MINOR-3.
         live_events = getattr(state, "live_events", None)
-        changes["live_events"] = list(live_events) if isinstance(live_events, (list, tuple)) else []
+        wire_events = (
+            copy.deepcopy(_wire_value(list(live_events))) if live_events is not None else []
+        )
+        events_holder: dict[str, Any] = {"live_events": wire_events}
+        _bound_live_events_in_place(events_holder)
+        bounded_events = events_holder["live_events"]
+        if any(
+            isinstance(event, dict) and event.get("type") == "notice" for event in bounded_events
+        ):
+            from local_operator.i18n.messages import localize_notice_payload
+
+            for event in bounded_events:
+                if isinstance(event, dict) and event.get("type") == "notice":
+                    localize_notice_payload(event)
+        changes["live_events"] = bounded_events
         return changes
 
     def _publish_snapshot_mount_follow_up(
@@ -6136,15 +6179,23 @@ class DesktopSessionBridge:
         the bridge's outer sequence past the snapshot watermark and is never
         replayed (a later reconnect gets its own fresh snapshot and follow-up).
 
-        STAMPED FROM THE OWNER'S CURRENT STATE, NOT THE SNAPSHOT'S. Any frames
-        published during the snapshot build are delivered before this one (see
-        ``_mount_follow_up_fields``): stamping the snapshot's older owner
+        STAMPED FROM THE OWNER'S CURRENT STATE, NOT THE SNAPSHOT'S, AND QUEUED
+        BEHIND IN-FLIGHT FRONTEND UPDATES. Frames published during the snapshot
+        build are delivered before this one; stamping the snapshot's older owner
         sequence would make the renderer drop the follow-up as stale, and
         carrying the snapshot's older roster over a newer delta could overwrite
         what that delta changed. Re-reading the current fields and stamping its
         epoch/sequence keeps the follow-up consistent with whatever the client
-        has applied when it arrives; an epoch rollover during the build needs no
-        follow-up at all (the pending rollover update carries the full state).
+        has applied when it arrives. ``_frontend`` may however have QUEUED a
+        large delta off-loop (or any update while a drain is running) without
+        publishing its frame yet: publishing the follow-up now would overtake
+        it, stamping the later sequence first and making the renderer reject the
+        real delta at that same sequence. So when a drain is pending or running
+        the follow-up rides ``_frontend_pending`` as ``_PendingMountFollowUp``
+        after every update queued before it, and the drain publishes it in FIFO
+        order (its stamp was read from the state that includes exactly those
+        queued updates). An epoch rollover during the build needs no follow-up
+        at all (the pending rollover update carries the full state).
         """
         if not deferred or not isinstance(snapshot, dict):
             return False
@@ -6175,9 +6226,41 @@ class DesktopSessionBridge:
         else:
             changes = {"epoch": epoch, **deferred}
         update_payload = {"epoch": epoch, "sequence": sequence, "changes": changes}
-        return self.publish_to_subscription(
-            "frontend.update", update_payload, subscription_id=sub.id
-        )
+        return self._deliver_snapshot_mount_follow_up(sub, epoch, update_payload)
+
+    def _deliver_snapshot_mount_follow_up(
+        self, sub: DesktopSubscription, epoch: str, payload: dict[str, Any]
+    ) -> bool:
+        """Emit the follow-up after any in-flight frontend updates, or now.
+
+        The follow-up is live-only and addressed to one subscriber
+        (``publish_to_subscription``). When ``_frontend_pending`` holds updates
+        or a drain task is still running, those frames will publish later; the
+        marker keeps FIFO order so the follow-up lands AFTER them, at a stamp
+        consistent with the state they brought the client to.
+        """
+        pending: deque[_PendingFrontendItem] | None = getattr(self, "_frontend_pending", None)
+        drain_task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
+        if pending or (drain_task is not None and not drain_task.done()):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                if pending is None:
+                    pending = deque()
+                    self._frontend_pending = pending
+                pending.append(
+                    _PendingMountFollowUp(
+                        epoch=epoch,
+                        subscription_id=sub.id,
+                        payload=payload,
+                    )
+                )
+                if drain_task is None or drain_task.done():
+                    self._frontend_drain_task = loop.create_task(self._drain_frontend_updates())
+                return True
+        return self.publish_to_subscription("frontend.update", payload, subscription_id=sub.id)
 
     def publish_to_subscription(
         self, kind: str, payload: dict[str, Any], *, subscription_id: str
@@ -6783,9 +6866,7 @@ class DesktopSessionBridge:
             )
         )
         off_loop = is_large_jobs_rollover or is_large_delta
-        pending: (
-            deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
-        ) = getattr(self, "_frontend_pending", None)
+        pending: deque[_PendingFrontendItem] | None = getattr(self, "_frontend_pending", None)
         drain_task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
         has_queued = bool(pending) or (drain_task is not None and not drain_task.done())
         if off_loop or has_queued:
@@ -7003,18 +7084,24 @@ class DesktopSessionBridge:
             )
 
     async def _drain_frontend_updates(self) -> None:
-        pending: (
-            deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
-        ) = getattr(self, "_frontend_pending", None)
+        pending: deque[_PendingFrontendItem] | None = getattr(self, "_frontend_pending", None)
         current = asyncio.current_task()
         try:
             while pending:
                 if self._closing:
                     pending.clear()
                     break
-                update, cold_fields, watched_jobs, wire_capture, off_loop, item_epoch = (
-                    pending.popleft()
-                )
+                item = pending.popleft()
+                if isinstance(item, _PendingMountFollowUp):
+                    owner = self._mount_follow_up_owner()
+                    if not self._closing and (owner is None or owner[1] == item.epoch):
+                        self.publish_to_subscription(
+                            "frontend.update",
+                            item.payload,
+                            subscription_id=item.subscription_id,
+                        )
+                    continue
+                update, cold_fields, watched_jobs, wire_capture, off_loop, item_epoch = item
                 if item_epoch != self.epoch:
                     continue
                 try:

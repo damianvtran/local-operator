@@ -2244,11 +2244,16 @@ nothing is popped without being restored, and a session with neither list gets
 no follow-up frame). The follow-up carries
 the owner's CURRENT fields and epoch/sequence at publish time: any live delta
 published while the snapshot was being built is delivered BEFORE the follow-up,
-so the follow-up restates the current roster/receipts at the owner's current
-sequence (equal to the last applied delta, hence an accepted full-state merge)
-instead of the snapshot's older copy. If the owner epoch rolled over during the
-build no follow-up is sent — the pending rollover update already carries the
-full state. The follow-up is live-only (not replayed by outer seq; a reconnect
+and a delta that `_frontend` queued off-loop (large roster/collection tick, or
+any update while its drain is running) is chained ahead of the follow-up in the
+same FIFO — the follow-up is never published before a queued update it was
+stamped after. The follow-up then restates the current
+roster/receipts/live_events (live events bounded exactly as on the wire
+snapshot) at the owner's current sequence (equal to the last applied update,
+hence an accepted full-state merge) instead of the snapshot's older copy. If
+the owner epoch rolled over during the build (or before the queued follow-up
+is emitted) no follow-up is sent — the pending rollover update already carries
+the full state. The follow-up is live-only (not replayed by outer seq; a reconnect
 gets a fresh snapshot and its own follow-up). Non-paint opens — `GET .../{id}`
 without `open_frame`/`condensed`, or a bare SSE subscription with neither flag —
 keep both fields in `payload.frontend.snapshot` byte-for-byte as before.
