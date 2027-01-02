@@ -1163,10 +1163,15 @@ async def test_prewarm_ready_successor_warms_off_loop_and_coordinator_skips_comp
         "warm_cold_open_import",
         lambda name, cancelled=None: seen.append((f"cold:{name}", threading.get_ident())) or 1,
     )
+    catalogue_allow_network: list[bool] = []
     monkeypatch.setattr(
         first_request_warm,
         "warm_cold_open_model_catalogue",
-        lambda root, cancelled=None: seen.append(("model_catalogue", threading.get_ident())) or 1,
+        lambda root, cancelled=None, allow_network=True: (
+            catalogue_allow_network.append(allow_network)
+            or seen.append(("model_catalogue", threading.get_ident()))
+            or 1
+        ),
     )
     monkeypatch.setattr(
         async_http,
@@ -1175,6 +1180,7 @@ async def test_prewarm_ready_successor_warms_off_loop_and_coordinator_skips_comp
     )
     monkeypatch.setattr(tokens, "_ENCODING", None)
     monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
+    monkeypatch.setattr(tokens, "has_local_tokenizer_cache", lambda: True)
     monkeypatch.setattr(
         tokens,
         "warm_tokenizer",
@@ -1219,6 +1225,7 @@ async def test_prewarm_ready_successor_warms_off_loop_and_coordinator_skips_comp
             "tokenizer",
             "agent_avatar",
         ]
+        assert catalogue_allow_network == [False]
         assert all(tid != loop_thread for _, tid in seen), "all pre-READY warmups must run off-loop"
 
         # Now run _boot_warmup_coordinator with pre_ready_done=done: NONE of the
@@ -1312,11 +1319,12 @@ async def test_prewarm_ready_successor_respects_budget_and_cancellation_and_leav
     monkeypatch.setattr(
         first_request_warm,
         "warm_cold_open_model_catalogue",
-        lambda root, cancelled=None: seen.append("model_catalogue") or 1,
+        lambda root, cancelled=None, allow_network=True: seen.append("model_catalogue") or 1,
     )
     monkeypatch.setattr(async_http, "bundled_ssl_context", lambda: seen.append("ssl"))
     monkeypatch.setattr(tokens, "_ENCODING", None)
     monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
+    monkeypatch.setattr(tokens, "has_local_tokenizer_cache", lambda: True)
     monkeypatch.setattr(tokens, "warm_tokenizer", lambda: seen.append("tokenizer"))
     monkeypatch.setattr(agent_avatar, "agent_index", lambda root: seen.append("agent_avatar") or {})
 
@@ -1378,5 +1386,292 @@ async def test_prewarm_ready_successor_respects_budget_and_cancellation_and_leav
         assert seen == []
     finally:
         release_slow.set()
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_ready_successor_model_catalogue_is_strictly_read_only_and_zero_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-2a regression: pre-READY catalogue warm never fetches, writes, or spawns SWR threads.
+
+    On a missing or stale models.dev cache, ``_prewarm_ready_successor`` must
+    skip network/writes/threads without consuming ``budget_s`` and omit
+    ``"model_catalogue"`` from ``pre_ready_done`` so post-cutover handles it.
+    On a fresh local cache, it warms in-memory and marks ``"model_catalogue"`` done.
+    """
+    import time as time_mod
+
+    from local_operator import agent_avatar, async_http
+    from local_operator.compaction import tokens
+    from local_operator.model import catalogue, prices
+    from local_operator.session import catalog as session_catalog
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.yml").write_text(
+        "values:\n  hosting: openai\n  model_name: gpt-5\n", encoding="utf-8"
+    )
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _noop_resolve(_app: Any) -> Any:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        app_module, "desktop_settings_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(
+        app_module, "desktop_answer_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: 0)
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(app_module, "_legacy_gate_matchers", lambda: ())
+    monkeypatch.setattr(first_request_warm, "cold_open_import_roots", lambda: ())
+    monkeypatch.setattr(async_http, "bundled_ssl_context", lambda: None)
+    monkeypatch.setattr(tokens, "_ENCODING", object())
+    monkeypatch.setattr(agent_avatar, "agent_index", lambda root: {})
+
+    # Pin catalogue cache dir and fail loudly on ANY network/write/revalidation attempt.
+    monkeypatch.setattr(catalogue, "default_cache_dir", lambda: cache_dir)
+    monkeypatch.setattr(
+        prices, "_fetch", lambda *a, **kw: pytest.fail("pre-READY called prices._fetch")
+    )
+    monkeypatch.setattr(
+        catalogue,
+        "_schedule_revalidate",
+        lambda *a, **kw: pytest.fail("pre-READY spawned revalidation thread"),
+    )
+    monkeypatch.setattr(
+        catalogue,
+        "_write_cache",
+        lambda *a, **kw: pytest.fail("pre-READY wrote catalogue cache file"),
+    )
+    monkeypatch.setattr(
+        httpx, "get", lambda *a, **kw: pytest.fail("pre-READY made outbound httpx.get")
+    )
+
+    cfg_before = sorted(p.relative_to(cfg_dir).as_posix() for p in cfg_dir.rglob("*"))
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    try:
+        # 1. Missing/cold cache: zero network, zero writes, leaves model_catalogue undone,
+        #    while subsequent ssl/tokenizer/agent_avatar still complete rapidly.
+        done_missing = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            cfg_dir,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert "model_catalogue" not in done_missing
+        assert {"ssl", "tokenizer", "agent_avatar"} <= done_missing
+        assert list(cache_dir.iterdir()) == []
+        assert sorted(p.relative_to(cfg_dir).as_posix() for p in cfg_dir.rglob("*")) == cfg_before
+
+        # 2. Stale cache (past SOFT_TTL_S): still read-only & omitted from pre_ready_done.
+        cache_file = cache_dir / f"{prices.PRICE_CATALOGUE_KEY}.json"
+        doc_payload = {
+            "capture": 5,
+            "etag": None,
+            "providers": {
+                "openai": {
+                    "gpt-5": {
+                        "name": "GPT-5",
+                        "cost": {"input": 1.25, "output": 10.0, "cache_read": 0.125},
+                        "limit": {"context": 400000, "output": 128000},
+                    }
+                }
+            },
+        }
+        cache_file.write_text(
+            json.dumps(
+                {
+                    "fetched_at": time_mod.time() - catalogue.SOFT_TTL_S - 60.0,
+                    "payload": doc_payload,
+                }
+            ),
+            encoding="utf-8",
+        )
+        done_stale = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            cfg_dir,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert "model_catalogue" not in done_stale
+        assert {"ssl", "tokenizer", "agent_avatar"} <= done_stale
+
+        # 3. Fresh cache (< SOFT_TTL_S) with priced configured model: warms in-memory
+        #    with zero network/writes and marks "model_catalogue" done.
+        cache_file.write_text(
+            json.dumps({"fetched_at": time_mod.time(), "payload": doc_payload}),
+            encoding="utf-8",
+        )
+        done_fresh = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            cfg_dir,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert "model_catalogue" in done_fresh
+        assert sorted(p.relative_to(cfg_dir).as_posix() for p in cfg_dir.rglob("*")) == cfg_before
+    finally:
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_ready_successor_tokenizer_is_strictly_zero_network_when_uncached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-2b regression: pre-READY tokenizer warm skips uncached/corrupt tiktoken assets."""
+    import hashlib
+
+    from local_operator import agent_avatar, async_http
+    from local_operator.compaction import tokens
+    from local_operator.session import catalog as session_catalog
+
+    async def _noop_resolve(_app: Any) -> Any:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        app_module, "desktop_settings_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(
+        app_module, "desktop_answer_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: 0)
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(app_module, "_legacy_gate_matchers", lambda: ())
+    monkeypatch.setattr(first_request_warm, "cold_open_import_roots", lambda: ())
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_model_catalogue", lambda *a, **kw: 0)
+    monkeypatch.setattr(async_http, "bundled_ssl_context", lambda: None)
+    monkeypatch.setattr(agent_avatar, "agent_index", lambda root: {})
+    monkeypatch.setattr(tokens, "_ENCODING", None)
+    monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
+    monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
+
+    empty_cache = tmp_path / "empty-tiktoken"
+    empty_cache.mkdir()
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(empty_cache))
+    monkeypatch.setattr(
+        tokens,
+        "warm_tokenizer",
+        lambda: pytest.fail("pre-READY called warm_tokenizer without a verified local cache"),
+    )
+
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    try:
+        # 1. Missing cache file -> zero network, zero writes, omitted from pre_ready_done.
+        assert tokens.has_local_tokenizer_cache() is False
+        done_missing = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert "tokenizer" not in done_missing
+        assert list(empty_cache.iterdir()) == []
+
+        # 2. Corrupt cache file (wrong SHA256) -> still skipped, never deletes or fetches.
+        cache_key = hashlib.sha1(tokens._CL100K_BLOBPATH.encode("utf-8")).hexdigest()
+        bad_file = empty_cache / cache_key
+        bad_file.write_bytes(b"corrupted-bpe-ranks")
+        assert tokens.has_local_tokenizer_cache() is False
+        done_corrupt = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert "tokenizer" not in done_corrupt
+        assert bad_file.read_bytes() == b"corrupted-bpe-ranks"
+
+        # 3. Caching disabled (TIKTOKEN_CACHE_DIR="") -> returns False (would hit network).
+        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "")
+        assert tokens.has_local_tokenizer_cache() is False
+
+        # 4. Verified local cache present -> calls warm_tokenizer and marks "tokenizer" done.
+        warmed: list[bool] = []
+        monkeypatch.setattr(tokens, "has_local_tokenizer_cache", lambda: True)
+        monkeypatch.setattr(tokens, "warm_tokenizer", lambda: warmed.append(True))
+        done_cached = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert warmed == [True]
+        assert "tokenizer" in done_cached
+    finally:
+        cancelled.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_cold_open_imports_does_not_mark_done_when_deadline_expires_on_final_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-4 regression: deadline expiry on final root must not mark cold_open_imports done."""
+    from local_operator.session import catalog as session_catalog
+
+    async def _noop_resolve(_app: Any) -> Any:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        app_module, "desktop_settings_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(
+        app_module, "desktop_answer_intents", SimpleNamespace(resolved_off_loop=_noop_resolve)
+    )
+    monkeypatch.setattr(session_catalog, "hydrate_binding_cache", lambda root: 0)
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(app_module, "_legacy_gate_matchers", lambda: ())
+    monkeypatch.setattr(
+        first_request_warm, "cold_open_import_roots", lambda: ("root_1", "root_final")
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock[0])
+
+    def _expiring_import(name: str, *, cancelled: threading.Event | None = None) -> int:
+        if name == "root_final":
+            # Expire deadline right as the final root runs so stop_event fires.
+            clock[0] = 200.0
+            if cancelled is not None and cancelled.is_set():
+                return 0
+        return 1
+
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_import", _expiring_import)
+
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    try:
+        done = await app_module._prewarm_ready_successor(
+            FastAPI(),
+            tmp_path,
+            executors,
+            boot_hydration_future=None,
+            cancelled=cancelled,
+            budget_s=5.0,
+        )
+        assert "binding_cache" in done
+        assert "dispatch" in done
+        assert "cold_open_imports" not in done
+    finally:
         cancelled.set()
         executors.shutdown(wait=True, cancel_futures=True)

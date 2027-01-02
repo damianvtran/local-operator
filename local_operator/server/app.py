@@ -468,25 +468,32 @@ async def _prewarm_ready_successor(
     def _warm_cold_open_imports() -> bool:
         from local_operator.server.utils import first_request_warm as warm_module
 
-        for name in warm_module.cold_open_import_roots():
+        roots = warm_module.cold_open_import_roots()
+        completed = 0
+        for name in roots:
             if stop_event.is_set():
                 return False
-            warm_module.warm_cold_open_import(name, cancelled=stop_event)
-        return not cancelled.is_set()
+            landed = warm_module.warm_cold_open_import(name, cancelled=stop_event)
+            if stop_event.is_set() and not landed:
+                return False
+            completed += 1
+        return completed == len(roots) and not stop_event.is_set()
 
     if await _run_bounded(_warm_cold_open_imports, "cold-open-imports"):
         done.add("cold_open_imports")
     if stop_event.is_set():
         return frozenset(done)
 
-    # 6. Configured model catalogue row.
+    # 6. Configured model catalogue row (strictly read-only / zero-network pre-READY).
     def _warm_model_catalogue() -> bool:
         if stop_event.is_set():
             return False
         from local_operator.server.utils import first_request_warm as warm_module
 
-        warm_module.warm_cold_open_model_catalogue(config_dir, cancelled=stop_event)
-        return not stop_event.is_set()
+        landed = warm_module.warm_cold_open_model_catalogue(
+            config_dir, cancelled=stop_event, allow_network=False
+        )
+        return bool(landed) and not stop_event.is_set()
 
     if await _run_bounded(_warm_model_catalogue, "model-catalogue"):
         done.add("model_catalogue")
@@ -507,17 +514,20 @@ async def _prewarm_ready_successor(
     if stop_event.is_set():
         return frozenset(done)
 
-    # 8. Tokenizer encoding.
+    # 8. Tokenizer encoding (strictly local verified cache only; zero network pre-READY).
     def _warm_tokenizer() -> bool:
         if stop_event.is_set():
             return False
         from local_operator.compaction import tokens
 
-        if getattr(tokens, "_ENCODING", None) is None and not getattr(
-            tokens, "_ENCODING_FAILED", False
-        ):
-            tokens.warm_tokenizer()
-        return not cancelled.is_set()
+        if getattr(tokens, "_ENCODING", None) is not None:
+            return not stop_event.is_set()
+        if getattr(tokens, "_ENCODING_FAILED", False):
+            return False
+        if not tokens.has_local_tokenizer_cache():
+            return False
+        tokens.warm_tokenizer()
+        return not stop_event.is_set()
 
     if await _run_bounded(_warm_tokenizer, "tokenizer"):
         done.add("tokenizer")
@@ -2167,26 +2177,32 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # incumbent is still 100% open) so the cutover and immediate Desktop
         # reconnect find imports, route dispatch caches, SSL, tokenizer, model
         # catalogue, binding cache, and agent avatars already warm.
-        pre_ready_done = await _prewarm_ready_successor(
-            app,
-            config_dir,
-            executors,
-            boot_hydration_future=boot_hydration_future,
-            cancelled=warmup_cancelled,
-        )
-        phases.mark("pre-ready warm")
+        # Kept inside the same cleanup ``try:`` as ``await_successor_handoff_commit``
+        # so cancellation or failure during pre-READY warmup tears down boot
+        # tasks, scheduler, hub_sync, event_broker, hub pool, and executors
+        # cleanly without leaking resources.
         try:
+            pre_ready_done = await _prewarm_ready_successor(
+                app,
+                config_dir,
+                executors,
+                boot_hydration_future=boot_hydration_future,
+                cancelled=warmup_cancelled,
+            )
+            phases.mark("pre-ready warm")
             successor_handoff_commit = await serve_reload.await_successor_handoff_commit(
                 app, successor_handoff
             )
         except BaseException as exc:
+            warmup_cancelled.set()
             if isinstance(exc, serve_reload.HandoffAborted):
                 logger.info("serve handoff: ready successor exiting before serving (%s)", exc)
+            elif isinstance(exc, asyncio.CancelledError):
+                logger.info("serve handoff: ready successor cancelled before serving")
             else:
                 serve_reload.report_successor_boot_error(
                     successor_handoff, f"{type(exc).__name__}: {exc}"
                 )
-            warmup_cancelled.set()
             pre_tasks: list[asyncio.Task[Any]] = [
                 t
                 for t in (
@@ -2226,6 +2242,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await asyncio.to_thread(executors.shutdown, True, True)
             except Exception:  # noqa: BLE001 — teardown never masks abort
                 pass
+            if getattr(app.state, "executors", None) is executors:
+                app.state.executors = None
             raise
         # COMMIT received and live listener adopted: keep serve record
         # unpublished, scheduler/hub fenced, and background tasks deferred

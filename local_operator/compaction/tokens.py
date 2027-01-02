@@ -108,7 +108,9 @@ import hashlib
 import itertools
 import json
 import logging
+import os
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -611,6 +613,45 @@ def reset_tokenizer_state() -> None:
     with _CACHE_LOCK:
         _TEXT_LENGTH_CACHE.clear()
         _TEXT_LENGTH_CACHE_USED = 0
+
+
+#: ``tiktoken``'s ``cl100k_base`` BPE asset coordinates, used only by
+#: :func:`has_local_tokenizer_cache` to verify that warming the encoding can
+#: complete strictly from local disk without triggering a network download or
+#: cache write (ready-successor pre-READY warm gate).
+_CL100K_BLOBPATH = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+_CL100K_EXPECTED_HASH = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+
+
+def has_local_tokenizer_cache() -> bool:
+    """Whether ``cl100k_base`` is resident in memory or verified on local disk.
+
+    Pure read-only check (zero network, zero disk writes). Used by the
+    ready-successor pre-READY warm gate so an uncached host never downloads or
+    writes tiktoken rank files before cutover; Wave 1 warms it post-cutover.
+    """
+    if _ENCODING is not None:
+        return True
+    if _ENCODING_FAILED:
+        return False
+    if "TIKTOKEN_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["TIKTOKEN_CACHE_DIR"]
+    elif "DATA_GYM_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["DATA_GYM_CACHE_DIR"]
+    else:
+        cache_dir = os.path.join(tempfile.gettempdir(), "data-gym-cache")
+    if not cache_dir:
+        return False
+    cache_key = hashlib.sha1(_CL100K_BLOBPATH.encode("utf-8")).hexdigest()  # noqa: S324
+    cache_path = os.path.join(cache_dir, cache_key)
+    try:
+        if not os.path.isfile(cache_path):
+            return False
+        with open(cache_path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return False
+    return hashlib.sha256(data).hexdigest() == _CL100K_EXPECTED_HASH
 
 
 def warm_tokenizer() -> None:

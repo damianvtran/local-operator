@@ -430,6 +430,13 @@ class SchedulerService:
         try:
             loaded_states = await asyncio.to_thread(self._read_all_agent_states)
             now_utc = datetime.now(timezone.utc)
+            # Defer spawning immediate replay triggers until AFTER every agent's
+            # pruned ``save_agent_state`` write finishes on disk: calling
+            # ``_spawn_trigger`` before ``await asyncio.to_thread(save_agent_state, ...)``
+            # yields to ``_trigger_agent_task_inner`` while non-atomic
+            # ``write_jsonl(..., "w")`` is truncating ``schedules.jsonl``, racing
+            # the triggered read and dropping the replayed run.
+            pending_triggers: list[tuple[str, str, str]] = []
             for agent_id, agent_state, load_exc in loaded_states:
                 agent_state_needs_saving = False
                 try:
@@ -484,10 +491,8 @@ class SchedulerService:
                                     f"(start: {schedule_item.start_time_utc}). "
                                     "Triggering now (non-blocking)."
                                 )
-                                self._spawn_trigger(
-                                    agent_id_str=agent_id_str,
-                                    schedule_id_str=job_id_str,
-                                    prompt=schedule_item.prompt,
+                                pending_triggers.append(
+                                    (agent_id_str, job_id_str, schedule_item.prompt)
                                 )
                             else:
                                 logger.debug(
@@ -529,10 +534,8 @@ class SchedulerService:
                                         f"{expected_run_time}, grace: {grace_delta}). "
                                         "Triggering now (non-blocking)."
                                     )
-                                    self._spawn_trigger(
-                                        agent_id_str=agent_id_str,
-                                        schedule_id_str=job_id_str,
-                                        prompt=schedule_item.prompt,
+                                    pending_triggers.append(
+                                        (agent_id_str, job_id_str, schedule_item.prompt)
                                     )
 
                         # Always ensure the job is (re)added for future runs
@@ -552,6 +555,13 @@ class SchedulerService:
                         f"Error loading or processing schedules for " f"agent {agent_id}: {str(e)}",
                         exc_info=True,
                     )
+
+            for agent_id_str, job_id_str, prompt in pending_triggers:
+                self._spawn_trigger(
+                    agent_id_str=agent_id_str,
+                    schedule_id_str=job_id_str,
+                    prompt=prompt,
+                )
             logger.debug("Finished loading and processing agent schedules.")
         except Exception as e:
             logger.error(

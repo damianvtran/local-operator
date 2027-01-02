@@ -2508,3 +2508,97 @@ def test_ready_successor_prewarm_before_ready_post_cutover_ordering_and_gate_pre
 
     asyncio.run(scenario(fail_activation_before_coordinator=False))
     asyncio.run(scenario(fail_activation_before_coordinator=True))
+
+
+@POSIX_ONLY
+def test_ready_successor_cancel_mid_prewarm_tears_down_all_resources_without_boot_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """MAJOR-3 regression: cancelling lifespan mid-prewarm cleans up all resources cleanly."""
+    from local_operator.server.utils.event_broker import EventBroker
+
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
+
+    async def scenario() -> None:
+        bootstrap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bootstrap.bind(("127.0.0.1", 0))
+        bootstrap.listen(4)
+        succ_owner = handoff.ListenerOwner(object(), servers=[], listener=bootstrap)
+
+        prewarm_entered = asyncio.Event()
+        boot_errors: list[tuple[Any, str]] = []
+        broker_closed: list[bool] = []
+        hub_pool_unbound: list[bool] = []
+
+        async def _blocking_prewarm(*_a: Any, **_kw: Any) -> frozenset[str]:
+            prewarm_entered.set()
+            await asyncio.Event().wait()
+            return frozenset()
+
+        orig_broker_close = EventBroker.close
+
+        def _spy_broker_close(self_broker: Any) -> None:
+            broker_closed.append(True)
+            orig_broker_close(self_broker)
+
+        from local_operator.team_bridge import http_pool as team_bridge_http_pool
+
+        orig_unbind = team_bridge_http_pool.unbind_hub_pool
+
+        async def _spy_unbind() -> None:
+            hub_pool_unbound.append(True)
+            await orig_unbind()
+
+        monkeypatch.setattr(serve_app_mod, "_prewarm_ready_successor", _blocking_prewarm)
+        monkeypatch.setattr(
+            serve_reload,
+            "report_successor_boot_error",
+            lambda h, reason: boot_errors.append((h, reason)),
+        )
+        monkeypatch.setattr(EventBroker, "close", _spy_broker_close)
+        monkeypatch.setattr(team_bridge_http_pool, "unbind_hub_pool", _spy_unbind)
+
+        monkeypatch.setenv(serve_reload.HANDOFF_SOCKET_ENV, str(tmp_path / "unused.sock"))
+        monkeypatch.setenv(serve_reload.HANDOFF_TOKEN_ENV, "cancel-mid-prewarm-token")
+        monkeypatch.setenv(serve_reload.HANDOFF_HOST_ENV, "127.0.0.1")
+        monkeypatch.setenv(serve_reload.HANDOFF_PORT_ENV, "1111")
+        monkeypatch.setenv(serve_reload.HANDOFF_INO_ENV, succ_owner.listener_ino)
+        monkeypatch.setenv(serve_reload.HANDOFF_PREDECESSOR_PID_ENV, str(os.getpid()))
+
+        test_app = FastAPI(lifespan=serve_app_mod.lifespan)
+        test_app.state.listener_owner = succ_owner
+        cm = test_app.router.lifespan_context(test_app)
+        enter_task = asyncio.create_task(cm.__aenter__())
+        try:
+            await asyncio.wait_for(prewarm_entered.wait(), timeout=15.0)
+            captured_executors = test_app.state.executors
+            assert captured_executors is not None
+            enter_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(enter_task, timeout=10.0)
+
+            # Clean cancellation must NOT report a boot error to the predecessor.
+            assert boot_errors == []
+            # All boot tasks must be cancelled and reaped.
+            assert test_app.state.aida_boot_task.done()
+            assert test_app.state.librarian_boot_task.done()
+            assert test_app.state.bridge_connector_boot_task.done()
+            # Scheduler, hub_sync, event_broker, hub_pool, and executors must all be torn down.
+            assert not test_app.state.scheduler_service.scheduler.running
+            assert test_app.state.hub_sync is None
+            assert broker_closed == [True]
+            assert hub_pool_unbound == [True]
+            assert test_app.state.executors is None
+            assert captured_executors.interactive._shutdown is True
+            assert captured_executors.background._shutdown is True
+            assert test_app.state.default_executor is None
+        finally:
+            if not enter_task.done():
+                enter_task.cancel()
+                await asyncio.gather(enter_task, return_exceptions=True)
+            succ_owner.close_master()
+            bootstrap.close()
+
+    asyncio.run(scenario())

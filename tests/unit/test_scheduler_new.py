@@ -790,3 +790,84 @@ async def test_load_all_agent_schedules_offloads_disk_io_and_isolates_errors(
         )
     finally:
         await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_load_all_agent_schedules_finishes_pruned_save_before_spawning_replay_trigger(
+    registry, monkeypatch
+):
+    """MAJOR-1 regression: pruned save finishes BEFORE past-due replay triggers spawn.
+
+    A single agent with one inactive schedule and one past-due one-time schedule
+    must persist the pruned ``schedules.jsonl`` before ``_spawn_trigger`` fires
+    so ``_trigger_agent_task_inner`` never races a truncated ``write_jsonl`` file.
+    """
+    factory = FakeSessionFactory()
+    monkeypatch.setattr(session_factory, "create_session", factory)
+    job_manager = JobManager()
+    service = _make_service(registry, job_manager)
+    agent = _make_agent(registry, name="single-agent-race")
+
+    now = datetime.now(timezone.utc)
+    inactive_sched = _add_schedule(
+        registry,
+        agent.id,
+        one_time=False,
+        interval=10,
+        unit=ScheduleUnit.MINUTES,
+        start_time_utc=now + timedelta(minutes=10),
+        is_active=False,
+    )
+    past_due_sched = _add_schedule(
+        registry,
+        agent.id,
+        one_time=True,
+        interval=0,
+        start_time_utc=now - timedelta(minutes=2),
+        is_active=True,
+    )
+
+    events: list[str] = []
+    orig_save = registry.save_agent_state
+    orig_load = registry.load_agent_state
+    orig_spawn = service._spawn_trigger
+    spawned = False
+
+    def _spy_save(agent_id: str, state: Any) -> None:
+        if agent_id == agent.id and not spawned:
+            events.append("save_start")
+            time.sleep(0.05)  # widen race window deterministically
+            orig_save(agent_id, state)
+            events.append("save_end")
+            return
+        orig_save(agent_id, state)
+
+    def _spy_load(agent_id: str) -> Any:
+        if agent_id == agent.id and spawned:
+            events.append("trigger_load")
+        return orig_load(agent_id)
+
+    def _spy_spawn(agent_id_str: str, schedule_id_str: str, prompt: str) -> None:
+        nonlocal spawned
+        spawned = True
+        events.append("spawn_trigger")
+        orig_spawn(agent_id_str, schedule_id_str, prompt)
+
+    monkeypatch.setattr(registry, "save_agent_state", _spy_save)
+    monkeypatch.setattr(registry, "load_agent_state", _spy_load)
+    monkeypatch.setattr(service, "_spawn_trigger", _spy_spawn)
+
+    await service.start()
+    try:
+        await _wait_for(
+            lambda: str(past_due_sched.id) in job_manager.jobs
+            and job_manager.jobs[str(past_due_sched.id)].status == JobStatus.COMPLETED,
+            timeout=10.0,
+        )
+        assert events[:4] == ["save_start", "save_end", "spawn_trigger", "trigger_load"]
+        assert len(factory.sessions) == 1
+        final_state = orig_load(agent.id)
+        assert all(s.id != inactive_sched.id for s in final_state.schedules)
+        assert all(s.id != past_due_sched.id for s in final_state.schedules)
+    finally:
+        await service.shutdown()
