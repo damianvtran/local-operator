@@ -319,6 +319,35 @@ def test_cloud_clock_correction_in_list_detail_and_stream(bff_client, monkeypatc
     assert invalid["conversation_activity_at"] == "2027-01-01T10:10:10"
 
 
+@pytest.mark.parametrize("shape", ["flat", "nested", "outer", "omitted"])
+def test_detail_binds_explicit_id_before_publishing_clock(bff_client, monkeypatch, shape):
+    from unittest.mock import AsyncMock
+
+    tc, _ = bff_client
+    detail = {"title": "fixture-title", "conversation_activity_at": "2026-12-31T13:15:00Z"}
+    foreign = {**detail, "session_id": "other-session"}
+    payload = {
+        "flat": foreign,
+        "nested": {"session": foreign},
+        "outer": {"session_id": "other-session", "session": detail},
+        "omitted": detail,
+    }[shape]
+    request = AsyncMock(return_value=payload)
+    monkeypatch.setattr(CloudComputeClient, "_request", request)
+    monkeypatch.setattr(
+        cf.CloudLogin, "client", lambda self: CloudComputeClient(base_url=self.api_url)
+    )
+    response = tc.get("/v1/desktop/cloud-sessions/selected")
+    request.assert_awaited_once_with("GET", "/sessions/selected")
+    if shape == "omitted":
+        assert response.status_code == 200 and response.json() == detail
+    else:
+        assert response.status_code == 502
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["error"]["code"] == "cloud_request_failed"
+        assert all(value not in response.text for value in foreign.values())
+
+
 def test_bff_list_keeps_opaque_cursor_and_refuses_late_login(bff_client, monkeypatch):
     tc, fake = bff_client
     calls = []

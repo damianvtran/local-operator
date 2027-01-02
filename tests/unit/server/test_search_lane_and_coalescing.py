@@ -284,7 +284,16 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
             "session_id": "cs-10",
             "title": "Cloud mfa",
             "status": "failed",
+            "created_at": "not-a-timestamp",
             "conversation_activity_at": "2027-01-01T00:00:00",
+        }
+    )
+    legacy = CloudSessionSummary.from_dict(
+        {
+            "session_id": "cs-11",
+            "title": "Cloud mfa",
+            "status": "failed",
+            "created_at": 1_798_718_400_000,
         }
     )
     list_calls: list[dict[str, object]] = []
@@ -292,7 +301,7 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
     class FakeCache:
         async def alist(self, *, query: str, limit: int):
             list_calls.append({"query": query, "limit": limit})
-            return [summary, undated], False
+            return [summary, undated, legacy], False
 
     login_calls: list[int] = []
 
@@ -308,21 +317,34 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
         search_sessions(req, q="mfa", limit=10, include_archived=False, include_peers=False),
         timeout=5.0,
     )
-    assert len(login_calls) == 1, login_calls
+    # Capture the login before the list and verify again immediately before publication.
+    assert len(login_calls) == 2, login_calls
     assert list_calls == [{"query": "mfa", "limit": 10}], list_calls
     assert isinstance(resp, CRUDResponse)
     payload = resp.model_dump(mode="json")["result"]
     assert isinstance(payload, dict)
     # Validate the real FastAPI response_model contract on the merged rows too.
     validated = SessionSearch.model_validate(payload)
-    assert [row.id for row in validated.sessions] == ["local-1", "cloud:cs-9", "cloud:cs-10"]
-    assert [row.mtime for row in validated.sessions] == [1_700_000_000.0, 1_798_416_000.0, 0.0]
+    assert [row.id for row in validated.sessions] == [
+        "local-1",
+        "cloud:cs-9",
+        "cloud:cs-10",
+        "cloud:cs-11",
+    ]
+    assert [row.mtime for row in validated.sessions] == [
+        1_700_000_000.0,
+        1_798_416_000.0,
+        0.0,
+        1_798_718_400.0,
+    ]
     cloud_row = validated.sessions[1]
     assert cloud_row.name == "Cloud mfa" and cloud_row.locality == "cloud"
     assert cloud_row.conversation_activity_at == "2026-12-28T00:00:00Z"
     assert cloud_row.created_at == "2026-12-27T00:00:00Z"
-    local, _, invalid = validated.model_dump(mode="json")["sessions"]
-    assert "conversation_activity_at" not in invalid
+    local, _, invalid, created_only = validated.model_dump(mode="json")["sessions"]
+    assert created_only["created_at"] == "1798718400000"
+    assert "conversation_activity_at" not in created_only
+    assert "conversation_activity_at" not in invalid and "created_at" not in invalid
     assert "conversation_activity_at" not in local and "created_at" not in local
     assert cloud_row.pinned is True and cloud_row.archived is False
 

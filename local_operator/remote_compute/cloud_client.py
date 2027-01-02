@@ -806,11 +806,15 @@ class CloudComputeClient:
 
     async def get_session(self, session_id: str) -> dict[str, Any]:
         payload = await self._request("GET", f"/sessions{_session_path(session_id)}")
-        if isinstance(payload, dict) and isinstance(payload.get("session"), dict):
-            return payload["session"]
         if not isinstance(payload, dict):
             raise RemoteComputeError("Radient returned an invalid cloud session detail.")
-        return payload
+        # Legacy detail may omit the ID, but an explicit contradiction cannot
+        # identify the requested session. Check both shapes before unwrapping.
+        nested = payload.get("session")
+        for part in (payload, nested):
+            if isinstance(part, dict) and part.get("session_id", session_id) != session_id:
+                raise UnreadableEnvelope("cloud_session_identity_mismatch")
+        return nested if isinstance(nested, dict) else payload
 
     async def get_summary(self, session_id: str) -> CloudSessionSummary:
         detail = await self.get_session(session_id)

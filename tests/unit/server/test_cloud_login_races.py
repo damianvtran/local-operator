@@ -202,6 +202,63 @@ async def test_stale_pin_never_installs_a_rollback_over_b(origin: Origin) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["switch", "logout", "relogin", "unavailable"])
+async def test_warm_search_rechecks_login_after_filtering(origin, monkeypatch, change):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+
+    from local_operator.server.desktop import require_desktop
+    from local_operator.server.routes import desktop_sessions
+
+    async def desktop_fixture() -> None:
+        pass
+
+    app = FastAPI()
+    app.include_router(desktop_sessions.router)
+    app.dependency_overrides[require_desktop] = desktop_fixture
+    prefix = [
+        dict(id=kind, locality=kind, name="title", mtime=1.0, pinned=False, archived=False, rank=0)
+        for kind in ("local", "remote")
+    ]
+    app.state.desktop_sessions = SimpleNamespace(search=AsyncMock(return_value=prefix))
+    origin.row = replace(origin.row, conversation_activity_at="2026-12-31T13:15:00Z")
+    cache = cf.cloud_listing_cache()
+    assert await cache.alist(force=True) == ([origin.row], False)
+    list_again = AsyncMock(side_effect=AssertionError("expected warm cache"))
+    monkeypatch.setattr(origin, "list_sessions", list_again)
+    original_filter = cache._filter
+    observed = []
+
+    def unavailable():
+        raise OSError("identity unavailable")
+
+    def filter_then_switch(*args):
+        matches = original_filter(*args)
+        observed.extend(matches)
+        if change == "unavailable":
+            monkeypatch.setattr(cache, "selected_login", unavailable)
+        elif change == "relogin":
+            origin.login = replace(origin.a, incarnation="new")
+        else:
+            origin.login = origin.b if change == "switch" else None
+        return matches
+
+    monkeypatch.setattr(cache, "_filter", filter_then_switch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/desktop/sessions/search?q=title&include_peers=true")
+    assert response.status_code == 200
+    assert observed == [origin.row]
+    list_again.assert_not_called()
+    hits = response.json()["result"]["sessions"]
+    assert [row["id"] for row in hits] == ["local", "remote"]
+    assert all("conversation_activity_at" not in row for row in hits)
+
+
+@pytest.mark.asyncio
 async def test_expired_search_hit_survives_pending_refresh_and_cancelled_miss(origin, monkeypatch):
     cache = cf.cloud_listing_cache()
     assert await cache.alist() == ([origin.row], False)
