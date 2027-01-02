@@ -20,6 +20,7 @@ from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar, get_args
 
+from local_operator.asks.surfaces import is_desktop_answer
 from local_operator.harness.message_types import PEER_DELIVERABLE_CUSTOM_TYPES
 from local_operator.providers.replay import visible_fingerprint
 from local_operator.session import compression, open_io
@@ -29,7 +30,7 @@ from local_operator.session.condensed_reader import (
 )
 from local_operator.session.input_classifiers import (
     INPUT_SURFACE_KEY,
-    REMOTE_PROMPT_KEY,
+    ON_SCREEN_TURN_KEY,
 )
 from local_operator.session.row_clip import wire_size
 from local_operator.session.runtime.inline_ui_egress import (
@@ -230,16 +231,17 @@ def _desktop_driver(
     directory: Path,
     previous: _Driver | None,
 ) -> _Driver | None:
-    from local_operator.network.origin import MESH_ORIGIN_PAYLOAD_KEY
-
     payload = row["payload"]
-    provider = payload.get("provider_payload") or {}
+    provider = payload.get("provider_payload")
+    # Local prompts and steers carry only the connection's surface and,
+    # for the desktop HUD, an on-screen flag. Require that positive shape
+    # before considering either a declaration or a historical receipt.
     if (
         payload.get("kind") != "message"
+        or not isinstance(provider, dict)
         or provider.get(INPUT_SURFACE_KEY) != "desktop"
-        or provider.get("harness_injected")
-        or provider.get(REMOTE_PROMPT_KEY)
-        or MESH_ORIGIN_PAYLOAD_KEY in provider
+        or not provider.keys() <= {INPUT_SURFACE_KEY, ON_SCREEN_TURN_KEY}
+        or provider.get(ON_SCREEN_TURN_KEY, True) is not True
     ):
         return None
     admission = _inline_ui_admission(row)
@@ -625,17 +627,11 @@ def _scan(
                 # Older answer rows omitted surface entirely. They cannot
                 # establish admission; they may continue a proven driver only
                 # absent an explicit veto or conflicting attribution.
-                by = details.get("answered_by")
                 accepted = (
                     payload.get("attribution") == "user"
                     and details.get("status") == "answered"
                     and _inline_ui_admission(row) is not False
-                    and (
-                        "answered_by" not in details
-                        or isinstance(by, dict)
-                        and by.get("surface") == "desktop"
-                        and "mesh_origin" not in by
-                    )
+                    and ("answered_by" not in details or is_desktop_answer(details["answered_by"]))
                 )
                 if not accepted:
                     proof.driver = None

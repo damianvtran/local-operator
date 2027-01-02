@@ -66,6 +66,7 @@ from local_operator.asks.surfaces import (
     VERIFIED_CHAT_SURFACES,
     by_record,
     forget_minted,
+    is_desktop_answer,
     minted_here,
     note_minted,
     weakest_surface,
@@ -2855,10 +2856,7 @@ class AskQueue:
         # Only the queue sees the receiving runtime's surface stamp. Keep a
         # presentation-only veto out of details: publishing answered_by there
         # would change unrelated profile-consent and provider semantics.
-        by = record.get("answered_by")
-        message._inline_ui_driver_veto = not (
-            isinstance(by, Mapping) and by.get("surface") == "desktop" and "mesh_origin" not in by
-        )
+        message._inline_ui_driver_veto = not is_desktop_answer(record.get("answered_by"))
         return message
 
     def _secret_answer_lost(self, record: Mapping[str, Any]) -> bool:

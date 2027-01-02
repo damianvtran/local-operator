@@ -13423,6 +13423,64 @@ async def test_desktop_passive_declaration_survives_without_receipts_or_attachme
 
 
 @pytest.mark.asyncio
+async def test_desktop_presentation_requires_local_provenance_envelopes(tmp_path):
+    """A desktop label alone cannot override extra or contradictory origin facts."""
+    from local_operator.asks.queue import AskQueue
+    from local_operator.asks.surfaces import (
+        APP_SIGNATURE_PROOF,
+        ProvenSurface,
+        by_record,
+    )
+    from local_operator.harness.types import CustomMessage
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.session import (
+        _stamp_input_surface,
+        _stamp_on_screen_turn,
+    )
+
+    sid = "a123456789ab"
+    directory = tmp_path / "sessions" / sid
+    journal = Transcript(directory)
+    queue = AskQueue(None, config_dir=tmp_path, session_id=sid)
+    signed = by_record(ProvenSurface("desktop", APP_SIGNATURE_PROOF))
+    results = []
+    expected = set()
+    for extra, by, local in (
+        ({}, signed, True),
+        ({}, {**signed, "message_id": "quoted"}, True),
+        ({"other_origin": {}}, signed, False),
+        ({"lop_remote_prompt": True}, signed, False),
+        ({}, {"surface": "remote"}, False),
+        ({}, {**signed, "other_origin": {}}, False),
+        ({}, {**signed, "mesh_origin": {}}, False),
+    ):
+        for queued in (False, True):
+            user = Message.user("Review", provider_payload=extra)
+            _stamp_input_surface(user, "desktop")
+            _stamp_on_screen_turn(user)
+            user._inline_ui_viewer_capable = True
+            await journal.append_message(user)
+            details = {"status": "answered", "answered_by": by}
+            answer = (
+                queue._response_message(
+                    {**details, "ask_id": str(uuid.uuid4()), "questions": [], "answers": {}}
+                )
+                if queued
+                else CustomMessage(custom_type="ask_response", attribution="user", details=details)
+            )
+            result = _legacy_widget_answer(
+                '```lop-ui\n{"type":"bar","title":"A","data":[["A",1]]}\n```'
+            )
+            await journal.append_messages([answer, result])
+            results.append(result.model_dump())
+            if local:
+                expected.add(result.id)
+    event = {"type": "history_delta", "messages": results}
+    page = await recover_widgets(directory, event, image_grid=True, budget=65_536)
+    assert set(page["inline_ui"]["messages"]) == expected
+
+
+@pytest.mark.asyncio
 async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api):
     from local_operator.harness.types import CustomMessage
     from local_operator.session.transcript import _fold_pre_cut_message_entry
