@@ -205,6 +205,9 @@ class _Driver:
     # Only pre-declaration journals have the original v1 marker + same-run
     # answer protocol. It neither establishes nor extends driver admission.
     legacy: bool = False
+    # V1 accepted folded evidence only if an opted-in plain steer carried
+    # a preceding marker. An opening prompt receipt is not that proof.
+    carried_marker: bool = False
     marked: bool = False
     answered: bool = False
     # Only the original human run can renew after ambiguous legacy mail.
@@ -248,7 +251,9 @@ def _desktop_driver(
         carried = bool(
             previous and previous.marked and _legacy_admission(directory, payload, v1_steer=True)
         )
-        return _Driver(offset, True if carried else None, legacy=True, marked=carried)
+        return _Driver(
+            offset, True if carried else None, legacy=True, carried_marker=carried, marked=carried
+        )
     return _Driver(None, False, legacy=True)
 
 
@@ -687,7 +692,12 @@ def _scan(
                     digest = hashlib.sha256(source.encode()).digest()
                     if _witnessed(payload, source):
                         rows[mid] = digest
-                    elif proof.driver and proof.driver.admission and _folded_response(payload):
+                    elif (
+                        proof.driver
+                        and proof.driver.admission
+                        and (not proof.suspended or proof.driver.carried_marker)
+                        and _folded_response(payload)
+                    ):
                         folded[mid] = (position, digest)
         handle.seek(max(0, size - DEFAULT_BUFFER_SIZE))
         proof.tail = hashlib.sha256(handle.read(min(size, DEFAULT_BUFFER_SIZE))).digest()

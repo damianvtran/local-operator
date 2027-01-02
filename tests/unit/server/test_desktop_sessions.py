@@ -13298,17 +13298,32 @@ async def test_original_marker_answer_protocol_is_separate_from_driver_admission
     async def admit(enabled):
         return {"accepted": True}
 
-    for case in ("same", "steer", "prompt", "modern", "explicit", "off", "new-run", "queued"):
+    for case in (
+        "same",
+        "original",
+        "steer",
+        "prompt",
+        "modern",
+        "explicit",
+        "off",
+        "new-run",
+        "queued",
+    ):
         prior = Message.user("Start.", provider_payload={"lop_input_surface": "desktop"})
         mark = Message.assistant(bar)
         mark._inline_ui_source_version = 1
         # The original v1 marker remains a historical fact if the old
         # media is gone. Only the *new* steer must prove its admission.
-        await journal.append_message(
-            prior, producer_command_id=str(uuid.uuid4()) if case == "steer" else None
-        )
+        command_id = str(uuid.uuid4()) if case in ("original", "steer") else None
+        if case == "original":
+            # A verified opening prompt predates the marker. It is not the
+            # marker-carrying steer required when the native witness is folded.
+            assert command_id
+            opening = Prompt(request_id=command_id, text=prior.text, inline_ui=True)
+            await receipts.run_prompt(f"{sid}:{command_id}", opening.model_dump(), admit)
+        await journal.append_message(prior, producer_command_id=command_id)
         await journal.append_message(mark)
-        if case != "same":
+        if case not in ("same", "original"):
             request = Prompt(
                 request_id=str(uuid.uuid4()),
                 text="Continue.",
@@ -13337,7 +13352,7 @@ async def test_original_marker_answer_protocol_is_separate_from_driver_admission
         reply.usage.at_ms = int(time.time() * 1000) + 1
         await journal.append_messages([answer, peer, reply])
         wanted[reply.id] = bar
-        if case in ("same", "steer"):
+        if case in ("same", "original", "steer"):
             expected.add(reply.id)
         if case == "steer":
             folded.add(reply.id)
