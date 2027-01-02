@@ -2788,14 +2788,19 @@ def _read_model() -> Any:
     return index_read_model
 
 
+#: ``write_index``'s ``expected_publication`` for a refresh that found NO cache
+#: head: the file must still be absent when the delayed writer publishes.
+_EXPECT_NO_PUBLICATION = ("absent",)
+
+
 def write_index(
     config_dir: str | Path,
     session_id: str,
     index: TranscriptIndex,
     *,
-    expected_publication: tuple[int, int, int] | None = None,
+    expected_publication: tuple[int, int, int] | tuple[str] | None = None,
     previous: tuple[tuple[int, int, int], dict[str, Any]] | None = None,
-) -> None:
+) -> bool:
     """Persist the index atomically (unique temp + replace), best-effort.
 
     THIS IS BASE'S WRITE PATH, plus one small locked step. The canonical document
@@ -2810,8 +2815,14 @@ def write_index(
     and the document it lands in must be one atomic step. Readers never take the
     lock — atomic replace is what protects them.
 
-    ``expected_publication`` is compare-and-publish for a delayed writer: it
-    republishes only the document it actually read.
+    ``expected_publication`` is compare-and-publish for a delayed writer
+    (``_EXPECT_NO_PUBLICATION`` for "the head was absent when I read it"): it
+    republishes only when the head is still the document this writer read (and
+    the journal still matches the derived signature); otherwise it declines and
+    returns ``False`` so a caller can re-read the newer publication instead of
+    overwriting it with a pre-pause snapshot. A write FAILURE (unwritable cache)
+    is logged and returns ``True``: retrying the scan cannot fix it, and the
+    best-effort contract is unchanged.
 
     ``previous`` is the document the CALLER already parsed, WITH the identity it
     was parsed from (``patch_naming`` reads it to build its merge). Handing it in
@@ -2838,15 +2849,26 @@ def write_index(
         try:
             with _publish_lock(path.with_suffix(".publish.lock")):
                 if expected_publication is not None:
-                    current = path.stat()
-                    if (
-                        current.st_ino,
-                        current.st_size,
-                        current.st_mtime_ns,
-                    ) != expected_publication:
-                        return
-                    if not _sig_matches(index.sig, _journal_path(config_dir, session_id).stat()):
-                        return
+                    try:
+                        current = path.stat()
+                        current_identity: tuple[int, int, int] | None = (
+                            current.st_ino,
+                            current.st_size,
+                            current.st_mtime_ns,
+                        )
+                    except OSError:
+                        current_identity = None
+                    if expected_publication == _EXPECT_NO_PUBLICATION:
+                        if current_identity is not None:
+                            return False
+                    elif current_identity != expected_publication:
+                        return False
+                    try:
+                        journal_st = _journal_path(config_dir, session_id).stat()
+                    except OSError:
+                        return False
+                    if not _sig_matches(index.sig, journal_st):
+                        return False
                 else:
                     latest = _previous_if_current(previous, path)
                     if latest is None:
@@ -2927,12 +2949,13 @@ def write_index(
                 session_id,
                 exc_info=True,
             )
-        return
+        return True
     # Reclaim outside the lock: unlink cost must not sit in the critical section.
     try:
         index_read_model.collect(config_dir, session_id, index_read_model.token_for(index))
     except OSError:
         pass
+    return True
 
 
 def _previous_if_current(
@@ -6206,49 +6229,61 @@ class _HeldBuildLock:
             return False
         handle: Any = None
         try:
-            import fcntl as _fcntl
-        except ImportError:  # pragma: no cover - Windows only
-            _fcntl = None  # type: ignore[assignment]
-        _msvcrt: Any = None
-        if _fcntl is None:  # pragma: no cover - Windows only
             try:
-                import msvcrt as _msvcrt
-            except ImportError:  # pragma: no cover - exotic platforms
-                _msvcrt = None
-        locking = getattr(_msvcrt, "locking", None) if _msvcrt is not None else None
-        if _fcntl is not None or locking is not None:
-            try:
-                handle = self.path.open("a")
-            except OSError:
-                handle = None  # Unopenable lock file: in-process half only.
-        held = True
-        if handle is not None:
-            while True:
+                import fcntl as _fcntl
+            except ImportError:  # pragma: no cover - Windows only
+                _fcntl = None  # type: ignore[assignment]
+            _msvcrt: Any = None
+            if _fcntl is None:  # pragma: no cover - Windows only
                 try:
-                    if _fcntl is not None:
-                        _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                    # ``handle`` is only opened when ``_fcntl`` or ``locking``
-                    # is available, so with no fcntl ``locking`` is set here;
-                    # the explicit check states that for the type checker
-                    # rather than silencing it with an ignore.
-                    elif locking is not None:  # pragma: no cover - Windows only
-                        handle.seek(0)
-                        locking(handle.fileno(), getattr(_msvcrt, "LK_NBLCK", 2), 1)
-                    break
+                    import msvcrt as _msvcrt
+                except ImportError:  # pragma: no cover - exotic platforms
+                    _msvcrt = None
+            locking = getattr(_msvcrt, "locking", None) if _msvcrt is not None else None
+            if _fcntl is not None or locking is not None:
+                try:
+                    handle = self.path.open("a")
                 except OSError:
-                    if time.monotonic() >= deadline:
-                        held = False
-                        break
-                    time.sleep(_BUILD_LOCK_POLL_S)
-        if not held:
+                    handle = None  # Unopenable lock file: in-process half only.
+            held = True
             if handle is not None:
-                handle.close()
+                while True:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        # ``handle`` is only opened when ``_fcntl`` or ``locking``
+                        # is available, so with no fcntl ``locking`` is set here;
+                        # the explicit check states that for the type checker
+                        # rather than silencing it with an ignore.
+                        elif locking is not None:  # pragma: no cover - Windows only
+                            handle.seek(0)
+                            locking(handle.fileno(), getattr(_msvcrt, "LK_NBLCK", 2), 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            held = False
+                            break
+                        time.sleep(_BUILD_LOCK_POLL_S)
+            if not held:
+                if handle is not None:
+                    handle.close()
+                thread_lock.release()
+                return False
+            self.thread_lock = thread_lock
+            self.handle = handle
+            self.held = True
+            return True
+        except BaseException:
+            # A KeyboardInterrupt or an unexpected failure in open/flock must
+            # release the in-process half (and the advisory handle if opened);
+            # the old ``_build_lock`` try/finally did this.
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
             thread_lock.release()
-            return False
-        self.thread_lock = thread_lock
-        self.handle = handle
-        self.held = True
-        return True
+            raise
 
     def release(self) -> None:
         if not self.held:
@@ -6264,11 +6299,12 @@ class _HeldBuildLock:
                 lock.release()
 
     def reacquire(self) -> bool:
-        """Retake after a pause handoff; a lost race leaves the scan unlocked.
+        """Retake after a pause handoff; may raise if acquisition is interrupted.
 
-        Same contract as a waiter that timed out :data:`_BUILD_LOCK_WAIT_S`:
-        the lock is a dedup optimisation and the cache write is atomic, so
-        scanning independently is safe. Never raises.
+        A lost race leaves this hold unheld and the scan running unlocked, the
+        same contract as a waiter that timed out :data:`_BUILD_LOCK_WAIT_S` (the
+        lock is a dedup optimisation; the cache write is atomic and the resume
+        race is guarded by ``write_index``'s compare-and-publish).
         """
         if self.held:
             return True
@@ -6330,7 +6366,7 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
     """:func:`refresh_index`'s ladder; the caller holds the session's build lock."""
     path = _journal_path(config_dir, session_id)
     yield_to = _YIELD_TO.get()
-    for attempt in (0, 1):
+    for attempt in range(3):
         # Pause BEFORE the stat (review round 1, MINOR-3): a pause between them
         # would let ``st`` age by up to the yield budget before it is compared
         # with the cache's signature.
@@ -6341,6 +6377,20 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
         except OSError:
             return None
         raw, previous = _read_indexed(config_dir, session_id, remember=True)
+        # The head this ladder read, for compare-and-publish below: the build
+        # lock can be handed off during a yield pause, so another builder (a
+        # request-path refresh, or another process) may publish a NEWER document
+        # while this scan is paused; that older derivation must not overwrite it.
+        receipt = raw.get("_publication_identity") if isinstance(raw, dict) else None
+        if isinstance(receipt, tuple) and len(receipt) == 3:
+            expected_publication: tuple[Any, ...] = receipt
+        else:
+            cache_st = _stat_or_none(index_path(config_dir, session_id))
+            expected_publication = (
+                (cache_st.st_ino, cache_st.st_size, cache_st.st_mtime_ns)
+                if cache_st is not None
+                else _EXPECT_NO_PUBLICATION
+            )
         if previous is not None and previous.journal_generation and _sig_matches(previous.sig, st):
             from local_operator.session import index_read_model
 
@@ -6369,7 +6419,7 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
                 # only moment that can see the whole cache directory.
                 _sweep_missing(config_dir)
         except _Replaced:
-            if attempt:
+            if attempt >= 2:
                 raise
             continue
         if yield_to is not None:
@@ -6415,7 +6465,28 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
             merged = dict(carried) if isinstance(carried, dict) else {}
             merged.update(fresh_section["items"])
             index.naming = {"prompt_version": NAMING_PROMPT_VERSION, "items": merged}
-        write_index(config_dir, session_id, index)
+        # Only an explicit ``False`` is the compare-and-publish decline; a
+        # substituted/legacy writer returning ``None`` is treated as settled.
+        if (
+            write_index(
+                config_dir,
+                session_id,
+                index,
+                expected_publication=expected_publication,
+            )
+            is not False
+        ):
+            return index
+        # Another writer published a newer head while this scan ran or paused
+        # (the build lock was handed off, or another process won it), or the
+        # journal moved during the pre-write pause. Do not clobber it: restart
+        # the ladder against the published state; the final attempt serves the
+        # newest document rather than writing its pre-pause derivation.
+        if attempt < 2:
+            continue
+        _raw_latest, latest_index = _read_indexed(config_dir, session_id, remember=True)
+        if latest_index is not None and latest_index.journal_generation:
+            return latest_index
         return index
     return None
 

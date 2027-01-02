@@ -3117,6 +3117,91 @@ async def test_a_paused_holder_does_not_block_a_request_path_read(tmp_path, monk
     assert left.is_set() and not thread.is_alive()
 
 
+@pytest.mark.asyncio
+async def test_a_resumed_scan_never_overwrites_a_newer_publication(tmp_path, monkeypatch):
+    """MAJOR (PR #6305 round 1): the build lock is handed off during a yield
+    pause, so a request-path refresh can publish while the background scan is
+    paused. The resumed scan must not write its pre-pause snapshot over the
+    newer document (compare-and-publish -> restart the ladder)."""
+    _big_journal(tmp_path)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 10.0)
+    monkeypatch.setattr(ti, "_OPEN_YIELD_CAP_S", 30.0)
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 0.05)
+    scanned = threading.Event()
+    proceed = threading.Event()
+    real_scan = ti._scan_full
+
+    def scanning(path, naming_raw):
+        index = real_scan(path, naming_raw)
+        scanned.set()
+        assert proceed.wait(5.0)
+        return index
+
+    monkeypatch.setattr(ti, "_scan_full", scanning)
+    task, started = ti.start_refresh(tmp_path, SID)
+    assert started
+    release_other: Callable[[], None] | None = None
+    try:
+        assert await asyncio.to_thread(scanned.wait, 5.0)
+        # Hold ANOTHER conversation's paint hold so the pre-write yield_to()
+        # pauses (and hands the session's build lock off).
+        release_other = ti.hold_paint(tmp_path, OTHER)
+        proceed.set()
+        lock = ti.index_path(tmp_path, SID).with_suffix(".build.lock")
+        deadline = time.monotonic() + 5.0
+        while True:
+            tlock = ti._PUBLISH_THREADS.get(str(lock))
+            if tlock is not None and not tlock.locked():
+                break
+            assert time.monotonic() < deadline, "the paused scan never handed off the build lock"
+            await asyncio.sleep(0.005)
+        # A live append lands while the scan is paused; a request-path refresh
+        # publishes the NEWER document (journal size now includes both rows).
+        write_rows(tmp_path, [user("u9", 2.0), assistant("a9", 2.1)])
+        request_index = await asyncio.to_thread(ti.refresh_index, tmp_path, SID)
+        assert request_index is not None
+        published_size = journal_path(tmp_path).stat().st_size
+        assert request_index.sig["size"] == published_size
+    finally:
+        proceed.set()
+        if release_other is not None:
+            release_other()
+    built = await asyncio.wait_for(task, 30)
+    assert built is not None
+    cached = ti._read_indexed(tmp_path, SID)[1]
+    assert cached is not None
+    journal_stat = journal_path(tmp_path).stat()
+    assert ti._sig_matches(
+        cached.sig, journal_stat
+    ), "the resumed scan overwrote the newer publication with its pre-pause snapshot"
+    assert cached.sig["size"] == journal_stat.st_size
+    assert built.sig == cached.sig
+    assert "u9" in cached.journal_rows and "a9" in cached.journal_rows
+
+
+def test_a_build_lock_acquisition_failure_releases_the_in_process_half(tmp_path, monkeypatch):
+    """MINOR (PR #6305 round 1): an exception in the flock poll loop must not
+    leak the in-process half of the build lock."""
+    import fcntl
+
+    lock = ti.index_path(tmp_path, SID).with_suffix(".build.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as foreign:
+        fcntl.flock(foreign.fileno(), fcntl.LOCK_EX)
+
+        def interrupted(_seconds: float) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(ti.time, "sleep", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            with ti._build_lock(lock, 5.0):
+                pass  # pragma: no cover - the interrupt fires while polling
+    started = time.monotonic()
+    with ti._build_lock(lock, 0.2) as held:
+        assert held, "the in-process lock leaked after an interrupted acquisition"
+    assert time.monotonic() - started < 0.1
+
+
 def test_the_per_open_yield_cap_is_shared_by_every_waiter(monkeypatch):
     """Waiters behind ONE open share its yield cap: once the cap is spent,
     further deferrals and pauses return at once even though the window is
