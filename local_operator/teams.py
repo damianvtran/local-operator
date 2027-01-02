@@ -45,6 +45,7 @@ learn the concept.
 
 from __future__ import annotations
 
+import copy
 import errno
 import logging
 import os
@@ -58,7 +59,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Literal,
+    Mapping,
+    TypeVar,
+)
 
 import yaml
 from pydantic import (
@@ -70,6 +80,7 @@ from pydantic import (
     field_validator,
     model_serializer,
 )
+from pydantic_core import PydanticUndefined
 
 # Shared identity with ``local_operator.types`` (see its docstring): the CLI
 # catches this at zero startup cost while ``teams`` raises it where the lock
@@ -108,8 +119,64 @@ _TEAM_FOLLOW_PUBLICATION_ENABLED = False
 _TEAM_YAML_CACHE: StatFileCache["Team"] = StatFileCache(maxsize=1024)
 
 
+_TeamModelT = TypeVar("_TeamModelT", bound=BaseModel)
+_OBJECT_SETATTR = object.__setattr__
+
+
+def _clone_model_with_fields(model: _TeamModelT, fields: dict[str, Any]) -> _TeamModelT:
+    """Instantiate a clone of ``model`` backed by ``fields`` without generic ``copy.deepcopy``.
+
+    Preserves exact ``model_fields_set`` semantics and deep-copies any non-empty
+    ``model_extra`` / ``__pydantic_private__`` containers so mutation isolation
+    matches ``model_copy(deep=True)``.
+    """
+    cls = type(model)
+    cloned = cls.__new__(cls)
+    _OBJECT_SETATTR(cloned, "__dict__", fields)
+    _OBJECT_SETATTR(cloned, "__pydantic_fields_set__", model.__pydantic_fields_set__.copy())
+    extra = model.__pydantic_extra__
+    if extra is None:
+        _OBJECT_SETATTR(cloned, "__pydantic_extra__", None)
+    elif extra:
+        _OBJECT_SETATTR(cloned, "__pydantic_extra__", copy.deepcopy(extra))
+    else:
+        _OBJECT_SETATTR(cloned, "__pydantic_extra__", {})
+    private = model.__pydantic_private__
+    if private is None:
+        _OBJECT_SETATTR(cloned, "__pydantic_private__", None)
+    elif private:
+        _OBJECT_SETATTR(
+            cloned,
+            "__pydantic_private__",
+            copy.deepcopy({k: v for k, v in private.items() if v is not PydanticUndefined}),
+        )
+    else:
+        _OBJECT_SETATTR(cloned, "__pydantic_private__", {})
+    return cloned
+
+
+def _clone_scalar_model(model: _TeamModelT) -> _TeamModelT:
+    """Shallow-clone a scalar-only Pydantic model without generic ``copy.deepcopy``."""
+    return _clone_model_with_fields(model, dict(model.__dict__))
+
+
 def _clone_team(team: "Team") -> "Team":
-    return team.model_copy(deep=True)
+    """Fast structural clone of ``Team`` with exact ``model_copy(deep=True)`` isolation.
+
+    ``Team.model_copy(deep=True)`` invokes Python's generic ``copy.deepcopy`` on
+    every immutable scalar field (2,600+ deepcopy calls per 20-team registry
+    scan, ~20 ms idle and 150-300 ms under host load). Every field on ``Team``,
+    ``TeamMember``, and ``ModelSuggestion`` is an immutable scalar except
+    ``members``, ``aliases``, and ``model_suggestion``; shallow-cloning the
+    model containers and rebuilding only those mutable fields preserves
+    ``model_fields_set`` and ``model_extra`` with full mutation isolation.
+    """
+    fields: dict[str, Any] = dict(team.__dict__)
+    fields["members"] = [_clone_scalar_model(member) for member in team.members]
+    fields["aliases"] = list(team.aliases)
+    if team.model_suggestion is not None:
+        fields["model_suggestion"] = _clone_scalar_model(team.model_suggestion)
+    return _clone_model_with_fields(team, fields)
 
 
 def _load_team_yaml(path: Path) -> "Team | None":
@@ -2302,7 +2369,7 @@ class TeamRegistry:
             # Keep the canonical cache on the last acknowledged durable row.
             # Stage all edits on a detached candidate and adopt only after the
             # directory transaction completes successfully.
-            candidate = current.model_copy(deep=True)
+            candidate = _clone_team(current)
 
             updates = fields.model_dump(exclude_unset=True)
             if "name" in updates and updates["name"] is not None:

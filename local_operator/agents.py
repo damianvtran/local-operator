@@ -30,10 +30,12 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    TypeVar,
 )
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic_core import PydanticUndefined
 
 from local_operator.agent_profiles import (
     SEED_ORIGIN_PREFIX,
@@ -784,8 +786,63 @@ class AgentImport:
 _AGENT_YAML_CACHE: StatFileCache["AgentData"] = StatFileCache(maxsize=1024)
 
 
+_AgentModelT = TypeVar("_AgentModelT", bound=BaseModel)
+_OBJECT_SETATTR = object.__setattr__
+
+
+def _clone_model_with_fields(model: _AgentModelT, fields: dict[str, Any]) -> _AgentModelT:
+    """Instantiate a clone of ``model`` backed by ``fields`` without generic ``copy.deepcopy``.
+
+    Preserves exact ``model_fields_set`` semantics and deep-copies any non-empty
+    ``model_extra`` / ``__pydantic_private__`` containers so mutation isolation
+    matches ``model_copy(deep=True)``.
+    """
+    cls = type(model)
+    cloned = cls.__new__(cls)
+    _OBJECT_SETATTR(cloned, "__dict__", fields)
+    _OBJECT_SETATTR(cloned, "__pydantic_fields_set__", model.__pydantic_fields_set__.copy())
+    extra = model.__pydantic_extra__
+    if extra is None:
+        _OBJECT_SETATTR(cloned, "__pydantic_extra__", None)
+    elif extra:
+        _OBJECT_SETATTR(cloned, "__pydantic_extra__", copy.deepcopy(extra))
+    else:
+        _OBJECT_SETATTR(cloned, "__pydantic_extra__", {})
+    private = model.__pydantic_private__
+    if private is None:
+        _OBJECT_SETATTR(cloned, "__pydantic_private__", None)
+    elif private:
+        _OBJECT_SETATTR(
+            cloned,
+            "__pydantic_private__",
+            copy.deepcopy({k: v for k, v in private.items() if v is not PydanticUndefined}),
+        )
+    else:
+        _OBJECT_SETATTR(cloned, "__pydantic_private__", {})
+    return cloned
+
+
+def _clone_scalar_model(model: _AgentModelT) -> _AgentModelT:
+    """Shallow-clone a scalar-only Pydantic model without generic ``copy.deepcopy``."""
+    return _clone_model_with_fields(model, dict(model.__dict__))
+
+
 def _clone_agent_data(agent: "AgentData") -> "AgentData":
-    return agent.model_copy(deep=True)
+    """Fast structural clone of ``AgentData`` with exact ``model_copy(deep=True)`` isolation.
+
+    Avoids ``copy.deepcopy`` dispatch across ~20 immutable scalar fields per
+    cached ``agent.yml`` row on every ``AgentRegistry`` scan, cloning only the
+    mutable list fields (``tags``, ``categories``, ``stop``) and optional nested
+    ``avatar`` model while preserving ``model_fields_set`` and ``model_extra``.
+    """
+    fields: dict[str, Any] = dict(agent.__dict__)
+    fields["tags"] = list(agent.tags)
+    fields["categories"] = list(agent.categories)
+    if agent.stop is not None:
+        fields["stop"] = list(agent.stop)
+    if agent.avatar is not None:
+        fields["avatar"] = _clone_scalar_model(agent.avatar)
+    return _clone_model_with_fields(agent, fields)
 
 
 class AgentRegistry:
