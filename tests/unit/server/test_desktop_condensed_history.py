@@ -2772,3 +2772,128 @@ async def test_condensed_page_sizing_uses_the_wire_bound_without_a_retained_walk
     second = await bridge.history(condensed=True, limit=2)
     assert second["entries"] == first["entries"]
     assert condensed_page_cache.condensed_page_cache().hits >= 1
+
+
+@pytest.mark.asyncio
+async def test_switch_mount_snapshot_bounds_condensed_history_to_mount_window(
+    tmp_path: Path,
+) -> None:
+    """The switch-mount snapshot serves the ~80-item mount window with an honest
+    ``has_more``/``next_before_id``; the first ``/history`` backfill continues
+    immediately above it with no gap and no duplicate."""
+    from local_operator.session.condensed_reader import CONDENSED_SNAPSHOT_MAX_ITEMS
+
+    sid = "c0de00000080"
+    _make_dense_journal(tmp_path, sid, turns=3, tools_per_turn=60, unsettled_tail=True)
+    _index_session(tmp_path, sid)
+    app, _ = _build_app(tmp_path)
+    base = f"/v1/desktop/sessions/{sid}"
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=AUTH
+    ) as client:
+        snap_resp = await client.get(
+            f"{base}?open_frame=1&condensed=1&diff_bindings=1&journal_order=1"
+        )
+        assert snap_resp.status_code == 200, snap_resp.text
+        hist = snap_resp.json()["result"]["payload"]["history"]
+        entries = hist["entries"]
+        segments = hist["collapsed_segments"]
+        assert hist["condensed"] is True
+        # The snapshot page is the mount window, not the 256 KiB byte budget.
+        assert len(entries) + len(segments) == CONDENSED_SNAPSHOT_MAX_ITEMS
+        assert hist["has_more"] is True
+        # All 80 survivors come from the newest (raw) turn; the two older turns
+        # collapsed into segments are left for the backfill.
+        expected_tail = ["u-2"] + [item for k in range(60) for item in (f"ac-2-{k}", f"tr-2-{k}")]
+        assert [row["id"] for row in entries] == expected_tail[-CONDENSED_SNAPSHOT_MAX_ITEMS:]
+        assert hist["next_before_id"] == expected_tail[-CONDENSED_SNAPSHOT_MAX_ITEMS]
+
+        # First backfill (exactly what the client's requestOlder sends) resumes
+        # right before the earliest surviving row: no gap, no duplicate.
+        pages = []
+        cursor = hist["next_before_id"]
+        for _ in range(8):
+            resp = await client.get(
+                base + "/history",
+                params={
+                    "condensed": 1,
+                    "open_frame": 1,
+                    "diff_bindings": 1,
+                    "display_mode": "by-turn",
+                    "limit": 12,
+                    "before_id": cursor,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            page = resp.json()["result"]
+            pages.append(page)
+            if not page["has_more"]:
+                break
+            cursor = page["next_before_id"]
+            assert cursor
+        assert pages and pages[0]["entries"], "the backfill returned no older rows"
+        seen = {row["id"] for row in entries}
+        first_newest = pages[0]["entries"][-1]["id"]
+        assert first_newest == expected_tail[-CONDENSED_SNAPSHOT_MAX_ITEMS - 1]
+        for page in pages:
+            for row in page["entries"]:
+                assert row["id"] not in seen, f"duplicate backfill row {row['id']}"
+                seen.add(row["id"])
+            for seg in page["collapsed_segments"]:
+                assert seg["span_start_id"] not in seen
+                seen.add(seg["span_start_id"])
+        assert pages[-1]["has_more"] is False
+        assert any(row["id"] == "u-0" for page in pages for row in page["entries"]) or any(
+            seg["span_start_id"] == "u-0" for page in pages for seg in page["collapsed_segments"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_switch_mount_snapshot_raw_open_frame_bounds_to_mount_window(
+    tmp_path: Path,
+) -> None:
+    """A raw ``open_frame=1`` snapshot (no condensed negotiation) is cut to the
+    same mount window with an honest head_cut, and paging resumes without gaps."""
+    from local_operator.session.open_frame import OPEN_FRAME_SNAPSHOT_MAX_ROWS
+
+    sid = "c0de00000081"
+    _make_dense_journal(tmp_path, sid, turns=10, tools_per_turn=6)
+    _index_session(tmp_path, sid)
+    app, _ = _build_app(tmp_path)
+    base = f"/v1/desktop/sessions/{sid}"
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=AUTH
+    ) as client:
+        snap_resp = await client.get(f"{base}?open_frame=1")
+        assert snap_resp.status_code == 200, snap_resp.text
+        hist = snap_resp.json()["result"]["payload"]["history"]
+        entries = hist["entries"]
+        assert len(entries) == OPEN_FRAME_SNAPSHOT_MAX_ROWS
+        assert hist["has_more"] is True
+        assert hist["head_cut"] is True
+        oldest = entries[0]["id"]
+        older = await client.get(
+            f"{base}/history",
+            params={"open_frame": 1, "limit": OPEN_FRAME_SNAPSHOT_MAX_ROWS, "before_id": oldest},
+        )
+        assert older.status_code == 200, older.text
+        page = older.json()["result"]
+        assert page["entries"], "the raw backfill returned no older rows"
+        snap_ids = {row["id"] for row in entries}
+        older_ids = [row["id"] for row in page["entries"]]
+        assert not snap_ids & set(older_ids), "first raw backfill duplicates snapshot rows"
+        # The backfill's newest row is the entry immediately older than the cut.
+        journal_ids: list[str] = []
+        nxt = None
+        for _ in range(10):
+            params = {"open_frame": 1, "limit": 200}
+            if nxt:
+                params["before_id"] = nxt
+            r = await client.get(f"{base}/history", params=params)
+            p = r.json()["result"]
+            journal_ids = [row["id"] for row in p["entries"]] + journal_ids
+            if not p["has_more"]:
+                break
+            nxt = p["entries"][0]["id"]
+        cut = journal_ids.index(oldest)
+        assert older_ids == journal_ids[max(0, cut - len(older_ids)) : cut]

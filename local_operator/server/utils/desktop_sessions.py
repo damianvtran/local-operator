@@ -219,6 +219,7 @@ from local_operator.session.open_frame import (
     OPEN_FRAME_MAX_RAW_PAGES,
     OPEN_FRAME_MAX_ROWS,
     OPEN_FRAME_SNAPSHOT_BUDGET_S,
+    OPEN_FRAME_SNAPSHOT_MAX_ROWS,
     StripMemo,
     align_page,
     attention_started_info,
@@ -915,6 +916,13 @@ class _WireBuild:
     future: asyncio.Future[dict[str, Any]]
     waiters: int = 0
     queue_wait: list[float] = field(default_factory=list)
+
+
+#: Frontend snapshot fields the conversation-switch MOUNT frame does not carry:
+#: non-paint chrome the first paint never reads. They ride a follow-up
+#: ``frontend.update`` frame (``_publish_snapshot_mount_follow_up``) so the
+#: opened view still gets them, off the click's critical frame.
+MOUNT_DEFERRED_FRONTEND_FIELDS: Final = ("jobs", "usage_components")
 
 
 @dataclass(frozen=True, slots=True)
@@ -6061,6 +6069,54 @@ class DesktopSessionBridge:
         sub.queued_bytes += size
         sub.resync_pending = True
 
+    def _publish_snapshot_mount_follow_up(
+        self,
+        sub: DesktopSubscription,
+        snapshot: dict[str, Any] | None,
+        deferred: dict[str, Any],
+    ) -> bool:
+        """Restore the deferred mount fields on a follow-up ``frontend.update``.
+
+        THE SWITCH-MOUNT SNAPSHOT leaves ``jobs`` and ``usage_components`` out of
+        its frontend (see ``snapshot``'s ``deferred_mount``): they are non-paint
+        chrome the first paint never reads. The current client tolerates their
+        absence (``frontend.jobs ?? []``; ``usage_components`` is not read by the
+        renderer at all), but the roster must still ARRIVE or the run-details
+        panel would sit empty on a settled conversation until a job changed.
+
+        WHY THIS SHAPE. The frame is an ordinary ``frontend.update`` at the
+        snapshot's OWN owner epoch and sequence, carrying ``changes.epoch``:
+        that is the backend's existing equal-sequence full-state merge (the
+        shed-body ``replace_and_notify`` shape the renderer accepts at the same
+        sequence, ``use-canonical-session``'s ``fullState`` rule) — so it applies
+        over the seed without consuming a fake sequence or touching turn state
+        (the same projection is an early return in ``observeFrontendTurn``).
+        It rides ``publish_to_subscription``: LIVE-ONLY on this subscriber, which
+        advances the bridge's outer sequence past the snapshot watermark and is
+        never replayed (a later reconnect gets its own fresh snapshot and
+        follow-up). If a real delta moved the owner's sequence before this frame
+        is folded, the renderer drops it as stale — safe, since that delta's
+        state is newer than this snapshot's roster.
+        """
+        if not deferred or not isinstance(snapshot, dict):
+            return False
+        payload = snapshot.get("payload")
+        frontend = payload.get("frontend") if isinstance(payload, dict) else None
+        if not isinstance(frontend, dict):
+            return False
+        snapshot_state = frontend.get("snapshot")
+        if not isinstance(snapshot_state, dict):
+            return False
+        epoch = frontend.get("epoch") or snapshot_state.get("epoch")
+        sequence = frontend.get("sequence")
+        if not isinstance(epoch, str) or not epoch or not isinstance(sequence, int):
+            return False
+        changes: dict[str, Any] = {"epoch": epoch, **deferred}
+        update_payload = {"epoch": epoch, "sequence": sequence, "changes": changes}
+        return self.publish_to_subscription(
+            "frontend.update", update_payload, subscription_id=sub.id
+        )
+
     def publish_to_subscription(
         self, kind: str, payload: dict[str, Any], *, subscription_id: str
     ) -> bool:
@@ -7693,6 +7749,7 @@ class DesktopSessionBridge:
         inline_ui_image_grid: bool = False,
         trace_open_id: str | None = None,
         open_timing: OpenFrameTiming | None = None,
+        deferred_mount: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
 
@@ -8030,6 +8087,34 @@ class DesktopSessionBridge:
             history.get("cursor_missing") or self._view_is_retained()
         ):
             self._opened_on_less = True
+        # THE SWITCH-MOUNT FRAME CARRIES WHAT THE FIRST PAINT SHOWS. On a paint
+        # open the switch-mount snapshot is the frame a click waits on, and two
+        # frontend lists are chrome the first paint never reads: the ``jobs``
+        # roster (measured ~105 KB on the operator's manager sessions) and the
+        # ``usage_components`` receipts (~68 KB). They are dropped HERE, on the
+        # per-open owned copy ``_own_wire_state`` handed back, and handed to the
+        # caller in ``deferred_mount`` so the stream can restore them on the
+        # follow-up ``frontend.update`` frame right after the snapshot (the
+        # client's equal-sequence full-state merge accepts it; see
+        # ``_publish_snapshot_mount_follow_up``). A non-paint open (the GET
+        # snapshot route, a bare subscription) passes ``deferred_mount=None`` and
+        # keeps today's bytes exactly.
+        if deferred_mount is not None and isinstance(state, dict):
+            snapshot_state = state.get("snapshot")
+            if isinstance(snapshot_state, dict):
+                deferred: dict[str, Any] = {}
+                for key in MOUNT_DEFERRED_FRONTEND_FIELDS:
+                    if key in snapshot_state:
+                        value = snapshot_state.pop(key)
+                        if value:
+                            deferred[key] = value
+                if deferred:
+                    # The client's full-state merge clears live_events when the
+                    # update omits it; carry the snapshot's own copy so the
+                    # follow-up changes nothing else about the seed.
+                    if "live_events" in snapshot_state:
+                        deferred["live_events"] = snapshot_state["live_events"]
+                    deferred_mount.update(deferred)
         frame = {
             "session_id": self.session_id,
             "epoch": epoch,
@@ -9005,7 +9090,14 @@ class DesktopSessionBridge:
         construction, so it always reads ``entry``. False — an older renderer —
         leaves the wire reader exactly as it was, serve-stamp included.
         """
-        eff_raw_limit = 100 if limit is None else limit
+        # A snapshot's embedded raw open-frame page is the conversation-switch
+        # mount window, not a full /history page: its paint shows ~60-80 rows and
+        # the client's requestOlder backfill pages the rest in from has_more.
+        eff_raw_limit = (
+            (OPEN_FRAME_SNAPSHOT_MAX_ROWS if snapshot_budget and open_frame else 100)
+            if limit is None
+            else limit
+        )
         eff_cond_limit = CONDENSED_DEFAULT_LIMIT if limit is None else limit
         validate_page_request(
             before_id,
@@ -9060,6 +9152,7 @@ class DesktopSessionBridge:
                     limit=eff_raw_limit,
                     entry_times=entry_times,
                     open_frame=open_frame,
+                    snapshot_budget=snapshot_budget,
                     journal_order=journal_order,
                     order_ids=order_ids,
                     peer_journal_source=peer_journal_source,
@@ -9142,6 +9235,7 @@ class DesktopSessionBridge:
                     after=after,
                     limit=eff_raw_limit,
                     entry_times=entry_times,
+                    snapshot_budget=snapshot_budget,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
                     **inline_ui_provider_login_opt_in(inline_ui_provider_login),
@@ -9166,6 +9260,7 @@ class DesktopSessionBridge:
                 inline_ui=inline_ui,
                 inline_ui_provider_login=inline_ui_provider_login,
                 inline_ui_image_grid=inline_ui_image_grid,
+                snapshot_budget=snapshot_budget,
                 opening_cut=_opening_cut,
                 # ONLY A CALLER-SUPPLIED DEADLINE bounds the display-only proof
                 # join: that is the snapshot's first frame. A standalone
@@ -9331,6 +9426,7 @@ class DesktopSessionBridge:
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
         inline_ui_image_grid: bool = False,
+        snapshot_budget: bool = False,
         opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """The paint-only, run-aligned page of ``docs/DESKTOP_API.md`` §"The open frame".
@@ -9671,6 +9767,13 @@ class DesktopSessionBridge:
         kept, reached = align_page(
             collected,
             limit,
+            # A snapshot's page IS the mount window (OPEN_FRAME_SNAPSHOT_MAX_ROWS):
+            # the default head hunt may overshoot ``limit`` by up to
+            # OPEN_FRAME_MAX_EXTRA_ROWS rows to reach a user row, which would
+            # serve ~180 rows where the mount paints ~80. Fail closed to exactly
+            # ``limit`` rows and let the honest ``head_cut``/``has_more`` say the
+            # oldest run is a fragment; /history keeps the aligned extension.
+            extra_rows=0 if snapshot_budget else OPEN_FRAME_MAX_EXTRA_ROWS,
             supplements=supplements,
             memo=strip_memo,
             diff_bindings=binding_view,
@@ -12393,7 +12496,10 @@ class DesktopSessionBridge:
                 cut_while_down = sub.awaiting_live = self._view_is_retained()
 
             async def cut_snapshot(
-                trace_id: str | None = None, *, timing: OpenFrameTiming | None = None
+                trace_id: str | None = None,
+                *,
+                timing: OpenFrameTiming | None = None,
+                deferred_mount: dict[str, Any] | None = None,
             ) -> dict[str, Any]:
                 # ONE argument list for the open snapshot and every in-band
                 # resync snapshot (``RESYNC_MARKER``), so a resync restates the
@@ -12418,6 +12524,7 @@ class DesktopSessionBridge:
                     on_capture=captured,
                     trace_open_id=trace_id,
                     open_timing=timing,
+                    deferred_mount=deferred_mount,
                 )
 
             # Opt-in snapshot-free delta resume: ONLY when the bridge is live
@@ -12445,12 +12552,17 @@ class DesktopSessionBridge:
                 and not self._opened_on_less
             )
             snapshot: dict[str, Any] | None = None
+            # The paint-open mount frame carries only what the first paint shows;
+            # its deferred jobs/usage_components roam on the follow-up below.
+            mount_deferred: dict[str, Any] | None = {} if (open_frame or condensed) else None
             if delta_resumed:
                 drain(cutoff)
                 sub.captured = True
                 sub.opened = True
             else:
-                snapshot = await cut_snapshot(trace_open_id, timing=open_timing)
+                snapshot = await cut_snapshot(
+                    trace_open_id, timing=open_timing, deferred_mount=mount_deferred
+                )
                 if open_timing is not None or open_trace.enabled():
                     gen_elapsed_s = time.monotonic() - gen_at
                     if open_timing is not None:
@@ -12481,6 +12593,11 @@ class DesktopSessionBridge:
                 # not contain; ``opened`` below keeps it there.
                 drain(snapshot["seq"])
                 sub.opened = True
+                if mount_deferred:
+                    # Queued AFTER the watermark drain: a live-only frame whose
+                    # outer seq is the bridge's next one, delivered after any
+                    # frames captured above the snapshot's watermark.
+                    self._publish_snapshot_mount_follow_up(sub, snapshot, mount_deferred)
                 if self.remote_row is not None and (sub.awaiting_live or self.epoch != ring_epoch):
                     # The stream ended while the snapshot was read, so the frames
                     # picked from the ring above are no longer this viewer's.
@@ -12598,8 +12715,11 @@ class DesktopSessionBridge:
                         continue
                     # READ BEFORE THE BREAK IS ANNOUNCED: a client clears its rows on
                     # ``gap``, so it is sent only with the snapshot that refills them.
+                    resync_deferred: dict[str, Any] | None = (
+                        {} if (open_frame or condensed) else None
+                    )
                     try:
-                        resynced = await cut_snapshot()
+                        resynced = await cut_snapshot(deferred_mount=resync_deferred)
                     except RemoteViewDenied:
                         # The view ended under this read. An open window keeps its
                         # screen and its stream, like every other one here.
@@ -12617,6 +12737,8 @@ class DesktopSessionBridge:
                         # reader's snapshot, not this window's. It is still owed
                         # one, and gets it when the stream is back.
                         continue
+                    if resync_deferred:
+                        self._publish_snapshot_mount_follow_up(sub, resynced, resync_deferred)
                     yield {"type": "gap", "session_id": self.session_id}
                     yield resynced
                 if disconnected:
