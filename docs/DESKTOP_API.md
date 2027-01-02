@@ -4765,6 +4765,11 @@ the session screen's stream effect), routed (the store opened
 painted (after the frame it triggers, two animation frames later) — and posts
 them once per open to `POST /api/interactions/receipt` on the relay daemon,
 fire-and-forget: never blocking paint, never retried, every failure swallowed.
+The receipt is opt-in from the conversation screen
+(`retainProjectionStream(id, { receipt: true })`): cross-conversation retains
+(the asks sheet, a bare ask card) keep the default off, so they neither post a
+`relay-web` row for an open the reader never performed nor consume a pending
+click gesture from an unrelated navigation.
 
 The route requires the relay's own signed cookie (`gate`), refuses bodies over
 4 KiB before parsing, and validates with the same shape discipline as the

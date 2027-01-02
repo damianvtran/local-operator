@@ -64,7 +64,7 @@ describe("relay-web open receipts from the store", () => {
 		vi.setSystemTime(T0); // the session-list tap
 		noteSessionOpenClick();
 		vi.setSystemTime(T0 + 20);
-		const release = retainProjectionStream(SESSION);
+		const release = retainProjectionStream(SESSION, { receipt: true });
 		releases.push(release);
 		const projection = Stream.instances.at(-1)!;
 		vi.setSystemTime(T0 + 95);
@@ -97,7 +97,7 @@ describe("relay-web open receipts from the store", () => {
 	it("uses the routed time as click when the open did not come from an in-app click", async () => {
 		await listWithCapabilities({ interaction_receipt: { available: true, version: 1 } });
 		vi.setSystemTime(T0 + 400);
-		const release = retainProjectionStream(SESSION);
+		const release = retainProjectionStream(SESSION, { receipt: true });
 		releases.push(release);
 		const projection = Stream.instances.at(-1)!;
 		vi.setSystemTime(T0 + 450);
@@ -121,13 +121,32 @@ describe("relay-web open receipts from the store", () => {
 		await listWithCapabilities(capabilities);
 		const sessionId = `abcdef12345${releases.length}`;
 		noteSessionOpenClick();
-		const release = retainProjectionStream(sessionId);
+		const release = retainProjectionStream(sessionId, { receipt: true });
 		releases.push(release);
 		const projection = Stream.instances.at(-1)!;
 		emitSnapshot(projection, sessionId);
 		await settleStream();
 		while (frames.length) nextFrame(T0 + 10);
 		expect(receiptCalls()).toHaveLength(0);
+	});
+
+	it("posts nothing for a cross-conversation retain (asks sheet / bare ask card) and keeps a pending click", async () => {
+		await listWithCapabilities({ interaction_receipt: { available: true, version: 1 } });
+		vi.setSystemTime(T0);
+		noteSessionOpenClick(); // an unrelated navigation's gesture is still pending
+		vi.setSystemTime(T0 + 10);
+		// The asks sheet / bare AskCard retain another conversation's stream with
+		// the default (no receipt opt-in): not a conversation open.
+		const release = retainProjectionStream("other1234567");
+		releases.push(release);
+		const projection = Stream.instances.at(-1)!;
+		vi.setSystemTime(T0 + 40);
+		emitSnapshot(projection, "other1234567");
+		await settleStream();
+		while (frames.length) nextFrame(T0 + 60);
+		expect(receiptCalls()).toHaveLength(0);
+		// ...and it never consumed the pending gesture stamp: the real open gets it.
+		expect(takeSessionOpenClick(T0 + 70)).toBe(T0);
 	});
 
 	it("stamps the user gesture when the router navigates to a session and clears it elsewhere", () => {
