@@ -3200,6 +3200,7 @@ def _read_around_page(
     archive_proof: compression.ArchiveReadProof | None = None,
     source_is_plain: bool | None = None,
     visible_only: bool = False,
+    require_located_anchor: bool = False,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -3245,6 +3246,7 @@ def _read_around_page(
             archive_proof=archive_proof,
             source_is_plain=source_is_plain,
             visible_only=visible_only,
+            require_located_anchor=require_located_anchor,
         )
 
 
@@ -3261,6 +3263,7 @@ def _read_around_page_from_handle(
     archive_proof: compression.ArchiveReadProof | None = None,
     source_is_plain: bool | None = None,
     visible_only: bool = False,
+    require_located_anchor: bool = False,
 ) -> TranscriptPage:
     if before is None:
         before = limit // 2
@@ -3280,6 +3283,14 @@ def _read_around_page_from_handle(
             )
         if located_end is None:
             located_end = _locate_cursor_row(handle, end_of_file, around_id)
+            if located_end is None and require_located_anchor:
+                # A SPECULATIVE anchor (a cursor candidate alternative): the
+                # byte locator is the cheap proof of existence, and the decoding
+                # walk from EOF is linear in the whole journal. Returning the
+                # miss shape here keeps a wrong candidate bounded to one byte
+                # scan instead of decoding every row; callers that need the walk
+                # fallback leave the flag off.
+                return TranscriptPage((), False, True)
         anchor: TranscriptEntry | None = None
         anchor_bytes: bytes | None = None
         older: list[TranscriptEntry] = []
@@ -3398,6 +3409,7 @@ def read_transcript_page(
     cursor_offset_hint: int | None = None,
     read_only: bool = False,
     visible_only: bool = False,
+    require_located_anchor: bool = False,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
 
@@ -3528,6 +3540,7 @@ def read_transcript_page(
             archive_proof=archive_proof[0] if archive_proof else None,
             source_is_plain=source_is_plain,
             visible_only=visible_only,
+            require_located_anchor=require_located_anchor,
         )
     if before_id is not None and page.reconciled:
         # Legacy fallback asks for the current tail, which can now belong to a
@@ -3591,6 +3604,7 @@ def _read_transcript_page_from_handle(
     archive_proof: compression.ArchiveReadProof | None = None,
     source_is_plain: bool | None = None,
     visible_only: bool = False,
+    require_located_anchor: bool = False,
 ) -> TranscriptPage:
     """Read one page from an open seekable handle (plain, seekable .zst, or cache)."""
     if around_id is not None:
@@ -3606,6 +3620,7 @@ def _read_transcript_page_from_handle(
             archive_proof=archive_proof,
             source_is_plain=source_is_plain,
             visible_only=visible_only,
+            require_located_anchor=require_located_anchor,
         )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered

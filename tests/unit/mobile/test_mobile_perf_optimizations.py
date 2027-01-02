@@ -1132,6 +1132,89 @@ def test_history_details_lazy_strips_pages_and_expands_including_journal_rows(
         assert client.get(f"/api/sessions/{sid}/entries/nope:nope/details").status_code == 404
 
 
+def test_journal_details_lookup_is_anchored_on_the_message_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lazy journal-page tool row id (`<msg>:<call>`) resolves its details
+    through an ANCHORED read of its message — the message prefix is tried
+    first and every candidate probe is locate-only — instead of paying the
+    decoding walk from EOF after a missed byte needle; a missing id on a
+    compact journal stays on the bounded path too."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    sid = "anchored0001"
+    sdir = cfg / "sessions" / sid
+    sdir.mkdir(parents=True)
+    tr = Transcript(sdir)
+
+    async def _write() -> None:
+        await tr.append_message(Message.user("early", id="eu0"))
+        await tr.append_message(
+            Message(
+                role="assistant",
+                content=[TextContent(text="early answer")],
+                tool_calls=[
+                    ToolCall(
+                        id="ecall-0",
+                        name="bash",
+                        arguments={"command": "pytest " + "x" * 300},
+                    )
+                ],
+                stop_reason="toolUse",
+                id="ea0",
+            )
+        )
+        await tr.append_message(
+            Message(
+                role="tool",
+                content=[TextContent(text="O" * 4000)],
+                tool_call_id="ecall-0",
+                tool_name="bash",
+                id="eres-0",
+            )
+        )
+        await tr.append_compaction("summary", "ku0", 1000)
+        await tr.append_message(Message.user("kept", id="ku0"))
+        await tr.append_message(Message.assistant("done", id="ka0"))
+
+    asyncio.run(_write())
+    tr.close()
+
+    import local_operator.mobile.durable as durable_mod
+
+    real_read = durable_mod.read_transcript_page
+    calls: list[dict[str, Any]] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(
+            {
+                "around_id": kwargs.get("around_id"),
+                "require_located_anchor": kwargs.get("require_located_anchor"),
+            }
+        )
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(durable_mod, "read_transcript_page", spy)
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": "pw"})
+        resp = client.get(f"/api/sessions/{sid}/entries/ea0:ecall-0/details")
+        assert resp.status_code == 200
+        assert resp.json()["details"]["output"] == "O" * 4000
+        anchored = [c for c in calls if c["around_id"] is not None]
+        # The message prefix answers first; the full row id is never tried.
+        assert anchored[0]["around_id"] == "ea0"
+        assert "ea0:ecall-0" not in [c["around_id"] for c in anchored]
+        assert all(c["require_located_anchor"] is True for c in anchored)
+        # A missing id on a compact journal costs no non-located (walking) read.
+        calls.clear()
+        miss = client.get(f"/api/sessions/{sid}/entries/nope:nope/details")
+        assert miss.status_code == 404
+        assert all(c["require_located_anchor"] is not False for c in calls)
+
+
 def test_remote_session_history_bypasses_details_lazy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

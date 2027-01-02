@@ -1246,8 +1246,8 @@ def _row_group(row_id: str, known: Container[str]) -> str:
     return row_id
 
 
-def _cursor_candidates(row_id: str) -> Iterator[str]:
-    """The ids to try, longest first, for a rendered row id used as a cursor.
+def _cursor_candidates(row_id: str, *, message_prefix_first: bool = False) -> Iterator[str]:
+    """The ids to try for a rendered row id used as a cursor or lookup key.
 
     A tool row's id is ``<message id>:<call id>``, and EITHER half can carry a
     colon of its own: ``harness/subagent.py`` mints ``subagent-launch:<job>``
@@ -1264,12 +1264,32 @@ def _cursor_candidates(row_id: str) -> Iterator[str]:
     review round 2, R2-2). Each attempt costs the reader's own cursor lookup and
     nothing else, and the shapes that need a second attempt are rare (7 rows in
     one of the 150 largest journals).
+
+    ``message_prefix_first`` is for a lookup whose target is a rendered TOOL row
+    (``GET /entries/{id}/details``): ``<msg>:<call>`` is never a journal entry
+    id unless the message id itself carries a colon, so the row id as served is a
+    guaranteed byte-locator miss (one whole-journal byte scan) before the message
+    prefix answers. Prefixes longest-first find the message id in one shot for
+    the common shape and still find a colon-bearing message id
+    (``subagent-launch:job:call`` -> ``subagent-launch:job``); the returned
+    folded rows must contain the exact target row id anyway, so a prefix that
+    names an ancestor message cannot answer for it. The id as served stays last
+    as the fallback for callers that pass a real journal entry id.
     """
-    yield row_id
+    prefixes: list[str] = []
     head = row_id
     while ":" in head:
         head = head.rsplit(":", 1)[0]
-        yield head
+        prefixes.append(head)
+    reasoning_message = row_id[3:] if row_id.startswith("rz-") else None
+    if message_prefix_first:
+        yield from prefixes
+        if reasoning_message is not None:
+            yield reasoning_message
+        yield row_id
+        return
+    yield row_id
+    yield from prefixes
     # A REASONING ROW'S ID CARRIES THE MESSAGE IT BELONGS TO. The live fold
     # mints ``rz-<message id>`` (``projection.py:_reasoning_row``) and reasoning
     # is never written to the journal at all, so a client holding one has a
@@ -1279,8 +1299,8 @@ def _cursor_candidates(row_id: str) -> Iterator[str]:
     # the cursor resolves one journal position newer than the row the caller
     # holds: the page is exactly the rows older than the message, which is what
     # the caller lacks, and the caller's own rows de-dup.
-    if row_id.startswith("rz-"):
-        yield row_id[3:]
+    if reasoning_message is not None:
+        yield reasoning_message
 
 
 _PRUNE_LINE_NEEDLE = b'"type":"prune"'
@@ -1684,6 +1704,34 @@ def _match_journal_row(rows: Sequence[Any], target_id: str) -> Any | None:
     return None
 
 
+def _journal_layout_locatable(directory: Path) -> bool:
+    """Whether the byte locator can name this journal's own rows.
+
+    Read the tail row and ask the same locate-only anchored read; a journal
+    whose rows the needle cannot name (a legacy reserialized layout, where keys
+    are not written in the compact opening order) is the only case that still
+    earns the decoding walk. Modern compact journals answer this in a windowed
+    search near EOF, so an absent id costs no walk.
+    """
+    try:
+        tail = read_transcript_page(directory, limit=1, read_only=True)
+        if not tail.entries:
+            return False
+        probe_id = str(tail.entries[-1].id)
+        probe = read_transcript_page(
+            directory,
+            around_id=probe_id,
+            before=0,
+            after=0,
+            limit=1,
+            read_only=True,
+            require_located_anchor=True,
+        )
+    except Exception:  # noqa: BLE001 — unreadable journal stays on the 404 path
+        return False
+    return not probe.reconciled
+
+
 def journal_entry_details(directory: Path, entry_id: str) -> dict[str, Any] | None:
     """The full ``details`` of one rendered row the JOURNAL paints.
 
@@ -1696,30 +1744,52 @@ def journal_entry_details(directory: Path, entry_id: str) -> dict[str, Any] | No
     pairing the page fold uses — so the expanded payload is the one the
     non-lazy page carried (never the pre-prune text).
 
+    The lookup is BOUNDED for the tool-row ids a lazy page carries: the message
+    prefix is tried first, each candidate is a locate-only anchored read (a
+    candidate the byte locator cannot name is one byte scan, never the decoding
+    walk over the whole journal), and the folded rows must contain the exact
+    target row id. Only a journal whose own rows the locator cannot name at all
+    (a legacy reserialized layout) falls back to the decoding walk, once.
+
     Returns ``None`` when the id names no journal row; the caller's 404 stays
     the honest answer. Unreadable journals raise, as the page reader does.
     """
     prunes = _journal_prunes(directory, fallback={})
-    for candidate in _cursor_candidates(entry_id):
+    candidates = list(_cursor_candidates(entry_id, message_prefix_first=True))
+
+    def _details_at(
+        candidate: str, *, require_located_anchor: bool
+    ) -> tuple[bool, dict[str, Any] | None]:
         page = read_transcript_page(
             directory,
             around_id=candidate,
             before=_ARCHIVE_READ_LIMIT,
             after=_ARCHIVE_PAIRING_MARGIN,
             limit=_ARCHIVE_READ_LIMIT + _ARCHIVE_PAIRING_MARGIN + 1,
+            require_located_anchor=require_located_anchor,
         )
         anchor = next((i for i, entry in enumerate(page.entries) if entry.id == candidate), None)
         if page.reconciled or anchor is None:
-            continue
+            return False, None
         anchor_entry = page.entries[anchor]
         anchor_messages = _page_messages([anchor_entry], prunes, directory)
         anchor_messages += _pairing_messages(
             page.entries[anchor:], anchor_messages, prunes, directory
         )
-        rows = _fold(anchor_messages, directory)
-        matched = _match_journal_row(rows, entry_id)
-        if matched is not None:
-            return dict(getattr(matched, "details", None) or {})
+        matched = _match_journal_row(_fold(anchor_messages, directory), entry_id)
+        if matched is None:
+            return True, None
+        return True, dict(getattr(matched, "details", None) or {})
+
+    for candidate in candidates:
+        _located, details = _details_at(candidate, require_located_anchor=True)
+        if details is not None:
+            return details
+    if not _journal_layout_locatable(directory):
+        for candidate in candidates:
+            _located, details = _details_at(candidate, require_located_anchor=False)
+            if details is not None:
+                return details
     return None
 
 
@@ -2252,8 +2322,10 @@ def _journal_rows_page(
     rows: list[Any] = []
     # A textless tool call's group id exists only in the raw journal, not in rows.
     entry_ids: set[str] = set()
-    candidates = _cursor_candidates(before_id) if before_id is not None else iter(())
-    candidate = next(candidates, None)
+    candidate_list = list(_cursor_candidates(before_id)) if before_id is not None else []
+    candidate_index = 0
+    candidate: str | None = candidate_list[0] if candidate_list else None
+    located_probe = before_id is not None
     at_start = True
     recovered = False
     while True:
@@ -2265,21 +2337,36 @@ def _journal_rows_page(
         else:
             # An anchored read includes the newer results that settle the
             # page's newest tool calls without importing any newer call rows.
+            # The speculative first-page candidates are locate-only: a wrong
+            # candidate (a rendered `<msg>:<call>` row id is never a journal
+            # entry id) costs one byte scan, not a decoding walk of the journal.
             page = read_transcript_page(
                 directory,
                 around_id=candidate,
                 before=_ARCHIVE_READ_LIMIT,
                 after=_ARCHIVE_PAIRING_MARGIN,
                 limit=_ARCHIVE_READ_LIMIT + _ARCHIVE_PAIRING_MARGIN + 1,
+                require_located_anchor=located_probe and at_start,
             )
             anchor = next(
                 (i for i, entry in enumerate(page.entries) if entry.id == candidate), None
             )
             if page.reconciled or anchor is None:
-                candidate = next(candidates, None) if at_start else None
-                if candidate is None:
+                if not at_start:
                     return None
-                continue
+                candidate_index += 1
+                if candidate_index < len(candidate_list):
+                    candidate = candidate_list[candidate_index]
+                    continue
+                if located_probe:
+                    # No candidate was locatable by bytes: a legacy row layout
+                    # the needle cannot name. Re-probe with the decoding walk,
+                    # the pre-existing fallback, exactly once.
+                    located_probe = False
+                    candidate_index = 0
+                    candidate = candidate_list[0]
+                    continue
+                return None
             older, newer = page.entries[:anchor], page.entries[anchor:]
             anchor_entry = page.entries[anchor]
         siblings: list[Any] = []

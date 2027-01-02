@@ -1872,7 +1872,9 @@ export function Transcript({
 		try {
 			const { entries: page, has_more, inline_ui: pageInlineUi }: TranscriptPage = jobId
 				? await getSubagentHistory(pid, jobId, oldestId, PAGE)
-				: await getHistory(pid, oldestId, PAGE, { detailsLazy: lazyHistoryDetails });
+				: lazyHistoryDetails
+					? await getHistory(pid, oldestId, PAGE, { detailsLazy: true })
+					: await getHistory(pid, oldestId, PAGE);
 			if (page.length > 0) {
 				if (pageInlineUi) {
 					for (const row of page) {

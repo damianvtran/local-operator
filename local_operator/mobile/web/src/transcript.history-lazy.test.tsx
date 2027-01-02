@@ -65,15 +65,15 @@ describe("lazy history paging", () => {
 		expect(call[3]).toEqual({ detailsLazy: true });
 	});
 
-	it("keeps today's request when the relay advertises no capability", async () => {
+	it("keeps today's 3-argument request when the relay advertises no capability", async () => {
 		capabilities = { human_unread: 1 };
 		const call = await pageOnce();
-		expect(call[3]).toEqual({ detailsLazy: false });
+		expect(call).toHaveLength(3);
 	});
 
-	it("keeps today's request when capabilities are unknown (older relay)", async () => {
+	it("keeps today's 3-argument request when capabilities are unknown (older relay)", async () => {
 		capabilities = null;
 		const call = await pageOnce();
-		expect(call[3]).toEqual({ detailsLazy: false });
+		expect(call).toHaveLength(3);
 	});
 });
