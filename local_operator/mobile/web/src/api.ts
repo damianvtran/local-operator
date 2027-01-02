@@ -1363,19 +1363,27 @@ export interface TranscriptPage {
 	inline_ui?: InlineUiMessages;
 }
 
+export interface HistoryOptions {
+	signal?: AbortSignal;
+	/** Ask for `?details=lazy` (``capabilities.lazy_tool_details``): settled tool
+	 *  rows arrive with their expand payload stripped and stamped
+	 *  `details_lazy: true`, fetched on demand through `getEntryDetails`. An
+	 *  older relay ignores the parameter and answers today's full page. */
+	detailsLazy?: boolean;
+}
+
 export async function getHistory(
 	sessionId: string,
 	before: string | null,
 	limit = 80,
-	/* Optional so every existing caller is unchanged; the composer's wake
-	   confirmation passes one so an unmount stops its walk (review round 3,
-	   R3-m2 on PR #4584). */
-	signal?: AbortSignal,
+	options: HistoryOptions = {},
 ): Promise<TranscriptPage> {
+	const { signal, detailsLazy } = options;
 	const q = new URLSearchParams({ limit: String(limit) });
 	if (before) q.set("before", before);
 	q.set("inline_ui", "1");
 	q.set("inline_ui_image_grid", "1");
+	if (detailsLazy) q.set("details", "lazy");
 	const { inline_ui, ...page } = await request<Omit<TranscriptPage, "inline_ui"> & { inline_ui?: unknown }>(
 		`/api/sessions/${encodeURIComponent(sessionId)}/history?${q}`,
 		signal ? { signal } : undefined,

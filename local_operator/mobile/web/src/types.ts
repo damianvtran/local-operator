@@ -1208,6 +1208,11 @@ export interface Capabilities {
 	    client must gate the `$` affordance on this key rather than on the
 	    presence of the route. */
 	skill_invocation?: { available: boolean };
+	/** The relay honours `?details=lazy` on the events stream and `/history`,
+	    stamping stripped tool rows `details_lazy: true` for on-demand expansion
+	    through `GET /api/sessions/{id}/entries/{entry_id}/details`. Absent on an
+	    older relay, which receives the same requests as before. */
+	lazy_tool_details?: { available?: boolean; version?: number };
 	/** Creation keys are safe to replay only when this versioned contract is
 	    advertised. Older relays silently ignore unknown start-body fields. */
 	session_start?: { version: number; durable_idempotency: boolean; receipt_capacity: number; accept_starting?: boolean; prewarm?: boolean };

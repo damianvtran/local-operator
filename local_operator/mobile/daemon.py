@@ -5549,15 +5549,28 @@ def _history_response(
     inline_ui: bool = False,
     inline_ui_image_grid: bool = False,
     journal: bool = False,
+    details_lazy: bool = False,
 ) -> dict[str, Any]:
     """The wire body for one history page, with the honest emptiness beside it.
 
     ``unavailable`` is ADDITIVE and present only when the page is empty for a
     REASON: an app build that ignores the key renders the old empty state, and one
     that reads it can say "history unavailable" instead of "that was the top".
+
+    ``details_lazy`` runs the SAME reducer the stream's ``?details=lazy`` uses
+    (``projection.lazy_tool_details_frame``) over the serialized page rows, so a
+    history page sheds the same settled tool payloads, keeps the same exemptions
+    (``todo``, media, ``ask``, places, ``jobs``/``bridge`` ``args.op``), and stamps
+    the same per-row ``details_lazy`` flag the row expands through
+    ``GET /api/sessions/{id}/entries/{id}/details``.
     """
+    entries = [_transcript_entry_json(row) for row in page]
+    if details_lazy and entries:
+        from local_operator.mobile.projection import lazy_tool_details_frame
+
+        entries = lazy_tool_details_frame({"transcript": entries}, enabled=True)["transcript"]
     body: dict[str, Any] = {
-        "entries": [_transcript_entry_json(row) for row in page],
+        "entries": entries,
         "has_more": has_more,
     }
     reason = getattr(page, "unavailable", "")
@@ -12913,6 +12926,11 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
         inline_ui_flag = request.query_params.get("inline_ui") == "1"
         inline_ui_image_grid_flag = request.query_params.get("inline_ui_image_grid") == "1"
+        # Lazy tool details (``capabilities.lazy_tool_details``), the same
+        # per-client reduction the stream applies: remote mesh reads returned
+        # above and never strip, and a client that omits the parameter gets
+        # the legacy full page byte-for-byte.
+        details_lazy_flag = request.query_params.get("details") == "lazy"
 
         def _load_and_encode_history() -> tuple[str, Any]:
             page, has_more = _history_page(
@@ -12932,6 +12950,7 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 inline_ui=inline_ui_flag,
                 inline_ui_image_grid=inline_ui_image_grid_flag,
                 journal=journal,
+                details_lazy=details_lazy_flag,
             )
             if receipt:
                 return ("json", body)
@@ -12957,8 +12976,10 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
 
         On-demand expand payload for tool rows stripped by ``?details=lazy``
         (``capabilities.lazy_tool_details``). Searches the live tail first, then
-        the cached durable fold off-loop, matching both exact row ids and
-        canonical ``tc-<call>`` / ``<msg>:<call>`` tool call ids.
+        the cached durable fold off-loop, then the journal rows a cursor
+        ``/history`` page below the fold's replay window serves, matching both
+        exact row ids and canonical ``tc-<call>`` / ``<msg>:<call>`` tool call
+        ids.
         """
         denied = gate(request)
         if denied is not None:
@@ -13007,9 +13028,26 @@ def build_app(daemon: MobileDaemon, *, cloud_runner: bool = False):
                 logger.debug("entry details: durable fold failed for %s", session_id, exc_info=True)
                 return True, None
             matched = _match_entry(state.render, entry_id)
-            if matched is None:
+            if matched is not None:
+                return True, dict(getattr(matched, "details", None) or {})
+            # A cursor page below the fold's replay window is served from the
+            # JOURNAL (``_history_page`` → ``_journal_page``), so one of its
+            # lazy rows names a row neither the live tail nor ``state.render``
+            # holds. Search the journal the way the page did; a fold that
+            # reached BOF already rendered every row the journal paints, so a
+            # miss there is the answer and costs no scan.
+            if state.keep_start_id is None and state.scan_from_bof:
                 return True, None
-            return True, dict(getattr(matched, "details", None) or {})
+            try:
+                from local_operator.mobile.durable import journal_entry_details
+
+                details = journal_entry_details(directory, entry_id)
+            except Exception:  # noqa: BLE001 — unreadable journal is 404, not 500
+                logger.debug(
+                    "entry details: journal lookup failed for %s", session_id, exc_info=True
+                )
+                return True, None
+            return True, details
 
         session_exists, details = await asyncio.to_thread(_load_durable_details)
         if details is not None:

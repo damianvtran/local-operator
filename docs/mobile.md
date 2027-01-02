@@ -1017,7 +1017,7 @@ order.
 | Capability | Contract |
 |---|---|
 | `capabilities.projection_delta = {"available": true, "version": 1}` | `?delta=1` emits `event: projection_delta` (`trim_head` / `append_text` / `upsert` / `meta` / `remove_meta`) on `GET /api/sessions/{id}/events` |
-| `capabilities.lazy_tool_details = {"available": true, "version": 1}` | `?tail=<N>` (clamped `20..80`), `?details=lazy` (stamps `details_lazy: true`), and `GET /api/sessions/{id}/entries/{entry_id}/details` |
+| `capabilities.lazy_tool_details = {"available": true, "version": 1}` | `?tail=<N>` (clamped `20..80`), `?details=lazy` on `GET /api/sessions/{id}/events` and `GET /api/sessions/{id}/history` (stamps `details_lazy: true`), and `GET /api/sessions/{id}/entries/{entry_id}/details` |
 | `capabilities.list_delta = {"available": true, "version": 1}` | `?delta=1` emits `event: sessions_delta` (`base_digest`, `digest`, `upsert`, `remove`, optional `order`/`fields`/`remove_fields`) on `GET /api/sessions/events` |
 | `capabilities.interaction_receipt = {"available": true, "version": 1}` | `POST /api/interactions/receipt` records the relay web client's bounded click/routed/parsed/painted stamps as `op:"receipt"` rows (`surface: "relay-web"`) in `desktop-interactions.log`; absent on an older relay, whose web client sends nothing |
 
@@ -1031,7 +1031,10 @@ while `text/event-stream` SSE responses are strictly exempt from compression.
 `?details=lazy` strips a settled tool row's expand payload — `output`, `diff`,
 `partial`, and `args` the collapsed row does not render — and stamps
 `details_lazy: true`; the full payload stays one `GET
-/api/sessions/{id}/entries/{entry_id}/details` away. A row whose details the
+/api/sessions/{id}/entries/{entry_id}/details` away. `GET
+/api/sessions/{id}/history` (and `/history?before=` journal pages below a
+compaction, through the same reducer and details route) accepts the same
+`?details=lazy`, so scrolling up no longer pays a 5–55 KB tool-detail page. A row whose details the
 transcript renders without a tap is never stripped: `ask`, the media generators,
 `places`, and `todo`, whose inline cards on the relay web and the phone replay
 the turn's phases from `details.args`. A bulky `jobs` or `bridge` row keeps

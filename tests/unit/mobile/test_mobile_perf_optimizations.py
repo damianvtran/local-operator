@@ -967,6 +967,295 @@ def test_entry_details_route_auth_404_live_and_durable(
         assert r_live_304.content == b""
 
 
+def test_history_details_lazy_strips_pages_and_expands_including_journal_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`GET /history?details=lazy` reuses the stream's lazy reducer, and every
+    stripped row expands through the details route — including rows a cursor
+    page below a compaction serves from the journal, which neither the live
+    tail nor the durable fold's replay window holds."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    sid = "histlazy0001"
+    sdir = cfg / "sessions" / sid
+    sdir.mkdir(parents=True)
+    tr = Transcript(sdir)
+    big = "O" * 4000
+    secret = "SECRET-OUTPUT-" + ("S" * 2000)
+
+    async def _write() -> None:
+        # Early tool-heavy turns behind a compaction: only a journal
+        # `/history?before=` page reaches them.
+        for t in range(2):
+            await tr.append_message(Message.user(f"early {t}", id=f"eu{t}"))
+            await tr.append_message(
+                Message(
+                    role="assistant",
+                    content=[TextContent(text=f"early answer {t}")],
+                    tool_calls=[
+                        ToolCall(
+                            id=f"ecall-{t}",
+                            name="bash",
+                            arguments={"command": "pytest " + "x" * 300},
+                        ),
+                        ToolCall(
+                            id=f"todocall-{t}",
+                            name="todo",
+                            arguments={"phases": [{"items": [{"text": "step"}]}]},
+                        ),
+                    ],
+                    stop_reason="toolUse",
+                    id=f"ea{t}",
+                )
+            )
+            await tr.append_message(
+                Message(
+                    role="tool",
+                    content=[TextContent(text=secret if t == 0 else big)],
+                    tool_call_id=f"ecall-{t}",
+                    tool_name="bash",
+                    id=f"eres-{t}",
+                )
+            )
+            await tr.append_message(
+                Message(
+                    role="tool",
+                    content=[TextContent(text="todo ok")],
+                    tool_call_id=f"todocall-{t}",
+                    tool_name="todo",
+                    id=f"toderes-{t}",
+                )
+            )
+        await tr.append_prune("eres-0", "[pruned: superseded]")
+        await tr.append_compaction("summary of the early turns", "ku0", 1000)
+        await tr.append_message(Message.user("kept question", id="ku0"))
+        await tr.append_message(
+            Message(
+                role="assistant",
+                content=[TextContent(text="kept answer")],
+                tool_calls=[
+                    ToolCall(id="kcall-0", name="bash", arguments={"command": "echo kept"})
+                ],
+                stop_reason="toolUse",
+                id="ka0",
+            )
+        )
+        await tr.append_message(
+            Message(
+                role="tool",
+                content=[TextContent(text="kept output")],
+                tool_call_id="kcall-0",
+                tool_name="bash",
+                id="kres-0",
+            )
+        )
+
+    asyncio.run(_write())
+    tr.close()
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": "pw"})
+        page1_full = client.get(f"/api/sessions/{sid}/history?limit=120&inline_ui=1")
+        page1_lazy = client.get(f"/api/sessions/{sid}/history?limit=120&inline_ui=1&details=lazy")
+        assert page1_full.status_code == 200 and page1_lazy.status_code == 200
+        marker_id = page1_full.json()["entries"][0]["id"]
+        page2_full = client.get(
+            f"/api/sessions/{sid}/history?limit=120&before={marker_id}&inline_ui=1"
+        )
+        page2_lazy = client.get(
+            f"/api/sessions/{sid}/history" f"?limit=120&before={marker_id}&inline_ui=1&details=lazy"
+        )
+        assert page2_full.status_code == 200 and page2_lazy.status_code == 200
+
+        full_rows = page2_full.json()["entries"]
+        lazy_rows = page2_lazy.json()["entries"]
+        # Same rows, same order; a non-lazy client sees today's body exactly.
+        assert [r["id"] for r in lazy_rows] == [r["id"] for r in full_rows]
+        assert b"details_lazy" not in page2_full.content
+        for row in full_rows:
+            assert "details_lazy" not in row
+        assert any(row["tool_name"] == "bash" and row["details"].get("output") for row in full_rows)
+
+        # The journal page is far smaller ordered lazy.
+        assert len(page2_lazy.content) < len(page2_full.content) // 2
+        assert len(page1_lazy.content) < len(page1_full.content)
+
+        # Bash tool rows shed output and bulky args and carry `details_lazy`.
+        full_by_id = {row["id"]: row for row in full_rows}
+        lazy_by_id = {row["id"]: row for row in lazy_rows}
+        bash_lazy = [
+            row for row in lazy_rows if row.get("details_lazy") and row["tool_name"] == "bash"
+        ]
+        assert len(bash_lazy) == 2
+        for row in bash_lazy:
+            assert "output" not in row["details"]
+            assert "args" not in row["details"]
+        # Non-tool rows are byte-identical.
+        for full_row in full_rows:
+            if full_row["kind"] != "tool":
+                assert lazy_by_id[full_row["id"]] == full_row
+
+        # The `todo` exemption holds on history pages too: its row is untouched.
+        todo_id = next(row["id"] for row in full_rows if row["tool_name"] == "todo")
+        assert "details_lazy" not in lazy_by_id[todo_id]
+        assert lazy_by_id[todo_id] == full_by_id[todo_id]
+        assert lazy_by_id[todo_id]["details"]["args"]["phases"]
+
+        # Every lazy row expands through the details route to the non-lazy
+        # payload: in the fold's window (page 1) and below the compaction
+        # (page 2 journal rows), with the prune applied.
+        p1_full_by_id = {row["id"]: row for row in page1_full.json()["entries"]}
+        checked = 0
+        for full_row, lazy_row in zip(
+            [*page1_full.json()["entries"], *full_rows],
+            [*page1_lazy.json()["entries"], *lazy_rows],
+        ):
+            if not lazy_row.get("details_lazy"):
+                continue
+            resp = client.get(f"/api/sessions/{sid}/entries/{lazy_row['id']}/details")
+            assert resp.status_code == 200, (lazy_row["id"], resp.status_code)
+            assert resp.json()["details"] == full_row["details"]
+            assert full_row["details"]  # non-empty, so the equality is load-bearing
+            checked += 1
+        assert checked >= 3
+        # The journal-page row below the compaction: pruned output stays
+        # redacted through the expand route, never the pre-prune secret.
+        pruned_expand = client.get(f"/api/sessions/{sid}/entries/ea0:ecall-0/details").json()[
+            "details"
+        ]
+        assert "SECRET-OUTPUT" not in json.dumps(pruned_expand)
+        assert p1_full_by_id  # page 1 ids were read for the zip above
+
+        # Unknown ids stay 404 on a compacted session.
+        assert client.get(f"/api/sessions/{sid}/entries/nope:nope/details").status_code == 404
+
+
+def test_journal_details_lookup_is_anchored_on_the_message_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lazy journal-page tool row id (`<msg>:<call>`) resolves its details
+    through an ANCHORED read of its message — the message prefix is tried
+    first and every candidate probe is locate-only — instead of paying the
+    decoding walk from EOF after a missed byte needle; a missing id on a
+    compact journal stays on the bounded path too."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    sid = "anchored0001"
+    sdir = cfg / "sessions" / sid
+    sdir.mkdir(parents=True)
+    tr = Transcript(sdir)
+
+    async def _write() -> None:
+        await tr.append_message(Message.user("early", id="eu0"))
+        await tr.append_message(
+            Message(
+                role="assistant",
+                content=[TextContent(text="early answer")],
+                tool_calls=[
+                    ToolCall(
+                        id="ecall-0",
+                        name="bash",
+                        arguments={"command": "pytest " + "x" * 300},
+                    )
+                ],
+                stop_reason="toolUse",
+                id="ea0",
+            )
+        )
+        await tr.append_message(
+            Message(
+                role="tool",
+                content=[TextContent(text="O" * 4000)],
+                tool_call_id="ecall-0",
+                tool_name="bash",
+                id="eres-0",
+            )
+        )
+        await tr.append_compaction("summary", "ku0", 1000)
+        await tr.append_message(Message.user("kept", id="ku0"))
+        await tr.append_message(Message.assistant("done", id="ka0"))
+
+    asyncio.run(_write())
+    tr.close()
+
+    import local_operator.mobile.durable as durable_mod
+
+    real_read = durable_mod.read_transcript_page
+    calls: list[dict[str, Any]] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(
+            {
+                "around_id": kwargs.get("around_id"),
+                "require_located_anchor": kwargs.get("require_located_anchor"),
+            }
+        )
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(durable_mod, "read_transcript_page", spy)
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": "pw"})
+        resp = client.get(f"/api/sessions/{sid}/entries/ea0:ecall-0/details")
+        assert resp.status_code == 200
+        assert resp.json()["details"]["output"] == "O" * 4000
+        anchored = [c for c in calls if c["around_id"] is not None]
+        # The message prefix answers first; the full row id is never tried.
+        assert anchored[0]["around_id"] == "ea0"
+        assert "ea0:ecall-0" not in [c["around_id"] for c in anchored]
+        assert all(c["require_located_anchor"] is True for c in anchored)
+        # A missing id on a compact journal costs no non-located (walking) read.
+        calls.clear()
+        miss = client.get(f"/api/sessions/{sid}/entries/nope:nope/details")
+        assert miss.status_code == 404
+        assert all(c["require_located_anchor"] is not False for c in calls)
+
+
+def test_remote_session_history_bypasses_details_lazy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    remote_sid = "remotehistory1"
+    full_entry = {
+        "id": "m1:c1",
+        "kind": "tool",
+        "tool_name": "bash",
+        "tool_state": "done",
+        "summary": "ls",
+        "details": {"args": {"command": "ls"}, "output": "z" * 4000},
+    }
+    import local_operator.mobile.remote_sessions as remote_mod
+
+    monkeypatch.setattr(
+        remote_mod,
+        "resolve_owner",
+        lambda _root, sid: (
+            {"session_id": sid, "owner_device_id": "peer-1"} if sid == remote_sid else None
+        ),
+    )
+
+    async def _fake_history(_root: Any, _row: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"entries": [full_entry], "has_more": False}
+
+    monkeypatch.setattr(remote_mod, "visible_mesh_history", _fake_history)
+
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": "pw"})
+        resp = client.get(f"/api/sessions/{remote_sid}/history?limit=80&details=lazy")
+        assert resp.status_code == 200
+        entry = resp.json()["entries"][0]
+        # Remote mesh history never strips and never stamps details_lazy.
+        assert "details_lazy" not in entry
+        assert entry["details"]["output"] == "z" * 4000
+
+
 def _relay_switch_wire(
     app: Any, sid: str, auth: str
 ) -> tuple[dict[str, Any], int, dict[str, Any], int, dict[str, Any], int]:
