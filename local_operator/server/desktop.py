@@ -87,7 +87,7 @@ import selectors
 import sys
 import time
 from dataclasses import dataclass
-from typing import NamedTuple, Sequence
+from typing import Any, NamedTuple, Sequence
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
@@ -144,6 +144,11 @@ _TOKEN_FD_MAX_BYTES = 4096
 #: still admitting the short synthetic tokens the UI repo's evidence rigs launch with
 #: (``rig-token-not-a-secret``); the app's own are 64.
 _TOKEN_MIN_CHARS = 16
+
+#: Upper bound on a restored claim key carried over a ready-successor handoff.
+#: Real keys are 43-char ``secrets.token_urlsafe(32)`` values; this bound keeps
+#: malformed control-frame payloads from installing arbitrary blobs.
+_CLAIM_KEY_MAX_CHARS = 512
 
 #: How long boot waits for the writer to deliver the line, on platforms where the wait can
 #: be bounded (POSIX ``poll``, or a :mod:`selectors` selector where ``poll`` is missing --
@@ -213,7 +218,7 @@ def _parse_origins(raw: str) -> frozenset[str]:
     )
 
 
-def desktop_posture() -> DesktopPosture:
+def desktop_posture(*, _ignore_claim: bool = False) -> DesktopPosture:
     """The bearer and Origin allowlist governing the desktop plane RIGHT NOW.
 
     The ONE predicate for "is the desktop plane open", read by every gate:
@@ -233,9 +238,10 @@ def desktop_posture() -> DesktopPosture:
     env_origins = _parse_origins(os.environ.get(ORIGINS_ENV, ""))
     if env_token:
         return DesktopPosture(token=env_token, origins=env_origins)
-    claimed = _CLAIMED
-    if claimed is not None:
-        return DesktopPosture(token=claimed.key, origins=env_origins | claimed.origins)
+    if not _ignore_claim:
+        claimed = _CLAIMED
+        if claimed is not None:
+            return DesktopPosture(token=claimed.key, origins=env_origins | claimed.origins)
     return DesktopPosture(token="", origins=env_origins)
 
 
@@ -792,3 +798,74 @@ def accept_claim(
     # request it makes is admitted by the bearer.
     installed = frozenset() if origin is None else frozenset({origin})
     _CLAIMED = _Claim(key=published_key, origins=installed | declared)
+
+
+def claimed_handoff_payload() -> dict[str, Any] | None:
+    """Serializable claimed desktop state for a ready-successor ``COMMIT`` frame.
+
+    Returns ``None`` when an env/spawn bearer governs the plane (that bearer
+    crosses on an inherited pipe via :func:`spawn_bearer_handoff`, never JSON)
+    or when this daemon has not been claimed. Otherwise returns
+    ``{"key": ..., "origins": [...]}`` so a ready successor can take over an
+    adopted daemon's claimed plane with zero ``503``s or re-claim delay.
+
+    Intended ONLY for the private ``0700`` peer-PID- & token-verified Unix
+    handoff control socket — never logged, never placed in argv or environment.
+    """
+    if desktop_posture(_ignore_claim=True).enabled:
+        return None
+    claimed = _CLAIMED
+    if claimed is None:
+        return None
+    return {"key": claimed.key, "origins": sorted(claimed.origins)}
+
+
+def adopted_claim_key() -> str:
+    """Active claim key when this daemon is governed by a claim, else ``""``.
+
+    Returns ``""`` whenever an env/spawn bearer governs the plane or no claim
+    is active. Used by :func:`local_operator.server.registry.build_record` so a
+    ready successor that restored an incumbent's claimed plane publishes
+    ``desktop=True`` alongside that same ``claim_key``.
+    """
+    if desktop_posture(_ignore_claim=True).enabled:
+        return ""
+    claimed = _CLAIMED
+    return claimed.key if claimed is not None else ""
+
+
+def restore_claimed_handoff(key: str, origins: Sequence[object] = ()) -> bool:
+    """Install a claimed desktop plane handed over by a retiring predecessor.
+
+    Fail-closed: refuses if an env/spawn bearer is active, if ``_CLAIMED`` is
+    already set (preserving the one-way latch), if ``key`` is malformed or out
+    of length bounds, or if ``origins`` fails :func:`parse_claim_origins`
+    (which also enforces any operator-configured ``ORIGINS_ENV`` narrowing).
+    Never logs ``key``.
+    """
+    global _CLAIMED
+    if _CLAIMED is not None or desktop_posture(_ignore_claim=True).enabled:
+        return False
+    if (
+        not isinstance(key, str)
+        or not key
+        or key != key.strip()
+        or any(c.isspace() for c in key)
+        or len(key) < _TOKEN_MIN_CHARS
+        or len(key) > _CLAIM_KEY_MAX_CHARS
+    ):
+        logger.warning("desktop claim handoff refused: invalid claim key format")
+        return False
+    if not isinstance(origins, Sequence) or isinstance(origins, (str, bytes)):
+        logger.warning("desktop claim handoff refused: origins must be a sequence")
+        return False
+    try:
+        parsed_origins = parse_claim_origins(origins)
+    except HTTPException as exc:
+        logger.warning(
+            "desktop claim handoff refused: invalid origin allowlist (status=%d)",
+            exc.status_code,
+        )
+        return False
+    _CLAIMED = _Claim(key=key, origins=parsed_origins)
+    return True

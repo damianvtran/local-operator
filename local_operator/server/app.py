@@ -269,6 +269,286 @@ async def _warm_chunk(executors: ServerExecutors, step: Callable[[], Any], label
         logger.debug("%s boot-warm chunk failed", label, exc_info=True)
 
 
+#: Wall-clock budget for pure read-only in-memory warmups executed by a ready
+#: successor BEFORE signalling ``READY`` (while the incumbent stays 100% open
+#: inside ``HANDOFF_READY_TIMEOUT_S = 45.0s``). Keeps cold-open imports, route
+#: dispatch caches, SSL context, tokenizer, model catalogue, binding cache, and
+#: agent avatars off the post-cutover reconnect window without stalling ``READY``
+#: under heavy host load.
+READY_SUCCESSOR_PREWARM_BUDGET_S: float = 8.0
+
+#: Warmup keys covered by ``_first_request_dispatch_warm``. When all four ran
+#: cleanly before ``READY``, ``_boot_warmup_coordinator`` skips creating the
+#: post-cutover ``dispatch_warm`` task altogether.
+_DISPATCH_WARM_KEYS: frozenset[str] = frozenset(
+    {"binding_cache", "dispatch", "cold_open_imports", "model_catalogue"}
+)
+
+
+class _PrewarmStopEvent(threading.Event):
+    """Co-operative stop signal combining shutdown cancellation, timeout, and deadline."""
+
+    def __init__(self, parent: threading.Event, deadline: float) -> None:
+        super().__init__()
+        self._parent = parent
+        self._deadline = deadline
+
+    def is_set(self) -> bool:
+        return super().is_set() or self._parent.is_set() or time.monotonic() >= self._deadline
+
+
+def _consume_late_future_exception(done_fut: asyncio.Future[Any]) -> None:
+    """Silence unretrieved-exception warnings if a shielded timed-out step fails later."""
+    if not done_fut.cancelled():
+        try:
+            done_fut.exception()
+        except Exception:  # noqa: BLE001 — late best-effort warm failure
+            pass
+
+
+async def _prewarm_ready_successor(
+    app: FastAPI,
+    config_dir: Path,
+    executors: ServerExecutors,
+    *,
+    boot_hydration_future: asyncio.Future[Any] | None,
+    cancelled: threading.Event,
+    budget_s: float = READY_SUCCESSOR_PREWARM_BUDGET_S,
+) -> frozenset[str]:
+    """Run pure read-only in-memory warmups BEFORE signalling ``READY``.
+
+    While a ready successor warms up, the incumbent remains 100% open and
+    serving (zero 503s). Running these read-only, zero-write warmups here moves
+    ~1.2 s of cold imports and in-memory cache hydration out of the post-cutover
+    window where Desktop reconnects and opens the active conversation.
+
+    Returns the set of warmup keys completed cleanly so post-cutover
+    ``_start_post_commit_side_services`` / ``_boot_warmup_coordinator`` skip
+    duplicate work while finishing any steps skipped on cancellation or budget
+    expiry. Never writes to disk, never touches scheduler/hub/serve-record
+    state, and never fails startup.
+    """
+    budget = max(0.0, float(budget_s))
+    if budget <= 0.0 or cancelled.is_set():
+        return frozenset()
+
+    loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + budget
+    stop_event = _PrewarmStopEvent(cancelled, deadline)
+    done: set[str] = set()
+
+    async def _run_bounded(step: Callable[[], bool], label: str) -> bool:
+        if cancelled.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            stop_event.set()
+            return False
+        fut = loop.run_in_executor(executors.background, step)
+        try:
+            completed = await asyncio.wait_for(asyncio.shield(fut), timeout=remaining)
+        except asyncio.TimeoutError:
+            stop_event.set()
+            fut.add_done_callback(_consume_late_future_exception)
+            logger.debug("ready-successor pre-READY warm timed out during %s", label)
+            return False
+        except asyncio.CancelledError:
+            stop_event.set()
+            fut.add_done_callback(_consume_late_future_exception)
+            raise
+        except Exception:  # noqa: BLE001 — pre-READY warmups are strictly best-effort
+            logger.debug("ready-successor pre-READY warm failed during %s", label, exc_info=True)
+            return False
+        return bool(completed) and not cancelled.is_set()
+
+    # 1. Wait for lazy route hydration already running on ``executors.background``.
+    if boot_hydration_future is not None and not boot_hydration_future.done():
+        remaining = deadline - time.monotonic()
+        if remaining > 0.0 and not cancelled.is_set():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(boot_hydration_future),
+                    timeout=min(5.0, remaining),
+                )
+            except asyncio.TimeoutError:
+                logger.debug("ready-successor pre-READY hydration wait timed out")
+            except asyncio.CancelledError:
+                stop_event.set()
+                raise
+            except Exception:  # noqa: BLE001 — best-effort prewarm
+                logger.debug("ready-successor pre-READY hydration failed", exc_info=True)
+
+    # 2. Resolve intent route modules and pre-import post-commit side-service
+    #    modules off the event loop so cutover pays zero module imports.
+    for lazy_mod, label in (
+        (desktop_settings_intents, "desktop-settings-intents"),
+        (desktop_answer_intents, "desktop-answer-intents"),
+    ):
+        if cancelled.is_set():
+            return frozenset(done)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            stop_event.set()
+            return frozenset(done)
+        resolve_task = asyncio.create_task(lazy_mod.resolved_off_loop(app))
+        try:
+            await asyncio.wait_for(asyncio.shield(resolve_task), timeout=remaining)
+        except asyncio.TimeoutError:
+            stop_event.set()
+            resolve_task.add_done_callback(_consume_late_future_exception)
+            logger.debug("ready-successor pre-READY resolve timed out during %s", label)
+            return frozenset(done)
+        except asyncio.CancelledError:
+            stop_event.set()
+            if not resolve_task.done():
+                resolve_task.cancel()
+                await asyncio.gather(resolve_task, return_exceptions=True)
+            raise
+        except Exception:  # noqa: BLE001 — pre-import is strictly best-effort
+            logger.debug("ready-successor pre-READY resolve failed during %s", label, exc_info=True)
+
+    def _import_post_commit_modules() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator import async_http as _pre_async_http  # noqa: F401
+        from local_operator import procstate as _pre_procstate  # noqa: F401
+        from local_operator import update as _pre_update  # noqa: F401
+        from local_operator.asks import orphans as _pre_orphans  # noqa: F401
+        from local_operator.guard import producers as _pre_guard  # noqa: F401
+        from local_operator.hub_org import enrol as _pre_hub_org  # noqa: F401
+        from local_operator.network import pairing_attest as _pre_pairing  # noqa: F401
+        from local_operator.notifications import (  # noqa: F401
+            remote_attention as _pre_remote_att,
+        )
+        from local_operator.session import cleanup as _pre_cleanup  # noqa: F401
+        from local_operator.team_bridge import http_pool as _pre_http_pool  # noqa: F401
+
+        return not cancelled.is_set()
+
+    await _run_bounded(_import_post_commit_modules, "post-commit-imports")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 3. Binding cache hydration (read-only).
+    def _warm_binding_cache() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator.session import catalog as session_catalog
+
+        hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
+        if callable(hydrate):
+            hydrate(config_dir)
+        return not cancelled.is_set()
+
+    if await _run_bounded(_warm_binding_cache, "binding-cache"):
+        done.add("binding_cache")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 4. First-request dispatch caches + legacy managed-mode gate matchers.
+    def _warm_dispatch() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator.server.utils.first_request_warm import (
+            warm_first_request_dispatch,
+        )
+
+        warm_first_request_dispatch(app, cancelled=stop_event)
+        if stop_event.is_set():
+            return False
+        _legacy_gate_matchers()
+        return not cancelled.is_set()
+
+    if await _run_bounded(_warm_dispatch, "dispatch"):
+        done.add("dispatch")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 5. Cold-open import graph (checked between roots so tight budgets stop promptly).
+    def _warm_cold_open_imports() -> bool:
+        from local_operator.server.utils import first_request_warm as warm_module
+
+        roots = warm_module.cold_open_import_roots()
+        completed = 0
+        for name in roots:
+            if stop_event.is_set():
+                return False
+            landed = warm_module.warm_cold_open_import(name, cancelled=stop_event)
+            if stop_event.is_set() and not landed:
+                return False
+            completed += 1
+        return completed == len(roots) and not stop_event.is_set()
+
+    if await _run_bounded(_warm_cold_open_imports, "cold-open-imports"):
+        done.add("cold_open_imports")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 6. Configured model catalogue row (strictly read-only / zero-network pre-READY).
+    def _warm_model_catalogue() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator.server.utils import first_request_warm as warm_module
+
+        landed = warm_module.warm_cold_open_model_catalogue(
+            config_dir, cancelled=stop_event, allow_network=False
+        )
+        return bool(landed) and not stop_event.is_set()
+
+    if await _run_bounded(_warm_model_catalogue, "model-catalogue"):
+        done.add("model_catalogue")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 7. Bundled SSL context.
+    def _warm_ssl() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator.async_http import bundled_ssl_context
+
+        bundled_ssl_context()
+        return not cancelled.is_set()
+
+    if await _run_bounded(_warm_ssl, "ssl"):
+        done.add("ssl")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 8. Tokenizer encoding (strictly local verified cache only; zero network pre-READY).
+    def _warm_tokenizer() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator.compaction import tokens
+
+        if getattr(tokens, "_ENCODING", None) is not None:
+            return not stop_event.is_set()
+        if getattr(tokens, "_ENCODING_FAILED", False):
+            return False
+        if not tokens.has_local_tokenizer_cache():
+            return False
+        tokens.warm_tokenizer()
+        return not stop_event.is_set()
+
+    if await _run_bounded(_warm_tokenizer, "tokenizer"):
+        done.add("tokenizer")
+    if stop_event.is_set():
+        return frozenset(done)
+
+    # 9. Agent avatar index.
+    def _warm_agent_avatar() -> bool:
+        if stop_event.is_set():
+            return False
+        from local_operator import agent_avatar
+
+        agent_avatar.agent_index(config_dir)
+        return not cancelled.is_set()
+
+    if await _run_bounded(_warm_agent_avatar, "agent-avatar"):
+        done.add("agent_avatar")
+
+    return frozenset(done)
+
+
 async def _first_request_dispatch_warm(
     app: FastAPI,
     config_dir: Path,
@@ -277,6 +557,7 @@ async def _first_request_dispatch_warm(
     *,
     paint_cap: float,
     hydration_task: asyncio.Task[Any] | None = None,
+    pre_ready_done: frozenset[str] = frozenset(),
 ) -> None:
     """Warm the first post-boot request's dispatch state, chunked and paint-aware.
 
@@ -305,73 +586,82 @@ async def _first_request_dispatch_warm(
     and the rest still run.
     """
 
+    need_binding = "binding_cache" not in pre_ready_done
+    need_dispatch = "dispatch" not in pre_ready_done
+
     def _warm_binding_cache_and_threadpool() -> None:
         if cancelled.is_set():
             return
-        try:
-            from local_operator.session import catalog as session_catalog
-
-            hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
-            if callable(hydrate):
-                hydrate(config_dir)
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
-        try:
-            from local_operator.server.utils.first_request_warm import (
-                warm_threadpool_backend,
-            )
-
-            warm_threadpool_backend()
-        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("threadpool backend warm unavailable at startup", exc_info=True)
-
-    try:
-        await _warm_chunk(executors, _warm_binding_cache_and_threadpool, "binding-cache")
-        if cancelled.is_set():
-            return
-        if hydration_task is not None and not hydration_task.done():
+        if need_binding:
             try:
-                await asyncio.shield(hydration_task)
-            except asyncio.CancelledError:
-                if not hydration_task.cancelled():
-                    # THIS task was cancelled (shutdown), not the hydration task.
-                    raise
-                # The hydration task was cancelled on its own: the route-context
-                # pass below still runs (it hydrates any router left unresolved
-                # exactly as before).
-            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-                logger.debug("lazy route hydration task failed at boot", exc_info=True)
-        if cancelled.is_set():
-            return
+                from local_operator.session import catalog as session_catalog
 
-        def _warm_route_contexts_and_gate() -> None:
-            if cancelled.is_set():
-                return
+                hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
+                if callable(hydrate):
+                    hydrate(config_dir)
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
+        if need_dispatch:
             try:
                 from local_operator.server.utils.first_request_warm import (
-                    warm_first_request_dispatch,
+                    warm_threadpool_backend,
                 )
 
-                warm_first_request_dispatch(app, cancelled=cancelled)
-                # The legacy managed-mode gate compiles its matchers FROM THE
-                # ROUTER, and the route modules resolve lazily
-                # (``utils.lazy_routes``): the dispatch warm above drains the
-                # hydration of every one of them first (the boot hydration task
-                # already has). Build the matchers HERE, on the boot thread, so
-                # the first gated request reads a cached table instead of
-                # compiling (and, if anything was missed, importing) on the
-                # event loop.
-                if not cancelled.is_set():
-                    try:
-                        _legacy_gate_matchers()
-                    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-                        logger.debug(
-                            "legacy gate matchers warm unavailable at startup", exc_info=True
-                        )
+                warm_threadpool_backend()
             except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-                logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
+                logger.debug("threadpool backend warm unavailable at startup", exc_info=True)
 
-        await _warm_chunk(executors, _warm_route_contexts_and_gate, "dispatch")
+    try:
+        if need_binding or need_dispatch:
+            await _warm_chunk(executors, _warm_binding_cache_and_threadpool, "binding-cache")
+        if cancelled.is_set():
+            return
+        if need_dispatch:
+            if hydration_task is not None and not hydration_task.done():
+                try:
+                    await asyncio.shield(hydration_task)
+                except asyncio.CancelledError:
+                    if not hydration_task.cancelled():
+                        # THIS task was cancelled (shutdown), not the hydration task.
+                        raise
+                    # The hydration task was cancelled on its own: the route-context
+                    # pass below still runs (it hydrates any router left unresolved
+                    # exactly as before).
+                except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                    logger.debug("lazy route hydration task failed at boot", exc_info=True)
+            if cancelled.is_set():
+                return
+
+            def _warm_route_contexts_and_gate() -> None:
+                if cancelled.is_set():
+                    return
+                try:
+                    from local_operator.server.utils.first_request_warm import (
+                        warm_first_request_dispatch,
+                    )
+
+                    warm_first_request_dispatch(app, cancelled=cancelled)
+                    # The legacy managed-mode gate compiles its matchers FROM THE
+                    # ROUTER, and the route modules resolve lazily
+                    # (``utils.lazy_routes``): the dispatch warm above drains the
+                    # hydration of every one of them first (the boot hydration task
+                    # already has). Build the matchers HERE, on the boot thread, so
+                    # the first gated request reads a cached table instead of
+                    # compiling (and, if anything was missed, importing) on the
+                    # event loop.
+                    if not cancelled.is_set():
+                        try:
+                            _legacy_gate_matchers()
+                        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                            logger.debug(
+                                "legacy gate matchers warm unavailable at startup", exc_info=True
+                            )
+                except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                    logger.debug(
+                        "first-request dispatch warm unavailable at startup", exc_info=True
+                    )
+
+            await _warm_chunk(executors, _warm_route_contexts_and_gate, "dispatch")
 
         # The cold-open import graph too: one module root per chunk, each behind
         # the first-paint-hold wait, so a click pauses the remaining imports at
@@ -380,17 +670,18 @@ async def _first_request_dispatch_warm(
         # the route cache and worker backend already built.
         from local_operator.server.utils import first_request_warm as warm_module
 
-        for name in warm_module.cold_open_import_roots():
-            if cancelled.is_set():
-                return
-            await _wait_for_paint_clear(paint_cap)
-            if cancelled.is_set():
-                return
-            await _warm_chunk(
-                executors,
-                partial(warm_module.warm_cold_open_import, name, cancelled=cancelled),
-                f"cold-open import {name}",
-            )
+        if "cold_open_imports" not in pre_ready_done:
+            for name in warm_module.cold_open_import_roots():
+                if cancelled.is_set():
+                    return
+                await _wait_for_paint_clear(paint_cap)
+                if cancelled.is_set():
+                    return
+                await _warm_chunk(
+                    executors,
+                    partial(warm_module.warm_cold_open_import, name, cancelled=cancelled),
+                    f"cold-open import {name}",
+                )
 
         # The configured pair's catalogue row too: the first cold build
         # (``AttachedSession.cold`` -> ``synthesise_cold_state`` ->
@@ -400,16 +691,19 @@ async def _first_request_dispatch_warm(
         # 0.136.25 live receipt (21:49:20 serve move, ``cold_ms`` 474.8). One
         # chunk behind the same paint hold as the import roots, after them so
         # the click's yield points are unchanged.
-        if cancelled.is_set():
-            return
-        await _wait_for_paint_clear(paint_cap)
-        if cancelled.is_set():
-            return
-        await _warm_chunk(
-            executors,
-            partial(warm_module.warm_cold_open_model_catalogue, config_dir, cancelled=cancelled),
-            "cold-open model catalogue",
-        )
+        if "model_catalogue" not in pre_ready_done:
+            if cancelled.is_set():
+                return
+            await _wait_for_paint_clear(paint_cap)
+            if cancelled.is_set():
+                return
+            await _warm_chunk(
+                executors,
+                partial(
+                    warm_module.warm_cold_open_model_catalogue, config_dir, cancelled=cancelled
+                ),
+                "cold-open model catalogue",
+            )
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
@@ -430,6 +724,7 @@ async def _boot_warmup_coordinator(
     paint_wait_cap_s: float | None = None,
     handoff_warm_wait_s: float | None = None,
     hydration_task: asyncio.Task[Any] | None = None,
+    pre_ready_done: frozenset[str] = frozenset(),
 ) -> None:
     """Two-wave paint-aware boot warmup coordinator.
 
@@ -550,7 +845,7 @@ async def _boot_warmup_coordinator(
         # graphs run as per-router / per-module chunks behind the first-paint
         # hold wait, and it awaits the deferred hydration task before the
         # route-context pass so the graph is never imported twice at once.
-        if stagger_all:
+        if stagger_all and not (_DISPATCH_WARM_KEYS <= pre_ready_done):
             try:
                 dispatch_warm = asyncio.create_task(
                     _first_request_dispatch_warm(
@@ -560,6 +855,7 @@ async def _boot_warmup_coordinator(
                         cancelled,
                         paint_cap=paint_cap,
                         hydration_task=hydration_task,
+                        pre_ready_done=pre_ready_done,
                     ),
                     name="boot-first-request-dispatch-warm",
                 )
@@ -598,9 +894,10 @@ async def _boot_warmup_coordinator(
             await run_background(executors, _run_project_registry_warm)
             if cancelled.is_set():
                 return
-        await run_background(executors, _run_tokenizer_warm)
-        if cancelled.is_set():
-            return
+        if "tokenizer" not in pre_ready_done:
+            await run_background(executors, _run_tokenizer_warm)
+            if cancelled.is_set():
+                return
 
         # Wave 2 delay + paint-hold yield before heavier warmers begin.
         if w2_delay > 0:
@@ -653,7 +950,7 @@ async def _boot_warmup_coordinator(
             # on ``background`` (~527 ms saved on first cold list) and kick the
             # peer listing refresher on ``mesh`` when this device belongs to a
             # mesh so desktop/PeersCatalogueSync find peer rows already warm.
-            if not cancelled.is_set():
+            if not cancelled.is_set() and "agent_avatar" not in pre_ready_done:
                 await _wait_for_paint_clear(paint_cap)
                 if not cancelled.is_set():
                     await run_background(executors, _run_agent_avatar_warm)
@@ -694,16 +991,12 @@ async def _boot_warmup_coordinator(
         if dispatch_warm is not None:
             await dispatch_warm
     except asyncio.CancelledError:
-        if boot_side_tasks_gate is not None:
-            boot_side_tasks_gate.set()
         if peer_warm_task is not None and not peer_warm_task.done():
             peer_warm_task.cancel()
         if dispatch_warm is not None and not dispatch_warm.done():
             dispatch_warm.cancel()
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
-        if boot_side_tasks_gate is not None:
-            boot_side_tasks_gate.set()
         if dispatch_warm is not None and not dispatch_warm.done():
             dispatch_warm.cancel()
         logger.debug("boot warmup coordinator failed", exc_info=True)
@@ -711,6 +1004,9 @@ async def _boot_warmup_coordinator(
         # without its spare for the life of the process: release it here, as
         # the gate would have (idempotent when the gate already ran).
         _release_armed_standby_warm()
+    finally:
+        if boot_side_tasks_gate is not None:
+            boot_side_tasks_gate.set()
 
 
 #: Boot-wide wall-clock budget for letting the serve-move handoff warm settle
@@ -983,8 +1279,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # process to take over its live listener over POSIX ``SCM_RIGHTS``.
     successor_handoff = serve_reload.consume_successor_handoff_env()
     successor_handoff_commit: serve_reload.HandoffCommitHandle | None = None
+    pre_ready_done: frozenset[str] = frozenset()
     boot_hydration_future: asyncio.Future[Any] | None = None
-    handoff_warm_expected = _prewarm_handoff_pending(config_dir)
+    # Ready successors receive hot session IDs over the COMMIT frame (not the
+    # PID-scoped disk marker) and run hydration BEFORE READY while the
+    # incumbent is still 100% open.
+    handoff_warm_expected = (
+        False if successor_handoff is not None else _prewarm_handoff_pending(config_dir)
+    )
     if not handoff_warm_expected:
         boot_hydration_future = running_loop.run_in_executor(
             executors.background, hydrate_lazy_routers, app.routes, warmup_cancelled
@@ -1648,7 +1950,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — SSL prewarm is strictly best-effort
             logger.debug("bundled SSL context prewarm unavailable", exc_info=True)
 
-    async def _start_post_commit_side_services() -> None:
+    async def _start_post_commit_side_services(
+        *, pre_ready_done: frozenset[str] = frozenset()
+    ) -> None:
         nonlocal temporary_sweeper_started, orphan_sweep_task, guard_producers_task
         nonlocal org_hub_thread, settings_intents_resume, answer_intents_resume
         nonlocal remote_attention_task, boot_ssl_prewarm_task, boot_warmup_task
@@ -1769,11 +2073,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.warning("remote attention watch could not start", exc_info=True)
 
         await _let_handoff_warm_advance()
-        boot_ssl_prewarm_task = asyncio.create_task(
-            _prewarm_ssl_context(),
-            name="boot-ssl-context-prewarm",
-        )
-        app.state.boot_ssl_prewarm_task = boot_ssl_prewarm_task
+        if "ssl" in pre_ready_done:
+            boot_ssl_prewarm_task = None
+            app.state.boot_ssl_prewarm_task = None
+        else:
+            boot_ssl_prewarm_task = asyncio.create_task(
+                _prewarm_ssl_context(),
+                name="boot-ssl-context-prewarm",
+            )
+            app.state.boot_ssl_prewarm_task = boot_ssl_prewarm_task
         await _let_handoff_warm_advance()
         phases.mark("intents + hub pool")
 
@@ -1824,6 +2132,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 owned_library_indexer=owned_library_indexer,
                 boot_side_tasks_gate=boot_side_tasks_gate,
                 hydration_task=boot_hydration_task,
+                pre_ready_done=pre_ready_done,
             ),
             name="boot-warmup-coordinator",
         )
@@ -1863,48 +2172,37 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     remember_missing_sniffio()
 
     if successor_handoff is not None:
-        # Ready-successor warm-boot gate: complete lazy route hydration and
-        # pre-import all post-commit startup modules BEFORE signalling READY
-        # (while the incumbent is still 100% open) so the pause_accept -> ACK
-        # cutover window pays zero module imports and finishes in milliseconds.
-        if boot_hydration_future is not None and not boot_hydration_future.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(boot_hydration_future), timeout=5.0)
-            except (asyncio.TimeoutError, Exception):  # noqa: BLE001 — best-effort prewarm
-                pass
+        # Ready-successor warm-boot gate: complete lazy route hydration and all
+        # pure read-only in-memory warmups BEFORE signalling READY (while the
+        # incumbent is still 100% open) so the cutover and immediate Desktop
+        # reconnect find imports, route dispatch caches, SSL, tokenizer, model
+        # catalogue, binding cache, and agent avatars already warm.
+        # Kept inside the same cleanup ``try:`` as ``await_successor_handoff_commit``
+        # so cancellation or failure during pre-READY warmup tears down boot
+        # tasks, scheduler, hub_sync, event_broker, hub pool, and executors
+        # cleanly without leaking resources.
         try:
-            await desktop_settings_intents.resolved_off_loop(app)
-            await desktop_answer_intents.resolved_off_loop(app)
-            from local_operator import async_http as _pre_async_http  # noqa: F401
-            from local_operator import procstate as _pre_procstate  # noqa: F401
-            from local_operator import update as _pre_update  # noqa: F401
-            from local_operator.asks import orphans as _pre_orphans  # noqa: F401
-            from local_operator.guard import producers as _pre_guard  # noqa: F401
-            from local_operator.hub_org import enrol as _pre_hub_org  # noqa: F401
-            from local_operator.network import (  # noqa: F401
-                pairing_attest as _pre_pairing,
+            pre_ready_done = await _prewarm_ready_successor(
+                app,
+                config_dir,
+                executors,
+                boot_hydration_future=boot_hydration_future,
+                cancelled=warmup_cancelled,
             )
-            from local_operator.notifications import (  # noqa: F401
-                remote_attention as _pre_remote_att,
-            )
-            from local_operator.session import cleanup as _pre_cleanup  # noqa: F401
-            from local_operator.team_bridge import (  # noqa: F401
-                http_pool as _pre_http_pool,
-            )
-        except Exception:  # noqa: BLE001 — pre-import is strictly best-effort
-            pass
-        try:
+            phases.mark("pre-ready warm")
             successor_handoff_commit = await serve_reload.await_successor_handoff_commit(
                 app, successor_handoff
             )
         except BaseException as exc:
+            warmup_cancelled.set()
             if isinstance(exc, serve_reload.HandoffAborted):
                 logger.info("serve handoff: ready successor exiting before serving (%s)", exc)
+            elif isinstance(exc, asyncio.CancelledError):
+                logger.info("serve handoff: ready successor cancelled before serving")
             else:
                 serve_reload.report_successor_boot_error(
                     successor_handoff, f"{type(exc).__name__}: {exc}"
                 )
-            warmup_cancelled.set()
             pre_tasks: list[asyncio.Task[Any]] = [
                 t
                 for t in (
@@ -1944,6 +2242,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await asyncio.to_thread(executors.shutdown, True, True)
             except Exception:  # noqa: BLE001 — teardown never masks abort
                 pass
+            if getattr(app.state, "executors", None) is executors:
+                app.state.executors = None
             raise
         # COMMIT received and live listener adopted: keep serve record
         # unpublished, scheduler/hub fenced, and background tasks deferred
@@ -1955,53 +2255,64 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _start_post_commit_side_services()
 
     async def _activate_post_handoff_services(commit: serve_reload.HandoffCommitHandle) -> None:
-        nonlocal boot_listed_prewarm_task, hub_sync_task, org_team_check_task
-        # 1. Refresh agent metadata from disk, load schedules (now that the
-        #    incumbent has drained and stopped accepting), and unfence scheduler.
+        nonlocal boot_handoff_carried, boot_listed_prewarm_task
+        nonlocal hub_sync_task, org_team_check_task
         try:
-            registry_svc = getattr(app.state, "agent_registry", None)
-            if registry_svc is not None and hasattr(registry_svc, "refresh_now"):
-                registry_svc.refresh_now()
-            await app.state.scheduler_service.load_all_agent_schedules()
-        except Exception:  # noqa: BLE001 — never leave scheduler permanently fenced
-            logger.warning(
-                "serve handoff: failed to load agent schedules after cutover",
-                exc_info=True,
-            )
-        app.state.scheduler_service.end_reload()
-
-        # 2. Seed carried hot sessions from incumbent (MINOR-2) ahead of the
-        #    sidebar-head facade prewarm.
-        carried_ids = commit.hot_session_ids
-        try:
-            ds_routes = await desktop_sessions.resolved_off_loop(app)
-            if carried_ids:
-                seeded = ds_routes.pool_for(app).seed_prewarm_handoff(carried_ids)
-                logger.warning(
-                    "[facade-prewarm] ready-successor handoff consumed: "
-                    "%d ids, seeded=%d, first=%s",
-                    len(carried_ids),
-                    seeded,
-                    carried_ids[0],
+            # 1. Seed carried hot sessions FIRST (0 ms after ACK!) ahead of any
+            #    registry/schedule disk scan so the active conversation's facade
+            #    prewarm starts immediately and ``_let_handoff_warm_advance`` /
+            #    ``_boot_warmup_coordinator`` yield to it cleanly.
+            carried_ids = commit.hot_session_ids
+            try:
+                ds_routes = await desktop_sessions.resolved_off_loop(app)
+                if carried_ids:
+                    seeded = ds_routes.pool_for(app).seed_prewarm_handoff(carried_ids)
+                    boot_handoff_carried = carried_ids
+                    logger.warning(
+                        "[facade-prewarm] ready-successor handoff consumed: "
+                        "%d ids, seeded=%d, first=%s",
+                        len(carried_ids),
+                        seeded,
+                        carried_ids[0],
+                    )
+                boot_listed_prewarm_task = asyncio.create_task(
+                    ds_routes.arm_boot_listed_facade_prewarm(app, carried=carried_ids),
+                    name="boot-listed-facade-prewarm",
                 )
-            boot_listed_prewarm_task = asyncio.create_task(
-                ds_routes.arm_boot_listed_facade_prewarm(app, carried=carried_ids),
-                name="boot-listed-facade-prewarm",
-            )
-            app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
-        except Exception:  # noqa: BLE001 — warm hint never fails activation
-            logger.debug("ready-successor facade prewarm unavailable", exc_info=True)
+                app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
+            except Exception:  # noqa: BLE001 — warm hint never fails activation
+                logger.debug("ready-successor facade prewarm unavailable", exc_info=True)
 
-        # 3. Unfence hub sync and start its background loops.
-        if app.state.hub_sync is not None:
-            app.state.hub_sync.end_reload()
-            hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
-            org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
+            # 2. Refresh agent metadata and load schedules off MainThread (now
+            #    that the incumbent has drained and stopped accepting), then
+            #    unfence scheduler.
+            try:
+                registry_svc = getattr(app.state, "agent_registry", None)
+                if registry_svc is not None and hasattr(registry_svc, "refresh_now"):
+                    await run_background(executors, registry_svc.refresh_now)
+                await app.state.scheduler_service.load_all_agent_schedules()
+            except Exception:  # noqa: BLE001 — never leave scheduler permanently fenced
+                logger.warning(
+                    "serve handoff: failed to load agent schedules after cutover",
+                    exc_info=True,
+                )
+            finally:
+                app.state.scheduler_service.end_reload()
 
-        # 4. Release boot side tasks (Aida, Librarian, Bridge connector) and
-        #    start the remaining post-commit daemon services.
-        boot_side_tasks_gate.set()
-        await _start_post_commit_side_services()
+            # 3. Unfence hub sync and start its background loops.
+            if app.state.hub_sync is not None:
+                app.state.hub_sync.end_reload()
+                hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
+                org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
+
+            # 4. Start post-commit side services WITHOUT prematurely opening
+            #    ``boot_side_tasks_gate``: ``_boot_warmup_coordinator`` opens it
+            #    right after ``_wait_handoff_warm_settled`` so Aida/Librarian/
+            #    Bridge boot tasks never race the seeded facade prewarm.
+            await _start_post_commit_side_services(pre_ready_done=pre_ready_done)
+        finally:
+            if boot_warmup_task is None:
+                boot_side_tasks_gate.set()
 
     def _on_handoff_serving() -> None:
         nonlocal post_handoff_activation_task

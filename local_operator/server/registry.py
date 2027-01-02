@@ -487,12 +487,19 @@ def build_record(
     ``server/desktop.py``'s module docstring).
     """
     from local_operator import procstate
-    from local_operator.server.desktop import desktop_posture
+    from local_operator.server.desktop import adopted_claim_key, desktop_posture
     from local_operator.update import install_kind, installed_build
 
     host, port = announced
     build = installed_build()
-    governed = desktop_posture().enabled if desktop_governed is None else desktop_governed
+    posture = desktop_posture()
+    governed = posture.enabled if desktop_governed is None else desktop_governed
+    claimed_key = adopted_claim_key()
+    claim_key = (
+        (claimed_key if (desktop_governed is None and claimed_key) else "")
+        if governed
+        else secrets.token_urlsafe(32)
+    )
     return ServeRecord(
         pid=os.getpid(),
         host=_dialable_host(host),
@@ -511,9 +518,11 @@ def build_record(
         # caller signalling a process whose default answer to SIGUSR1 is death.
         reloadable=bool(reloadable),
         rolling_reload_contract=rolling_reload_contract if reloadable else "",
-        # ``""``, never a regenerated key: an env-governed daemon has no claim
-        # to publish, and a reader must be able to tell that from a key.
-        claim_key="" if governed else secrets.token_urlsafe(32),
+        # ``""`` for an env/spawn-governed daemon (nothing to claim); preserved
+        # incumbent key for a claimed-handoff ready successor (``desktop=True``
+        # with the existing bearer); freshly minted 256-bit key for an unclaimed
+        # standalone daemon.
+        claim_key=claim_key,
         # The Phase A surface credential: minted by the caller before this call
         # (see this function's docstring) so the record never exists without it.
         access_token=access_token,

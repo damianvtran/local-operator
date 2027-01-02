@@ -262,7 +262,10 @@ def warm_cold_open_imports(*, cancelled: threading.Event | None = None) -> int:
 
 
 def warm_cold_open_model_catalogue(
-    config_dir: Path, *, cancelled: threading.Event | None = None
+    config_dir: Path,
+    *,
+    cancelled: threading.Event | None = None,
+    allow_network: bool = True,
 ) -> int:
     """Price the configured model once on a boot thread; returns 1 when it landed.
 
@@ -289,10 +292,19 @@ def warm_cold_open_model_catalogue(
     ``cancelled`` is honoured before each step (an already-resident catalogue
     is a plain cache hit) and any failure is logged and skipped — the open
     resolves its row itself exactly as before.
+
+    When ``allow_network=False`` (used by the ready-successor pre-READY warm
+    gate), operates strictly read-only from disk: inspects the models.dev
+    cache via :func:`~local_operator.model.catalogue.peek_listing` (zero HTTP,
+    zero disk writes, zero background revalidation threads) and returns ``1``
+    only when the disk cache is present, usable, fresh (``age_s < SOFT_TTL_S``),
+    and prices the configured model (or the provider does not use models.dev).
+    Otherwise returns ``0`` so post-cutover warmup handles any SWR/network
+    refresh after ``ACK``.
     """
     if cancelled is not None and cancelled.is_set():
         return 0
-    from local_operator.model.prices import price_catalogue_row
+    from local_operator.model import catalogue, prices
     from local_operator.session.cold_model import configured_model_pair
 
     try:
@@ -303,14 +315,27 @@ def warm_cold_open_model_catalogue(
     if cancelled is not None and cancelled.is_set():
         return 0
     try:
-        price_catalogue_row(provider, model_id)
+        if allow_network:
+            prices.price_catalogue_row(provider, model_id)
+        else:
+            if provider in prices._PRICE_CATALOGUE_KEYS:
+                listing = catalogue.peek_listing(prices.PRICE_CATALOGUE_KEY, copy_payload=False)
+                if listing.payload is None or not (listing.age_s < catalogue.SOFT_TTL_S):
+                    return 0
+                providers = prices._usable(listing.payload)
+                if providers is None:
+                    return 0
+                primary = prices._lookup(providers, provider, model_id)
+                if not prices._priced(primary):
+                    return 0
+                prices.price_row(provider, model_id, models_dev=providers, openrouter=None)
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug(
             "cold-open model catalogue warm skipped %s/%s", provider, model_id, exc_info=True
         )
         return 0
     if cancelled is not None and cancelled.is_set():
-        return 1
+        return 1 if allow_network else 0
     # For account-scoped providers, also populate the non-secret credential-scope
     # cache on this boot thread (strictly local, zero HTTP) when credential state
     # already exists on disk — avoiding the cold broker/store lookup on the first

@@ -867,6 +867,11 @@ _AMBIENT_VARS = (
     "LOP_RUN_TOKEN",
     "LOP_RUN_TOKEN_FD",
     "LOP_RUN_TOKEN_PARAMETER_ARN",
+    # Tiktoken's local BPE cache directory overrides (``compaction/tokens.py``
+    # ``has_local_tokenizer_cache``). Inheriting a host directory would make
+    # offline/pre-READY tokenizer cache tests depend on the developer's machine.
+    "TIKTOKEN_CACHE_DIR",
+    "DATA_GYM_CACHE_DIR",
 )
 
 #: The two escape hatches that keep a test from reaching the developer's real

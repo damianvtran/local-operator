@@ -542,6 +542,7 @@ class HandoffCommitHandle:
         listener_ino: str,
         hot_session_ids: tuple[str, ...] = (),
         predecessor_pid: int = 0,
+        claimed_desktop_restored: bool = False,
     ) -> None:
         self._channel: socket.socket | None = channel
         self.token = token
@@ -553,6 +554,9 @@ class HandoffCommitHandle:
         # serve record as ``handoff_from_pid`` so a supervisor that spawned the
         # predecessor can verify the successor descends from its child.
         self.predecessor_pid = predecessor_pid
+        # Boolean indicator only (never stores the secret claim key on the
+        # handle where a repr/debug dump could expose it).
+        self.claimed_desktop_restored = bool(claimed_desktop_restored)
         self._settled = False
 
     def send_ack(self) -> None:
@@ -819,6 +823,27 @@ async def await_successor_handoff_commit(
             pass
     bind_listener_fd(app, owner.socket.fileno())
     serve_registry.announce_address(app, handoff.host, handoff.port)
+    # Restore a claimed desktop plane BEFORE returning (hence before uvicorn
+    # calls ``create_server`` and before ``_publish_announced_daemon`` builds
+    # the serve record) so Desktop's existing bearer answers 200 on the very
+    # first request after cutover. Backward-compatible when omitted by older
+    # predecessors; fail-closed on malformed payloads; never logs the key.
+    from local_operator.server import desktop
+
+    claimed_desktop_restored = False
+    raw_claimed = commit.get("claimed_desktop")
+    if raw_claimed is not None:
+        if isinstance(raw_claimed, dict):
+            raw_key = raw_claimed.get("key")
+            raw_origins = raw_claimed.get("origins", ())
+            if isinstance(raw_key, str) and (
+                isinstance(raw_origins, list) or "origins" not in raw_claimed
+            ):
+                claimed_desktop_restored = desktop.restore_claimed_handoff(raw_key, raw_origins)
+            else:
+                logger.warning("serve handoff: ignoring malformed claimed_desktop handoff payload")
+        else:
+            logger.warning("serve handoff: ignoring malformed claimed_desktop handoff payload")
     raw_hot_ids = commit.get("hot_session_ids")
     hot_session_ids: tuple[str, ...] = ()
     if isinstance(raw_hot_ids, list):
@@ -830,6 +855,7 @@ async def await_successor_handoff_commit(
         listener_ino=owner.listener_ino,
         hot_session_ids=hot_session_ids,
         predecessor_pid=predecessor_pid,
+        claimed_desktop_restored=claimed_desktop_restored,
     )
 
 
@@ -1592,17 +1618,22 @@ class ReloadWatch:
             handoff_ino = owner.listener_ino
             hot_session_ids = _capture_hot_session_ids(self.app)
             prepare_frame = json.dumps({"op": "commit_fd", "token": token}).encode("utf-8")
-            commit_frame = json.dumps(
-                {
-                    "op": "commit",
-                    "token": token,
-                    "listener_ino": handoff_ino,
-                    "host": plan.host,
-                    "port": plan.port,
-                    "from_pid": os.getpid(),
-                    "hot_session_ids": list(hot_session_ids),
-                }
-            ).encode("utf-8")
+            commit_body: dict[str, Any] = {
+                "op": "commit",
+                "token": token,
+                "listener_ino": handoff_ino,
+                "host": plan.host,
+                "port": plan.port,
+                "from_pid": os.getpid(),
+                "hot_session_ids": list(hot_session_ids),
+            }
+            # Carry a claimed desktop plane across the peer-PID- & token-verified
+            # 0700 Unix control channel (never env/argv/disk/logs) so an adopted
+            # standalone daemon keeps Desktop's bearer active without 503s.
+            claim_payload = desktop.claimed_handoff_payload()
+            if claim_payload is not None:
+                commit_body["claimed_desktop"] = claim_payload
+            commit_frame = json.dumps(commit_body).encode("utf-8")
             try:
                 conn.settimeout(HANDOFF_ACK_TIMEOUT_S)
                 service_handoff.send_control_frame(conn, prepare_frame)

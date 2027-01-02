@@ -501,3 +501,51 @@ def test_the_claim_key_is_never_logged(monkeypatch, caplog) -> None:
     messages = "\n".join(r.getMessage() for r in caplog.records) + caplog.text
     assert probe in messages, "log capture is not working; the assertion below is vacuous"
     assert record.claim_key not in messages
+
+
+def test_build_record_preserves_restored_claim_key_for_claimed_handoff(monkeypatch, caplog) -> None:
+    """A claimed-handoff successor publishes ``desktop=True`` with the incumbent's claim key."""
+    import logging
+
+    from local_operator.server import desktop
+
+    monkeypatch.delenv(desktop.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(desktop, "_SPAWN_BEARER", None)
+    monkeypatch.setattr(desktop, "_CLAIMED", None)
+    incumbent_key = "incumbent-claimed-key-0123456789abcdef"
+    assert desktop.restore_claimed_handoff(incumbent_key, ["http://localhost:5187"]) is True
+
+    probe = "claimed-record-log-probe"
+    with caplog.at_level(logging.DEBUG):
+        logging.getLogger("local_operator.server").debug("capture %s", probe)
+        record = serve_registry.build_record(
+            instance_id="claimed-successor",
+            announced=("127.0.0.1", 1111),
+            handoff_from_pid=9001,
+        )
+
+    assert record.desktop is True
+    assert record.claim_key == incumbent_key
+    assert record.handoff_from_pid == 9001
+
+    # Explicit desktop_governed=True test seam still emits empty claim_key.
+    override_rec = serve_registry.build_record(
+        instance_id="override",
+        announced=("127.0.0.1", 1111),
+        desktop_governed=True,
+    )
+    assert override_rec.desktop is True
+    assert override_rec.claim_key == ""
+
+    # Env token outranks any restored claim and publishes empty claim_key.
+    monkeypatch.setenv(desktop.TOKEN_ENV, "env-bearer-0123456789abcdef")
+    env_rec = serve_registry.build_record(
+        instance_id="env-wins",
+        announced=("127.0.0.1", 1111),
+    )
+    assert env_rec.desktop is True
+    assert env_rec.claim_key == ""
+
+    messages = "\n".join(r.getMessage() for r in caplog.records) + caplog.text
+    assert probe in messages
+    assert incumbent_key not in messages
