@@ -248,7 +248,9 @@ def test_secrets_table_add_update_and_delete_immediately_invalidate_scope_cache(
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
 
-    # Start with an initialized store (no OpenAI key yet).
+    # Start with an initialized auth.db (empty) and store (no OpenAI key yet).
+    with closing(AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path)):
+        pass
     store_provider_key("DEEPSEEK_API_KEY", "sk-initial-unrelated", base=tmp_path)
     calls = _install_cacheable_credential_spy(monkeypatch)
 
@@ -435,6 +437,8 @@ def test_keyless_scope_hit_avoids_body_lookup_even_on_second_model(
     _reset_caches()
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    with closing(AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path)):
+        pass
     monkeypatch.setattr(discovery, "available_models", lambda *_a, **_kw: ([], "static"))
     monkeypatch.setattr(configure, "_from_price_catalogue", lambda _p, _m, i, **_kw: i)
     calls = _install_cacheable_credential_spy(monkeypatch)
@@ -609,6 +613,330 @@ def test_monkeypatched_seams_bypass_credential_scope_cache(
             configure._cached_credential_scope("openai", base=tmp_path)
             configure._cached_credential_scope("openai", base=tmp_path)
             assert len(retrieve_calls) == 2
+
+        # 7. Patching configure._env_secret_is_oauth (the module-bound alias) bypasses cache.
+        is_oauth_calls: list[str] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                configure,
+                "_env_secret_is_oauth",
+                lambda secret: bool(is_oauth_calls.append(secret) or False),
+            )
+            configure._cached_credential_scope("openai", base=tmp_path)
+            configure._cached_credential_scope("openai", base=tmp_path)
+            assert len(is_oauth_calls) == 2
+    finally:
+        _reset_caches()
+
+
+def test_passphrase_hardened_store_bypasses_and_master_key_rotation_invalidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passphrase-hardened stores bypass caching; keyfile rotation invalidates immediately."""
+    _reset_caches()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+
+    # 1. Passphrase-hardened store (master.key.wrapped present, master.key absent).
+    hardened = tmp_path / "hardened"
+    hardened.mkdir()
+    with closing(AuthStore(db_path=hardened / "auth.db", config_dir=hardened)):
+        pass
+    store_provider_key("OPENAI_API_KEY", "sk-will-be-wrapped", base=hardened)
+    secrets_dir = hardened / "secrets"
+    (secrets_dir / "master.key.wrapped").write_bytes(b"wrapped-key-blob")
+    (secrets_dir / "master.key").unlink()
+
+    calls = _install_cacheable_credential_spy(monkeypatch)
+    try:
+        assert configure._secrets_table_digest(hardened) is None
+        assert configure._credential_scope_stamp("openai", base=hardened) is None
+
+        # Every call queries live (never caches stale locked/unlocked state).
+        configure._cached_credential_scope("openai", base=hardened)
+        configure._cached_credential_scope("openai", base=hardened)
+        assert len(calls) == 2
+
+        # 2. Keyfile mode: replacing master.key invalidates the scope cache immediately.
+        keyfile_root = tmp_path / "keyfile"
+        keyfile_root.mkdir()
+        with closing(AuthStore(db_path=keyfile_root / "auth.db", config_dir=keyfile_root)):
+            pass
+        store_provider_key("OPENAI_API_KEY", "sk-keyfile-secret", base=keyfile_root)
+
+        calls.clear()
+        s1, _ = configure._cached_credential_scope("openai", base=keyfile_root)
+        s2, _ = configure._cached_credential_scope("openai", base=keyfile_root)
+        assert s1.has_secret and s2 == s1
+        assert len(calls) == 1
+
+        # Rewrite master.key in place (new mtime/bytes) -> stamp changes -> re-reads live.
+        master_key = keyfile_root / "secrets" / "master.key"
+        original_bytes = master_key.read_bytes()
+        rotated = keyfile_root / "secrets" / "master.key.new"
+        rotated.write_bytes(original_bytes)
+        rotated.chmod(0o600)
+        rotated.replace(master_key)
+
+        s3, _ = configure._cached_credential_scope("openai", base=keyfile_root)
+        assert s3.has_secret
+        assert len(calls) == 2, "master.key replacement did not invalidate scope cache"
+    finally:
+        _reset_caches()
+
+
+def test_toctou_refuses_caching_on_auth_db_init_and_mid_lookup_secrets_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict before == after refuses caching on auth.db init and concurrent secret writes."""
+    _reset_caches()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+
+    # Part A: brand-new root with NO auth.db -> concurrent login during Call 1 must not poison.
+    fresh_root = tmp_path / "fresh-toctou"
+    fresh_root.mkdir()
+    real_fn = configure._DEFAULT_CATALOGUE_CREDENTIAL
+    call_count = 0
+
+    def racing_auth_init(
+        provider: str, *, base: Path | None = None
+    ) -> tuple[str, bool, str | None]:
+        nonlocal call_count
+        call_count += 1
+        result = real_fn(provider, base=base)
+        if call_count == 1:
+            # Simulate a concurrent `lop login` committing right after list_credentials() saw [].
+            with closing(AuthStore(db_path=fresh_root / "auth.db", config_dir=fresh_root)) as auth:
+                auth.upsert_credential(
+                    "openai",
+                    {"access": "raced-oauth-tok", "refresh": "rt-raced", "account_id": "acct-race"},
+                )
+        return result
+
+    monkeypatch.setattr(configure, "_catalogue_credential", racing_auth_init)
+    monkeypatch.setattr(configure, "_DEFAULT_CATALOGUE_CREDENTIAL", racing_auth_init)
+
+    try:
+        # Call 1 saw empty auth.db before concurrent login; before != after so nothing cached!
+        s1, _ = configure._cached_credential_scope("openai", base=fresh_root)
+        assert not s1.has_secret
+        assert call_count == 1
+
+        # Call 2 immediately observes the concurrently committed OAuth login and caches it.
+        s2, _ = configure._cached_credential_scope("openai", base=fresh_root)
+        assert s2.is_oauth and s2.account_id == "acct-race"
+        assert call_count == 2
+
+        # Call 3 hits cleanly.
+        s3, _ = configure._cached_credential_scope("openai", base=fresh_root)
+        assert s3 == s2
+        assert call_count == 2
+    finally:
+        _reset_caches()
+
+    # Part B: existing auth.db + store.db -> concurrent secret write during Call 1 must not poison.
+    secrets_race_root = tmp_path / "secrets-toctou"
+    secrets_race_root.mkdir()
+    with closing(AuthStore(db_path=secrets_race_root / "auth.db", config_dir=secrets_race_root)):
+        pass
+    store_provider_key("DEEPSEEK_API_KEY", "sk-unrelated", base=secrets_race_root)
+    race_calls = 0
+
+    def racing_secret_write(
+        provider: str, *, base: Path | None = None
+    ) -> tuple[str, bool, str | None]:
+        nonlocal race_calls
+        race_calls += 1
+        result = real_fn(provider, base=base)
+        if race_calls == 1:
+            # Simulate a concurrent `lop credential update OPENAI_API_KEY` mid-lookup.
+            store_provider_key("OPENAI_API_KEY", "sk-raced-openai-key", base=secrets_race_root)
+        return result
+
+    monkeypatch.setattr(configure, "_catalogue_credential", racing_secret_write)
+    monkeypatch.setattr(configure, "_DEFAULT_CATALOGUE_CREDENTIAL", racing_secret_write)
+
+    try:
+        # Call 1 returned empty before concurrent write; secrets_digest_after != before -> uncached.
+        s1, _ = configure._cached_credential_scope("openai", base=secrets_race_root)
+        assert not s1.has_secret
+        assert race_calls == 1
+
+        # Call 2 immediately picks up the newly written secret and caches it.
+        s2, _ = configure._cached_credential_scope("openai", base=secrets_race_root)
+        assert s2.has_secret and not s2.is_oauth
+        assert race_calls == 2
+
+        # Call 3 hits cleanly.
+        s3, _ = configure._cached_credential_scope("openai", base=secrets_race_root)
+        assert s3 == s2
+        assert race_calls == 2
+    finally:
+        _reset_caches()
+
+
+def test_lru_miss_after_scope_hit_detects_credential_drift_without_poisoning_old_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If credentials drift between scope-cache hit and LRU-miss body, retry under fresh scope
+    so the stale ``lru_cache`` key is never poisoned with another account's metadata."""
+    _reset_caches()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+
+    with closing(AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path)) as auth:
+        auth.upsert_credential(
+            "openai", {"access": "tok-acct-A", "refresh": "rt-A", "account_id": "acct-A"}
+        )
+
+    _seed_openai_oauth_listing(
+        monkeypatch,
+        tmp_path,
+        "acct-A",
+        [
+            {"slug": "gpt-drift-a", "display_name": "Drift A", "context_window": 111_000},
+            {"slug": "gpt-drift-b", "display_name": "Drift B", "context_window": 111_000},
+        ],
+    )
+    _seed_openai_oauth_listing(
+        monkeypatch,
+        tmp_path,
+        "acct-B",
+        [
+            {"slug": "gpt-drift-b", "display_name": "Drift B", "context_window": 222_000},
+        ],
+    )
+    monkeypatch.setattr(configure, "_from_price_catalogue", lambda _p, _m, i, **_kw: i)
+
+    real_fn = configure._DEFAULT_CATALOGUE_CREDENTIAL
+    calls: list[tuple[str, Path | None]] = []
+
+    def drifting_cred(provider: str, *, base: Path | None = None) -> tuple[str, bool, str | None]:
+        calls.append((provider, base))
+        if len(calls) == 1:
+            return real_fn(provider, base=base)
+        # 2nd call occurs inside _resolve_model_info_body on the LRU miss after the
+        # scope-cache hit for acct-A — simulate an account switch to acct-B in between!
+        return ("tok-acct-B", True, "acct-B")
+
+    monkeypatch.setattr(configure, "_catalogue_credential", drifting_cred)
+    monkeypatch.setattr(configure, "_DEFAULT_CATALOGUE_CREDENTIAL", drifting_cred)
+
+    try:
+        # 1. Warm scope cache for acct-A with model gpt-drift-a.
+        info_a = configure.resolve_model_info("openai", "gpt-drift-a", base=tmp_path)
+        assert info_a.context_window == 111_000
+        assert len(calls) == 1
+
+        # 2. Resolve gpt-drift-b: hits scope cache (acct-A), misses LRU, body sees acct-B ->
+        # aborts stale scope key, evicts stale scope cache entry, retries cleanly under acct-B!
+        info_b = configure.resolve_model_info("openai", "gpt-drift-b", base=tmp_path)
+        assert info_b.context_window == 222_000
+        assert len(calls) == 2
+
+        # Stale scope cache entry was evicted.
+        with configure._CREDENTIAL_SCOPE_LOCK:
+            assert ("openai", str(tmp_path.resolve())) not in configure._CREDENTIAL_SCOPE_CACHE
+
+        # Stale LRU key for (acct-A, gpt-drift-b) MUST NOT be poisoned with 222_000!
+        info_b_for_a = configure.resolve_model_info(
+            "openai", "gpt-drift-b", credential=("tok-acct-A", True, "acct-A"), base=tmp_path
+        )
+        assert info_b_for_a.context_window == 111_000
+    finally:
+        _reset_caches()
+
+
+def test_warm_credential_scope_skips_ineligible_configs_without_calling_credential_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``warm_credential_scope`` must never trigger live lookups or mesh borrows when bypassed."""
+    from local_operator.model import prices
+    from local_operator.session import cold_model
+
+    _reset_caches()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    calls = _install_cacheable_credential_spy(monkeypatch)
+
+    try:
+        # 1. meta-muse with mesh placement document -> must NOT call _catalogue_credential / borrow.
+        mesh_root = tmp_path / "mesh-muse"
+        mesh_root.mkdir()
+        with closing(AuthStore(db_path=mesh_root / "auth.db", config_dir=mesh_root)):
+            pass
+        placement = mesh_root / "network" / "credentials" / "net-1" / "placement.json"
+        placement.parent.mkdir(parents=True, exist_ok=True)
+        placement.write_text("{}", encoding="utf-8")
+
+        configure.warm_credential_scope("meta-muse", base=mesh_root)
+        assert calls == []
+
+        monkeypatch.setattr(
+            cold_model, "configured_model_pair", lambda _root: ("meta-muse", "muse-spark")
+        )
+        monkeypatch.setattr(prices, "price_catalogue_row", lambda _p, _m, **_kw: None)
+        assert first_request_warm.warm_cold_open_model_catalogue(mesh_root) == 1
+        assert calls == []
+
+        # 2. Passphrase-hardened store -> must NOT invoke _catalogue_credential on warm.
+        hardened = tmp_path / "hardened-warm"
+        hardened.mkdir()
+        with closing(AuthStore(db_path=hardened / "auth.db", config_dir=hardened)):
+            pass
+        store_provider_key("OPENAI_API_KEY", "sk-wrapped-warm", base=hardened)
+        (hardened / "secrets" / "master.key.wrapped").write_bytes(b"wrapped")
+        (hardened / "secrets" / "master.key").unlink()
+
+        configure.warm_credential_scope("openai", base=hardened)
+        assert calls == []
+
+        # 3. Patched seam -> warm returns early with 0 calls.
+        patched_calls: list[str] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                configure,
+                "_catalogue_api_key",
+                lambda p, *, base=None: patched_calls.append(p) or "sk-patched",
+            )
+            configure.warm_credential_scope("openai", base=tmp_path)
+            assert patched_calls == []
+
+        # 4. Unsupported provider -> warm returns early with 0 calls.
+        configure.warm_credential_scope("anthropic", base=tmp_path)
+        assert calls == []
+    finally:
+        _reset_caches()
+
+
+def test_warm_cold_open_model_catalogue_normalizes_provider_case_and_whitespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mixed-case or whitespace-padded provider names still trigger credential scope warming."""
+    from local_operator.model import prices
+    from local_operator.session import cold_model
+
+    _reset_caches()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(cold_model, "configured_model_pair", lambda _root: ("  OpenAI  ", "gpt-5"))
+    monkeypatch.setattr(prices, "price_catalogue_row", lambda _p, _m, **_kw: None)
+    calls = _install_cacheable_credential_spy(monkeypatch)
+
+    try:
+        live_dir = tmp_path / "cased-live"
+        live_dir.mkdir()
+        with closing(AuthStore(db_path=live_dir / "auth.db", config_dir=live_dir)) as auth:
+            auth.upsert_credential(
+                "openai",
+                {"access": "cased-tok", "refresh": "rt-cased", "account_id": "acct-cased"},
+            )
+
+        assert first_request_warm.warm_cold_open_model_catalogue(live_dir) == 1
+        assert len(calls) == 1
+
+        scope, _ = configure._cached_credential_scope("openai", base=live_dir)
+        assert scope.is_oauth and scope.account_id == "acct-cased"
+        assert len(calls) == 1
     finally:
         _reset_caches()
 

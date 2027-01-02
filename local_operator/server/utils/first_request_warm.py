@@ -315,13 +315,16 @@ def warm_cold_open_model_catalogue(
     # cache on this boot thread (strictly local, zero HTTP) when credential state
     # already exists on disk — avoiding the cold broker/store lookup on the first
     # post-restart open without creating new files in an empty config directory.
-    if provider in ("openai", "meta-muse") and (
+    normalized_provider = provider.strip().lower()
+    if normalized_provider in ("openai", "meta-muse") and (
         (config_dir / "auth.db").exists() or (config_dir / "secrets" / "store.db").exists()
     ):
         try:
             from local_operator.model.configure import warm_credential_scope
 
-            warm_credential_scope(provider, base=config_dir)
+            warm_credential_scope(normalized_provider, base=config_dir)
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-            logger.debug("cold-open credential scope warm skipped %s", provider, exc_info=True)
+            logger.debug(
+                "cold-open credential scope warm skipped %s", normalized_provider, exc_info=True
+            )
     return 1

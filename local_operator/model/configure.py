@@ -2362,6 +2362,7 @@ def _credential_scope_seams_patched() -> bool:
         or _catalogue_api_key is not _DEFAULT_CATALOGUE_API_KEY
         or _oauth_listing_token is not _DEFAULT_OAUTH_LISTING_TOKEN
         or _borrowed_listing_token is not _DEFAULT_BORROWED_LISTING_TOKEN
+        or _env_secret_is_oauth is not _DEFAULT_ENV_SECRET_IS_OAUTH
         or _provider_registry_mod.provider_env_key is not _DEFAULT_PROVIDER_ENV_KEY
         or _provider_registry_mod.provider_secret_value is not _DEFAULT_PROVIDER_SECRET_VALUE
         or _provider_registry_mod.resolve_env_key is not _DEFAULT_RESOLVE_ENV_KEY
@@ -2460,14 +2461,21 @@ def _provider_env_digest(canonical: str) -> str:
 
 
 def _secrets_table_digest(resolved_base: Path) -> str | None:
-    """Non-secret digest of ``secrets/store.db``'s ``secrets`` table, or ``None`` on error.
+    """Non-secret digest of ``secrets/store.db``'s ``secrets`` table, or ``None`` on bypass/error.
 
     Reads ZERO secret names or values, requires NO master key, opens ZERO broker
-    sockets, and writes ZERO audit rows. Returns ``"absent"`` when ``store.db``
-    does not exist, or ``None`` on any SQLite/OS error so callers fail open to
-    uncached :func:`_catalogue_credential`.
+    sockets, and writes ZERO audit rows. Returns ``None`` whenever the store is
+    in passphrase-hardened mode (``master.key.wrapped`` present without
+    ``master.key``, since lock/unlock state lives only in broker RAM), returns
+    ``"absent"`` when ``store.db`` does not exist, or returns ``None`` on any
+    SQLite/OS error so callers fail open to uncached :func:`_catalogue_credential`.
     """
-    store_db = resolved_base / "secrets" / "store.db"
+    secrets_dir = resolved_base / "secrets"
+    key_stat = _file_stat(secrets_dir / "master.key")
+    wrapped_stat = _file_stat(secrets_dir / "master.key.wrapped")
+    if wrapped_stat is not None and key_stat is None:
+        return None
+    store_db = secrets_dir / "store.db"
     store_wal = Path(f"{store_db}-wal")
     stat_before = (_file_stat(store_db), _wal_stat(store_wal))
     store_key = os.path.abspath(store_db)
@@ -2547,6 +2555,50 @@ def _scope_from_credential(
     )
 
 
+def _credential_scope_stamp(
+    provider: str, *, base: Path | None = None
+) -> tuple[Path, str, tuple[Any, ...]] | None:
+    """Return ``(resolved_base, abs_base, stamp)`` when scope caching is eligible, else ``None``.
+
+    Returns ``None`` whenever caching must bypass: unsupported provider,
+    monkeypatched test seams, non-path ``base``, ``meta-muse`` with mesh
+    placement files present, passphrase-hardened secret store, or unreadable
+    ``store.db``. Folds ``master.key`` / ``master.key.wrapped`` stats into the
+    stamp so keyfile rotation or hardening invalidates immediately.
+    """
+    if provider not in ("openai", "meta-muse") or _credential_scope_seams_patched():
+        return None
+    resolved_base = _resolve_scope_config_root(base)
+    if resolved_base is None:
+        return None
+    # ``meta-muse`` falls back to mesh-borrowed tokens when placement files exist;
+    # a remote owner can rotate/revoke without touching local disk, so bypass.
+    if provider == "meta-muse" and _has_mesh_placement_files(resolved_base):
+        return None
+    secrets_dir = resolved_base / "secrets"
+    key_stat = _file_stat(secrets_dir / "master.key")
+    wrapped_stat = _file_stat(secrets_dir / "master.key.wrapped")
+    if wrapped_stat is not None and key_stat is None:
+        return None
+    secrets_digest = _secrets_table_digest(resolved_base)
+    if secrets_digest is None:
+        return None
+    env_sig = _provider_env_digest(provider)
+    auth_stat = _auth_db_stamp(resolved_base)
+    stamp = (env_sig, auth_stat, secrets_digest, key_stat, wrapped_stat)
+    return resolved_base, os.path.abspath(resolved_base), stamp
+
+
+def _evict_credential_scope(provider: str, *, base: Path | None = None) -> None:
+    """Drop the cached scope entry for ``(provider, base)``, if present."""
+    resolved_base = _resolve_scope_config_root(base)
+    if resolved_base is None:
+        return
+    cache_key = (provider, os.path.abspath(resolved_base))
+    with _CREDENTIAL_SCOPE_LOCK:
+        _CREDENTIAL_SCOPE_CACHE.pop(cache_key, None)
+
+
 def _cached_credential_scope(
     provider: str, *, base: Path | None = None
 ) -> tuple[_CredentialScope, tuple[str, bool, str | None] | None]:
@@ -2560,33 +2612,16 @@ def _cached_credential_scope(
     at all, returns ``(scope_meta, ("", False, None))`` so even a cold model
     resolution avoids redundant broker IPCs.
     """
-    if provider not in ("openai", "meta-muse") or _credential_scope_seams_patched():
+    stamp_before_info = _credential_scope_stamp(provider, base=base)
+    if stamp_before_info is None:
         cred = _catalogue_credential(provider, base=base)
         return _scope_from_credential(provider, cred), cred
 
-    resolved_base = _resolve_scope_config_root(base)
-    if resolved_base is None:
-        cred = _catalogue_credential(provider, base=base)
-        return _scope_from_credential(provider, cred), cred
-
-    # ``meta-muse`` falls back to mesh-borrowed tokens when placement files exist;
-    # a remote owner can rotate/revoke without touching local disk, so bypass.
-    if provider == "meta-muse" and _has_mesh_placement_files(resolved_base):
-        cred = _catalogue_credential(provider, base=base)
-        return _scope_from_credential(provider, cred), cred
-
-    env_sig = _provider_env_digest(provider)
-    auth_stat_before = _auth_db_stamp(resolved_base)
-    secrets_digest = _secrets_table_digest(resolved_base)
-    if secrets_digest is None:
-        cred = _catalogue_credential(provider, base=base)
-        return _scope_from_credential(provider, cred), cred
-
-    stamp = (env_sig, auth_stat_before, secrets_digest)
-    cache_key = (provider, os.path.abspath(resolved_base))
+    _resolved_base, abs_base, stamp_before = stamp_before_info
+    cache_key = (provider, abs_base)
     with _CREDENTIAL_SCOPE_LOCK:
         cached_entry = _CREDENTIAL_SCOPE_CACHE.get(cache_key)
-        if cached_entry is not None and cached_entry[0] == stamp:
+        if cached_entry is not None and cached_entry[0] == stamp_before:
             _CREDENTIAL_SCOPE_CACHE.move_to_end(cache_key)
             scope_meta = cached_entry[1]
             no_secret_cred = (
@@ -2603,25 +2638,21 @@ def _cached_credential_scope(
     cred = _catalogue_credential(provider, base=base)
     scope_meta = _scope_from_credential(provider, cred)
 
-    # Re-check ``auth.db`` after the lookup: on a brand-new config root
-    # ``shared_auth_store()`` initializes an empty ``auth.db`` during the first
-    # read, so adopting that post-init stat lets the second call hit immediately.
-    # If an existing ``auth.db`` moved during the lookup (concurrent writer),
-    # skip caching so the next call observes the fresher state.
-    auth_stat_after = _auth_db_stamp(resolved_base)
-    if auth_stat_before == (None, None):
-        store_auth_stat = auth_stat_after
-    elif auth_stat_after == auth_stat_before:
-        store_auth_stat = auth_stat_before
-    else:
+    # Require strict before == after across EVERY stamp component (env, auth.db,
+    # secrets-table digest, master key files) before caching. If ``auth.db`` was
+    # initialized on a brand-new root or any concurrent writer updated secrets,
+    # auth.db, env, or keys mid-lookup, skip storing this entry so a concurrent
+    # login/write can never poison the cache; the next call sees a stable stamp.
+    stamp_after_info = _credential_scope_stamp(provider, base=base)
+    if (
+        stamp_after_info is None
+        or stamp_after_info[1] != abs_base
+        or stamp_after_info[2] != stamp_before
+    ):
         return scope_meta, cred
 
-    if _provider_env_digest(provider) != env_sig:
-        return scope_meta, cred
-
-    final_stamp = (env_sig, store_auth_stat, secrets_digest)
     with _CREDENTIAL_SCOPE_LOCK:
-        _CREDENTIAL_SCOPE_CACHE[cache_key] = (final_stamp, scope_meta)
+        _CREDENTIAL_SCOPE_CACHE[cache_key] = (stamp_before, scope_meta)
         _CREDENTIAL_SCOPE_CACHE.move_to_end(cache_key)
         while len(_CREDENTIAL_SCOPE_CACHE) > _CREDENTIAL_SCOPE_CACHE_MAX:
             _CREDENTIAL_SCOPE_CACHE.popitem(last=False)
@@ -2629,10 +2660,17 @@ def _cached_credential_scope(
 
 
 def warm_credential_scope(provider: str, *, base: Path | None = None) -> None:
-    """Populate the non-secret credential-scope cache for ``provider`` without HTTP."""
-    canonical = "test" if provider == "noop" else provider.strip().lower()
-    if canonical in ("openai", "meta-muse"):
-        _cached_credential_scope(canonical, base=base)
+    """Populate the non-secret credential-scope cache for ``provider`` without HTTP.
+
+    Returns early without invoking :func:`_catalogue_credential` whenever
+    caching is ineligible (unsupported provider, patched seams, ``meta-muse``
+    with mesh placement files that could perform a live remote borrow RPC,
+    passphrase-hardened secret store, or unreadable ``store.db``).
+    """
+    canonical = "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+    if _credential_scope_stamp(canonical, base=base) is None:
+        return
+    _cached_credential_scope(canonical, base=base)
 
 
 def _info_from_discovery(
@@ -3281,6 +3319,25 @@ _listing_credential: ContextVar[tuple[str, bool, str | None] | None] = ContextVa
     "listing_credential", default=None
 )
 
+# Expected non-secret scope when ``resolve_model_info`` enters
+# ``_resolve_model_info_cached`` off a scope-cache hit (with ``_listing_credential``
+# unset). On an LRU miss, ``_resolve_model_info_body`` verifies that the newly
+# fetched live credential still matches this scope; on drift it raises
+# ``_CredentialScopeDrifted`` so ``lru_cache`` never memoizes the new
+# credential's ``ModelInfo`` under the stale ``scope`` key.
+_expected_credential_scope: ContextVar[_CredentialScope | None] = ContextVar(
+    "expected_credential_scope", default=None
+)
+
+
+class _CredentialScopeDrifted(Exception):
+    """Internal control-flow signal when credentials changed between scope check and LRU miss."""
+
+    def __init__(self, credential: tuple[str, bool, str | None]) -> None:
+        super().__init__("credential scope drifted before uncached model info resolution")
+        self.credential = credential
+
+
 # Providers whose unscoped listing leg 1 (_info_from_discovery) already
 # consulted during the active _resolve_model_info_body call, so leg 3
 # (_from_aggregator_catalogue) does not redundantly re-read the same public
@@ -3382,8 +3439,16 @@ def _resolve_model_info_body(provider: str, model_id: str, _base: Path | None) -
         # A scope-cache hit in ``resolve_model_info`` computes the memo key
         # without reading secrets; on an ``lru_cache`` miss we resolve the live
         # credential once here so both the OAuth context rule and
-        # ``_info_from_discovery`` share it with zero double lookup.
+        # ``_info_from_discovery`` share it with zero double lookup. If live
+        # credentials changed after the scope-cache check, abort before
+        # ``lru_cache`` can memoize the new answer under the stale scope key.
         credential = _catalogue_credential(canonical, base=_base)
+        expected_scope = _expected_credential_scope.get()
+        if expected_scope is not None:
+            actual_scope = _scope_from_credential(canonical, credential)
+            if actual_scope != expected_scope:
+                _evict_credential_scope(canonical, base=_base)
+                raise _CredentialScopeDrifted(credential)
         listing_token = _listing_credential.set(credential)
     try:
         oauth = canonical == "openai" and credential is not None and credential[1]
@@ -3540,6 +3605,46 @@ def invalidate_model_info_cache() -> None:
         _STORE_SECRETS_DIGEST_CACHE.clear()
 
 
+def _build_account_scope(provider: str, scope_meta: _CredentialScope, base: Path | None) -> str:
+    """Derive the ``_resolve_model_info_cached`` scope key from non-secret credential metadata."""
+    from local_operator.model.catalogue import _cache_path, _document_stamp
+    from local_operator.model.discovery import _cache_key
+
+    # Meta metadata belongs to the selected subscription account, never
+    # the ambient account or Codex's scope/header convention.
+    account_id = scope_meta.account_id or scope_meta.cred_scope_hash
+    scope = _cache_key(provider, account_scoped=scope_meta.is_oauth, account_id=account_id)
+    # Existing file identity changes on a refreshed account document.
+    # A daily memo bucket must not hide newly returned limits/efforts;
+    # this needs neither a global epoch nor paint-triggered network IO.
+    # Binding both account-scoped providers also keeps an explicit
+    # resolver's document and first-frame/live catalogue identical.
+    scope = f"{scope}:{_document_stamp(_cache_path(scope, None))}"
+    if provider == "openai" and scope_meta.is_oauth and not scope_meta.account_id:
+        scope = "openai-oauth-unscoped"
+    if provider == "openai" and not scope_meta.has_secret:
+        from local_operator.providers.shared_catalogue import cached
+
+        receipt = cached(base)
+        if receipt is not None:
+            # This is ONLY the memo key; never masquerade an opaque scope
+            # as an OAuth account/header or an API-key listing document.
+            scope = "mesh-catalogue:" + ":".join(
+                str(receipt[field])
+                for field in (
+                    "network_id",
+                    "owner_device",
+                    "provider",
+                    "account_scope",
+                    "incarnation",
+                    "material_generation",
+                    "login_chain_revision",
+                    "validator",
+                )
+            )
+    return scope
+
+
 def resolve_model_info(
     provider: str,
     model_id: str,
@@ -3590,49 +3695,16 @@ def resolve_model_info(
         return local_model_info(provider, model_id)
     bucket = int(time.time() // DEFAULT_TTL_S)
     if provider in ("openai", "meta-muse"):
-        from local_operator.model.discovery import _cache_key
-
         if credential is not None:
             scope_meta = _scope_from_credential(provider, credential)
             live_credential: tuple[str, bool, str | None] | None = credential
         else:
             scope_meta, live_credential = _cached_credential_scope(provider, base=base)
-        # Meta metadata belongs to the selected subscription account, never
-        # the ambient account or Codex's scope/header convention.
-        account_id = scope_meta.account_id or scope_meta.cred_scope_hash
-        scope = _cache_key(provider, account_scoped=scope_meta.is_oauth, account_id=account_id)
-        if provider in {"openai", "meta-muse"}:
-            from local_operator.model.catalogue import _cache_path, _document_stamp
-
-            # Existing file identity changes on a refreshed account document.
-            # A daily memo bucket must not hide newly returned limits/efforts;
-            # this needs neither a global epoch nor paint-triggered network IO.
-            # Binding both account-scoped providers also keeps an explicit
-            # resolver's document and first-frame/live catalogue identical.
-            scope = f"{scope}:{_document_stamp(_cache_path(scope, None))}"
-        if provider == "openai" and scope_meta.is_oauth and not scope_meta.account_id:
-            scope = "openai-oauth-unscoped"
-        if provider == "openai" and not scope_meta.has_secret:
-            from local_operator.providers.shared_catalogue import cached
-
-            receipt = cached(base)
-            if receipt is not None:
-                # This is ONLY the memo key; never masquerade an opaque scope
-                # as an OAuth account/header or an API-key listing document.
-                scope = "mesh-catalogue:" + ":".join(
-                    str(receipt[field])
-                    for field in (
-                        "network_id",
-                        "owner_device",
-                        "provider",
-                        "account_scope",
-                        "incarnation",
-                        "material_generation",
-                        "login_chain_revision",
-                        "validator",
-                    )
-                )
-        token = _listing_credential.set(live_credential)
+        scope = _build_account_scope(provider, scope_meta, base)
+        token: Any = _listing_credential.set(live_credential)
+        expected_token: Any = _expected_credential_scope.set(
+            scope_meta if live_credential is None else None
+        )
         try:
             info = _resolve_model_info_cached(
                 provider,
@@ -3642,8 +3714,32 @@ def resolve_model_info(
                 base,
                 **_memo_attempt((provider, model_id, bucket, scope, base)),
             )
-        finally:
+        except _CredentialScopeDrifted as drifted:
+            _expected_credential_scope.reset(expected_token)
             _listing_credential.reset(token)
+            expected_token = None
+            token = None
+            fresh_scope_meta = _scope_from_credential(provider, drifted.credential)
+            fresh_scope = _build_account_scope(provider, fresh_scope_meta, base)
+            retry_token = _listing_credential.set(drifted.credential)
+            retry_expected = _expected_credential_scope.set(None)
+            try:
+                info = _resolve_model_info_cached(
+                    provider,
+                    model_id,
+                    bucket,
+                    fresh_scope,
+                    base,
+                    **_memo_attempt((provider, model_id, bucket, fresh_scope, base)),
+                )
+            finally:
+                _expected_credential_scope.reset(retry_expected)
+                _listing_credential.reset(retry_token)
+        finally:
+            if expected_token is not None:
+                _expected_credential_scope.reset(expected_token)
+            if token is not None:
+                _listing_credential.reset(token)
     else:
         info = _resolve_model_info_cached(
             provider,
