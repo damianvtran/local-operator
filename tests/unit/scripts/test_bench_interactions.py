@@ -62,6 +62,67 @@ def test_rotated_logs_window_and_redaction(tmp_path):
     assert "private" not in json.dumps(result)
 
 
+def test_receipts_group_paint_e2e_by_surface_with_budget_counts(tmp_path):
+    base = 5000
+    rows = [
+        {"at": base, "op": "receipt", "surface": "desktop", "paint_e2e_ms": 100.0},
+        {"at": base, "op": "receipt", "surface": "desktop", "paint_e2e_ms": 320.0},
+        {"at": base, "op": "receipt", "surface": "relay-web", "paint_e2e_ms": 180.0},
+        {"at": base, "op": "receipt", "surface": "relay-web", "paint_e2e_ms": 300.0},
+        {"at": base, "op": "receipt", "paint_e2e_ms": 250.0},  # unlabelled legacy row
+        # An unknown/labelled-as-free-text surface is not trusted as a label.
+        {"at": base, "op": "receipt", "surface": "free text", "paint_e2e_ms": 260.0},
+        # Out of the reporting window.
+        {"at": base - 9000, "op": "receipt", "surface": "desktop", "paint_e2e_ms": 5.0},
+        {"at": base, "op": "receipt", "surface": "desktop"},  # no derived paint total
+        {"at": base, "op": "switch", "surface": "desktop", "ms": 10},  # not a receipt
+    ]
+    (tmp_path / "desktop-interactions.log").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n"
+    )
+    (tmp_path / "desktop-interactions.log.1").write_text(
+        json.dumps({"at": base, "op": "receipt", "surface": "native", "paint_e2e_ms": 42.0}) + "\n"
+    )
+    report = bench.receipt_report(bench.receipts(base + 1, 1, (tmp_path,)))
+    assert report["desktop"] == {
+        "n": 2,
+        "p50_ms": 210.0,
+        "p90_ms": 320.0,
+        "max_ms": 320.0,
+        "at_least_300_ms": 1,
+    }
+    assert report["relay-web"] == {
+        "n": 2,
+        "p50_ms": 240.0,
+        "p90_ms": 300.0,
+        "max_ms": 300.0,
+        "at_least_300_ms": 1,
+    }
+    assert report["native"] == {
+        "n": 1,
+        "p50_ms": 42.0,
+        "p90_ms": 42.0,
+        "max_ms": 42.0,
+        "at_least_300_ms": 0,
+    }
+    assert report["unlabelled"]["n"] == 2 and report["unlabelled"]["p50_ms"] == 255.0
+
+
+def test_receipts_mode_prints_surface_table(monkeypatch, capsys, tmp_path):
+    (tmp_path / "desktop-interactions.log").write_text(
+        json.dumps({"at": 5000, "op": "receipt", "surface": "relay-web", "paint_e2e_ms": 120.0})
+        + "\n"
+    )
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--receipts", "--hours", "1"])
+    monkeypatch.setattr(bench, "log_dirs", lambda: (tmp_path,))
+    monkeypatch.setattr(bench.time, "time", lambda: 5001.0)
+    assert bench.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "receipts" and out["budget_ms"] == 300
+    assert out["surfaces"]["relay-web"]["n"] == 1
+    assert out["surfaces"]["relay-web"]["p50_ms"] == 120.0
+
+
 def test_tail_and_failures_are_independent_of_the_median():
     samples: bench.Samples = {"answer": [(10.0, 200)] * 18 + [(1234.0, 200), (60000.0, 504)]}
     result = bench.report(samples, 5)

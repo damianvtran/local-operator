@@ -679,7 +679,11 @@ export function SessionScreen({
 	);
 	const [fitLevel, setFitLevel] = useState(0);
 	const [spendOpen, setSpendOpen] = useState(false);
-	useEffect(() => retainProjectionStream(sessionId), [sessionId]);
+	/* The conversation screen is the surface that counts as a relay-web
+	   conversation open: it opts in to the fire-and-forget timing receipt
+	   (cross-conversation retains — asks sheet, ask cards — keep the default
+	   off so they never post fake opens or steal a pending click stamp). */
+	useEffect(() => retainProjectionStream(sessionId, { receipt: true }), [sessionId]);
 	/* THE LIST STREAM TOO, so the header's ☆/★ reflects the shared pin
 	   authoritatively rather than optimistically forever (review round 1, MINOR 1).
 	   This header reads its pin state from the LIST store (`useSessions`); without

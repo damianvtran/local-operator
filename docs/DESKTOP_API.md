@@ -4753,3 +4753,49 @@ stalled in the same second — from our own work when judging the end-to-end
 budget. The request body schema is unchanged (`extra="forbid"` refuses both
 keys from a client); when the platform lacks `getloadavg` or sampling raises
 `OSError`, the key is omitted and the receipt records as before.
+
+### Relay web receipts (`POST /api/interactions/receipt`)
+
+Relay web (`local_operator/mobile/web`) is a renderer too, and its opens are
+timed by the phone-relay daemon rather than the desktop server. The web store
+stamps its own client-clock epoch milliseconds — click (the gesture that
+navigated to the session, stamped in `router.navigate` and consumed once by
+the session screen's stream effect), routed (the store opened
+`/api/sessions/{id}/events`), parsed (first accepted snapshot applied) and
+painted (after the frame it triggers, two animation frames later) — and posts
+them once per open to `POST /api/interactions/receipt` on the relay daemon,
+fire-and-forget: never blocking paint, never retried, every failure swallowed.
+The receipt is opt-in from the conversation screen
+(`retainProjectionStream(id, { receipt: true })`): cross-conversation retains
+(the asks sheet, a bare ask card) keep the default off, so they neither post a
+`relay-web` row for an open the reader never performed nor consume a pending
+click gesture from an unrelated navigation.
+
+The route requires the relay's own signed cookie (`gate`), refuses bodies over
+4 KiB before parsing, and validates with the same shape discipline as the
+desktop `OpenReceipt`: `stream_id` (32 lowercase hex), `session_id` (12 or 32
+lowercase hex) and the four bounded epoch-ms stamps only,
+`extra="forbid"`, no free-text field. The closed `surface` label is **fixed by
+the route** to `relay-web` — a body carrying `surface` (even `"relay-web"`) is
+a 422, so a client can never claim another surface.
+
+Rows go through the same `interaction_timing.record_receipt` off-loop bounded
+writer as desktop receipts, so they land in the **same**
+`desktop-interactions.log` as `op:"receipt"` rows with `surface:"relay-web"`
+(plus the derived `paint_e2e_ms`, `host_load` and `ncpu`); a relay-web row has
+no matching `op:"switch"` row because the relay daemon's own request stream is
+not the desktop interaction log. Nothing awaits disk on the request path: a
+slow disk or full queue drops the receipt, never the request (the daemon
+drains the queue on shutdown).
+
+The post is gated on the relay capability `capabilities.interaction_receipt`
+(`{"available": true, "version": 1}` on `GET /api/sessions`): an older relay
+omits the key and the web client sends nothing, so no 404 probe is ever made.
+
+Group rows by surface (`n`, p50, p90, max, count ≥ 300 ms) with:
+
+    .venv/bin/python -m scripts.bench_interactions --receipts --hours 24
+
+which reads the same bounded tail of `desktop-interactions.log` that passive
+mode reads and prints one block per `surface` (`desktop`, `relay-web`,
+`native`; unlabelled older rows group under `unlabelled`).
