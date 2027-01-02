@@ -3018,9 +3018,24 @@ mistral_models: Dict[str, ModelInfo] = {
 YUAN_TO_USD = 0.14
 
 kimi_models: Dict[str, ModelInfo] = {
-    # The API host uses a different id and metered pricing. Kimi Code lists
-    # a 1M context on eligible tiers but its catalogue gives no output limit;
-    # retain the previous K3 subscription's conservative output budget.
+    # Kimi K3.1 Pro, the Kimi Code OAuth flagship. Official published list
+    # prices from https://www.kimi.ai/resources/kimi-k3-1-pro-pricing (read
+    # 2027-01-02; rates checked 2026-10-24) and models.dev
+    # ``moonshotai/kimi-k3.1-pro``: $2.00 input / $10.00 output / $0.20 cache
+    # hit per million tokens; cache writes are $2.00 (5m TTL, default) or $4.00
+    # (1h TTL) — cost_for_usage has no Kimi 1h-write split, so the default 5m
+    # write rate is carried here. They price ``turn_cost`` on the Kimi Code
+    # coding-plan route (``k3.1-pro`` on ``api.kimi.com/coding/v1``) the same
+    # way ``k3``'s and ``k3.2-flash``'s rows do: a list-rate estimate even
+    # though the OAuth plan itself bills membership credits and
+    # ``/coding/v1/models`` quotes no ``pricing`` block. On this OpenAI-shaped
+    # wire ``cache_read_tokens``/``cache_write_tokens`` sit inside
+    # ``input_tokens`` and ``cost_for_usage`` subtracts them before applying
+    # ``input_price`` (configure.py ``_cache_tokens_are_inside_input``).
+    # The API host uses a different id (``kimi-k3.1-pro``, same list rates) and
+    # metered pricing. Kimi Code lists a 1M context on eligible tiers but its
+    # catalogue gives no output limit; retain the previous K3 subscription's
+    # conservative output budget.
     "k3.1-pro": ModelInfo(
         id="k3.1-pro",
         name="Kimi K3.1 Pro",
@@ -3028,6 +3043,10 @@ kimi_models: Dict[str, ModelInfo] = {
         context_window=1_048_576,
         supports_images=True,
         supports_prompt_cache=True,
+        input_price=2.0,
+        output_price=10.0,
+        cache_writes_price=2.0,
+        cache_reads_price=0.2,
         description="Kimi Code's K3.1 Pro flagship.",
         recommended=True,
     ),

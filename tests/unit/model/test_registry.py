@@ -181,6 +181,37 @@ def test_current_fallback_chain_models_have_first_class_prices() -> None:
     assert glm.output_price == 4.4
 
 
+def test_kimi_k31_pro_oauth_row_prices_like_its_moonshot_api_twin() -> None:
+    """Kimi Code's OAuth flagship row carries the Moonshot list rates.
+
+    The OAuth route (``api.kimi.com/coding/v1``) serves the bare ``k3.1-pro``
+    id and its catalogue quotes no pricing block, so the registry row is the
+    only price source for ``turn_cost`` and Guard's subscription API-equivalent
+    split. Guard flagged a ``kimi/k3.1-pro`` subscription trace unpriced while
+    the sibling API-key row ``kimi-k3.1-pro`` already carried these rates.
+    """
+    from local_operator.model.registry import kimi_models
+
+    oauth = kimi_models["k3.1-pro"]
+    api = kimi_models["kimi-k3.1-pro"]
+    rates = (
+        oauth.input_price,
+        oauth.output_price,
+        oauth.cache_writes_price,
+        oauth.cache_reads_price,
+    )
+    assert rates == (2.0, 10.0, 2.0, 0.2)
+    assert rates == (
+        api.input_price,
+        api.output_price,
+        api.cache_writes_price,
+        api.cache_reads_price,
+    )
+    assert oauth.input_price > 0 and oauth.output_price > 0
+    assert oauth.context_window == 1_048_576
+    assert oauth.max_tokens == 131_072
+
+
 # -- QwenCloud Token Plan -----------------------------------------------------
 #
 # The Token Plan gateway's `/models` listing carries ONLY ids (checked live,

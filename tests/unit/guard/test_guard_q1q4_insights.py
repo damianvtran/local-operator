@@ -6012,6 +6012,61 @@ def test_extract_turn_telemetry_billing_basis_split() -> None:
     assert "subscription_usd_cost" not in legacy_turn
 
 
+def test_kimi_k31_pro_subscription_turn_is_priced_and_passes_cost_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``kimi/k3.1-pro`` subscription turn stamps and splits as API-equivalent cost.
+
+    Regression for a Guard production trace that counted as unpriced: Kimi
+    Code's OAuth route served ``k3.1-pro`` with no registry list price, so
+    ``stamp_record_estimate`` left ``estimated_usd_cost`` unset and the
+    uploaded trace carried no cost (``unpriced_sessions=1``). With the Moonshot
+    list rates on the row, the stamped estimate flows into
+    ``estimated_usd_cost`` and ``subscription_usd_cost`` while
+    ``billed_usd_cost`` stays unset (``billing_mode="subscription"``), and
+    Guard's ingest split check accepts it.
+    """
+    from local_operator.model.configure import invalidate_model_info_cache
+    from local_operator.model.costs import stamp_record_estimate
+
+    monkeypatch.setattr(
+        "local_operator.model.configure.refresh_model_info_background", lambda *a, **kw: None
+    )
+    invalidate_model_info_cache()
+    try:
+        # Token mix shaped like the unpriced trace: 3,061,882 in (most cached)
+        # and 15,428 out -> plain input = 3,061,882 - 2,500,000 - 100,000.
+        usage = Usage(
+            provider="kimi",
+            model_id="k3.1-pro",
+            input_tokens=3_061_882,
+            output_tokens=15_428,
+            cache_read_tokens=2_500_000,
+            cache_write_tokens=100_000,
+            billing_basis="subscription",
+        )
+        assert usage.usd_cost is None
+        stamped = stamp_record_estimate(usage, "kimi", "k3.1-pro")
+        expected = (461_882 * 2.0 + 2_500_000 * 0.2 + 100_000 * 2.0 + 15_428 * 10.0) / 1_000_000
+        assert stamped.estimated_usd_cost == pytest.approx(expected)
+        assert stamped.usd_cost is None
+
+        turn = diag.extract_turn_telemetry(
+            session=SimpleNamespace(
+                effective_model=SimpleNamespace(provider="kimi", model_id="k3.1-pro")
+            ),
+            new_messages=[SimpleNamespace(usage=stamped)],
+        )
+        assert turn["billing_mode"] == "subscription"
+        assert "billed_usd_cost" not in turn
+        assert turn["subscription_usd_cost"] == pytest.approx(expected)
+        assert turn["estimated_usd_cost"] == pytest.approx(turn["subscription_usd_cost"])
+        assert ingest._valid_cost_split(turn) is True
+        assert ingest.validate_trace_record(_sample_trace(turn)) is True
+    finally:
+        invalidate_model_info_cache()
+
+
 @pytest.mark.parametrize("plan_provider", ["openai", "openai-device"])
 @pytest.mark.parametrize("plan_first", [True, False])
 def test_guard_mixed_providers_preserve_explicit_split(
