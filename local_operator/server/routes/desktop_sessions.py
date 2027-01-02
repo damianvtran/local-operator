@@ -10727,6 +10727,19 @@ async def events(
     note_interactive_open = getattr(pool, "note_interactive_open", None)
     if callable(note_interactive_open):
         note_interactive_open(session_id)
+    if paint_open:
+        # RESTAMP THE INTERACTIVE-OPEN WINDOW FOR THIS SESSION right before the
+        # cold facade build (``pool.session`` -> ``AttachedSession.cold`` ->
+        # ``defer_to_interactive_open_async(session_id=...)``). The paint hold
+        # above already stamped it, but the stamp is process-wide and its
+        # session id can be overwritten by another hold's RELEASE in the switch
+        # moment (the previous conversation's stream tears down after the new
+        # one opened, and its trailing stamp names the OLD session). With the
+        # identity stolen, THIS conversation's own cold build would sleep out a
+        # deferral budget for a window its own click started. One monotonic
+        # write, no build; a bare lease open (``paint_open`` False) stays
+        # unstamped so a long-lived watch stream never defers background work.
+        transcript_index.note_interactive_open(session_id)
 
     def release_paint() -> None:
         release_index_hold()

@@ -2788,14 +2788,19 @@ def _read_model() -> Any:
     return index_read_model
 
 
+#: ``write_index``'s ``expected_publication`` for a refresh that found NO cache
+#: head: the file must still be absent when the delayed writer publishes.
+_EXPECT_NO_PUBLICATION = ("absent",)
+
+
 def write_index(
     config_dir: str | Path,
     session_id: str,
     index: TranscriptIndex,
     *,
-    expected_publication: tuple[int, int, int] | None = None,
+    expected_publication: tuple[int, int, int] | tuple[str] | None = None,
     previous: tuple[tuple[int, int, int], dict[str, Any]] | None = None,
-) -> None:
+) -> bool:
     """Persist the index atomically (unique temp + replace), best-effort.
 
     THIS IS BASE'S WRITE PATH, plus one small locked step. The canonical document
@@ -2810,8 +2815,14 @@ def write_index(
     and the document it lands in must be one atomic step. Readers never take the
     lock — atomic replace is what protects them.
 
-    ``expected_publication`` is compare-and-publish for a delayed writer: it
-    republishes only the document it actually read.
+    ``expected_publication`` is compare-and-publish for a delayed writer
+    (``_EXPECT_NO_PUBLICATION`` for "the head was absent when I read it"): it
+    republishes only when the head is still the document this writer read (and
+    the journal still matches the derived signature); otherwise it declines and
+    returns ``False`` so a caller can re-read the newer publication instead of
+    overwriting it with a pre-pause snapshot. A write FAILURE (unwritable cache)
+    is logged and returns ``True``: retrying the scan cannot fix it, and the
+    best-effort contract is unchanged.
 
     ``previous`` is the document the CALLER already parsed, WITH the identity it
     was parsed from (``patch_naming`` reads it to build its merge). Handing it in
@@ -2838,15 +2849,26 @@ def write_index(
         try:
             with _publish_lock(path.with_suffix(".publish.lock")):
                 if expected_publication is not None:
-                    current = path.stat()
-                    if (
-                        current.st_ino,
-                        current.st_size,
-                        current.st_mtime_ns,
-                    ) != expected_publication:
-                        return
-                    if not _sig_matches(index.sig, _journal_path(config_dir, session_id).stat()):
-                        return
+                    try:
+                        current = path.stat()
+                        current_identity: tuple[int, int, int] | None = (
+                            current.st_ino,
+                            current.st_size,
+                            current.st_mtime_ns,
+                        )
+                    except OSError:
+                        current_identity = None
+                    if expected_publication == _EXPECT_NO_PUBLICATION:
+                        if current_identity is not None:
+                            return False
+                    elif current_identity != expected_publication:
+                        return False
+                    try:
+                        journal_st = _journal_path(config_dir, session_id).stat()
+                    except OSError:
+                        return False
+                    if not _sig_matches(index.sig, journal_st):
+                        return False
                 else:
                     latest = _previous_if_current(previous, path)
                     if latest is None:
@@ -2927,12 +2949,13 @@ def write_index(
                 session_id,
                 exc_info=True,
             )
-        return
+        return True
     # Reclaim outside the lock: unlink cost must not sit in the critical section.
     try:
         index_read_model.collect(config_dir, session_id, index_read_model.token_for(index))
     except OSError:
         pass
+    return True
 
 
 def _previous_if_current(
@@ -6175,6 +6198,119 @@ _BUILD_LOCK_WAIT_S = 30.0
 _BUILD_LOCK_POLL_S = 0.05
 
 
+#: Build lock holds active on the current THREAD (``_build_lock`` registers
+#: them here) so a yield pause can hand the lock off while it sleeps instead of
+#: keeping a waiter blocked behind the sleep. Thread-local, not a contextvar,
+#: because ``_scan_full`` runs in the same worker thread that took the lock.
+_BUILD_LOCK_HELD = threading.local()
+
+
+class _HeldBuildLock:
+    """:func:`_publish_lock`'s two-level lock, held and hand-off-able.
+
+    ``_build_lock`` yields whether the lock was held (callers and tests branch
+    on it); the halves live here so a background scan's yield pause can drop
+    them before sleeping and retake them after. Holding the lock across the
+    sleep made a waiter -- a request-path read, or another process's builder --
+    block behind a PAUSED holder for the whole yield budget, and stacked behind
+    one open those waits became multi-second opens.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.thread_lock: threading.Lock | None = None
+        self.handle: Any = None
+        self.held = False
+
+    def acquire(self, wait_s: float) -> bool:
+        deadline = time.monotonic() + wait_s
+        thread_lock = _PUBLISH_THREADS.setdefault(str(self.path), threading.Lock())
+        if not thread_lock.acquire(timeout=max(wait_s, 0.0)):
+            return False
+        handle: Any = None
+        try:
+            try:
+                import fcntl as _fcntl
+            except ImportError:  # pragma: no cover - Windows only
+                _fcntl = None  # type: ignore[assignment]
+            _msvcrt: Any = None
+            if _fcntl is None:  # pragma: no cover - Windows only
+                try:
+                    import msvcrt as _msvcrt
+                except ImportError:  # pragma: no cover - exotic platforms
+                    _msvcrt = None
+            locking = getattr(_msvcrt, "locking", None) if _msvcrt is not None else None
+            if _fcntl is not None or locking is not None:
+                try:
+                    handle = self.path.open("a")
+                except OSError:
+                    handle = None  # Unopenable lock file: in-process half only.
+            held = True
+            if handle is not None:
+                while True:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        # ``handle`` is only opened when ``_fcntl`` or ``locking``
+                        # is available, so with no fcntl ``locking`` is set here;
+                        # the explicit check states that for the type checker
+                        # rather than silencing it with an ignore.
+                        elif locking is not None:  # pragma: no cover - Windows only
+                            handle.seek(0)
+                            locking(handle.fileno(), getattr(_msvcrt, "LK_NBLCK", 2), 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            held = False
+                            break
+                        time.sleep(_BUILD_LOCK_POLL_S)
+            if not held:
+                if handle is not None:
+                    handle.close()
+                thread_lock.release()
+                return False
+            self.thread_lock = thread_lock
+            self.handle = handle
+            self.held = True
+            return True
+        except BaseException:
+            # A KeyboardInterrupt or an unexpected failure in open/flock must
+            # release the in-process half (and the advisory handle if opened);
+            # the old ``_build_lock`` try/finally did this.
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            thread_lock.release()
+            raise
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        self.held = False
+        handle, self.handle = self.handle, None
+        lock, self.thread_lock = self.thread_lock, None
+        try:
+            if handle is not None:
+                handle.close()
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def reacquire(self) -> bool:
+        """Retake after a pause handoff; may raise if acquisition is interrupted.
+
+        A lost race leaves this hold unheld and the scan running unlocked, the
+        same contract as a waiter that timed out :data:`_BUILD_LOCK_WAIT_S` (the
+        lock is a dedup optimisation; the cache write is atomic and the resume
+        race is guarded by ``write_index``'s compare-and-publish).
+        """
+        if self.held:
+            return True
+        return self.acquire(_BUILD_LOCK_WAIT_S)
+
+
 @contextmanager
 def _build_lock(path: Path, wait_s: float) -> Iterator[bool]:
     """:func:`_publish_lock`'s two-level lock, but BOUNDED: yields whether held.
@@ -6187,66 +6323,50 @@ def _build_lock(path: Path, wait_s: float) -> Iterator[bool]:
     then proceeds unlocked. A platform with no advisory lock keeps the
     in-process half only, as :func:`_publish_lock` does.
     """
-    deadline = time.monotonic() + wait_s
-    thread_lock = _PUBLISH_THREADS.setdefault(str(path), threading.Lock())
-    if not thread_lock.acquire(timeout=max(wait_s, 0.0)):
+    hold = _HeldBuildLock(path)
+    if not hold.acquire(wait_s):
         yield False
         return
-    handle = None
-    held = True
+    stack = getattr(_BUILD_LOCK_HELD, "holds", None)
+    if stack is None:
+        stack = []
+        _BUILD_LOCK_HELD.holds = stack
+    stack.append(hold)
     try:
-        try:
-            import fcntl as _fcntl
-        except ImportError:  # pragma: no cover - Windows only
-            _fcntl = None  # type: ignore[assignment]
-        _msvcrt: Any = None
-        if _fcntl is None:  # pragma: no cover - Windows only
-            try:
-                import msvcrt as _msvcrt
-            except ImportError:  # pragma: no cover - exotic platforms
-                _msvcrt = None
-        locking = getattr(_msvcrt, "locking", None) if _msvcrt is not None else None
-        if _fcntl is not None or locking is not None:
-            try:
-                handle = path.open("a")
-            except OSError:
-                handle = None  # Unopenable lock file: in-process half only.
-        if handle is not None:
-            while True:
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                    # ``handle`` is only opened when ``_fcntl`` or ``locking``
-                    # is available, so with no fcntl ``locking`` is set here;
-                    # the explicit check states that for the type checker
-                    # rather than silencing it with an ignore.
-                    elif locking is not None:  # pragma: no cover - Windows only
-                        handle.seek(0)
-                        locking(handle.fileno(), getattr(_msvcrt, "LK_NBLCK", 2), 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        held = False
-                        break
-                    time.sleep(_BUILD_LOCK_POLL_S)
-        if not held:
-            handle.close()  # type: ignore[union-attr]
-            handle = None
-            thread_lock.release()
-            thread_lock = None  # type: ignore[assignment]
-        yield held
+        yield True
     finally:
-        if handle is not None:
-            handle.close()
-        if thread_lock is not None:
-            thread_lock.release()
+        stack.pop()
+        hold.release()
+
+
+@contextmanager
+def _build_lock_handoff() -> Iterator[None]:
+    """Hand the thread's build lock off around a background yield pause.
+
+    A scan pauses between rows so another open's first frame gets the
+    interpreter. That sleep must not keep the session's build lock: a
+    request-path read (or another process's builder) waiting on it would sit
+    behind a paused holder for the yield budget, and stacked across refreshes
+    that became multi-second opens. The lock is dropped for the pause and
+    retaken after (see :meth:`_HeldBuildLock.reacquire`).
+    """
+    stack = getattr(_BUILD_LOCK_HELD, "holds", None)
+    hold = stack[-1] if stack else None
+    if hold is None or not hold.held:
+        yield
+        return
+    hold.release()
+    try:
+        yield
+    finally:
+        hold.reacquire()
 
 
 def _refresh_index_locked(config_dir: str | Path, session_id: str) -> TranscriptIndex | None:
     """:func:`refresh_index`'s ladder; the caller holds the session's build lock."""
     path = _journal_path(config_dir, session_id)
     yield_to = _YIELD_TO.get()
-    for attempt in (0, 1):
+    for attempt in range(3):
         # Pause BEFORE the stat (review round 1, MINOR-3): a pause between them
         # would let ``st`` age by up to the yield budget before it is compared
         # with the cache's signature.
@@ -6257,6 +6377,20 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
         except OSError:
             return None
         raw, previous = _read_indexed(config_dir, session_id, remember=True)
+        # The head this ladder read, for compare-and-publish below: the build
+        # lock can be handed off during a yield pause, so another builder (a
+        # request-path refresh, or another process) may publish a NEWER document
+        # while this scan is paused; that older derivation must not overwrite it.
+        receipt = raw.get("_publication_identity") if isinstance(raw, dict) else None
+        if isinstance(receipt, tuple) and len(receipt) == 3:
+            expected_publication: tuple[Any, ...] = receipt
+        else:
+            cache_st = _stat_or_none(index_path(config_dir, session_id))
+            expected_publication = (
+                (cache_st.st_ino, cache_st.st_size, cache_st.st_mtime_ns)
+                if cache_st is not None
+                else _EXPECT_NO_PUBLICATION
+            )
         if previous is not None and previous.journal_generation and _sig_matches(previous.sig, st):
             from local_operator.session import index_read_model
 
@@ -6285,7 +6419,7 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
                 # only moment that can see the whole cache directory.
                 _sweep_missing(config_dir)
         except _Replaced:
-            if attempt:
+            if attempt >= 2:
                 raise
             continue
         if yield_to is not None:
@@ -6331,7 +6465,28 @@ def _refresh_index_locked(config_dir: str | Path, session_id: str) -> Transcript
             merged = dict(carried) if isinstance(carried, dict) else {}
             merged.update(fresh_section["items"])
             index.naming = {"prompt_version": NAMING_PROMPT_VERSION, "items": merged}
-        write_index(config_dir, session_id, index)
+        # Only an explicit ``False`` is the compare-and-publish decline; a
+        # substituted/legacy writer returning ``None`` is treated as settled.
+        if (
+            write_index(
+                config_dir,
+                session_id,
+                index,
+                expected_publication=expected_publication,
+            )
+            is not False
+        ):
+            return index
+        # Another writer published a newer head while this scan ran or paused
+        # (the build lock was handed off, or another process won it), or the
+        # journal moved during the pre-write pause. Do not clobber it: restart
+        # the ladder against the published state; the final attempt serves the
+        # newest document rather than writing its pre-pause derivation.
+        if attempt < 2:
+            continue
+        _raw_latest, latest_index = _read_indexed(config_dir, session_id, remember=True)
+        if latest_index is not None and latest_index.journal_generation:
+            return latest_index
         return index
     return None
 
@@ -6569,7 +6724,16 @@ def hold_paint(
         # after its release).
         still_a_first_frame = since is None or time.monotonic() - since <= _YIELD_HOLD_STALE_S
         if note_activity and still_a_first_frame:
-            note_interactive_open(session_id)
+            # EXTEND THE TRAILING WINDOW WITHOUT STEALING A NEWER OPEN'S NAME.
+            # A release is the end of THIS conversation's open. When the user
+            # has already clicked the next conversation, that open's stamp is
+            # newer and its own cold build must stay exempt; overwriting
+            # ``_INTERACTIVE_SESSION`` with this old session id here made the
+            # new conversation's build sleep out a window its own click began.
+            if _INTERACTIVE_KEY == key or _INTERACTIVE_SESSION == session_id:
+                note_interactive_open(session_id)
+            else:
+                _note_interactive_trailing()
         elif _INTERACTIVE_KEY == key:
             # The clear is NOT gated on ``note_activity``: a bare lease hold
             # (``note_activity=False``) shares the session key with a paint
@@ -6632,21 +6796,25 @@ def hold_pick(
 # earlier than ``hold_paint``.
 #
 # THE RULE. A background refresh pauses at row boundaries (and before the cache
-# read and the naming merge + document write) while any paint hold younger than
-# :data:`_YIELD_HOLD_STALE_S` is live -- its own session's included -- sleeping
-# in short slices that release the GIL.
+# read and the naming merge + document write) while ANOTHER conversation's paint
+# hold is younger than :data:`_YIELD_HOLD_STALE_S` (or its interactive-open
+# window is live), sleeping in short slices that release the GIL. Its own
+# session is exempt (own-session exemption, restored 2027-01-02): a scan of the
+# conversation being opened must not pause behind that open and hold the build
+# lock a request-path read waits on. The short-lived "ITS OWN OPEN TOO"
+# (own-open-yield, 2026-10-28) made the scan pause for its own open; live
+# desktop receipts then showed 0.9 s cold opens becoming 13-17 s while the
+# open's own cold build waited behind a scan paused on its own hold, with the
+# paused holder still holding the session's build lock. Genuinely OTHER
+# conversations' opens still pause the scan (that is the switch-open win).
 #
-# ITS OWN OPEN TOO (own-open-yield, 2026-10-28). #3026 exempted the scan's own
-# session, reasoning that an open waiting on its own refresh would wait on
-# itself. The only own-refresh waiter is ``checkpoints_view``'s
-# ``_FIRST_PAINT_WAIT_S`` wait, and it is spent only on a PAYABLE scan, which
-# the rule below never pauses; an unpayable open answers ``building`` without
-# awaiting the scan. So the exemption prevented no cycle, and it put the cost
-# #3026 removed from the switch opens onto the WARM RE-OPEN: re-opening a
-# conversation whose cold scan was still running shared the GIL with that scan
-# (desktop legacy warm-after-miss 12 ms on v0.90.19, 447-664 ms medians after
-# #3026; bisect in conversation-first-paint/BISECT-warm-after-miss). Cost: that
-# conversation's ``ready`` lands up to the pause later, as for any other open.
+# HOW IT NEVER STACKS. Every waiter (scan pause, read-model build, sync and
+# async deferral) charges its sleep to the open it yields to, and one open may
+# only charge :data:`_OPEN_YIELD_CAP_S` in total across ALL waiters
+# (``_yield_headroom``/``_charge_yield``); past the cap the waiter returns at
+# once. Sleep happens with the session's build lock handed off
+# (``_build_lock_handoff``), so a request-path read cannot block on a paused
+# holder.
 #
 # ONLY UNPAYABLE SCANS YIELD (review round 1, MAJOR-2). ``checkpoints_view``
 # awaits a refresh it starts for up to ``_FIRST_PAINT_WAIT_S`` when the scan is
@@ -6730,6 +6898,15 @@ _YIELD_HOLD_STALE_S = 5.0
 _INTERACTIVE_WINDOW_S = 0.3
 #: Ceiling on one deferral, so a burst of clicks never starves background work.
 _INTERACTIVE_DEFER_BUDGET_S = 1.0
+#: Cap on the TOTAL yield time (seconds) chargeable to ONE interactive open
+#: across every background builder (scans, read-model builds, prewarm steps)
+#: that pauses or defers behind it. Each single wait is already bounded (its
+#: own yield budget); without a shared per-open ceiling N builders each spent
+#: their full budget behind the same open and those waits STACKED into
+#: multi-second opens. Set to one refresh yield budget: no single open can
+#: charge the process more than that in aggregate; past it every waiter's
+#: window reads as spent and it returns at once.
+_OPEN_YIELD_CAP_S = _YIELD_BUDGET_S
 #: Monotonic time of the last interactive open activity (0.0 = none yet). A
 #: single float, so reads from worker threads need no lock.
 _INTERACTIVE_AT = 0.0
@@ -6742,24 +6919,120 @@ _INTERACTIVE_SESSION: str | None = None
 #: same rule :func:`_young_hold_besides` applies -- so its stamp stops counting
 #: too: a stale hold must not keep background builders deferred.
 _INTERACTIVE_KEY: tuple[str, str] | None = None
+#: Monotonic id of the latest interactive-open stamp: each
+#: ``note_interactive_open`` starts a new epoch so yield budgets charged to one
+#: open never carry over to the next.
+_INTERACTIVE_EPOCH = 0
+#: Process-wide yield ledger behind :data:`_OPEN_YIELD_CAP_S`, keyed by the
+#: open's token (``("open", epoch)`` or the young holds it belongs to):
+#: ``token -> [charged_seconds, last_touched_monotonic]``. Guarded by
+#: ``_YIELD_CHARGE_LOCK`` because worker threads (scan pauses, sync deferrals)
+#: and the event loop (async deferral) both charge it. Bounded: old tokens are
+#: pruned on insert.
+_YIELD_CHARGES: dict[tuple[Any, ...], list[float]] = {}
+_YIELD_CHARGE_LOCK = threading.Lock()
+
+
+def _yield_headroom(token: tuple[Any, ...]) -> float:
+    """Seconds of per-open yield budget still chargeable to ``token``."""
+    with _YIELD_CHARGE_LOCK:
+        entry = _YIELD_CHARGES.get(token)
+        charged = entry[0] if entry is not None else 0.0
+    return max(0.0, _OPEN_YIELD_CAP_S - charged)
+
+
+def _charge_yield(token: tuple[Any, ...], seconds: float) -> None:
+    """Charge one yield sleep to the open behind ``token``."""
+    if seconds <= 0.0:
+        return
+    now = time.monotonic()
+    with _YIELD_CHARGE_LOCK:
+        entry = _YIELD_CHARGES.get(token)
+        if entry is None:
+            _YIELD_CHARGES[token] = [seconds, now]
+        else:
+            entry[0] += seconds
+            entry[1] = now
+        if len(_YIELD_CHARGES) > 64:
+            oldest = sorted(_YIELD_CHARGES.items(), key=lambda item: item[1][1])[:32]
+            for stale, _ in oldest:
+                _YIELD_CHARGES.pop(stale, None)
+
+
+def _interactive_window_token() -> tuple[Any, ...]:
+    """The ledger token naming the open behind the current interactive window."""
+    return ("open", _INTERACTIVE_EPOCH)
+
+
+def _yield_target_token(
+    own: tuple[str, str] | None, session_id: str | None
+) -> tuple[Any, ...] | None:
+    """The open a background pause would yield to now, or ``None`` for none.
+
+    One spelling shared by the scan pause and ``yield_to_any_open`` so the
+    predicate and the charge ledger always name the same open: an interactive
+    window from ANOTHER conversation (or from a pick, which exempts nobody) is
+    one open; with no such window, the young paint holds besides ``own`` are
+    the causes (a bare lease hold stamps no interactive window). The scan's own
+    conversation is exempt from its own window (own-session exemption) but a
+    genuinely other conversation's hold or window still pauses it.
+    """
+    # Fast path: nothing is open anywhere (the common case on every row a
+    # background scan consumes) -- two dict/float reads, no copy.
+    if not _PAINT_HOLDS and not interactive_open_recent():
+        return None
+    if session_id is None:
+        if interactive_open_recent():
+            return _interactive_window_token()
+    else:
+        if not (session_id is not None and _INTERACTIVE_SESSION == session_id):
+            if interactive_open_recent():
+                return _interactive_window_token()
+    cutoff = time.monotonic() - _YIELD_HOLD_STALE_S
+    holds = tuple(
+        sorted(
+            (k, t)
+            for k, t in _PAINT_HOLD_SINCE.copy().items()
+            if k != own and t > cutoff and _PAINT_HOLDS.get(k)
+        )
+    )
+    if holds:
+        return ("holds", holds)
+    return None
+
+
+def _note_interactive_trailing() -> None:
+    """Extend the trailing window without changing the open it belongs to."""
+    global _INTERACTIVE_AT
+    _INTERACTIVE_AT = time.monotonic()
 
 
 def note_interactive_open(
     session_id: str | None = None, *, hold_key: tuple[str, str] | None = None
 ) -> None:
     """Stamp interactive open activity (see :func:`defer_to_interactive_open`)."""
-    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY, _INTERACTIVE_EPOCH
+    if hold_key is None and _INTERACTIVE_KEY is not None:
+        # A direct re-stamp for the session whose paint hold is live (the
+        # /events route naming its own open before the cold build) keeps the
+        # hold binding: the live-hold window then covers the whole open instead
+        # of only the 0.3 s trailing window.
+        current = _INTERACTIVE_KEY
+        if session_id is not None and current[1] == session_id and _PAINT_HOLDS.get(current):
+            hold_key = current
     _INTERACTIVE_AT = time.monotonic()
     _INTERACTIVE_SESSION = session_id
     _INTERACTIVE_KEY = hold_key
+    _INTERACTIVE_EPOCH += 1
 
 
 def _clear_interactive_open() -> None:
     """Drop the interactive-open stamp (a stale hold's stamp must not outlive it)."""
-    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY, _INTERACTIVE_EPOCH
     _INTERACTIVE_AT = 0.0
     _INTERACTIVE_SESSION = None
     _INTERACTIVE_KEY = None
+    _INTERACTIVE_EPOCH += 1
 
 
 def interactive_open_remaining(window_s: float | None = None) -> float:
@@ -6804,6 +7077,18 @@ def interactive_open_recent(window_s: float | None = None) -> bool:
     return interactive_open_remaining(window_s) > 0.0
 
 
+def _interactive_open_recent_besides(session_id: str | None) -> bool:
+    """Recent interactive activity for a conversation OTHER than ``session_id``.
+
+    The own-session exemption for scans (:func:`_yield_to_other_opens`): a
+    background refresh of this conversation does not yield to this
+    conversation's own open, mirroring ``_young_hold_besides(own)``.
+    """
+    if session_id is not None and _INTERACTIVE_SESSION == session_id:
+        return False
+    return interactive_open_recent()
+
+
 def defer_to_interactive_open(
     *,
     budget_s: float | None = None,
@@ -6831,8 +7116,14 @@ def defer_to_interactive_open(
         budget_left = deadline - now
         if budget_left <= 0.0:
             return spent
-        time.sleep(min(_YIELD_SLICE_S, remaining, budget_left))
-        spent += time.monotonic() - now
+        token = _interactive_window_token()
+        headroom = _yield_headroom(token)
+        if headroom <= 0.0:
+            return spent
+        time.sleep(min(_YIELD_SLICE_S, remaining, budget_left, headroom))
+        elapsed = time.monotonic() - now
+        spent += elapsed
+        _charge_yield(token, elapsed)
 
 
 async def defer_to_interactive_open_async(
@@ -6863,8 +7154,14 @@ async def defer_to_interactive_open_async(
         budget_left = deadline - now
         if budget_left <= 0.0:
             return spent
-        await asyncio.sleep(min(_YIELD_SLICE_S, remaining, budget_left))
-        spent += time.monotonic() - now
+        token = _interactive_window_token()
+        headroom = _yield_headroom(token)
+        if headroom <= 0.0:
+            return spent
+        await asyncio.sleep(min(_YIELD_SLICE_S, remaining, budget_left, headroom))
+        elapsed = time.monotonic() - now
+        spent += elapsed
+        _charge_yield(token, elapsed)
 
 
 #: The pause callable the CURRENT background refresh honours; ``None`` (every
@@ -6921,19 +7218,14 @@ def _yield_to_other_opens(
 ) -> Callable[[], None]:
     """The ``yield_to`` callable for one background refresh of ``own``.
 
-    ``own`` is unused since the own-session exemption went ("ITS OWN OPEN TOO");
-    the signature is kept so callers and tests that name the refresh's key stay
-    unchanged.
+    Yields to ANOTHER conversation's open (its paint hold, or the trailing
+    interactive-open window) and to a settings pick; this conversation's own
+    open is exempt (see ``_yield_target_token``), so a refresh of the
+    conversation being opened does not pause for that open's own hold.
     """
     spent = 0.0
     #: ``None`` until another hold is first seen; then whether this scan may yield.
     unpayable: bool | None = None
-
-    def an_open_is_young() -> bool:
-        # ``None``, not ``own``: the scan's own warm re-open must win too (see
-        # "ITS OWN OPEN TOO"); ``may_yield`` is what keeps a payable scan, the
-        # one ``checkpoints_view`` awaits, from ever pausing for it.
-        return _young_hold_besides(None)
 
     def may_yield() -> bool:
         nonlocal unpayable
@@ -6959,16 +7251,30 @@ def _yield_to_other_opens(
 
     def pause() -> None:
         nonlocal spent
-        while (
-            spent < _YIELD_BUDGET_S
-            and (an_open_is_young() or interactive_open_recent())
-            and may_yield()
-        ):
-            # Measured, not counted: on a loaded host a 2 ms sleep can overrun
-            # several-fold, and the budget is a wall-clock promise.
-            started = time.monotonic()
-            time.sleep(_YIELD_SLICE_S)
-            spent += time.monotonic() - started
+        if spent >= _YIELD_BUDGET_S:
+            return
+        token = _yield_target_token(own, session_id)
+        if token is None or _yield_headroom(token) <= 0.0:
+            return
+        if not may_yield():
+            return
+        # Never sleep while holding the session's build lock: a request-path
+        # read waiting on it must not sit behind a paused holder.
+        with _build_lock_handoff():
+            while spent < _YIELD_BUDGET_S:
+                target = _yield_target_token(own, session_id)
+                if target is None or not may_yield():
+                    break
+                headroom = _yield_headroom(target)
+                if headroom <= 0.0:
+                    break
+                # Measured, not counted: on a loaded host a 2 ms sleep can
+                # overrun several-fold, and the budget is a wall-clock promise.
+                started = time.monotonic()
+                time.sleep(min(_YIELD_SLICE_S, headroom))
+                elapsed = time.monotonic() - started
+                spent += elapsed
+                _charge_yield(target, elapsed)
 
     return pause
 
@@ -6996,9 +7302,10 @@ def yield_to_any_open() -> Callable[[], None]:
 
     THE SAME RULE, MINUS THE PAYABLE EXEMPTION. Same slice, same cumulative
     :data:`_YIELD_BUDGET_S` per returned pause (one indexer batch), same
-    :data:`_YIELD_HOLD_STALE_S` cap on a leaked hold, and -- like the refresh
-    rule since "ITS OWN OPEN TOO" -- the open of the very journal being scanned
-    wins as well (that is the measured case). The refresh rule's "payable"
+    :data:`_YIELD_HOLD_STALE_S` cap on a leaked hold, and the open of the very
+    journal being scanned wins as well (no per-session exemption here: that is
+    the measured case). Same per-open charge cap as the refresh pause. The
+    refresh rule's "payable"
     exemption does not apply, deliberately: no
     caller holds a budget on this thread's progress (the request-path ledger
     reads never install a pause, and a lock they lose to a paused batch answers
@@ -7009,10 +7316,21 @@ def yield_to_any_open() -> Callable[[], None]:
 
     def pause() -> None:
         nonlocal spent
-        while spent < _YIELD_BUDGET_S and (_young_hold_besides(None) or interactive_open_recent()):
-            started = time.monotonic()
-            time.sleep(_YIELD_SLICE_S)
-            spent += time.monotonic() - started
+        if spent >= _YIELD_BUDGET_S:
+            return
+        with _build_lock_handoff():
+            while spent < _YIELD_BUDGET_S:
+                token = _yield_target_token(None, None)
+                if token is None:
+                    break
+                headroom = _yield_headroom(token)
+                if headroom <= 0.0:
+                    break
+                started = time.monotonic()
+                time.sleep(min(_YIELD_SLICE_S, headroom))
+                elapsed = time.monotonic() - started
+                spent += elapsed
+                _charge_yield(token, elapsed)
 
     return pause
 
@@ -7046,19 +7364,17 @@ def refresh_paused_for_paint(
 ) -> bool:
     """Whether awaiting this session's refresh from inside its own open is futile.
 
-    :func:`refresh_deferred`, plus the case "ITS OWN OPEN TOO" created: a refresh
-    ALREADY RUNNING when the same conversation is re-opened. Its scan pauses for
-    as long as this open's paint hold is young, so it cannot land inside the
-    snapshot budget, and the open frame's ``asyncio.wait`` would idle the whole
-    remaining budget for the same ``building`` answer -- measured on a real
-    ``lop serve`` as 112-119 ms of the 120 ms budget, the bulk of what the warm
-    re-open still cost once the scan stopped taking its GIL.
-
-    Mirrors the pause's own predicate, so the two cannot disagree: a live hold
-    for this key younger than :data:`_YIELD_HOLD_STALE_S`, and a scan that
-    :func:`scan_payable_in_budget` says no first-paint wait could have paid for
-    (a payable scan never pauses, and waiting on it still pays). Loop thread; two
-    ``stat`` calls, and only while this session holds a paint.
+    :func:`refresh_deferred`, plus a refresh ALREADY RUNNING while an
+    interactive open is being painted: an unpayable scan cannot land inside the
+    snapshot budget, so the open frame's ``asyncio.wait`` would idle the whole
+    remaining budget for the same ``building`` answer. The gate is "futile to
+    await", NOT the scan's pause predicate: the own-session exemption in
+    :func:`_yield_target_token` lets an own scan run unpaused, but an unpayable
+    one still cannot land inside ``OPEN_FRAME_SNAPSHOT_BUDGET_S``, so the
+    frame must answer ``building`` at once instead of awaiting it. Any live
+    young paint hold (this session's own included) or a recent interactive
+    window, then in-flight + :func:`scan_payable_in_budget`. Loop thread; two
+    ``stat`` calls, and only while an open is live.
 
     ``wait_s`` IS THE BUDGET THE CALLER ACTUALLY HAS. It defaults to the
     manifest's ``_FIRST_PAINT_WAIT_S`` (0.2 s); the desktop event stream's
@@ -7073,8 +7389,10 @@ def refresh_paused_for_paint(
     if refresh_deferred(config_dir, session_id):
         return True
     key = _key(config_dir, session_id)
-    since = _PAINT_HOLD_SINCE.get(key)
-    if since is None or time.monotonic() - since > _YIELD_HOLD_STALE_S:
+    # "Futile to await", not the scan-pause predicate: include this session's
+    # own open here (``None`` exempts nothing) -- an unpaused unpayable own
+    # scan still cannot land inside the frame's snapshot budget.
+    if not (_young_hold_besides(None) or interactive_open_recent()):
         return False
     entry = _IN_FLIGHT.get(key)
     if entry is None or entry[0] is not asyncio.get_running_loop() or entry[1].done():
@@ -8230,12 +8548,15 @@ def _reset_for_tests() -> None:
     able to start clean.
     """
     global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
-    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY
+    global _INTERACTIVE_AT, _INTERACTIVE_SESSION, _INTERACTIVE_KEY, _INTERACTIVE_EPOCH
     _IN_FLIGHT.clear()
     _JOINED.clear()
     _INTERACTIVE_AT = 0.0
     _INTERACTIVE_SESSION = None
     _INTERACTIVE_KEY = None
+    _INTERACTIVE_EPOCH = 0
+    with _YIELD_CHARGE_LOCK:
+        _YIELD_CHARGES.clear()
     with _PARSED_LOCK:
         _RESIDENT.clear()
         _RESIDENT_SIZES.clear()

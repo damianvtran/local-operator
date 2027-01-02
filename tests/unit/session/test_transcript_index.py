@@ -2980,30 +2980,36 @@ async def test_an_unpayable_background_refresh_pauses_while_another_open_is_held
     assert _derived(built) == _derived(rebuilt), "yielding changed what the scan derived"
 
 
-# Its OWN open pauses an unpayable scan too (own-open-yield, 2026-10-28). #3026
-# exempted the scan's own session ("an open that waits on its own refresh would
-# otherwise wait on itself"), but the only own-refresh waiter is
-# ``checkpoints_view``'s 0.2 s wait, and that wait is only ever spent on a
-# PAYABLE scan -- which ``may_yield`` already never pauses. The exemption bought
-# nothing and cost the warm re-open of a conversation still being indexed its
-# GIL share (desktop legacy warm-after-miss 12 ms on v0.90.19 -> ~500 ms). The
-# two tests below pin both halves: unpayable pauses for its own open, payable
-# never does.
+# OWN-SESSION EXEMPTION RESTORED (open-defer-yield, 2027-01-02). The temporary
+# removal of #3026's own-session exemption ("ITS OWN OPEN TOO") let an unpayable
+# scan of THIS conversation pause behind this conversation's own open. Live
+# desktop receipts showed the cost: an open's own cold build waited on a scan
+# paused behind the open's own hold, and on a lock still held by that paused
+# scan, turning a 0.9 s cold open into 13-17 s. A scan now yields to ANOTHER
+# conversation's open (its paint hold or its trailing interactive window) and
+# to a settings pick, never to its own; the payable rule is unchanged.
 
 
 @pytest.mark.asyncio
-async def test_the_pause_honours_its_own_hold_when_unpayable(tmp_path, monkeypatch):
-    """Mutant: the own-session exemption (#3026) -> the pause returns at once."""
+async def test_the_pause_exempts_its_own_hold_and_still_honours_another(tmp_path, monkeypatch):
+    """Own hold: return at once. Another conversation's hold: pause out the budget."""
     _big_journal(tmp_path)
     monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 0.3)
-    release = ti.hold_paint(tmp_path, SID)
+    pause = ti._yield_to_other_opens(ti._key(tmp_path, SID), tmp_path, SID)
+    own = ti.hold_paint(tmp_path, SID)
     try:
-        pause = ti._yield_to_other_opens(ti._key(tmp_path, SID), tmp_path, SID)
         started = time.monotonic()
         await asyncio.to_thread(pause)
-        assert time.monotonic() - started >= 0.25, "the scan kept the GIL during its own open"
+        assert time.monotonic() - started < 0.1, "own open paused its own session's refresh"
     finally:
-        release()
+        own()
+    other = ti.hold_paint(tmp_path, OTHER)
+    try:
+        started = time.monotonic()
+        await asyncio.to_thread(pause)
+        assert time.monotonic() - started >= 0.25, "another open did not pause the scan"
+    finally:
+        other()
 
 
 @pytest.mark.asyncio
@@ -3023,39 +3029,221 @@ async def test_a_payable_pause_ignores_its_own_hold(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_running_unpayable_refresh_pauses_while_its_own_open_is_held(tmp_path):
-    """The warm re-open: the scan is already running (no deferral), then the same
-    conversation is opened again. Mutant: own-session exemption -> done under the hold."""
+async def test_a_running_unpayable_refresh_does_not_pause_for_its_own_open(tmp_path, monkeypatch):
+    """The warm re-open: the scan is already running (no start deferral), then
+    the same conversation is opened again. Own-session exemption -> the scan
+    finishes without pausing behind its own open."""
     _big_journal(tmp_path)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 5.0)
+    monkeypatch.setattr(ti, "_OPEN_YIELD_CAP_S", 30.0)
     task, started = ti.start_refresh(tmp_path, SID)
     # Same loop tick: the task has not run yet, so the hold is live before the
     # worker's first row, and taken AFTER start_refresh, so it never defers.
     release = ti.hold_paint(tmp_path, SID)
     try:
         assert started and not ti.refresh_deferred(tmp_path, SID)
-        await asyncio.sleep(0.3)
-        assert not task.done(), "the scan kept the GIL while its own warm open was held"
+        assert await asyncio.wait_for(task, 4.0) is not None
     finally:
         release()
-    assert await asyncio.wait_for(task, 30) is not None
 
 
 @pytest.mark.asyncio
-async def test_a_running_unpayable_refresh_reads_as_paused_for_its_own_open(tmp_path):
-    """The open frame's question once the scan pauses for its own open: awaiting
-    it from inside that open can only idle out the snapshot budget. Mutant:
-    ``refresh_paused_for_paint`` answers only ``refresh_deferred`` -> False here."""
+async def test_a_running_unpayable_refresh_is_futile_to_await_for_its_own_open_and_another(
+    tmp_path,
+):
+    """BLOCKER (PR #6305 round 2): ``refresh_paused_for_paint`` is the
+    "futile to await" gate, NOT the scan-pause predicate. The scan itself is
+    exempt from its own open (``test_the_pause_exempts_its_own_hold...``), but
+    an unpaused unpayable own scan still cannot land inside the first-frame
+    snapshot budget, so the gate is True for the own open too."""
     _big_journal(tmp_path)
-    task, _ = ti.start_refresh(tmp_path, SID)
-    assert not ti.refresh_paused_for_paint(tmp_path, SID), "no hold: nothing to pause for"
-    release = ti.hold_paint(tmp_path, SID)
+    key = ti._key(tmp_path, SID)
+    pending = asyncio.create_task(asyncio.Event().wait())
+    ti._IN_FLIGHT[key] = (asyncio.get_running_loop(), pending)
+    own = ti.hold_paint(tmp_path, SID)
+    other: Callable[[], None] | None = None
     try:
         assert not ti.refresh_deferred(tmp_path, SID), "already running: not deferred"
+        assert ti.refresh_paused_for_paint(tmp_path, SID), "own open is futile to await"
+        other = ti.hold_paint(tmp_path, OTHER)
         assert ti.refresh_paused_for_paint(tmp_path, SID)
     finally:
+        if other is not None:
+            other()
+        own()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        ti._IN_FLIGHT.pop(key, None)
+
+
+@pytest.mark.asyncio
+async def test_a_paused_holder_does_not_block_a_request_path_read(tmp_path, monkeypatch):
+    """A background scan paused in ``pause()`` must not keep the session's build
+    lock: a request-path read (``refresh_index``) must not block behind a
+    sleeping holder for the whole yield budget."""
+    _big_journal(tmp_path)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 5.0)
+    monkeypatch.setattr(ti, "_OPEN_YIELD_CAP_S", 30.0)
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 0.05)
+    release = ti.hold_paint(tmp_path, OTHER)
+    pause = ti._yield_to_other_opens(ti._key(tmp_path, SID), tmp_path, SID)
+    lock = ti.index_path(tmp_path, SID).with_suffix(".build.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    entered = threading.Event()
+    left = threading.Event()
+
+    def holder() -> None:
+        with ti._build_lock(lock, 5.0) as held:
+            assert held
+            entered.set()
+            pause()
+        left.set()
+
+    thread = threading.Thread(target=holder, name="synthetic-paused-holder", daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(2.0)
+        await asyncio.sleep(0.05)  # let the holder enter pause()
+        started = time.monotonic()
+        index = await asyncio.wait_for(
+            asyncio.to_thread(ti.refresh_index, tmp_path, SID), timeout=2.0
+        )
+        elapsed = time.monotonic() - started
+        assert index is not None
+        assert (
+            elapsed < 1.5
+        ), f"a request-path refresh blocked behind a paused holder ({elapsed:.2f}s)"
+    finally:
         release()
-    assert not ti.refresh_paused_for_paint(tmp_path, SID)
-    assert await asyncio.wait_for(task, 30) is not None
+        thread.join(5.0)
+    assert left.is_set() and not thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_scan_never_overwrites_a_newer_publication(tmp_path, monkeypatch):
+    """MAJOR (PR #6305 round 1): the build lock is handed off during a yield
+    pause, so a request-path refresh can publish while the background scan is
+    paused. The resumed scan must not write its pre-pause snapshot over the
+    newer document (compare-and-publish -> restart the ladder)."""
+    _big_journal(tmp_path)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 10.0)
+    monkeypatch.setattr(ti, "_OPEN_YIELD_CAP_S", 30.0)
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 0.05)
+    scanned = threading.Event()
+    proceed = threading.Event()
+    real_scan = ti._scan_full
+
+    def scanning(path, naming_raw):
+        index = real_scan(path, naming_raw)
+        scanned.set()
+        assert proceed.wait(5.0)
+        return index
+
+    monkeypatch.setattr(ti, "_scan_full", scanning)
+    task, started = ti.start_refresh(tmp_path, SID)
+    assert started
+    release_other: Callable[[], None] | None = None
+    try:
+        assert await asyncio.to_thread(scanned.wait, 5.0)
+        # Hold ANOTHER conversation's paint hold so the pre-write yield_to()
+        # pauses (and hands the session's build lock off).
+        release_other = ti.hold_paint(tmp_path, OTHER)
+        proceed.set()
+        lock = ti.index_path(tmp_path, SID).with_suffix(".build.lock")
+        deadline = time.monotonic() + 5.0
+        while True:
+            tlock = ti._PUBLISH_THREADS.get(str(lock))
+            if tlock is not None and not tlock.locked():
+                break
+            assert time.monotonic() < deadline, "the paused scan never handed off the build lock"
+            await asyncio.sleep(0.005)
+        # A live append lands while the scan is paused; a request-path refresh
+        # publishes the NEWER document (journal size now includes both rows).
+        write_rows(tmp_path, [user("u9", 2.0), assistant("a9", 2.1)])
+        request_index = await asyncio.to_thread(ti.refresh_index, tmp_path, SID)
+        assert request_index is not None
+        published_size = journal_path(tmp_path).stat().st_size
+        assert request_index.sig["size"] == published_size
+    finally:
+        proceed.set()
+        if release_other is not None:
+            release_other()
+    built = await asyncio.wait_for(task, 30)
+    assert built is not None
+    cached = ti._read_indexed(tmp_path, SID)[1]
+    assert cached is not None
+    journal_stat = journal_path(tmp_path).stat()
+    assert ti._sig_matches(
+        cached.sig, journal_stat
+    ), "the resumed scan overwrote the newer publication with its pre-pause snapshot"
+    assert cached.sig["size"] == journal_stat.st_size
+    assert built.sig == cached.sig
+    assert "u9" in cached.journal_rows and "a9" in cached.journal_rows
+
+
+def test_a_build_lock_acquisition_failure_releases_the_in_process_half(tmp_path, monkeypatch):
+    """MINOR (PR #6305 round 1): an exception in the flock poll loop must not
+    leak the in-process half of the build lock."""
+    import fcntl
+
+    lock = ti.index_path(tmp_path, SID).with_suffix(".build.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as foreign:
+        fcntl.flock(foreign.fileno(), fcntl.LOCK_EX)
+
+        def interrupted(_seconds: float) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(ti.time, "sleep", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            with ti._build_lock(lock, 5.0):
+                pass  # pragma: no cover - the interrupt fires while polling
+    started = time.monotonic()
+    with ti._build_lock(lock, 0.2) as held:
+        assert held, "the in-process lock leaked after an interrupted acquisition"
+    assert time.monotonic() - started < 0.1
+
+
+def test_the_per_open_yield_cap_is_shared_by_every_waiter(monkeypatch):
+    """Waiters behind ONE open share its yield cap: once the cap is spent,
+    further deferrals and pauses return at once even though the window is
+    still recent -- waits cannot stack."""
+    monkeypatch.setattr(ti, "_OPEN_YIELD_CAP_S", 0.15)
+    monkeypatch.setattr(ti, "_YIELD_SLICE_S", 0.005)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 1.0)
+    monkeypatch.setattr(ti, "_INTERACTIVE_WINDOW_S", 5.0)
+    ti.note_interactive_open(OTHER)
+    first = ti.defer_to_interactive_open(budget_s=0.12)
+    assert first > 0.0
+    second = ti.defer_to_interactive_open(budget_s=0.12)
+    assert second > 0.0
+    assert ti.interactive_open_remaining() > 0.0, "the window itself is still open"
+    started = time.monotonic()
+    assert ti.defer_to_interactive_open(budget_s=1.0) == 0.0
+    assert time.monotonic() - started < 0.05, "a third waiter stacked past the cap"
+    pause = ti.yield_to_any_open()
+    started = time.monotonic()
+    pause()
+    assert time.monotonic() - started < 0.08, "a scan pause stacked past the cap"
+
+
+@pytest.mark.asyncio
+async def test_an_old_holds_release_does_not_steal_a_newer_opens_session(tmp_path):
+    """Switching conversations: the previous stream's hold releases AFTER the
+    new conversation stamped. Its trailing stamp must not rename the open, or
+    the new session's own cold build defers behind its own click."""
+    release_old = ti.hold_paint(tmp_path, SID)
+    release_new = ti.hold_paint(tmp_path, OTHER)
+    try:
+        release_old()
+        assert ti._INTERACTIVE_SESSION == OTHER
+        assert ti.interactive_open_recent(), "the release still extends the window"
+        started = time.monotonic()
+        await ti.defer_to_interactive_open_async(OTHER, window_s=5.0, budget_s=0.5)
+        assert time.monotonic() - started < 0.05
+    finally:
+        release_new()
 
 
 @pytest.mark.asyncio
