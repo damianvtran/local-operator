@@ -212,13 +212,18 @@ class OwnerIdle:
                 if (
                     type(cutoff) is not int
                     or time.monotonic_ns() >= cutoff
-                    or self._admissions
                     or live._disconnected
                     or not (held if action == "seal" else live._live())
-                    or not _quiet(live)
                 ):
                     self._epoch = None
                     return {}
+                # Being able to answer on the exact owner loop is independent
+                # of being quiet. A roll probe cannot read or reserve an epoch.
+                if action == "roll_probe":
+                    return {"live": True}
+                if self._admissions or not _quiet(live):
+                    self._epoch = None
+                    return {"live": True} if action == "probe" else {}
                 revision = (
                     s._owner_turn_admission,
                     s._turn_generation,
@@ -228,7 +233,7 @@ class OwnerIdle:
                 if self._revision != revision or not self._epoch:
                     self._revision, self._epoch = revision, secrets.token_hex(16)
                 if action == "probe":
-                    return {"epoch": self._epoch}
+                    return {"live": True, "epoch": self._epoch}
                 if not offer or op.get("epoch") != self._epoch:
                     return {}
                 if action == "reserve" and not self._offer and h.begin_retire("cloud-idle"):

@@ -3166,6 +3166,12 @@ class CloudRunnerSupervisor:
                 return 0
             # Bind both the final history mirror and its paired checkpoint.
             clean["idle_offer"] = idle_offer
+            if "latest_snapshot" in clean:
+                # Publication, not receipt, fences future samples and rotation.
+                # Mark before yielding to a transport that can lose its reply.
+                if self.state.supervisor_stopping:
+                    return 0
+                self._idle.committing = True
         status, receipt, _ = await self.control.post("sync", clean, timeout=25.0)
         if status == 401:
             self._revoke_now()
@@ -3885,10 +3891,8 @@ class CloudRunnerSupervisor:
 
     # -- Background duty loops ----------------------------------------------
 
-    async def _heartbeat_once(self) -> None:
-        if self.control is None:
-            return
-        body = {
+    def _heartbeat_body(self) -> dict[str, Any]:
+        return {
             "active_turn": bool(self.state.active_turn),
             "tool_processes": int(self.state.tool_processes),
             "queue_depth": int(self.state.queue_depth),
@@ -3897,6 +3901,11 @@ class CloudRunnerSupervisor:
             "restore_state": self.state.restore_state,
             "snapshot_dirty": bool(self.state.snapshot_dirty),
         }
+
+    async def _heartbeat_once(self) -> None:
+        if self.control is None:
+            return
+        body = self._heartbeat_body()
         if self._idle is not None:
             await self._idle.heartbeat(body)
         else:
@@ -4249,6 +4258,11 @@ class CloudRunnerSupervisor:
                 timeout=10.0,
             )
             return 0 if status == 200 else 1
+        roll_ready = self.state.drain_kind in ("segment_roll", "server_roll")
+        if roll_ready and self._idle:
+            roll_ready = await self._idle.start_roll(self._heartbeat_body())
+            if self.state.terminal:
+                return 1
         drain_sync_body: dict[str, Any] = {
             "status": "draining",
             "cloud_session_id": self.state.cloud_session_id,
@@ -4310,13 +4324,29 @@ class CloudRunnerSupervisor:
             finish_body["daemon_session_id"] = dsid
         if isinstance(self.state.last_mirror_cursor, int):
             finish_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
-        await self._post_sync(finish_body)
+        finish_status = await self._post_sync(finish_body)
+        if roll_ready and self._idle:
+            # A workspace-only upload still serves normal checkpointing but
+            # cannot attest a complete handoff. The final owner proof must be
+            # the *last* await before dispatching that dedicated receipt.
+            pair = self.state.latest_snapshot_pair
+            roll_ready = (
+                d_status == 200
+                and finish_status == 200
+                and bool(finish_body["mirror_committed"])
+                and _snapshot_binding(
+                    pair.get("workspace_snapshot_id"), pair.get("workspace_sha256")
+                )
+                and _snapshot_binding(pair.get("session_snapshot_id"), pair.get("session_sha256"))
+                and pair["workspace_snapshot_id"] != pair["session_snapshot_id"]
+                and await self._idle.roll_live()
+            )
         if self.control is not None:
             try:
                 dc_payload: dict[str, Any] = {
                     "cloud_session_id": self.state.cloud_session_id,
                     "active_generation": self.state.active_generation,
-                    "roll_ready": self.state.drain_kind in ("segment_roll", "server_roll"),
+                    "roll_ready": roll_ready,
                     "mirror_committed": finish_body["mirror_committed"],
                     "snapshot_committed": snap_ok,
                 }
