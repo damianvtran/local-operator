@@ -1041,6 +1041,18 @@ dropping `transcript_head_pinned`) before the lazy pass, so a `tail` +
 `details=lazy` + `have=` stream digests exactly the compact frame it would
 receive.
 
+That sliced seed is a **contiguous tail**: `transcript_has_older: true` with no
+`transcript_head_pinned` means the oldest row on screen is the chronological
+neighbour of the page behind it, so the relay web's transcript opens on it
+without a history request — no mount fetch and no head-completion auto-fill. The
+rows behind the seed arrive from `GET /api/sessions/{id}/history` on the reader's
+first scroll toward the top or a tap on the top slot, the same gesture that pages
+any transcript. Only a *pinned* head (the opener held above a disjoint tail) is a
+hole the seed cannot show, and that is the one case that still fills its middle
+without a gesture. A relay-web conversation switch is therefore one request —
+the compact seed — with a `/entries/{entry_id}/details` read only when the reader
+expands a stripped tool row.
+
 ### Signed ask answers — `ask_answer_proof`
 
 A phone answer to a queued ask is recorded as `remote`, which never authorises a

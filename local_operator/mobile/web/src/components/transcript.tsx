@@ -1350,6 +1350,19 @@ export function Transcript({
 	   opener detach and the cursor skip stay on the pin, because a kept-window
 	   prompt at `entries[0]` is NOT the conversation's opener (QA Q1). */
 	const cappedProjection = pinnedHead || hasOlder === true;
+	/* A CONTIGUOUS SEED HAS NO HOLE TO FILL. `?tail=<N>` (`tail_slice_frame`) and a
+	   compaction's kept window both arrive as the newest rows of ONE continuous
+	   transcript: `transcript_has_older` says older rows exist, the head is NOT
+	   pinned, and the oldest row on screen is the chronological neighbour of the
+	   page behind it. The reader is already looking at the real end of the
+	   conversation and the rows behind it are one upward scroll (`onScroll`'s
+	   near-top fetch) or one top-slot tap away. Only a PINNED head — the opener
+	   held above a disjoint tail — has a middle the seed cannot show, and that is
+	   the whole case the gestureless mount fetch exists for. Preloading history
+	   behind a contiguous seed cost every relay-web switch a second round trip (a
+	   7 KB seed plus a 5–55 KB full-detail `/history` page) and, whenever the seed
+	   began mid-turn, up to three more pages from the head-completion auto-fill. */
+	const contiguousSeed = hasOlder === true && !pinnedHead;
 	const pinnedOpener = pinnedHead && entries.length > 1 && entries[0]?.kind === "user" ? entries[0] : null;
 	const openerJoined = pinnedOpener !== null && older.some((entry) => rowKey(entry) === rowKey(pinnedOpener));
 	/* DETACHED FROM THE FIRST PAINT, not only once a page lands. Left in the merged
@@ -1643,6 +1656,9 @@ export function Transcript({
 					: "start";
 	const seamOpen = detachedOpener !== null && (windowHidden > 0 || hasMore);
 	const onSlot = () => {
+		/* A tap on the top slot is the reader driving paging, like a scroll to the
+		   top: the head-completion auto-fill must not then run ahead of them. */
+		userPagedRef.current = true;
 		if (slotState === "idle" && windowHidden > 0) setWindowSize((n) => n + PAGE);
 		else void loadOlder();
 	};
@@ -1897,7 +1913,10 @@ export function Transcript({
 	const topRun = condensed.runs[0];
 	const topHeadCut = topRun !== undefined && !topRun.run.opensWithUserRow;
 	useEffect(() => {
-		if (!topHeadCut || live || !topRun?.collapses || !hasMore || loadingOlder || olderError || userPagedRef.current) return;
+		/* A contiguous seed's cut head IS the seed boundary, not a hole: the slot
+		   states it and the reader pages past it on their own gesture, so the
+		   auto-fill never reads ahead of a conversation switch. */
+		if (!topHeadCut || contiguousSeed || live || !topRun?.collapses || !hasMore || loadingOlder || olderError || userPagedRef.current) return;
 		if (headCompletionRef.current >= 3) return;
 		const timer = window.setTimeout(() => {
 			if (userPagedRef.current || loadingRef.current || headCompletionRef.current >= 3) return;
@@ -1905,7 +1924,7 @@ export function Transcript({
 			void loadOlder();
 		}, 0);
 		return () => window.clearTimeout(timer);
-	}, [topHeadCut, live, topRun?.collapses, hasMore, loadingOlder, olderError, oldestId]);
+	}, [topHeadCut, contiguousSeed, live, topRun?.collapses, hasMore, loadingOlder, olderError, oldestId]);
 
 	/* THE PINNED CASE FETCHES ITS MIDDLE WITHOUT A GESTURE. The list opens at the
 	   bottom, so `onScroll`'s near-top trigger never fires for a reader who just
@@ -1913,13 +1932,16 @@ export function Transcript({
 	   pinned the top run opens with a user row, so it never qualifies. One page,
 	   once per scroll key (`mountFetchedRef`, not a timer or a cap): a failure
 	   leaves the slot's Try again, and a live turn waits for it to settle so the
-	   prepend does not land under a streaming tail. */
+	   prepend does not land under a streaming tail. ONLY the pin asks for it: an
+	   unpinned `hasOlder` seed is contiguous (`contiguousSeed`), so the rows it
+	   cannot show are ordinary history the reader reaches by scrolling or tapping
+	   the slot — a relay-web switch that seed opens is one request. */
 	useEffect(() => {
-		if (!cappedProjection || !hasMore || live || olderError || !oldestId || mountFetchedRef.current || loadingRef.current) return;
+		if (!pinnedHead || !hasMore || live || olderError || !oldestId || mountFetchedRef.current || loadingRef.current) return;
 		mountFetchedRef.current = true;
 		void loadOlder();
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [cappedProjection, hasMore, live, olderError, oldestId]);
+	}, [pinnedHead, hasMore, live, olderError, oldestId]);
 
 	const onScroll = () => {
 		userPagedRef.current = true;

@@ -6,8 +6,10 @@
 // painted no load-earlier slot, made no mount fetch, and had nothing to scroll,
 // so every turn the compaction summarised was unreachable. The daemon now says
 // `transcript_has_older`; these tests pin that the client pages on it WITHOUT
-// treating `entries[0]` as a pinned opener (QA Q1's false opener).
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+// treating `entries[0]` as a pinned opener (QA Q1's false opener) — and that the
+// seed itself is a contiguous tail, so the slot is the offer and the switch does
+// not read history on its own (a compact seed is one request).
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
 import { getHistory } from "./api";
@@ -39,12 +41,20 @@ const compactedSeed = (): TranscriptEntry[] => [
 ];
 
 describe("short compacted seed (transcript_has_older)", () => {
-	it("Q3: fetches older history on mount and offers load-earlier, with no pin", async () => {
+	it("Q3: offers load-earlier with no request on mount, and the tap pages history", async () => {
 		vi.mocked(getHistory).mockResolvedValue({
 			entries: [row("req-119", "user", "req 119"), row("final-119", "assistant", "final 119")],
 			has_more: true,
 		});
 		const { container } = render(<Transcript pid="s" entries={compactedSeed()} hasOlder />);
+		// The kept window is contiguous with the history behind it: opening it
+		// never fetches (the mount fetch belongs to a pinned head only).
+		await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+		expect(getHistory).not.toHaveBeenCalled();
+		// The offer is there and tappable even though there is nothing to scroll.
+		const slot = container.querySelector("[data-history-slot=idle]");
+		expect(slot).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
 		await waitFor(() => expect(getHistory).toHaveBeenCalledTimes(1));
 		// Paged from the render's own oldest row: nothing is skipped as an opener.
 		expect(vi.mocked(getHistory).mock.calls[0][1]).toBe("cmp-2");
@@ -55,7 +65,10 @@ describe("short compacted seed (transcript_has_older)", () => {
 
 	it("Q1 guard: a user row at the head is paged from, never detached as the opener", async () => {
 		const seed = compactedSeed().slice(1); // the marker trimmed: req-120 heads it
-		render(<Transcript pid="s" entries={seed} hasOlder />);
+		const { container } = render(<Transcript pid="s" entries={seed} hasOlder />);
+		await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+		expect(getHistory).not.toHaveBeenCalled();
+		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-history-slot=idle] button")!);
 		await waitFor(() => expect(getHistory).toHaveBeenCalledTimes(1));
 		expect(vi.mocked(getHistory).mock.calls[0][1]).toBe("req-120");
 	});
