@@ -31,7 +31,7 @@ import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follo
 import { readSavedScrollOffset, writeSavedScrollOffset } from "../lib/scroll-memory";
 import { getHistory, getSubagentHistory, sessionChecklist, type TranscriptPage } from "../api";
 import { ChecklistContext, createChecklist } from "../checklist";
-import { messageRuntime } from "../store";
+import { messageRuntime, useCapabilities } from "../store";
 import { cn } from "../lib/cn";
 import { isPrivateAskQuestion } from "../lib/asks";
 import { hasVideoReceiptDetails } from "../lib/condense-predicates";
@@ -1146,6 +1146,11 @@ export function Transcript({
 	onSwitchModel?: () => void;
 }) {
 	const [windowSize, setWindowSize] = useState(PAGE);
+	/* The daemon's capability answer decides whether history pages may ask for
+	   `?details=lazy` (``capabilities.lazy_tool_details``). An older daemon
+	   advertises nothing and receives the request it always did. */
+	const capabilities = useCapabilities();
+	const lazyHistoryDetails = capabilities?.lazy_tool_details?.available === true;
 	/* Older entries the daemon served, PREPENDED above the live window. The
 	   live projection is a tail the fold caps, so a long session's history
 	   never arrives over SSE — it is paged in from the transcript on disk as
@@ -1867,7 +1872,7 @@ export function Transcript({
 		try {
 			const { entries: page, has_more, inline_ui: pageInlineUi }: TranscriptPage = jobId
 				? await getSubagentHistory(pid, jobId, oldestId, PAGE)
-				: await getHistory(pid, oldestId, PAGE);
+				: await getHistory(pid, oldestId, PAGE, { detailsLazy: lazyHistoryDetails });
 			if (page.length > 0) {
 				if (pageInlineUi) {
 					for (const row of page) {

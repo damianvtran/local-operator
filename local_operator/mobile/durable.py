@@ -1667,6 +1667,62 @@ class _JournalPageRows(list[Any]):
         self.cuts = tuple(cuts)
 
 
+def _match_journal_row(rows: Sequence[Any], target_id: str) -> Any | None:
+    """The folded row ``target_id`` names: exact row id, else its call id."""
+    for row in rows:
+        if getattr(row, "id", None) == target_id:
+            return row
+    call_id = ""
+    if target_id.startswith("tc-"):
+        call_id = target_id[3:]
+    elif ":" in target_id:
+        call_id = target_id.rsplit(":", 1)[-1]
+    if call_id:
+        for row in rows:
+            if getattr(row, "tool_call_id", "") == call_id:
+                return row
+    return None
+
+
+def journal_entry_details(directory: Path, entry_id: str) -> dict[str, Any] | None:
+    """The full ``details`` of one rendered row the JOURNAL paints.
+
+    ``GET /api/sessions/{id}/entries/{entry_id}/details`` resolves rows the
+    live tail and the durable fold's replay window hold directly. A ``/history``
+    page below a compaction's ``first_kept_entry_id`` is served from the journal
+    (:func:`journal_rows_older_than`) and names rows neither holds, so a lazy
+    row there would expand to a 404. This anchors the same journal reader on the
+    row's message — with the same cursor narrowing, prune map and result
+    pairing the page fold uses — so the expanded payload is the one the
+    non-lazy page carried (never the pre-prune text).
+
+    Returns ``None`` when the id names no journal row; the caller's 404 stays
+    the honest answer. Unreadable journals raise, as the page reader does.
+    """
+    prunes = _journal_prunes(directory, fallback={})
+    for candidate in _cursor_candidates(entry_id):
+        page = read_transcript_page(
+            directory,
+            around_id=candidate,
+            before=_ARCHIVE_READ_LIMIT,
+            after=_ARCHIVE_PAIRING_MARGIN,
+            limit=_ARCHIVE_READ_LIMIT + _ARCHIVE_PAIRING_MARGIN + 1,
+        )
+        anchor = next((i for i, entry in enumerate(page.entries) if entry.id == candidate), None)
+        if page.reconciled or anchor is None:
+            continue
+        anchor_entry = page.entries[anchor]
+        anchor_messages = _page_messages([anchor_entry], prunes, directory)
+        anchor_messages += _pairing_messages(
+            page.entries[anchor:], anchor_messages, prunes, directory
+        )
+        rows = _fold(anchor_messages, directory)
+        matched = _match_journal_row(rows, entry_id)
+        if matched is not None:
+            return dict(getattr(matched, "details", None) or {})
+    return None
+
+
 def journal_rows_page(
     directory: Path, *, before_id: str | None, limit: int
 ) -> tuple[list[Any], bool] | None:

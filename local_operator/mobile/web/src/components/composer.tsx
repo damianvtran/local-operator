@@ -1888,7 +1888,7 @@ export function Composer({
 				try {
 					let before = oldest;
 					for (let page = 0; page < WAKE_CONFIRM_HISTORY_PAGES && before; page++) {
-						const { entries, has_more } = await getHistory(pid, before, WAKE_CONFIRM_PAGE_ROWS, abort.signal);
+						const { entries, has_more } = await getHistory(pid, before, WAKE_CONFIRM_PAGE_ROWS, { signal: abort.signal });
 						if (projectionCarriesCommand(entries, tracker.commandId)) {
 							found = true;
 							break;
