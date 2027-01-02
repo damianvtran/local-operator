@@ -3470,7 +3470,10 @@ provider intent or authorizes interactive controls. For older journals the
 server requires original admission evidence, not the current reader's flag
 alone. Historic answers often omit their surface: they can continue an
 existing driver, never establish one. Newly queued non-desktop or unverified
-answers end that continuity. Without proof the original text stays literal.
+answers and accepted direct answers from another surface end that continuity.
+An ambiguous older peer delivery suspends inheritance; the original v1
+same-run marker-and-answer proof remains valid only under its own rules,
+never via a newer declaration. Without proof the original text stays literal.
 
 Ordinary text is the same for both readers. A capable viewer may also receive
 `inline_ui: {version: 1, messages: {<message id>: <row>}}`. Each row is

@@ -1555,6 +1555,12 @@ class FileRef(Input):
     path: str | None = Field(default=None, max_length=4096)
 
 
+# Also the finite request identity dimensions omitted from pre-declaration
+# journal rows. Replay checks exact serialized receipts, not today's defaults.
+PromptMode = Literal["prompt", "steer"]
+PromptDelivery = Literal["steer", "queue", "both"]
+
+
 class Prompt(Input):
     request_id: RequestID
     inline_ui: Annotated[bool, Field(strict=True)] = False
@@ -1583,7 +1589,7 @@ class Prompt(Input):
     # Opaque capabilities only. Kept off the model/attach frame, but part
     # of a dictated send's retry identity just like the recording itself.
     stt_receipt_ids: list[str] = Field(default_factory=list)
-    mode: Literal["prompt", "steer"] = "prompt"
+    mode: PromptMode = "prompt"
     # SILENT INPUT METADATA (see ``harness.types.Message.input_mode``): how the
     # user produced this send, and the route slot beside it. The enum is
     # enforced HERE, at the wire, so a client outside the vocabulary gets a 422
@@ -1602,7 +1608,7 @@ class Prompt(Input):
     # (``server/utils/desktop_receipts.py``), so a retry under the same
     # ``request_id`` must repeat these bytes BYTE-FOR-BYTE — a pinned delivery
     # is part of the retry identity, like ``input_mode`` above.
-    delivery: Literal["steer", "queue", "both"] | None = None
+    delivery: PromptDelivery | None = None
     # An OPEN string on purpose (see ``Message.input_path``): the STT cascade
     # owns this vocabulary and the carriage must not fork it behind an enum.
     # Absent/null = the classic server-transcription path.

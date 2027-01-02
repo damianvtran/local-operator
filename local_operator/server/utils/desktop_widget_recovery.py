@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
-from typing import Any, BinaryIO, TypeVar
+from typing import Any, BinaryIO, TypeVar, get_args
 
 from local_operator.harness.message_types import PEER_DELIVERABLE_CUSTOM_TYPES
 from local_operator.providers.replay import visible_fingerprint
@@ -42,6 +42,7 @@ from local_operator.session.runtime.inline_ui_egress import (
     replace_text_content,
 )
 from local_operator.session.transcript import (
+    INLINE_UI_DRIVER_VETO,
     _inline_ui_admission,
     _read_inline_ui_blocks,
     _resolved_transcript_path,
@@ -89,20 +90,28 @@ def _witnessed(message: dict[str, Any], source: str) -> bool:
     return replay.get("visible") == visible_fingerprint(source, calls)
 
 
-def _legacy_admission(directory: Path, payload: dict[str, Any]) -> bool:
+def _legacy_admission(directory: Path, payload: dict[str, Any], *, v1_steer: bool = False) -> bool:
     """Pre-declaration journals: require the *exact* original opted-in receipt.
 
     Staged images have durable digest and MIME references. The owning store
     can supply the missing length without reading image data. Never consult
     widget paths. A non-reconstructible command fails closed for this driver.
     """
-    from local_operator.server.routes.desktop_sessions import Prompt, PromptImage
+    from local_operator.server.routes.desktop_sessions import (
+        FileRef,
+        Prompt,
+        PromptDelivery,
+        PromptImage,
+        PromptMode,
+    )
     from local_operator.server.utils.desktop_receipts import DesktopReceipts
     from local_operator.session.attachments import store_for_transcript_dir
 
     command = payload.get("producer_command_id")
     content = payload.get("content", [])
     if not (isinstance(command, str) and command and content):
+        return False
+    if v1_steer and not (len(content) == 1 and is_text_block(content[0])):
         return False
     receipts = DesktopReceipts(directory.parent.parent)
     try:
@@ -114,16 +123,38 @@ def _legacy_admission(directory: Path, payload: dict[str, Any]) -> bool:
     if not stored:
         return False
     text = content[0]["text"] if is_text_block(content[0]) else ""
-    images = []
+    images: list[PromptImage] = []
+    files: list[FileRef] = []
     try:
         for block in content[1:] if text else content:
-            if not isinstance(block.get("attachment"), str):
+            # The journal can retain a small document inline with its original
+            # digest. Larger documents and staged images use attachment refs.
+            # Paths are send metadata for the fingerprint, never read targets.
+            if block.get("type") == "document":
+                files.append(
+                    FileRef(
+                        digest=block.get("attachment") or block["digest"],
+                        name=block["filename"],
+                        mime_type=block["mime_type"],
+                        bytes=block.get("bytes"),
+                        path=block.get("path"),
+                    )
+                )
+            elif not files and isinstance(block.get("attachment"), str):
+                images.append(
+                    PromptImage(
+                        digest=block["attachment"],
+                        mime_type=block["mime_type"],
+                        origin_path=block.get("path"),
+                    )
+                )
+            else:
                 return False
-            images.append(PromptImage(digest=block["attachment"], mime_type=block["mime_type"]))
         prompt = Prompt(
             request_id=command,
             text=text,
             images=images,
+            files=files,
             inline_ui=True,
             input_mode=payload.get("input_mode"),
             input_path=payload.get("input_path"),
@@ -135,8 +166,12 @@ def _legacy_admission(directory: Path, payload: dict[str, Any]) -> bool:
         # Use the same serialization as the writer (e.g. delivery=None is
         # absent, not JSON null). No retry can upgrade the recorded choice.
         return any(
-            receipts.fingerprint(prompt.model_copy(update={"mode": mode}).model_dump()) == stored
-            for mode in ("prompt", "steer")
+            receipts.fingerprint(
+                prompt.model_copy(update={"mode": mode, "delivery": delivery}).model_dump()
+            )
+            == stored
+            for delivery in ((None,) if v1_steer else (None, *get_args(PromptDelivery)))
+            for mode in (("steer",) if v1_steer else get_args(PromptMode))
         )
 
     if matches():
@@ -165,9 +200,11 @@ _CONTINUATIONS = {
 class _Driver:
     # Defer legacy lookups until a candidate is encountered. Cache an offset,
     # not prompt content; new journals already contain the original decision.
-    offset: int
+    offset: int | None
     admission: bool | None
-    marker_only: bool = False
+    # Only pre-declaration journals have the original v1 marker + same-run
+    # answer protocol. It neither establishes nor extends driver admission.
+    legacy: bool = False
     marked: bool = False
     answered: bool = False
     # Only the original human run can renew after ambiguous legacy mail.
@@ -175,6 +212,7 @@ class _Driver:
 
     def admitted(self, handle: BinaryIO, directory: Path) -> bool:
         if self.admission is None:
+            assert self.offset is not None
             position = handle.tell()
             handle.seek(self.offset)
             row = json.loads(handle.readline(_MAX_INDEXED_ROW_BYTES))
@@ -183,7 +221,12 @@ class _Driver:
         return self.admission
 
 
-def _desktop_driver(row: dict[str, Any], offset: int) -> _Driver | None:
+def _desktop_driver(
+    row: dict[str, Any],
+    offset: int,
+    directory: Path,
+    previous: _Driver | None,
+) -> _Driver | None:
     from local_operator.network.origin import MESH_ORIGIN_PAYLOAD_KEY
 
     payload = row["payload"]
@@ -200,8 +243,13 @@ def _desktop_driver(row: dict[str, Any], offset: int) -> _Driver | None:
     if admission is not None:
         return _Driver(offset, True) if admission else None
     if payload.get("producer_command_id"):
-        return _Driver(offset, None)
-    return _Driver(offset, False, marker_only=True)
+        # Only an original, opted-in plain steer could carry a preceding
+        # marker. Newer recoverable identities must not expand that protocol.
+        carried = bool(
+            previous and previous.marked and _legacy_admission(directory, payload, v1_steer=True)
+        )
+        return _Driver(offset, True if carried else None, legacy=True, marked=carried)
+    return _Driver(None, False, legacy=True)
 
 
 def _injected(payload: dict[str, Any]) -> bool:
@@ -229,8 +277,8 @@ class _Proofs:
     # middle of a tool batch, or a steer drained AFTER that batch. Suspend
     # inheritance until the next provider record distinguishes them.
     peer_at_ms: int | None = None
-    # A legacy peer arriving under the original human driver also suspends
-    # *later* scheduled inheritance. The same-run ask path is independent.
+    # An unresolved peer suspends the driver for every crossing. This never
+    # creates or renews the separate pre-declaration same-run v1 claim.
     suspended: bool = False
     # Stable across cold rereads: the last journal edge that supersedes an
     # uncommitted end. Never let a new run borrow an earlier replay's proof.
@@ -241,15 +289,16 @@ class _Proofs:
 
     def permits(self, handle: BinaryIO, directory: Path) -> bool:
         """One decision for settled rows and the live pre-commit end."""
-        return bool(
-            self.active
-            and self.driver
-            and (not self.suspended or self.driver.answered)
-            and (
-                self.driver.admitted(handle, directory)
-                or (self.driver.marked and self.driver.answered)
-            )
-        )
+        driver = self.driver
+        if not self.active or not driver or self.peer_at_ms is not None:
+            return False
+        # The earlier reader recognized v1 marker + same-run answer on its
+        # own. Never let a new-style declaration or a failed command receipt
+        # mint that claim. Pending peer evidence still blocks every reader.
+        original = driver.marked and driver.answered
+        if driver.offset is None:
+            return original
+        return (not self.suspended or original) and driver.admitted(handle, directory)
 
     def matches(self, mid: str, source: str) -> bool:
         digest = self.rows.get(mid)
@@ -342,11 +391,7 @@ def _eligible(
                 return set()
             found = {mid for mid, source in wanted.items() if proof.matches(mid, source)}
             # The owner emits message_end before persisting the tool-loop batch.
-            if (
-                pending_end
-                and proof.peer_at_ms is None
-                and (mid := pending_end["id"]) not in proof.positions
-            ):
+            if pending_end and (mid := pending_end["id"]) not in proof.positions:
                 replay = frame_id is not None and (
                     retained.matches(frame_id, proof)
                     if retained is not None
@@ -383,7 +428,7 @@ def _independent_tail(handle: BinaryIO, size: int) -> int:
     """A complete, independently admitted run beats a cold historical scan.
 
     This is a fast path, never a retention bound. Only start at a confirmed
-    reset. Every non-injected human row replaces the previous declaration.
+    reset. A pre-declaration steer can still carry an earlier v1 marker.
     """
     if size <= _CHUNK:
         return 0
@@ -404,6 +449,7 @@ def _independent_tail(handle: BinaryIO, size: int) -> int:
             ) or (
                 row["type"] == "message"
                 and payload.get("role") == "user"
+                and ("inline_ui_admission" in row or not payload.get("producer_command_id"))
                 and not _injected(payload)
             ):
                 return end
@@ -492,6 +538,11 @@ def _scan(
                 row = json.loads(line)
             payload = row["payload"]
             kind = payload.get("custom_type")
+            if kind == INLINE_UI_DRIVER_VETO:
+                proof.boundary = position
+                proof.pending_frame = proof.driver = proof.trigger = proof.peer_at_ms = None
+                proof.active = proof.suspended = False
+                continue
             if kind in ("attention_started", "completion_attention"):
                 if proof.peer_at_ms is not None or proof.suspended:
                     proof.driver = None
@@ -500,6 +551,8 @@ def _scan(
                 proof.boundary = position
                 proof.pending_frame = None
                 proof.active = False
+                if proof.driver:
+                    proof.driver.marked = proof.driver.answered = False
                 details = payload.get("details", {})
                 proof.trigger = None
                 if kind == "attention_started":
@@ -558,7 +611,7 @@ def _scan(
                 proof.boundary = position
                 proof.suspended = False
                 proof.pending_frame = proof.peer_at_ms = None
-                proof.driver = _desktop_driver(row, position - len(line))
+                proof.driver = _desktop_driver(row, position - len(line), directory, proof.driver)
                 proof.active = proof.driver is not None
             elif kind == "ask_response":
                 proof.boundary = position
@@ -586,7 +639,7 @@ def _scan(
                     # A local answer can renew a suspended human run. For
                     # pre-command journals it also completes the historic
                     # same-run marker + answer proof, never cross-run proof.
-                    proof.driver.answered = True
+                    proof.driver.answered = proof.driver.marked
                     proof.suspended = False
                     proof.peer_at_ms = None
             elif payload.get("role") == "assistant":
@@ -617,7 +670,12 @@ def _scan(
                             and version == 1
                             and bool(_read_inline_ui_blocks(row.get("inline_ui_source_blocks")))
                         )
-                        proof.driver.marked = proof.driver.marker_only and valid_marker
+                        # A marker is a historical fact, not admission. Check
+                        # the effective driver's own receipt in permits(), not
+                        # the superseded input's availability or attachment.
+                        proof.driver.marked = (
+                            proof.driver.legacy and not proof.driver.inherited and valid_marker
+                        )
                         proof.driver.answered = False
                         if valid_marker:
                             proof.suspended = False
@@ -658,6 +716,7 @@ def _folded_response(payload: dict[str, Any]) -> bool:
 
 
 _RELEVANT = (
+    INLINE_UI_DRIVER_VETO.encode(),
     b'"compaction"',
     b"lop-ui",
     b'"user"',

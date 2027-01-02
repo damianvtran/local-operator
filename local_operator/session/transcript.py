@@ -133,6 +133,9 @@ PROFILE_TRUST_CUSTOM_TYPE = "profile_trust"
 #: same reason as :data:`PROFILE_TRUST_CUSTOM_TYPE`: a fork cut must drop the
 #: rows decided under compactions the child does not keep (``fork_snapshot``).
 INLINE_UI_HEAD_LATCH_CUSTOM_TYPE = "inline_ui_head_latch_v1"
+#: A live picker or approval has no answer Message. This journal-only cut
+#: records a change away from desktop, never an opt-in or an answer value.
+INLINE_UI_DRIVER_VETO = "inline_ui_driver_veto_v1"
 ENTRY_COMPACTION = "compaction"
 ENTRY_CUSTOM = "custom"
 
