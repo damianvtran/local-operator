@@ -4709,3 +4709,18 @@ configured profile. Normal app startup resolves both from the same path; no
 process-global environment switch or profile fallback occurs. Protocol/SAS/
 expiry/step deadlines, trust keys and deny rules are unchanged. Normal Radient
 tunnel/phone access remains separate and unchanged.
+
+## Interaction open receipts (`POST /v1/desktop/interactions/receipt`)
+
+The renderer posts one metadata-only timing receipt after a conversation open has
+settled; it lands as a compact `op:"receipt"` row in
+`desktop-interactions.log` (keys `stream_id`, stamps, `delivery`, optional
+`surface`) joined to the `op:"switch"` row by `stream_id`. All fields are
+numbers, ids or closed labels — there is no free-text field.
+
+`surface` is an **additive, optional** closed label naming which surface rendered
+the open: one of `desktop`, `relay-web`, `native`. A client that omits it (an
+older renderer, or a surface that does not send one yet) records exactly as
+before: the field is absent from the row rather than defaulted, so an unlabelled
+row is never mistaken for a measured surface. Any other value, or any unknown
+key, is refused `422` by the route model (`extra="forbid"`).

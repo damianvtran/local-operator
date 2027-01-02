@@ -885,6 +885,12 @@ class OpenReceipt(Input):
     preload_ready_ms: ReceiptSpanMs | None = None
     chars: ReceiptChars | None = None
     delivery: Literal["direct", "live", "replay"] | None = None
+    #: Which surface rendered this open. The vocabulary is
+    #: ``interaction_timing.ReceiptSurface`` so the route and the logger share
+    #: ONE authority. Additive and optional: a client that predates the label
+    #: omits it and its row records exactly as before; it is a closed label, not
+    #: free text, so nothing a conversation contains can arrive through it.
+    surface: interaction_timing.ReceiptSurface | None = None
 
 
 class Pin(Input):
@@ -8968,6 +8974,13 @@ async def interaction_receipt(body: OpenReceipt):
     ``X-LOP-Open-Trace`` header), so an offline reader joins both into one
     end-to-end click -> painted -> settled number. ``record_receipt`` derives
     ``e2e_ms`` and ``paint_e2e_ms`` beside the stamps.
+
+    The optional closed label ``surface`` (``desktop`` | ``relay-web`` |
+    ``native``) names which surface rendered the open, so the durable receipts
+    can be measured per surface rather than desktop-only. It is additive and
+    optional: absent means the client did not label the receipt (an older
+    renderer, or a surface without one yet) and the row records as it always
+    did; any other value is a 422 like every other unknown key.
 
     Cold and loop-only: no bridge, session store or disk write is awaited here.
     The row is queued on the bounded off-loop writer the interaction middleware
