@@ -229,6 +229,26 @@ async def test_a_resumed_conversation_rebuilds_its_driver_from_the_transcript(
 
 
 @pytest.mark.asyncio
+async def test_inline_ui_admission_is_durable_but_not_live_intent(tmp_path: Path) -> None:
+    from local_operator.session.transcript import Transcript
+
+    session = make_session(tmp_path, _stream(1))
+    try:
+        await session.prompt("Compare.", input_surface="desktop", inline_ui=True)
+        session.steer("Plain.", input_surface="desktop", inline_ui=False)
+        steer = session._steering_queue.get_nowait()
+        await session._transcript.append_message(steer)
+    finally:
+        await session.dispose()
+    cold = Transcript(tmp_path / "sess")
+    users = [e for e in cold.entries() if e.payload.get("role") == "user"]
+    assert [e.inline_ui_admission for e in users] == [True, False]
+    assert all("inline_ui_admission" not in e.payload for e in users)
+    for message in cold.build_llm_history():
+        assert not getattr(message, "_inline_ui_viewer_capable", False)
+
+
+@pytest.mark.asyncio
 async def test_a_steer_is_stamped_with_its_own_surface(tmp_path: Path) -> None:
     """A phone steer into a desk-started run flips that run (``_note_run_input``
     reads the stamp off the drained steering row)."""

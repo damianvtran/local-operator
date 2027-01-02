@@ -1,11 +1,9 @@
-"""Read-only repair of passive widgets after an ask or scheduled continuation.
+"""Local desktop projection of provider-witnessed passive widgets.
 
-Older workers could lose the desktop hint on an answer. Scheduled runs also
-start without a human viewer declaration. Their journals contain literal fences,
-indistinguishable on the renderer from ordinary examples. Check the local run and
-the original provider receipt on the server, never upgrade a Message or edit the
-journal. The caller supplies only negotiated local desktop views; the shared
-page, replay ring and other viewers stay literal.
+A provider hint records what a request advertised, not who is viewing the
+reply. Fold the human driver's presentation choice over journal order,
+independently of provider retries, run boundaries and page cuts. Never upgrade
+a Message or edit the journal; shared pages and replay rings stay literal.
 """
 
 from __future__ import annotations
@@ -29,7 +27,10 @@ from local_operator.session.condensed_reader import (
     _MAX_INDEXED_ROW_BYTES,
     widget_admission,
 )
-from local_operator.session.input_classifiers import INPUT_SURFACE_KEY
+from local_operator.session.input_classifiers import (
+    INPUT_SURFACE_KEY,
+    REMOTE_PROMPT_KEY,
+)
 from local_operator.session.row_clip import wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     _MAX_SIDECAR_BYTES,
@@ -41,6 +42,7 @@ from local_operator.session.runtime.inline_ui_egress import (
     replace_text_content,
 )
 from local_operator.session.transcript import (
+    _inline_ui_admission,
     _read_inline_ui_blocks,
     _resolved_transcript_path,
 )
@@ -87,49 +89,119 @@ def _witnessed(message: dict[str, Any], source: str) -> bool:
     return replay.get("visible") == visible_fingerprint(source, calls)
 
 
-def _opted_in(directory: Path, payload: dict[str, Any], *, allow_prompt: bool = False) -> bool:
-    """After a new human input the old marker alone is no longer evidence.
+def _legacy_admission(directory: Path, payload: dict[str, Any]) -> bool:
+    """Pre-declaration journals: require the *exact* original opted-in receipt.
 
-    A spooled steer retains its command id, not its presentation flag. Match
-    the original desktop receipt, never the current viewer or a retry. A
-    scheduled continuation can follow either a prompt or a steer. Only plain
-    inputs are reconstructible; missing fields or a changed body fail closed.
+    Staged images have durable digest and MIME references. The owning store
+    can supply the missing length without reading image data. Never consult
+    widget paths. A non-reconstructible command fails closed for this driver.
     """
-    from local_operator.server.routes.desktop_sessions import Prompt
+    from local_operator.server.routes.desktop_sessions import Prompt, PromptImage
     from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.session.attachments import store_for_transcript_dir
 
     command = payload.get("producer_command_id")
     content = payload.get("content", [])
-    if not (
-        payload.get("kind") == "message"
-        and isinstance(command, str)
-        and command
-        and len(content) == 1
-        and is_text_block(content[0])
-    ):
+    if not (isinstance(command, str) and command and content):
         return False
     receipts = DesktopReceipts(directory.parent.parent)
-    stored = receipts.recorded_fingerprint(f"{directory.name}:{command}")
+    try:
+        stored = receipts.recorded_fingerprint(f"{directory.name}:{command}")
+    except (sqlite3.Error, OSError):
+        # Unavailable legacy evidence must not suppress a different driver's
+        # durable declaration in the same page.
+        return False
     if not stored:
         return False
-    prompt = Prompt(
-        request_id=command,
-        text=content[0]["text"],
-        mode="steer",
-        inline_ui=True,
-        input_mode=payload.get("input_mode"),
-        input_path=payload.get("input_path"),
-    )
-    body = prompt.model_dump()
-    return receipts.fingerprint(body) == stored or (
-        allow_prompt and receipts.fingerprint({**body, "mode": "prompt"}) == stored
-    )
+    text = content[0]["text"] if is_text_block(content[0]) else ""
+    images = []
+    try:
+        for block in content[1:] if text else content:
+            if not isinstance(block.get("attachment"), str):
+                return False
+            images.append(PromptImage(digest=block["attachment"], mime_type=block["mime_type"]))
+        prompt = Prompt(
+            request_id=command,
+            text=text,
+            images=images,
+            inline_ui=True,
+            input_mode=payload.get("input_mode"),
+            input_path=payload.get("input_path"),
+        )
+    except (KeyError, ValueError):
+        return False
+
+    def matches() -> bool:
+        # Use the same serialization as the writer (e.g. delivery=None is
+        # absent, not JSON null). No retry can upgrade the recorded choice.
+        return any(
+            receipts.fingerprint(prompt.model_copy(update={"mode": mode}).model_dump()) == stored
+            for mode in ("prompt", "steer")
+        )
+
+    if matches():
+        return True
+    if not images:
+        return False
+    store = store_for_transcript_dir(directory)
+    for image in prompt.images:
+        if not image.digest or not (size := store.size_for(image.digest)):
+            return False
+        image.bytes = size
+    return matches()
 
 
-# Scheduled runs inherit the last human driver, not the current subscriber.
-# Require the matching journaled trigger too: an attention marker alone is not
-# an input, and a new human/peer task must not inherit presentation authority.
-_SCHEDULED = {"monitor": "monitor_prompt", "wake": "wake_prompt", "resume_catchup": "wake_prompt"}
+# An attention marker alone is not an input. In particular, an ask opener
+# needs an actual accepted desktop answer before the driver can continue.
+_CONTINUATIONS = {
+    "monitor": "monitor_prompt",
+    "wake": "wake_prompt",
+    "resume_catchup": "wake_prompt",
+    "ask": "ask_response",
+}
+
+
+@dataclass
+class _Driver:
+    # Defer legacy lookups until a candidate is encountered. Cache an offset,
+    # not prompt content; new journals already contain the original decision.
+    offset: int
+    admission: bool | None
+    marker_only: bool = False
+    marked: bool = False
+    answered: bool = False
+    # Only the original human run can renew after ambiguous legacy mail.
+    inherited: bool = False
+
+    def admitted(self, handle: BinaryIO, directory: Path) -> bool:
+        if self.admission is None:
+            position = handle.tell()
+            handle.seek(self.offset)
+            row = json.loads(handle.readline(_MAX_INDEXED_ROW_BYTES))
+            handle.seek(position)
+            self.admission = _legacy_admission(directory, row["payload"])
+        return self.admission
+
+
+def _desktop_driver(row: dict[str, Any], offset: int) -> _Driver | None:
+    from local_operator.network.origin import MESH_ORIGIN_PAYLOAD_KEY
+
+    payload = row["payload"]
+    provider = payload.get("provider_payload") or {}
+    if (
+        payload.get("kind") != "message"
+        or provider.get(INPUT_SURFACE_KEY) != "desktop"
+        or provider.get("harness_injected")
+        or provider.get(REMOTE_PROMPT_KEY)
+        or MESH_ORIGIN_PAYLOAD_KEY in provider
+    ):
+        return None
+    admission = _inline_ui_admission(row)
+    if admission is not None:
+        return _Driver(offset, True) if admission else None
+    if payload.get("producer_command_id"):
+        return _Driver(offset, None)
+    return _Driver(offset, False, marker_only=True)
 
 
 def _injected(payload: dict[str, Any]) -> bool:
@@ -150,16 +222,9 @@ class _Proofs:
     positions: dict[str, int] = field(default_factory=dict)
     rows: dict[str, bytes] = field(default_factory=dict)
     folded: dict[str, tuple[int, bytes]] = field(default_factory=dict)
-    desktop: bool = False
-    marked: bool = False
-    answered: bool = False
-    receipt: bool = False
-    # Remember an offset, not the user's words. Only resolve it when a real
-    # scheduled input follows, not for every prompt in a long conversation.
-    driver: int | None = None
-    driver_opted_in: bool | None = None
+    driver: _Driver | None = None
+    active: bool = False
     trigger: str | None = None
-    automatic: bool = False
     # A legacy peer delivery could be an immediate mailbox append in the
     # middle of a tool batch, or a steer drained AFTER that batch. Suspend
     # inheritance until the next provider record distinguishes them.
@@ -173,6 +238,18 @@ class _Proofs:
     pending_frame: tuple[str, int] | None = None
     cut: int = 0
     tail: bytes = b""
+
+    def permits(self, handle: BinaryIO, directory: Path) -> bool:
+        """One decision for settled rows and the live pre-commit end."""
+        return bool(
+            self.active
+            and self.driver
+            and (not self.suspended or self.driver.answered)
+            and (
+                self.driver.admitted(handle, directory)
+                or (self.driver.marked and self.driver.answered)
+            )
+        )
 
     def matches(self, mid: str, source: str) -> bool:
         digest = self.rows.get(mid)
@@ -266,9 +343,8 @@ def _eligible(
             found = {mid for mid, source in wanted.items() if proof.matches(mid, source)}
             # The owner emits message_end before persisting the tool-loop batch.
             if (
-                (proof.answered or proof.automatic)
+                pending_end
                 and proof.peer_at_ms is None
-                and pending_end
                 and (mid := pending_end["id"]) not in proof.positions
             ):
                 replay = frame_id is not None and (
@@ -277,6 +353,11 @@ def _eligible(
                     else proof.pending_frame == frame_id
                 )
                 if (live or replay) and mid in wanted and _witnessed(pending_end, wanted[mid]):
+                    with path.open("rb") as handle:
+                        if stat_sig(os.fstat(handle.fileno())) != signature or not proof.permits(
+                            handle, directory
+                        ):
+                            return found
                     if live and retained is not None and frame_id is not None:
                         retained.stamp = (frame_id, proof.signature, proof.boundary)
                     proof.pending_frame = frame_id
@@ -302,7 +383,7 @@ def _independent_tail(handle: BinaryIO, size: int) -> int:
     """A complete, independently admitted run beats a cold historical scan.
 
     This is a fast path, never a retention bound. Only start at a confirmed
-    reset, not at an arbitrary byte offset or a steer that inherits admission.
+    reset. Every non-injected human row replaces the previous declaration.
     """
     if size <= _CHUNK:
         return 0
@@ -319,11 +400,10 @@ def _independent_tail(handle: BinaryIO, size: int) -> int:
             payload = row["payload"]
             if (
                 payload.get("custom_type") == "attention_started"
-                and payload.get("details", {}).get("opener") not in _SCHEDULED
+                and payload.get("details", {}).get("opener") not in _CONTINUATIONS
             ) or (
                 row["type"] == "message"
                 and payload.get("role") == "user"
-                and not payload.get("producer_command_id")
                 and not _injected(payload)
             ):
                 return end
@@ -353,8 +433,6 @@ def _scan(
         if not start and not full:
             start = proof.floor = _independent_tail(handle, size)
         rows, folded, positions = proof.rows, proof.folded, proof.positions
-        desktop, marked = proof.desktop, proof.marked
-        answered, receipt = proof.answered, proof.receipt
         handle.seek(start)
         remaining = size - start
         while remaining:
@@ -401,10 +479,12 @@ def _scan(
                     # Avoid scanning provider envelopes for every marker type
                     # when the compact header already identifies the row.
                     if proof.peer_at_ms is None:
-                        if not (desktop or proof.automatic):
+                        if not proof.active and not proof.trigger:
                             continue
-                        if b'"inline_ui_source_' not in line and not (
-                            (answered or proof.automatic) and b"lop-ui" in line
+                        if (
+                            not proof.trigger
+                            and b'"inline_ui_source_' not in line
+                            and b"lop-ui" not in line
                         ):
                             continue
                 elif not any(key in line for key in _RELEVANT):
@@ -419,11 +499,11 @@ def _scan(
                     proof.suspended = False
                 proof.boundary = position
                 proof.pending_frame = None
-                desktop = marked = answered = receipt = proof.automatic = False
+                proof.active = False
                 details = payload.get("details", {})
                 proof.trigger = None
                 if kind == "attention_started":
-                    proof.trigger = _SCHEDULED.get(details.get("opener"))
+                    proof.trigger = _CONTINUATIONS.get(details.get("opener"))
                     if not proof.trigger:
                         proof.driver = None
                 elif not (
@@ -446,19 +526,17 @@ def _scan(
                 continue
             if proof.trigger:
                 # attention_started and its opening input are committed in order.
-                if (
+                proof.active = (
                     proof.driver is not None
                     and kind == proof.trigger
                     and payload.get("kind") == "custom"
                     and payload.get("attribution") == "user"
-                ):
-                    if proof.driver_opted_in is None:
-                        handle.seek(proof.driver)
-                        driver = json.loads(handle.readline(_MAX_INDEXED_ROW_BYTES))["payload"]
-                        handle.seek(position)
-                        proof.driver_opted_in = _opted_in(directory, driver, allow_prompt=True)
-                    proof.automatic = proof.driver_opted_in
-                if not proof.automatic:
+                    and proof.driver.admitted(handle, directory)
+                )
+                if proof.active and proof.driver:
+                    proof.driver.inherited = True
+                    proof.driver.answered = False
+                else:
                     proof.driver = None
                 proof.trigger = None
             if kind in PEER_DELIVERABLE_CUSTOM_TYPES:
@@ -467,14 +545,10 @@ def _scan(
                     # Only a running turn can be steered. An idle peer task
                     # opens `peer_wake` (which resets the driver above); a
                     # standalone inbox append between turns opens no task.
-                    if (
-                        (desktop or proof.automatic)
-                        and proof.driver is not None
-                        and proof.peer_at_ms is None
-                    ):
+                    if proof.active and proof.driver is not None and proof.peer_at_ms is None:
                         proof.peer_at_ms = int(row["ts"] * 1000)
                 elif delivery != "mailbox":
-                    desktop = marked = answered = receipt = proof.automatic = False
+                    proof.active = False
                     proof.boundary = position
                     proof.pending_frame = proof.driver = proof.peer_at_ms = None
                 continue
@@ -484,33 +558,37 @@ def _scan(
                 proof.boundary = position
                 proof.suspended = False
                 proof.pending_frame = proof.peer_at_ms = None
-                desktop = (payload.get("provider_payload") or {}).get(
-                    INPUT_SURFACE_KEY
-                ) == "desktop"
-                proof.driver = (
-                    position - len(line) if desktop and payload.get("producer_command_id") else None
-                )
-                marked = receipt = desktop and marked and _opted_in(directory, payload)
-                proof.driver_opted_in = True if receipt else None
-                answered = proof.automatic = False
+                proof.driver = _desktop_driver(row, position - len(line))
+                proof.active = proof.driver is not None
             elif kind == "ask_response":
                 proof.boundary = position
                 proof.pending_frame = None
-                proof.automatic = False
                 details = payload.get("details", {})
+                # Older answer rows omitted surface entirely. They cannot
+                # establish admission; they may continue a proven driver only
+                # absent an explicit veto or conflicting attribution.
+                by = details.get("answered_by")
                 accepted = (
                     payload.get("attribution") == "user"
                     and details.get("status") == "answered"
-                    and (details.get("answered_by") or {}).get("surface", "desktop") == "desktop"
+                    and _inline_ui_admission(row) is not False
+                    and (
+                        "answered_by" not in details
+                        or isinstance(by, dict)
+                        and by.get("surface") == "desktop"
+                        and "mesh_origin" not in by
+                    )
                 )
                 if not accepted:
                     proof.driver = None
-                elif desktop:
-                    # The original authenticated prompt is still mandatory.
-                    # An answered ask is a fresh human input within that run.
+                    proof.active = False
+                elif proof.active and proof.driver:
+                    # A local answer can renew a suspended human run. For
+                    # pre-command journals it also completes the historic
+                    # same-run marker + answer proof, never cross-run proof.
+                    proof.driver.answered = True
                     proof.suspended = False
                     proof.peer_at_ms = None
-                answered = desktop and marked and accepted
             elif payload.get("role") == "assistant":
                 proof.boundary = position
                 proof.pending_frame = None
@@ -525,40 +603,37 @@ def _scan(
                         and type(reported) is int
                         and 0 < reported < proof.peer_at_ms
                     ):
-                        if desktop:
+                        if proof.driver and not proof.driver.inherited:
                             proof.suspended = True
                         else:
                             proof.driver = None
-                            proof.automatic = False
+                            proof.active = False
                     proof.peer_at_ms = None
                 if "inline_ui_source_version" in row or "inline_ui_source_blocks" in row:
                     version = row.get("inline_ui_source_version")
-                    marked = (
-                        desktop
-                        and type(version) is int
-                        and version == 1
-                        and bool(_read_inline_ui_blocks(row.get("inline_ui_source_blocks")))
-                    )
-                    if marked:
-                        # Only a new verified source marker from this desktop
-                        # run can renew its negotiated presentation proof.
-                        proof.suspended = False
-                    answered = proof.automatic = False
+                    if proof.active and proof.driver:
+                        valid_marker = (
+                            type(version) is int
+                            and version == 1
+                            and bool(_read_inline_ui_blocks(row.get("inline_ui_source_blocks")))
+                        )
+                        proof.driver.marked = proof.driver.marker_only and valid_marker
+                        proof.driver.answered = False
+                        if valid_marker:
+                            proof.suspended = False
                 elif (
-                    (answered or proof.automatic)
-                    and "lop-ui" in (source := passive_source(payload))
+                    "lop-ui" in (source := passive_source(payload))
                     and len(source) <= _MAX_SIDECAR_BYTES
+                    and proof.permits(handle, directory)
                 ):
                     digest = hashlib.sha256(source.encode()).digest()
                     if _witnessed(payload, source):
                         rows[mid] = digest
-                    elif (receipt or proof.automatic) and _folded_response(payload):
+                    elif proof.driver and proof.driver.admission and _folded_response(payload):
                         folded[mid] = (position, digest)
         handle.seek(max(0, size - DEFAULT_BUFFER_SIZE))
         proof.tail = hashlib.sha256(handle.read(min(size, DEFAULT_BUFFER_SIZE))).digest()
         proof.signature = signature
-        proof.desktop, proof.marked = desktop, marked
-        proof.answered, proof.receipt = answered, receipt
         return proof
 
 

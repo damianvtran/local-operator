@@ -18374,8 +18374,9 @@ class Session:
                     and effective_surface in {"desktop", "tui"}
                     and not (images or audio or documents)
                 )
-                if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
-                    user._inline_ui_viewer_capable = True
+                user._inline_ui_viewer_capable = inline_ui is True or (
+                    inline_ui is None and effective_surface == "tui"
+                )
             if harness_injected:
                 user._loop_iteration = _loop_iteration
                 # The stamp goes on the row THIS call mints, at the one place
@@ -18643,8 +18644,9 @@ class Session:
                 and effective_surface in {"desktop", "tui"}
                 and not (images or audio or documents)
             )
-            if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
-                message._inline_ui_viewer_capable = True
+            message._inline_ui_viewer_capable = inline_ui is True or (
+                inline_ui is None and effective_surface == "tui"
+            )
         if harness_injected:
             # The stamp goes on the row THIS call mints, at the one place the
             # row is born — the same contract ``prompt`` documents one method

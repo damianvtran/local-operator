@@ -12941,6 +12941,187 @@ async def test_desktop_legacy_recovery_rechecks_steer_admission_and_fold(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_desktop_presentation_follows_admission_not_previous_widgets(move_api):
+    """Cold pages start after the prompt, possibly several answer-led runs later."""
+    from local_operator.asks.queue import AskQueue
+    from local_operator.harness.types import CustomMessage, ImageContent
+    from local_operator.server.routes.desktop_sessions import PromptImage
+    from local_operator.session.attachments import AttachmentStore
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    receipts = DesktopReceipts(root)
+    store = AttachmentStore(root / "attachments")
+    raw = b"image input"
+    ref = store.put_bytes(raw, "image/png")
+    assert ref
+    image = ImageContent(
+        data=base64.b64encode(raw).decode(), mime_type="image/png", digest=ref.digest
+    )
+    grid = '```lop-ui\n{"type":"image_grid","title":"Pair","images":[{"src":"/tmp/a.png"}]}\n```'
+    tail = "\n\n![Another](/tmp/b.png)"
+
+    async def driver(*, media=False, enabled=True):
+        async def admit(enabled):
+            return {"accepted": True}
+
+        request = Prompt(
+            request_id=str(uuid.uuid4()),
+            text="" if media else "Compare.",
+            images=(
+                [PromptImage(digest=ref.digest, mime_type="image/png", bytes=ref.bytes)]
+                if media
+                else []
+            ),
+            mode="steer",
+            inline_ui=enabled,
+        )
+        await receipts.run_prompt(sid + ":" + request.request_id, request.model_dump(), admit)
+        await journal.append_message(
+            Message.user(
+                request.text,
+                [image] if media else [],
+                provider_payload={"lop_input_surface": "desktop"},
+            ),
+            producer_command_id=request.request_id,
+        )
+
+    async def answer(*, opened=False, surface="desktop"):
+        if opened:
+            await journal.append_custom(
+                "completion_attention", {"kind": "complete", "origin": "desktop"}
+            )
+            await journal.append_custom("attention_started", {"opener": "ask"})
+        answer = AskQueue(None, config_dir=root, session_id=sid)._response_message(
+            {
+                "ask_id": str(uuid.uuid4()),
+                "status": "answered",
+                "answered_by": {"surface": surface},
+                "questions": [],
+                "answers": {},
+            }
+        )
+        assert "answered_by" not in answer.details  # never grant unrelated profile consent
+        await journal.append_message(answer)
+
+    await driver()
+    first = _legacy_widget_answer(grid, progress=True)
+    await journal.append_message(first)
+    await driver(media=True)
+    await answer()
+    pair = _legacy_widget_answer(grid + "\n\n" + grid)
+    await journal.append_message(pair)
+    await driver()
+    await answer()
+    after_answer = _legacy_widget_answer(grid, progress=True)
+    await journal.append_message(after_answer)
+    for _ in range(3):
+        await answer(opened=True)
+    final = _legacy_widget_answer("Done.\n\n" + grid + tail)
+    await journal.append_message(final)
+    await answer(opened=True, surface="mobile")
+    other = _legacy_widget_answer(grid)
+    await journal.append_message(other)
+    await driver(media=True, enabled=False)
+    await answer()
+    disabled = _legacy_widget_answer(grid)
+    await journal.append_message(disabled)
+    await driver()
+    await journal.append_message(
+        CustomMessage(
+            custom_type="ask_response",
+            attribution="user",
+            details={"status": "withdrawn"},
+        )
+    )
+    withdrawn = _legacy_widget_answer(grid)
+    await journal.append_message(withdrawn)
+    receipts.close()
+    url = f"/v1/desktop/sessions/{sid}/history"
+    opts = {"inline_ui": 1, "inline_ui_image_grid": 1, "open_frame": 1}
+    for row, count in (
+        (first, 1),
+        (pair, 2),
+        (after_answer, 1),
+        (final, 1),
+        (other, 0),
+        (disabled, 0),
+        (withdrawn, 0),
+    ):
+        response = await client.get(
+            url, params={**opts, "around_id": row.id, "before": 0, "after": 0}
+        )
+        assert response.status_code == 200
+        page = response.json()["result"]
+        body = page["entries"][0]["payload"]["content"][0]["text"]
+        overlay = page.get("inline_ui", {}).get("messages", {}).get(row.id, {})
+        assert len(overlay.get("widgets", [])) == count
+        if count:
+            assert "lop-ui" not in body and overlay["text"] == body
+            if row is final:
+                assert body.endswith(tail)
+        else:
+            assert body == row.text
+
+
+@pytest.mark.asyncio
+async def test_desktop_passive_declaration_survives_without_receipts_or_attachments(tmp_path):
+    from local_operator.harness.types import CustomMessage, ImageContent
+    from local_operator.server.utils.desktop_widget_recovery import recover_widgets
+    from local_operator.session.attachments import AttachmentStore
+    from local_operator.session.session import _stamp_input_surface
+
+    directory = tmp_path / "sessions" / "a123456789ab"
+    journal = Transcript(directory)
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",2]]}\n```'
+    code = "````markdown\n" + bar + "\n````\n\n" + bar.replace("lop-ui", "json")
+    ref = AttachmentStore().put_bytes(b"image", "image/png")
+    assert ref
+    image = ImageContent(
+        data=base64.b64encode(b"image").decode(), mime_type="image/png", digest=ref.digest
+    )
+    results = []
+    for enabled, extra in (
+        (True, {}),
+        (False, {}),
+        (True, {"lop_remote_prompt": True}),
+        (True, {"lop_mesh_origin": {"source": "remote"}}),
+    ):
+        user = Message.user("Review", [image], provider_payload=extra)
+        _stamp_input_surface(user, "desktop")
+        user._inline_ui_viewer_capable = enabled
+        result = _legacy_widget_answer(code + "\n\n" + bar)
+        await journal.append_message(user, producer_command_id=str(uuid.uuid4()))
+        await journal.append_custom("attention_started", {"opener": "ask"})
+        await journal.append_messages(
+            [
+                CustomMessage(
+                    custom_type="ask_response", attribution="user", details={"status": "answered"}
+                ),
+                result,
+            ]
+        )
+        results.append(result)
+
+    # Only the journal travels. Neither live authoring intent nor attachment
+    # data can be recovered by replaying the recorded presentation declaration.
+    cold = tmp_path / "cold" / "sessions" / directory.name
+    cold.mkdir(parents=True)
+    rows = [e.to_json() for e in Transcript(directory).entries()]
+    assert ref.digest in rows[0] and not (cold.parent.parent / "attachments").exists()
+    (cold / TRANSCRIPT_FILENAME).write_text("\n".join(rows) + "\n")
+    messages = [m for m in Transcript(cold).build_llm_history() if isinstance(m, Message)]
+    assert not any(m._inline_ui_viewer_capable for m in messages)
+    event = {"type": "history_delta", "messages": [r.model_dump() for r in results]}
+    recovered = await recover_widgets(cold, event, image_grid=True, budget=65_536)
+    assert list(recovered.get("inline_ui", {}).get("messages", {})) == [results[0].id]
+    overlay = recovered["inline_ui"]["messages"][results[0].id]
+    assert len(overlay["widgets"]) == 1 and overlay["text"].startswith(code)
+    assert event["messages"][0]["content"][0]["text"] == results[0].text
+
+
+@pytest.mark.asyncio
 async def test_scheduled_grid_requires_same_desktop_driver_and_provider(move_api):
     from local_operator.harness.types import CustomMessage
     from local_operator.session.transcript import _fold_pre_cut_message_entry

@@ -3462,6 +3462,16 @@ A retry of the same send may change only this presentation declaration without
 conflicting; the first receipt still owns its original authoring choice. These
 fields negotiate presentation; they do not grant permission to read or send.
 
+Local desktop prompts and steers record the original choice on the journal
+entry, separately from the provider's per-request authoring hint. A matching
+continuation can therefore present a verified passive widget even after a
+worker restart. A new driver replaces that choice. Replay never restores live
+provider intent or authorizes interactive controls. For older journals the
+server requires original admission evidence, not the current reader's flag
+alone. Historic answers often omit their surface: they can continue an
+existing driver, never establish one. Newly queued non-desktop or unverified
+answers end that continuity. Without proof the original text stays literal.
+
 Ordinary text is the same for both readers. A capable viewer may also receive
 `inline_ui: {version: 1, messages: {<message id>: <row>}}`. Each row is
 `{version: 1, text, widgets: [{offset, payload}]}`: `offset` is a UTF-16 offset
