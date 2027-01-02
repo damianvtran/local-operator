@@ -34,7 +34,7 @@ from local_operator.tools.builtin import (
     execute_ask_withdraw,
     execute_browser,
 )
-from local_operator.ui_browser import state as ui_state
+from local_operator.ui_console import state as ui_state
 
 SESSION = "synthetic-ask-owner"
 NOW = 1_700_000_000_000
@@ -60,6 +60,9 @@ class _LoopbackUi:
 
     def reply(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((method, params))
+        if method == "console_list":
+            assert params == {"session_id": SESSION}
+            return self.listing or {"surfaces": []}
         if method == "owner_recover":
             return {"ownership_version": 1, "state": "closed"}
         if method == "open":
@@ -121,8 +124,8 @@ def ui_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Loopba
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         ui_state.publish(
-            ui_state.UiHostState(
-                pid=os.getpid(), port=server.server_port, session_key=key, proto=1
+            ui_state.ConsoleHostState(
+                console=True, pid=os.getpid(), port=server.server_port, session_key=key, proto=1
             ),
             tmp_path,
         )
@@ -723,3 +726,89 @@ def test_browser_origin_preserves_canonical_address_and_custom_port(page: str, o
         "origin": origin,
         "key": sha256(handle.encode()).hexdigest(),
     }
+
+
+@pytest.mark.asyncio
+async def test_console_handoff_exact_live_owner_and_choice_only(
+    tmp_path: Path, ui_host: _LoopbackUi
+) -> None:
+    queue = _queue(tmp_path)
+    context = ToolContext(
+        cwd=str(tmp_path),
+        session_id=SESSION,
+        has_ui=True,
+        ask_user=_never_block,
+        enqueue_ask=queue.enqueue,
+    )
+    handle = "con:7:synthetic-private-nonce"
+    digest = "sha256:" + sha256(handle.encode()).hexdigest()
+    row = {"surface": handle, "session_id": SESSION, "live": True, "running": True}
+    args = {"questions": _questions("finished"), "console_handoff": handle}
+    for change in (
+        {"session_id": "foreign"},
+        {"surface": handle + "-other"},
+        {"running": False},
+        {"live": False},
+    ):
+        ui_host.listing = {"surfaces": [{**row, **change}]}
+        assert (await execute_ask("refused", args, None, None, context)).is_error
+    ui_host.listing = {"surfaces": [row]}
+    for update_fields in (
+        {"confinement_root": str(tmp_path)},
+        {"enqueue_ask": None},
+        {"session_id": ""},
+    ):
+        denied = context.model_copy(update=update_fields)
+        assert (await execute_ask("denied", args, None, None, denied)).is_error
+    assert queue.projection() == []
+    result = await execute_ask("synthetic-console", args, None, None, context)
+    assert not result.is_error and result.details, result.text
+    assert "Console linked" in result.text
+    assert ui_host.calls == [("console_list", {"session_id": SESSION})] * 5
+    ask_id = result.details["ask_id"]
+    state = FrontendStateStore(FrontendSessionState(session_id=SESSION, epoch="synthetic"))
+    update = state.mutate(asks=queue.projection(), asks_open=1)
+    assert update is not None
+    attach = sync_wire_payload(
+        FrontendSync(epoch="synthetic", sequence=update.sequence, snapshot=state.state)
+    )["snapshot"]["asks"]
+    for rows in (update.changes["asks"], attach, store.index_asks(tmp_path, now=NOW)):
+        assert _by_id(rows)[ask_id]["console_handoff"] == digest
+        assert handle not in json.dumps(rows)
+    public = _by_id(attach)[ask_id]
+    for invalid in ({"console_handoff": handle}, {"relay": {}}, {"browser_handoff": {}}):
+        assert "console_handoff" not in store.pending_row({**public, **invalid})
+    assert "console_handoff" not in _by_id(store.index_asks(tmp_path, now=NOW + 3600001))[ask_id]
+    for answer in (["private-free-text"], ["Done", "Skip"]):
+        assert not queue.respond(ask_id, {"finished": answer})["ok"]
+    assert queue.respond(ask_id, {"finished": ["Done"]}, by="desktop")["ok"]
+    settled = _by_id(queue.projection())[ask_id]
+    assert "console_handoff" not in settled and settled["answers"] == {"finished": ["Done"]}
+    journal = (queue.session_dir / "asks.jsonl").read_text()
+    assert handle not in journal and "private-free-text" not in journal
+
+
+@pytest.mark.asyncio
+async def test_console_handoff_refuses_mixed_prompts_before_probe(tmp_path: Path) -> None:
+    queue = _queue(tmp_path)
+    context = ToolContext(
+        cwd=str(tmp_path),
+        session_id=SESSION,
+        has_ui=True,
+        ask_user=_never_block,
+        enqueue_ask=queue.enqueue,
+    )
+    question = _questions("finished")[0]
+    for args in (
+        {"relay": "other/synthetic"},
+        {"questions": [question], "browser_handoff": True},
+        {"questions": [question, *_questions("more")]},
+        {"questions": [{**question, "command": "echo hello"}]},
+        {"questions": [{**question, "multi": True}]},
+        {"questions": [{**question, "secret": True, "options": []}]},
+    ):
+        result = await execute_ask(
+            "mixed", {**args, "console_handoff": "con:7:example"}, None, None, context
+        )
+        assert result.is_error and "console_handoff" in result.text
+    assert not queue.projection()

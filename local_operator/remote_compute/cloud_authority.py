@@ -167,6 +167,7 @@ def _allowed(
                 "relay",
                 "consent",
                 "browser_handoff",
+                "console_handoff",
                 "draft_question_ids",
                 "attachments",
             )

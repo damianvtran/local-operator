@@ -198,6 +198,7 @@ def test_ask_schema_fields_carry_point_of_call_autonomy_brakes() -> None:
         "timeout",
         "relay",
         "browser_handoff",
+        "console_handoff",
     }
 
     ask_props = builtin.AskParams.model_json_schema()["properties"]

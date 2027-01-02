@@ -658,6 +658,7 @@ def test_rotation_requires_rebound_generation(monkeypatch: pytest.MonkeyPatch) -
         "attachments",
         "relay",
         "browser_handoff",
+        "console_handoff",
         "expired",
         "delivered",
         "person_only",
