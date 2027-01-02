@@ -3485,6 +3485,52 @@
     },
     {
       "schema_version": 1,
+      "id": "mint",
+      "name": "Mint",
+      "tagline": "Search and download CC0 3D models (GLB) from Mint's public library without an API key.",
+      "description": "Search and download CC0 3D models (GLB) from Mint's public library without an API key.",
+      "version": "1.0.0",
+      "publisher": "Mint",
+      "homepage": "https://mint.gg",
+      "docs_url": "https://docs.mint.gg/integrations/mcp",
+      "verified": "official",
+      "category": "design_media",
+      "featured": false,
+      "tags": [
+        "3d",
+        "models",
+        "glb",
+        "cc0",
+        "assets"
+      ],
+      "icon": "mint",
+      "accent": "#10B981",
+      "kind": "mcp",
+      "auth_mode": "keyless",
+      "builtin": null,
+      "mcp": {
+        "server_name": "mint",
+        "transport": "http",
+        "url": "https://mcp.mint.gg/mcp/library",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": null,
+      "routing_objects": [],
+      "match_hosts": [
+        "mcp.mint.gg"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
       "id": "hubspot",
       "name": "HubSpot",
       "tagline": "Search and update HubSpot CRM contacts, companies, deals, and tickets.",
