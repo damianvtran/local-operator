@@ -1546,6 +1546,17 @@ def static_feature_flags() -> dict[str, Any]:
         # older core sends today's exact, byte-identical body. ADDITIVE — a
         # client that predates the key ignores it and sends nothing new.
         "receipt_surface": 1,
+        # THE PICK/ANSWER RECEIPT KIND: `POST /v1/desktop/interactions/receipt`
+        # accepts the optional closed `kind` (`open` | `model` | `effort` |
+        # `answer`) with its bounded `join_id` (the settings-intent `request_id`
+        # UUID or the answer intent id) and the `ack_ms`/`confirmed_ms` stamps
+        # on the recorded `op:"receipt"` row. ITS OWN key for the same reason
+        # `receipt_surface` has one: the route model keeps `extra="forbid"`,
+        # so an older backend answers 422 to a body carrying the new fields
+        # and drops the receipt; the renderer therefore sends them only when
+        # this key is present. ADDITIVE -- a client that predates the key sends
+        # today's byte-identical open receipt and nothing for picks/answers.
+        "receipt_kind": 1,
         # REMOTE COMPUTE (preview): the affordance that offers to run work on
         # Radient-hosted compute. CONDITIONAL, because unlike every build fact
         # above this one must not be advertised while it is switched off: the

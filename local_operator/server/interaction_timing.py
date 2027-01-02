@@ -126,8 +126,11 @@ MAX_RECEIPT_SPAN_MS = 3_600_000
 
 _STREAM_ID = re.compile(r"[0-9a-f]{32}")
 _SESSION_ID = re.compile(r"(?:[0-9a-f]{12}|[0-9a-f]{32})")
+_UUID_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _RECEIPT_EPOCH_FIELDS = (
     "click_ms",
+    "ack_ms",
+    "confirmed_ms",
     "routed_ms",
     "parsed_ms",
     "painted_ms",
@@ -151,6 +154,29 @@ _RECEIPT_DELIVERY = ("direct", "live", "replay")
 #: "not labelled" from "known surface".
 ReceiptSurface = Literal["desktop", "relay-web", "native"]
 _RECEIPT_SURFACES: tuple[str, ...] = get_args(ReceiptSurface)
+#: Which interaction a renderer receipt describes. The ONE authority shared with
+#: ``OpenReceipt.kind``: ``open`` is the conversation-open receipt every client
+#: sends (an absent ``kind`` means this, and its row carries no ``kind`` so an
+#: older client's row is byte-identical), while ``model`` / ``effort`` /
+#: ``answer`` are the pick and answer receipts whose end stamp is the honestly
+#: observed *confirmed* state, joined to the interaction row by ``join_id``.
+ReceiptKind = Literal["open", "model", "effort", "answer"]
+_RECEIPT_KINDS: tuple[str, ...] = get_args(ReceiptKind)
+#: The bounded join id each non-open kind may carry: the settings-intent
+#: ``request_id`` UUID the renderer generated for a model/effort pick, or the
+#: answer intent's id (``uuid4().hex``) the answer route recorded. Both are ids
+#: only -- never free text -- and each kind accepts its own shape alone.
+_RECEIPT_JOIN_ID = {
+    "model": _UUID_ID,
+    "effort": _UUID_ID,
+    "answer": _STREAM_ID,
+}
+
+
+def valid_receipt_join(kind: str, value: Any) -> bool:
+    """Whether ``value`` is a well-formed join id for this non-open receipt kind."""
+    pattern = _RECEIPT_JOIN_ID.get(kind)
+    return pattern is not None and isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def _write(batch: list[dict[str, Any]]) -> None:
@@ -252,35 +278,60 @@ def _host_contention() -> tuple[float | None, int | None]:
 
 
 def record_receipt(fields: Mapping[str, Any]) -> bool:
-    """Queue ONE renderer open-receipt row for the durable interaction log.
+    """Queue ONE renderer receipt row for the durable interaction log.
 
     ``fields`` is the route's validated receipt body (snake_case): the
-    ``stream_id`` join key, the ``session_id`` and bounded numeric stamps. Only
-    the known scalar keys survive here -- never text -- and the row rides the
-    same off-loop, bounded writer as the server's own interaction rows, so a
-    full queue or slow disk can drop a receipt but never stall the request that
-    delivered it. ``delivery`` and ``surface`` are closed labels kept only when
-    they name a known value; an absent label stays absent, so an unlabelled row
-    is never mistaken for a measured surface. Returns False (and writes nothing)
-    when the join key or the session id is not a valid id. The join to the
-    ``op:"switch"`` row of the same first-paint open is ``stream_id``;
-    ``e2e_ms`` (click -> settled) and ``paint_e2e_ms`` (click -> painted) are
-    derived here when their stamps are present so an offline reader needs no
-    arithmetic. ``host_load`` (1-minute load average) and ``ncpu`` are derived
-    host-contention diagnostics sampled once here, likewise never from the body.
+    ``stream_id`` join key (open receipts) or the closed ``kind`` plus its
+    bounded ``join_id`` (model/effort/answer receipts), the ``session_id`` and
+    bounded numeric stamps. Only the known scalar keys survive here -- never
+    text -- and the row rides the same off-loop, bounded writer as the server's
+    own interaction rows, so a full queue or slow disk can drop a receipt but
+    never stall the request that delivered it. ``delivery`` and ``surface`` are
+    closed labels kept only when they name a known value; an absent label stays
+    absent, so an unlabelled row is never mistaken for a measured surface.
+    Returns False (and writes nothing) when an id is not valid for its kind.
+
+    An absent ``kind`` is ``open`` and records exactly as it always did (row
+    keyed by ``stream_id``, ``e2e_ms`` = click -> settled, ``paint_e2e_ms`` =
+    click -> painted). A non-open row carries ``kind`` and the ``join_id`` the
+    client observed (the settings-intent ``request_id`` or the answer intent
+    id), and its ``e2e_ms`` is click -> *confirmed*: the renderer's
+    ``confirmed_ms`` stamp -- the moment the applied state was actually
+    observed -- minus the gesture's ``click_ms``. ``ack_ms`` (when the route's
+    reply arrived) rides along as a bounded diagnostic stamp, never an end.
+    ``host_load`` (1-minute load average) and ``ncpu`` are derived
+    host-contention diagnostics sampled once here, likewise never from the
+    body.
     """
-    stream_id = fields.get("stream_id")
-    session_id = fields.get("session_id")
-    if not isinstance(stream_id, str) or _STREAM_ID.fullmatch(stream_id) is None:
+    kind = fields.get("kind")
+    if kind is None:
+        kind = "open"
+    if kind not in _RECEIPT_KINDS:
         return False
+    session_id = fields.get("session_id")
     if not isinstance(session_id, str) or _SESSION_ID.fullmatch(session_id) is None:
         return False
-    row: dict[str, Any] = {
-        "op": "receipt",
-        "at": round(time.time(), 3),
-        "stream_id": stream_id,
-        "session": session_id,
-    }
+    if kind == "open":
+        stream_id = fields.get("stream_id")
+        if not isinstance(stream_id, str) or _STREAM_ID.fullmatch(stream_id) is None:
+            return False
+        row: dict[str, Any] = {
+            "op": "receipt",
+            "at": round(time.time(), 3),
+            "stream_id": stream_id,
+            "session": session_id,
+        }
+    else:
+        join_id = fields.get("join_id")
+        if not valid_receipt_join(kind, join_id):
+            return False
+        row = {
+            "op": "receipt",
+            "at": round(time.time(), 3),
+            "kind": kind,
+            "join_id": join_id,
+            "session": session_id,
+        }
     for key in _RECEIPT_EPOCH_FIELDS:
         number = _bounded_number(fields.get(key), MAX_RECEIPT_EPOCH_MS)
         if number is not None:
@@ -299,12 +350,17 @@ def record_receipt(fields: Mapping[str, Any]) -> bool:
     if surface in _RECEIPT_SURFACES:
         row["surface"] = surface
     click = row.get("click_ms")
-    settled = row.get("settled_ms")
-    if click is not None and settled is not None and settled >= click:
-        row["e2e_ms"] = round(settled - click, 1)
-    painted = row.get("painted_ms")
-    if click is not None and painted is not None and painted >= click:
-        row["paint_e2e_ms"] = round(painted - click, 1)
+    if kind == "open":
+        settled = row.get("settled_ms")
+        if click is not None and settled is not None and settled >= click:
+            row["e2e_ms"] = round(settled - click, 1)
+        painted = row.get("painted_ms")
+        if click is not None and painted is not None and painted >= click:
+            row["paint_e2e_ms"] = round(painted - click, 1)
+    else:
+        confirmed = row.get("confirmed_ms")
+        if click is not None and confirmed is not None and confirmed >= click:
+            row["e2e_ms"] = round(confirmed - click, 1)
     host_load, ncpu = _host_contention()
     if host_load is not None:
         row["host_load"] = host_load

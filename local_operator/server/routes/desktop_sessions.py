@@ -855,26 +855,48 @@ ReceiptChars = Annotated[StrictInt, Field(ge=0, le=100_000_000)]
 
 
 class OpenReceipt(Input):
-    """The renderer's bounded, metadata-only timing receipt for ONE first paint.
+    """The renderer's bounded, metadata-only timing receipt for ONE interaction.
 
-    Written by the desktop renderer once the open trace has settled (click ->
-    routed -> snapshot parsed -> painted -> settled, plus the main-process
-    snapshot receipt's own stamps). Every field is a number, an id or a closed
-    label: there is deliberately no free-text field, so conversation content
-    cannot reach the interaction log through this route. The ids and bounds are
-    re-checked in ``interaction_timing.record_receipt`` after pydantic has
-    already refused malformed JSON shapes and unknown keys (``extra=forbid``
-    inherited from ``Input``).
+    An open receipt (``kind`` absent or ``"open"``) is written by the desktop
+    renderer once the open trace has settled (click -> routed -> snapshot
+    parsed -> painted -> settled, plus the main-process snapshot receipt's own
+    stamps), keyed by ``stream_id``. A pick/answer receipt (``kind`` ``model``
+    | ``effort`` | ``answer``) carries no open trace: it stamps the gesture's
+    click, the optional ack and the honestly observed *confirmed* moment
+    (``confirmed_ms`` -- the store applied the slot, the answer intent reached
+    ``applied``) and the bounded ``join_id`` of the record it describes (the
+    settings-intent ``request_id`` UUID, or the answer intent id). Every field
+    is a number, an id or a closed label: there is deliberately no free-text
+    field, so conversation content cannot reach the interaction log through
+    this route. The ids and bounds are re-checked in
+    ``interaction_timing.record_receipt`` after pydantic has already refused
+    malformed JSON shapes and unknown keys (``extra=forbid`` inherited from
+    ``Input``).
     """
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
+    #: Which interaction this receipt describes; absent means ``open`` (every
+    #: pre-kind client's body, and its row, is unchanged: no ``kind`` key).
+    kind: interaction_timing.ReceiptKind | None = None
     #: 16 random bytes from the desktop main process as lowercase hex: the same
     #: key its ``X-LOP-Open-Trace`` first-paint header carries, so this row
-    #: joins the ``op:"switch"`` row of the same open.
-    stream_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    #: joins the ``op:"switch"`` row of the same open. Required for an open
+    #: receipt and refused on the pick/answer kinds, which have no open trace.
+    stream_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
     session_id: Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
+    #: The bounded join key of a NON-OPEN receipt: the settings-intent
+    #: ``request_id`` UUID for ``model``/``effort``, or the answer intent id (32
+    #: lowercase hex) for ``answer``. Validated per kind by the model validator
+    #: below against the one authority in ``interaction_timing``.
+    join_id: Annotated[str, Field(min_length=32, max_length=36)] | None = None
     click_ms: ReceiptEpochMs | None = None
+    #: When the route's reply arrived (the ACK), a bounded diagnostic stamp.
+    ack_ms: ReceiptEpochMs | None = None
+    #: When the applied state was ACTUALLY observed (never the ACK): the
+    #: store applied the settings-intent slot / the answer intent reached
+    #: ``applied``. For pick/answer receipts ``e2e_ms`` is click -> confirmed.
+    confirmed_ms: ReceiptEpochMs | None = None
     routed_ms: ReceiptEpochMs | None = None
     parsed_ms: ReceiptEpochMs | None = None
     painted_ms: ReceiptEpochMs | None = None
@@ -899,6 +921,31 @@ class OpenReceipt(Input):
     #: omits it and its row records exactly as before; it is a closed label, not
     #: free text, so nothing a conversation contains can arrive through it.
     surface: interaction_timing.ReceiptSurface | None = None
+
+    @model_validator(mode="after")
+    def _shape_by_kind(self) -> "OpenReceipt":
+        """Pin each kind's id fields to its own shape, refusing anything else.
+
+        An open receipt (kind absent or ``open``) keeps the pre-kind contract:
+        a ``stream_id`` and no ``join_id``. A pick/answer receipt carries its
+        bounded ``join_id`` alone -- no ``stream_id``, since it has no open
+        trace -- and the join id must match the kind's own id shape (the
+        settings-intent request UUID for model/effort, the 32-hex answer intent
+        id for answer). Anything else is a 422 from the route model, like every
+        other unknown key or out-of-shape value.
+        """
+        kind = self.kind or "open"
+        if kind == "open":
+            if self.stream_id is None:
+                raise ValueError("stream_id is required for an open receipt")
+            if self.join_id is not None:
+                raise ValueError("join_id belongs to a pick/answer receipt")
+        else:
+            if self.stream_id is not None:
+                raise ValueError("stream_id belongs to an open receipt")
+            if not interaction_timing.valid_receipt_join(kind, self.join_id):
+                raise ValueError("join_id does not match the receipt kind")
+        return self
 
 
 class Pin(Input):
@@ -8511,6 +8558,11 @@ async def _accept_answer_intent(
         raise HTTPException(404, _wd.requested_not_found().envelope())
     applier = _answer_applier(request)
     created, intent = await applier.submit(session_id, kind, body)
+    # The bounded join key of the renderer's answer receipt: the op:"answer"
+    # interaction row for this POST carries the durable intent's own id, the
+    # same id the 202 AnswerReceipt and the answer_intent frame publish, so a
+    # pick/answer `op:"receipt"` row joins it by value.
+    interaction_timing.annotate(getattr(request, "scope", None), {"intent_id": str(intent["id"])})
     settled = await applier.wait_settled(session_id, str(intent["id"]), ANSWER_GRACE_S)
     if settled is not None:
         return _settled_answer_response(settled)
@@ -8998,6 +9050,17 @@ async def interaction_receipt(body: OpenReceipt):
     optional: absent means the client did not label the receipt (an older
     renderer, or a surface without one yet) and the row records as it always
     did; any other value is a 422 like every other unknown key.
+
+    The optional closed ``kind`` (``open`` | ``model`` | ``effort`` |
+    ``answer``) names WHICH interaction the receipt is for; absent means
+    ``open`` and records exactly as before. A pick/answer receipt carries its
+    bounded ``join_id`` (the settings-intent ``request_id`` UUID or the answer
+    intent id) instead of a ``stream_id``, stamps ``click_ms`` /
+    ``ack_ms`` / ``confirmed_ms``, and its row's ``e2e_ms`` is click ->
+    confirmed. Capability-gated for clients as ``features.receipt_kind``: the
+    model keeps ``extra="forbid"``, so an older server answers 422 to a body
+    carrying the new fields and the renderer only sends them when the key is
+    advertised.
 
     Cold and loop-only: no bridge, session store or disk write is awaited here.
     The row is queued on the bounded off-loop writer the interaction middleware
