@@ -114,13 +114,64 @@ async def _first_frame(
                 frame = json.loads(line[6:])
                 frames.append(frame)
                 if frame["type"] == "snapshot":
-                    # Disconnect the real streaming response after first paint;
-                    # a buffering ASGI client would wait forever for SSE EOF.
+                    # THE FIRST PAINT IS COMPLETE AFTER THE DEFERRED FOLLOW-UP:
+                    # the mount frame omits a non-empty jobs/usage_components
+                    # roster and the stream sends it as one follow-up
+                    # frontend.update right behind the snapshot. Wait for that
+                    # frame when the snapshot deferred a field, so the frame
+                    # list is deterministic; otherwise disconnect right after
+                    # the snapshot (a buffering ASGI client would wait forever
+                    # for SSE EOF).
+                    seed = frame["payload"]["frontend"]["snapshot"]
+                    if "jobs" in seed and "usage_components" in seed:
+                        done.set()
+                elif (
+                    frame["type"] == "frontend.update"
+                    and frames
+                    and any(prior["type"] == "snapshot" for prior in frames)
+                ):
                     done.set()
 
     await asyncio.wait_for(app(scope, receive, send), timeout=15)
     (status,) = statuses
     return status, frames, b"".join(bodies)
+
+
+def _assert_first_paint_frames(
+    frames: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """The cold first paint's exact wire shape: open → snapshot → follow-up.
+
+    The seeded checkpoint carries a job roster, so the paint-open snapshot
+    defers it to one follow-up ``frontend.update`` at the same owner
+    epoch/sequence (the equal-sequence full-state merge; the follow-up also
+    carries ``live_events``). ``_first_frame`` waits for it when the snapshot
+    omitted a deferred field, so a missing follow-up fails here rather than
+    racing the disconnect.
+    """
+    assert [frame["type"] for frame in frames[:2]] == ["open", "snapshot"], frames
+    opened, snapshot = frames[0], frames[1]
+    frontend = snapshot["payload"]["frontend"]
+    seed = frontend["snapshot"]
+    deferred_jobs = "jobs" not in seed
+    deferred_usage = "usage_components" not in seed
+    if not deferred_jobs and not deferred_usage:
+        assert len(frames) == 2, [frame["type"] for frame in frames]
+        return opened, snapshot, None
+    assert len(frames) == 3, [frame["type"] for frame in frames]
+    follow_up = frames[2]
+    assert follow_up["type"] == "frontend.update"
+    assert follow_up["epoch"] == snapshot["epoch"]
+    assert follow_up["seq"] > snapshot["seq"]
+    update = follow_up["payload"]
+    assert update["epoch"] == update["changes"]["epoch"] == frontend["epoch"]
+    assert update["sequence"] == frontend["sequence"]
+    if deferred_jobs:
+        assert update["changes"]["jobs"], "the deferred roster is restored"
+        assert {row["id"] for row in update["changes"]["jobs"]} == {"synthetic-job"}
+    if deferred_usage:
+        assert "usage_components" in update["changes"]
+    return opened, snapshot, follow_up
 
 
 async def _seed(root: Path) -> tuple[ConfigManager, bytes]:
@@ -298,7 +349,8 @@ async def test_cold_worker_trace_joins_real_sse_without_altering_the_frames(
                 status, frames, wire = await _first_frame(app)
                 assert lookups[before:] == [root]
                 statuses.append(status)
-                assert status == 200 and [frame["type"] for frame in frames] == ["open", "snapshot"]
+                assert status == 200
+                opened, snapshot, _follow_up = _assert_first_paint_frames(frames)
                 bridge = pool.bridges[_SID]
                 assert bridge.users == 0 and bridge.remote is not None
                 state = bridge.remote.frontend_state
@@ -307,7 +359,6 @@ async def test_cold_worker_trace_joins_real_sse_without_altering_the_frames(
                 assert state.selected_model is not None
                 assert state.selected_model.context_window == 150_000
                 assert (root / "auth.db").read_bytes() == auth_disk
-                opened, snapshot = frames
                 epoch = opened["epoch"]
                 sub = opened["payload"]["subscription_id"]
                 assert epoch == snapshot["epoch"] and re.fullmatch(r"[0-9a-f]{32}", epoch)
@@ -622,7 +673,8 @@ async def test_lookup_is_attributed_before_recovery_or_dial(
     monkeypatch.setattr(attach_client, "dialable_owner_record", recover)
     monkeypatch.setattr(AttachedSession, "_bind_to", refuse_dial)
     status, frames, _ = await _first_frame(app)
-    assert status == 200 and [frame["type"] for frame in frames] == ["open", "snapshot"]
+    assert status == 200
+    _assert_first_paint_frames(frames)
     expected_calls = ["locate", "recover", "dial"] if expected == "pid_only" else ["locate", "dial"]
     assert calls == expected_calls
     rows = _rows(trace_file)
@@ -662,7 +714,8 @@ async def test_shared_open_never_inherits_the_original_lookup(
         assert await asyncio.to_thread(started.wait, 5)
         replies = await asyncio.gather(first_open, _first_frame(app))
         assert [reply[0] for reply in replies] == [200, 200]
-        assert all([f["type"] for f in reply[1]] == ["open", "snapshot"] for reply in replies)
+        for reply in replies:
+            _assert_first_paint_frames(reply[1])
         assert looked_up == [True]
         rows = _rows(trace_file)
         observations = _acquire_observations(rows)
@@ -713,7 +766,8 @@ async def test_draft_scope_uses_the_minted_bridge(
     app, pool, trace_file = owner_trace_app
     sid = await pool.mint_draft(str(pool.root))
     status, frames, _ = await _first_frame(app, sid=sid)
-    assert status == 200 and [frame["type"] for frame in frames] == ["open", "snapshot"]
+    assert status == 200
+    _assert_first_paint_frames(frames)
     [acquire] = [row for row in _rows(trace_file) if row["stage"] == "a.acquire"]
     assert acquire["draft_bridge"] is True and acquire["remote_branch"] is False
     assert acquire["owner_lookup_result_at_acquire"] == "none"
