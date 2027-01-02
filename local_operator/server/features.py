@@ -1535,6 +1535,17 @@ def static_feature_flags() -> dict[str, Any]:
         # Shared by desktop and relay because both serve the route. Absent, a
         # client keeps today's "body unavailable" copy.
         "team_bridge_card_body": 1,
+        # THE OPEN RECEIPT'S SURFACE LABEL: `POST
+        # /v1/desktop/interactions/receipt` accepts the optional closed
+        # `surface` label (`desktop` | `relay-web` | `native`, the one
+        # vocabulary `interaction_timing.ReceiptSurface` owns) and the logger
+        # carries it onto the recorded `op:"receipt"` row. ITS OWN key because
+        # the route model keeps `extra="forbid"`: an older backend answers 422
+        # to a body carrying `surface` and the whole receipt is dropped, so a
+        # renderer adds the label only when this key is present and against an
+        # older core sends today's exact, byte-identical body. ADDITIVE — a
+        # client that predates the key ignores it and sends nothing new.
+        "receipt_surface": 1,
         # REMOTE COMPUTE (preview): the affordance that offers to run work on
         # Radient-hosted compute. CONDITIONAL, because unlike every build fact
         # above this one must not be advertised while it is switched off: the

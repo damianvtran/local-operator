@@ -4324,6 +4324,7 @@ no Discard for it, and never count it.
 | `remote_files` | 1 | a PEER's conversation answers like a local one: transcript bytes fetched on miss (504 retryable, 409 permanent), `…/files` and `…/user-attachments` listed by the owner with `remote`/`origin_device`/`remote_read`/`remote_unreadable`, plus the peer-only `…/files/{file_id}/content` and `POST …/files/{file_id}/download`; see §"Remote files" | a peer's Files panel is `state: "unsupported"` and transcript bytes of a peer answer 409 `attachment_on_peer`, as before |
 | `voice` | 2 | per-session voice mode: the `/v1/desktop/voice*` routes and the `type: "voice"` feed frame; see §"Voice mode". `2` adds `segments` on `/voice/text` and `/voice/speech` (one audio segment by `(source, segment)`) and `voice_rate_limited` 429s | the renderer shows no voice affordance and calls no voice route. A backend on `1` has no `/voice/speech`: do not approximate it with the Speak button's routes |
 | `session_files` | 1 | `GET /v1/desktop/sessions/{id}/files` and `POST …/files/{file_id}/materialise` — the authoritative per-session file inventory (written, edited, command outputs, screenshots, downloads, generated images/videos, subagent files, Highlights callouts), and the `details.artifacts` list the image/video tools now write | the Files view builds from its own transcript scan exactly as today, and the renderer MUST NOT call the route (an older backend answers 404). A 404 from a backend that DID advertise the key is a broken backend: treat it as definitive "unsupported" for the session |
+| `receipt_surface` | 1 | the optional closed `surface` label (`desktop` \| `relay-web` \| `native`) on `POST /v1/desktop/interactions/receipt`, carried onto the `op:"receipt"` row in `desktop-interactions.log` | the renderer omits `surface` and sends today's byte-identical receipt body: the route model keeps `extra="forbid"`, so an older backend would 422 the whole receipt |
 
 `profile_scope` STATES A ROW'S STORE, not a caller's permission. `GET /v1/desktop/profiles`,
 `GET /v1/desktop/profiles/{name}`, `GET /v1/desktop/teams` and `GET /v1/desktop/teams/{name}`
@@ -4737,3 +4738,7 @@ older renderer, or a surface that does not send one yet) records exactly as
 before: the field is absent from the row rather than defaulted, so an unlabelled
 row is never mistaken for a measured surface. Any other value, or any unknown
 key, is refused `422` by the route model (`extra="forbid"`).
+
+Because that model refuses unknown keys, a renderer sends `surface` only when
+`GET /v1/capabilities` advertises `features.receipt_surface >= 1`; absent that
+key (an older core) the body stays byte-identical to the pre-surface receipt.

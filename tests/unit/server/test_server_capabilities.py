@@ -294,6 +294,27 @@ async def test_the_skill_write_key_is_its_own_and_the_read_key_is_unchanged(test
 
 
 @pytest.mark.asyncio
+async def test_the_receipt_surface_key_gates_the_open_receipt_label(test_app_client) -> None:
+    """``features.receipt_surface`` is how the renderer knows the label is safe.
+
+    The open-receipt route keeps ``extra="forbid"``, so a body carrying
+    ``surface`` against a backend that predates the field is a 422 that drops
+    the whole receipt. The renderer therefore adds the label only when this
+    key is present, and sends today's exact body when it is absent: the
+    advertisement is the whole gate, so it must ride ``GET /v1/capabilities``.
+    Asserted as ``>= 1`` because that is the comparison the client makes.
+    """
+    from local_operator.server.features import static_feature_flags
+
+    response = await test_app_client.get("/v1/capabilities")
+
+    assert response.status_code == 200
+    features = _features(response.json())
+    assert features.get("receipt_surface", 0) >= 1
+    assert features["receipt_surface"] == static_feature_flags()["receipt_surface"] >= 1
+
+
+@pytest.mark.asyncio
 async def test_the_update_capability_is_advertised_desktop_only(test_app_client) -> None:
     """The desktop app gates the managed update flow on ``features.update >= 1``."""
     from local_operator.mobile.daemon import _feature_flags as relay_feature_flags
