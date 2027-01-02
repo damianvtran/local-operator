@@ -3166,17 +3166,24 @@ class CloudRunnerSupervisor:
                 return 0
             # Bind both the final history mirror and its paired checkpoint.
             clean["idle_offer"] = idle_offer
+            if "latest_snapshot" in clean and not await self._idle.fence_publication(idle_offer):
+                return 0
         status, receipt, _ = await self.control.post("sync", clean, timeout=25.0)
         if status == 401:
             self._revoke_now()
-        elif idle_offer and not (
-            status == 200
-            and isinstance(receipt, dict)
-            and receipt.get("ok") is True
-            and receipt.get("accepted") is True
-            and receipt.get("mirror_committed") is True
+        elif idle_offer or (
+            self._idle and self.state.drain_kind in ("segment_roll", "server_roll")
         ):
-            return 0
+            # A 200 alone is not acceptance. The initial drain has not yet
+            # mirrored anything; all subsequent roll witnesses must commit.
+            if not (
+                status == 200
+                and isinstance(receipt, dict)
+                and receipt.get("ok") is True
+                and receipt.get("accepted") is True
+                and (clean.get("status") == "draining" or receipt.get("mirror_committed") is True)
+            ):
+                return 0
         return int(status)
 
     def _revoke_now(self) -> None:
@@ -3387,12 +3394,14 @@ class CloudRunnerSupervisor:
             return None
         return snapshot_id
 
-    async def _upload_snapshot_pair(self, *, force: bool = False, idle_offer: str = "") -> bool:
+    async def _upload_snapshot_pair(
+        self, *, force: bool = False, idle_offer: str = ""
+    ) -> dict[str, Any] | None:
         """Build + upload dirty snapshot pair inside a temp dir; sync pointer on success."""
         import tempfile as _tf
 
         if self.control is None or self.state.terminal:
-            return False
+            return None
         scratch = self.workspace_root / "tmp" / "snapshots"
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -3417,10 +3426,10 @@ class CloudRunnerSupervisor:
                     )
                 except UnsafeSnapshotError:
                     logger.warning("Workspace snapshot refused by pre-upload token scan.")
-                    return False
+                    return None
                 uploaded = await self._upload_one_snapshot("workspace", ws_built)
                 if uploaded is None:
-                    return False
+                    return None
                 new_ws_id, new_ws_sha = uploaded, ws_built.sha256
 
             dsid = self.state.daemon_session_id
@@ -3442,7 +3451,7 @@ class CloudRunnerSupervisor:
                 or session_dir is None
                 or not await asyncio.to_thread(_checkpoint_has_history, session_dir)
             ):
-                return False
+                return None
             if not (dsid and has_turns and is_hex_session_id(dsid)):
                 new_ss_id = None
                 new_ss_sha = None
@@ -3457,10 +3466,10 @@ class CloudRunnerSupervisor:
                     )
                 except UnsafeSnapshotError:
                     logger.warning("Session snapshot refused by pre-upload token scan.")
-                    return False
+                    return None
                 uploaded_ss = await self._upload_one_snapshot("session", ss_built)
                 if uploaded_ss is None:
-                    return False
+                    return None
                 new_ss_id, new_ss_sha = uploaded_ss, ss_built.sha256
             else:
                 new_ss_id, new_ss_sha = None, None
@@ -3475,7 +3484,7 @@ class CloudRunnerSupervisor:
             "cloud_session_id": self.state.cloud_session_id,
             "active_generation": self.state.active_generation,
             "restore_state": self.state.restore_state,
-            "latest_snapshot": pair,
+            "latest_snapshot": dict(pair),
         }
         if dsid:
             sync_body["daemon_session_id"] = dsid
@@ -3492,13 +3501,13 @@ class CloudRunnerSupervisor:
             and new_ss_id != ss_id
             and new_ws_id != new_ss_id
         ):
-            return False
+            return None
         st_code = await self._post_sync(sync_body, idle_offer=idle_offer)
         if 200 <= st_code < 300:
-            self.state.latest_snapshot_pair = pair
+            self.state.latest_snapshot_pair = dict(pair)
             self.state.snapshot_dirty = False
-            return True
-        return False
+            return pair
+        return None
 
     async def _post_turn_mirror(self, *, final: bool = False, idle_offer: str = "") -> bool:
         """Mirror passive `messages_tail` from loopback history on turn end.
@@ -3885,10 +3894,8 @@ class CloudRunnerSupervisor:
 
     # -- Background duty loops ----------------------------------------------
 
-    async def _heartbeat_once(self) -> None:
-        if self.control is None:
-            return
-        body = {
+    def _heartbeat_body(self) -> dict[str, Any]:
+        return {
             "active_turn": bool(self.state.active_turn),
             "tool_processes": int(self.state.tool_processes),
             "queue_depth": int(self.state.queue_depth),
@@ -3897,6 +3904,11 @@ class CloudRunnerSupervisor:
             "restore_state": self.state.restore_state,
             "snapshot_dirty": bool(self.state.snapshot_dirty),
         }
+
+    async def _heartbeat_once(self) -> None:
+        if self.control is None:
+            return
+        body = self._heartbeat_body()
         if self._idle is not None:
             await self._idle.heartbeat(body)
         else:
@@ -4249,6 +4261,31 @@ class CloudRunnerSupervisor:
                 timeout=10.0,
             )
             return 0 if status == 200 else 1
+        # Quiescing closes ingress, not an in-flight dirty/SSE publication.
+        # Join that writer before even announcing the drain, so its PUT URLs
+        # can never be mistaken for the service's two post-drain witnesses.
+        if self._idle:
+            try:
+                await asyncio.wait_for(
+                    self._idle.checkpoint.acquire(), timeout=GRACEFUL_DRAIN_BUDGET_S - 35.0
+                )
+            except TimeoutError:
+                return 1  # never race an unresolved writer to buy a successor
+            try:
+                if self.state.terminal or self._idle.committing:
+                    return 1
+                return await self._drain_checkpoint(dsid)
+            finally:
+                self._idle.checkpoint.release()
+        return await self._drain_checkpoint(dsid)
+
+    async def _drain_checkpoint(self, dsid: str | None) -> int:
+        rolling = self.state.drain_kind in ("segment_roll", "server_roll")
+        roll_ready = rolling
+        if rolling and self._idle:
+            roll_ready = await self._idle.start_roll(self._heartbeat_body())
+            if self.state.terminal:
+                return 1
         drain_sync_body: dict[str, Any] = {
             "status": "draining",
             "cloud_session_id": self.state.cloud_session_id,
@@ -4260,7 +4297,7 @@ class CloudRunnerSupervisor:
         if isinstance(self.state.last_mirror_cursor, int):
             drain_sync_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
         d_status = await self._post_sync(drain_sync_body)
-        if d_status == 401:
+        if d_status == 401 or (self._idle and rolling and d_status != 200):
             return 1
 
         budget_start = time.monotonic()
@@ -4285,24 +4322,29 @@ class CloudRunnerSupervisor:
             except Exception:  # noqa: BLE001 — best-effort checkpoint before snapshot
                 pass
             self.state.active_turn = False
+        final_mirror = False
         if dsid and not self.state.supervisor_stopping_mirror_skip:
             try:
-                await asyncio.wait_for(self._post_turn_mirror(final=True), timeout=15.0)
+                final_mirror = await asyncio.wait_for(
+                    self._post_turn_mirror(final=True), timeout=15.0
+                )
             except Exception:  # noqa: BLE001
                 pass
 
-        snap_ok = False
+        pair = None
         try:
-            snap_ok = await asyncio.wait_for(self._upload_snapshot_pair(force=True), timeout=35.0)
+            pair = await asyncio.wait_for(self._upload_snapshot_pair(force=True), timeout=35.0)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Final snapshot upload error: %s", type(exc).__name__)
 
+        # Seal and attest this exact upload, never the mutable latest pointer.
+        snap_ok = bool(pair)
         finish_body: dict[str, Any] = {
             "status": "drain-complete",
             "cloud_session_id": self.state.cloud_session_id,
             "active_generation": self.state.active_generation,
             "restore_state": self.state.restore_state,
-            "latest_snapshot": self.state.latest_snapshot_pair if snap_ok else None,
+            "latest_snapshot": dict(pair) if pair else None,
             "delivered_command_ids": sorted(self.state.delivered_all),
             "mirror_committed": bool(self.state.mirror_committed and snap_ok),
         }
@@ -4310,18 +4352,37 @@ class CloudRunnerSupervisor:
             finish_body["daemon_session_id"] = dsid
         if isinstance(self.state.last_mirror_cursor, int):
             finish_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
-        await self._post_sync(finish_body)
+        finish_status = await self._post_sync(finish_body)
+        if roll_ready and self._idle:
+            # A workspace-only upload still serves normal checkpointing but
+            # cannot attest a complete handoff. The final owner proof must be
+            # the *last* await before dispatching that dedicated receipt.
+            roll_ready = (
+                final_mirror
+                and pair is not None
+                and finish_status == 200
+                and bool(finish_body["mirror_committed"])
+                and _snapshot_binding(
+                    pair.get("workspace_snapshot_id"), pair.get("workspace_sha256")
+                )
+                and _snapshot_binding(pair.get("session_snapshot_id"), pair.get("session_sha256"))
+                and pair["workspace_snapshot_id"] != pair["session_snapshot_id"]
+                and await self._idle.roll_live()
+                and pair == self.state.latest_snapshot_pair == finish_body["latest_snapshot"]
+            )
         if self.control is not None:
             try:
                 dc_payload: dict[str, Any] = {
                     "cloud_session_id": self.state.cloud_session_id,
                     "active_generation": self.state.active_generation,
-                    "roll_ready": self.state.drain_kind in ("segment_roll", "server_roll"),
+                    "roll_ready": roll_ready,
                     "mirror_committed": finish_body["mirror_committed"],
                     "snapshot_committed": snap_ok,
                 }
                 if dsid:
                     dc_payload["daemon_session_id"] = dsid
+                if roll_ready and self._idle:
+                    dc_payload["latest_snapshot"] = pair
                 await self.control.post("drain-complete", dc_payload, timeout=10.0)
             except Exception:  # noqa: BLE001 — `/sync` already carried drain-complete
                 pass

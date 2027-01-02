@@ -143,6 +143,7 @@ class OwnerIdle:
         self._epoch: str | None = None
         self._offer: str | None = None
         self._released: str | None = None
+        self._publishing = False
         self._sealed = False
 
     def invalidate(self) -> None:
@@ -183,6 +184,11 @@ class OwnerIdle:
                 # Reissue that receipt only, never reopen another reservation.
                 if offer and offer == self._released and not self._offer:
                     return {"released": offer}
+                # Only the supervisor knows whether the tagged pair left the
+                # process. A late seal is not evidence of a terminal decision.
+                if self._publishing and op.get("outcome") != "aborted":
+                    if self._sealed or op.get("outcome") != "unpublished":
+                        return {}
                 if (
                     offer
                     and offer == self._offer
@@ -190,7 +196,7 @@ class OwnerIdle:
                     and h.end_retire()
                 ):
                     self._offer = self._epoch = None
-                    self._sealed = False
+                    self._publishing = self._sealed = False
                     self._released = offer
                     return {"released": offer}
                 return {}
@@ -212,13 +218,23 @@ class OwnerIdle:
                 if (
                     type(cutoff) is not int
                     or time.monotonic_ns() >= cutoff
-                    or self._admissions
                     or live._disconnected
-                    or not (held if action == "seal" else live._live())
-                    or not _quiet(live)
+                    or not (held if action in ("publish", "seal") else live._live())
                 ):
                     self._epoch = None
                     return {}
+                # Being able to answer on the exact owner loop is independent
+                # of being quiet. A roll probe cannot read or reserve an epoch.
+                if action == "roll_probe":
+                    return {"live": True}
+                if self._admissions or not _quiet(live):
+                    self._epoch = None
+                    return {"live": True} if action == "probe" else {}
+                if action == "publish" and held and not self._publishing:
+                    # Fence BEFORE acknowledging permission to publish. Neither
+                    # EOF nor an unobserved seal can reopen a published offer.
+                    self._publishing = True
+                    return {"publishing": offer}
                 revision = (
                     s._owner_turn_admission,
                     s._turn_generation,
@@ -228,12 +244,12 @@ class OwnerIdle:
                 if self._revision != revision or not self._epoch:
                     self._revision, self._epoch = revision, secrets.token_hex(16)
                 if action == "probe":
-                    return {"epoch": self._epoch}
+                    return {"live": True, "epoch": self._epoch}
                 if not offer or op.get("epoch") != self._epoch:
                     return {}
                 if action == "reserve" and not self._offer and h.begin_retire("cloud-idle"):
                     self._offer = offer
-                elif action == "seal" and held:
+                elif action == "seal" and held and self._publishing:
                     self._sealed = True
                 else:
                     return {}
@@ -243,8 +259,8 @@ class OwnerIdle:
                 return {}
 
     def disconnect(self, h: Any) -> None:
-        # Once sealed the server might have committed. EOF cannot prove abort.
+        # Publication can precede the seal, even if its HTTP reply is lost.
         with self._lock:
-            if self._offer and not self._sealed and h._retiring_cause == "cloud-idle":
+            if self._offer and not self._publishing and h._retiring_cause == "cloud-idle":
                 if h.end_retire():
                     self._offer = self._epoch = None

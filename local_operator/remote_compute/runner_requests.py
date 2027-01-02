@@ -45,6 +45,7 @@ class RequestSegment:
     started_ns: int
     server_ns: int
     roll_ns: int
+    roll_lead_ns: int = 0
 
     @classmethod
     def from_bootstrap(
@@ -69,13 +70,18 @@ class RequestSegment:
             return None
         try:
             server = _utc_ns(bootstrap.get("server_time"))
-            roll = _utc_ns(bootstrap.get("deadline_at")) - int(roll_lead * 1_000_000_000)
+            lead_ns = int(roll_lead * 1_000_000_000)
+            roll = _utc_ns(bootstrap.get("deadline_at")) - lead_ns
         except (ValueError, OverflowError, OSError):
             return None
         if server <= 0 or roll <= server:
             return None
         return cls(
-            segment, started_ns if started_ns is not None else time.monotonic_ns(), server, roll
+            segment,
+            started_ns if started_ns is not None else time.monotonic_ns(),
+            server,
+            roll,
+            lead_ns if idle else 0,
         )
 
     def cutoff(self, expires_at_ms: int | None = None) -> int:
@@ -244,6 +250,10 @@ class RunnerRequests:
         self.control = control
         self._channels: dict[str, _Channel] = {}
         self._pending_restore = pending_restore
+        # A boot gets one owner. Its reaper outlives removal of the socket;
+        # neither EOF nor a subsequent attachment is that child's exit.
+        self._idle_child: tuple[str, int, asyncio.Future[int]] | None = None
+        self._roll_observable = False
 
     def _preamble(self) -> dict[str, int]:
         return {"segment_cutoff_ns": self.segment.cutoff() if self.segment else 0}
@@ -257,12 +267,28 @@ class RunnerRequests:
             raise Refused("session_not_running")
         channel.pid = pid
         channel.start = start
+        if self.idle_segment and self._idle_child is None and type(pid) is int and pid > 0:
+            self._idle_child = (sid, pid, exited)
+
+    def child_exited(self, sid: str, pid: int) -> bool:
+        bound = self._idle_child
+        if not bound or type(pid) is not int or bound[:2] != (sid, pid):
+            return False
+        exited = bound[2]
+        return (
+            exited.done()
+            and not exited.cancelled()
+            and exited.exception() is None
+            and type(exited.result()) is int
+        )
 
     def owns(self, sid: str, pid: int) -> bool:
+        return not self._stopping and self._started(sid, pid)
+
+    def _started(self, sid: str, pid: int) -> bool:
         channel = self._channels.get(sid)
         return bool(
-            not self._stopping
-            and sid != self._pending_restore
+            sid != self._pending_restore
             and channel
             and channel.pid == pid
             and channel.exited is not None
@@ -280,14 +306,32 @@ class RunnerRequests:
         segment = self.idle_segment
         # The matched private reader checks this same monotonic bound after
         # socket queuing. A lapsed proof must not prevent undo after abort.
+        # During the drain grace only a read-only proof may use this socket.
+        # Request/quiet authority still expires at the original roll cutoff.
+        roll = action == "roll_probe"
         cutoff = 0
         if segment and action != "release":
-            cutoff = min(segment.cutoff(), self.gateway_cutoff())
+            cutoff = (
+                segment.cutoff() + segment.roll_lead_ns
+                if roll
+                else min(segment.cutoff(), self.gateway_cutoff())
+            )
 
         def current() -> bool:
-            if type(pid) is not int or pid <= 0 or not self.owns(sid, pid):
+            if type(pid) is not int or pid <= 0 or not self._started(sid, pid):
                 return False
-            if self._channels.get(sid) is not channel:
+            if channel is None or self._channels.get(sid) is not channel:
+                return False
+            if self._idle_child != (sid, pid, channel.exited):
+                return False
+            if roll:
+                return (
+                    self._roll_observable
+                    and segment is not None
+                    and self.idle_segment is segment
+                    and time.monotonic_ns() < min(cutoff, segment.cutoff() + segment.roll_lead_ns)
+                )
+            if self._stopping:
                 return False
             return action == "release" or (
                 segment is not None
@@ -300,7 +344,8 @@ class RunnerRequests:
             return {}
         if channel.idle_reader is not None and not channel.idle_reader.done():
             return {}  # One outstanding frame; never queue observations.
-        self._check_live(sid, channel)
+        if not roll:
+            self._check_live(sid, channel)
         request = {
             **proof,
             "idle": action,
@@ -317,16 +362,18 @@ class RunnerRequests:
             # through the whole frame, even a split length prefix. An answer
             # still has its own original deadline while waiting for this lock.
             async with channel.lock:
-                self._check_live(sid, channel)
+                if not roll:
+                    self._check_live(sid, channel)
                 if action != "release" and (abandoned.is_set() or not current()):
                     return {}
                 try:
                     await channel.send(request)
                     frame = await channel.read()
-                    if abandoned.is_set() and action in ("reserve", "seal"):
-                        # No proof reached the caller, so no commit could have
-                        # been sent. Undo before anyone can reuse the channel.
-                        await channel.send({**request, "idle": "release"})
+                    if abandoned.is_set() and action in ("reserve", "publish"):
+                        # Neither acknowledgement reached the supervisor, so
+                        # it cannot have dispatched the pair. A late SEAL is
+                        # different: consume its frame, never undo its fence.
+                        await channel.send({**request, "idle": "release", "outcome": "unpublished"})
                         await channel.read()
                         return {}
                     result = frame.get("result")
@@ -459,10 +506,14 @@ class RunnerRequests:
     async def quiesce(self) -> None:
         # Refuse new reservations immediately. A last positive acknowledgement
         # already on the socket owns the fence through the owner's final reply.
+        first = not self._stopping
         self._stopping = True
         # An idle observation is never an admission or a settlement. Stop
         # must not join a stalled owner to drain an obsolete observation.
         readers = [c.idle_reader for c in self._channels.values() if c.idle_reader is not None]
+        # A cancelled reader can leave a partial frame. Never reuse such a
+        # stream to certify a paid roll, or wait on it just to perform Stop.
+        interrupted = any(not reader.done() for reader in readers)
         for reader in readers:
             reader.cancel()
         if readers:
@@ -471,6 +522,7 @@ class RunnerRequests:
             await asyncio.gather(
                 *(asyncio.shield(t) for t in self._exchanges), return_exceptions=True
             )
+        self._roll_observable = first and not interrupted
 
     def _check_live(self, sid: str, channel: _Channel | None) -> None:
         if (
